@@ -252,7 +252,7 @@ fn respond_to_picks_json(req: &Request) -> bool {
     }
 }
 
-fn wants_json_request(req: &Request) -> bool {
+pub(super) fn wants_json_request(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
         return true;
     }
@@ -1232,7 +1232,7 @@ async fn web_create_assignment_group_action(
 
 /// A `row_to_json` row as `ActiveRecord#as_json` writes its plain columns: timestamps
 /// in API time format.
-fn ar_row_as_json(raw: &str) -> Result<serde_json::Map<String, Value>, Fallback> {
+pub(super) fn ar_row_as_json(raw: &str) -> Result<serde_json::Map<String, Value>, Fallback> {
     let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(raw) else {
         return Err(Fallback("row_to_json not an object"));
     };

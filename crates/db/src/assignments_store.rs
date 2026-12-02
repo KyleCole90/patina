@@ -6356,3 +6356,447 @@ pub async fn course_active_section_ids(pool: &PgPool, course_id: i64) -> Result<
         .fetch_all(pool)
         .await
 }
+
+// Additive DB helpers for Item 4 (unregistered routes on assignments & assignments_api).
+// Append to rust/crates/db/src/assignments_store.rs.
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BasicUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+}
+
+/// `Course#students.find(user_id)` — matches `student_enrollments` scope.
+pub async fn find_course_student_basic(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<BasicUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name \
+         FROM public.users u \
+         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         WHERE e.course_id = $1 AND u.id = $2 \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `AbstractAssignment#group_students(student)`: finds the student's active group
+/// in `group_category_id` and returns all members in `admin_visible_student_enrollments`
+/// ordered by `users.id`. Returns `None` if the student is not in any group in that category.
+pub async fn assignment_group_members_basic(
+    pool: &PgPool,
+    course_id: i64,
+    group_category_id: i64,
+    student_id: i64,
+) -> Result<Option<Vec<BasicUserRow>>, sqlx::Error> {
+    let group_id: Option<i64> = sqlx::query_scalar(
+        "SELECT g.id \
+         FROM public.groups g \
+         INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+         WHERE g.group_category_id = $1 \
+           AND g.workflow_state <> 'deleted' \
+           AND gm.user_id = $2 \
+           AND gm.workflow_state = 'accepted' \
+         ORDER BY g.id ASC LIMIT 1",
+    )
+    .bind(group_category_id)
+    .bind(student_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(gid) = group_id else {
+        return Ok(None);
+    };
+    let rows = sqlx::query_as(
+        "SELECT DISTINCT u.id, u.name \
+         FROM public.users u \
+         INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+           AND e.course_id = $2 \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted') \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+         ORDER BY u.id ASC",
+    )
+    .bind(gid)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(rows))
+}
+
+/// `Course#students_visible_to(viewer)` without section-limitation check (caller checks
+/// `user_has_limited_section_visibility` first): `student_enrollments` + `User.active`.
+pub async fn find_active_course_student(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<BasicUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name \
+         FROM public.users u \
+         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         WHERE e.course_id = $1 AND u.id = $2 \
+           AND u.workflow_state <> 'deleted' \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `acts_as_list#insert_at` shift for a brand-new duplicate assignment inserted at `pos`
+/// (before the new row is inserted with `position = pos`): shifts existing rows in
+/// `assignment_group_id` with `position >= pos` up by 1.
+pub async fn shift_group_positions_for_insert(
+    pool: &PgPool,
+    assignment_group_id: i64,
+    pos: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET position = position + 1 \
+         WHERE assignment_group_id = $1 AND type = 'Assignment' AND position >= $2",
+    )
+    .bind(assignment_group_id)
+    .bind(pos)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Like `insert_duplicate_assignment`, but inserts at an explicit `position`
+/// (for `assignments_api#duplicate`'s `insert_at(target_assignment.position + 1)`).
+pub async fn insert_duplicate_assignment_at(
+    pool: &PgPool,
+    src_id: i64,
+    title: &str,
+    position: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'assignments' ORDER BY ordinal_position",
+    )
+    .fetch_all(pool)
+    .await?;
+    let reset = |c: &str| -> Option<&'static str> {
+        Some(match c {
+            "id" => return None,
+            "title" => "$2",
+            "workflow_state" => "'unpublished'",
+            "created_at" | "updated_at" => "$3",
+            "lti_context_id" => "NULL",
+            "duplicate_of_id" => "a.id",
+            "integration_data" | "integration_id" | "migration_id" | "sis_source_id" | "turnitin_id" | "grades_published_at" => "NULL",
+            "peer_review_count" => "0",
+            "peer_reviews_assigned" => "false",
+            "post_to_sis" => "false",
+            "position" => "$4",
+            _ => "",
+        })
+    };
+    let mut names = Vec::new();
+    let mut exprs = Vec::new();
+    for c in &cols {
+        match reset(c) {
+            None => continue,
+            Some("") => {
+                names.push(format!("\"{c}\""));
+                exprs.push(format!("a.\"{c}\""));
+            }
+            Some(e) => {
+                names.push(format!("\"{c}\""));
+                exprs.push(e.to_string());
+            }
+        }
+    }
+    let sql = format!(
+        "INSERT INTO public.assignments ({}) SELECT {} FROM public.assignments a WHERE a.id = $1 RETURNING id",
+        names.join(", "),
+        exprs.join(", ")
+    );
+    sqlx::query_scalar(&sql)
+        .bind(src_id)
+        .bind(title)
+        .bind(now)
+        .bind(position)
+        .fetch_one(pool)
+        .await
+}
+
+/// Populates `lti_context_id` on a freshly duplicated assignment (matching Rails'
+/// second save after `insert_at`, which generates v2 with `lti_context_id`).
+pub async fn set_assignment_lti_context_id_uuid(
+    pool: &PgPool,
+    asg_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET lti_context_id = gen_random_uuid()::text, updated_at = $2 WHERE id = $1",
+    )
+    .bind(asg_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `Assignment.active.where(assignment_group_id:).pluck(:id, :position)` for `new_positions`.
+pub async fn active_group_positions(
+    pool: &PgPool,
+    assignment_group_id: i64,
+) -> Result<Vec<(i64, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, position FROM public.assignments \
+         WHERE assignment_group_id = $1 AND type = 'Assignment' AND workflow_state <> 'deleted' \
+         ORDER BY id ASC",
+    )
+    .bind(assignment_group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `retry_alignment_clone`: sets `workflow_state = 'outcome_alignment_cloning'` and `duplication_started_at = now`.
+pub async fn set_assignment_outcome_alignment_cloning(
+    pool: &PgPool,
+    asg_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments \
+         SET workflow_state = 'outcome_alignment_cloning', duplication_started_at = $2, updated_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(asg_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `Account#settings` raw YAML for a root account (used to check `provision.outcomes`).
+pub async fn account_settings_raw(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+/// `old_assignment.quiz.present?` (for `assignments_api#duplicate` & `publish_quizzes`).
+pub async fn assignment_has_quiz(pool: &PgPool, asg_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.quizzes WHERE assignment_id = $1)")
+        .bind(asg_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `assignment.updated_at` (for `AccessibilityResourceScan#resource_updated_at`).
+pub async fn assignment_updated_at(
+    pool: &PgPool,
+    asg_id: i64,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar("SELECT updated_at FROM public.assignments WHERE id = $1")
+        .bind(asg_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+/// `assignments#publish_quizzes` / `#unpublish_quizzes`: update `workflow_state` and `updated_at`.
+pub async fn set_assignment_workflow_state(
+    pool: &PgPool,
+    asg_id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(asg_id)
+    .bind(state)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Active assignments in `course_id` whose `id` is in `ids`, ordered by id.
+pub async fn find_active_assignments_by_ids(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+) -> Result<Vec<AssignmentWriteMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::new();
+    for &id in ids {
+        if let Some(m) = find_active_assignment_meta(pool, course_id, id).await? {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+// --- Accessibility Resource Scan helpers for Assignment ---
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AssignmentA11yScanRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub assignment_id: Option<i64>,
+    pub resource_name: Option<String>,
+    pub resource_workflow_state: String,
+    pub resource_updated_at: Option<NaiveDateTime>,
+    pub workflow_state: String,
+    pub error_message: Option<String>,
+    pub issue_count: i32,
+}
+
+pub async fn find_pending_assignment_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    assignment_id: i64,
+) -> Result<Option<AssignmentA11yScanRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, assignment_id, resource_name, resource_workflow_state, \
+                resource_updated_at, workflow_state, error_message, issue_count \
+         FROM public.accessibility_resource_scans \
+         WHERE assignment_id = $1 AND workflow_state IN ('queued', 'in_progress') \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(conn)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_assignment_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_id: i64,
+    title: Option<&str>,
+    published: bool,
+    asg_updated_at: Option<NaiveDateTime>,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<AssignmentA11yScanRow, sqlx::Error> {
+    let res_state = if published { "published" } else { "unpublished" };
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.accessibility_resource_scans \
+         WHERE assignment_id = $1 ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = existing {
+        sqlx::query_as(
+            "UPDATE public.accessibility_resource_scans SET \
+                course_id = $2, workflow_state = $3, resource_name = $4, \
+                resource_workflow_state = $5, resource_updated_at = $6, \
+                issue_count = 0, error_message = NULL, updated_at = $7 \
+             WHERE id = $1 \
+             RETURNING id, course_id, assignment_id, resource_name, resource_workflow_state, \
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(id)
+        .bind(course_id)
+        .bind(workflow_state)
+        .bind(title)
+        .bind(res_state)
+        .bind(asg_updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.accessibility_resource_scans \
+                (course_id, root_account_id, assignment_id, workflow_state, resource_name, \
+                 resource_workflow_state, resource_updated_at, issue_count, is_syllabus, \
+                 created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, false, $8, $8) \
+             RETURNING id, course_id, assignment_id, resource_name, resource_workflow_state, \
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(assignment_id)
+        .bind(workflow_state)
+        .bind(title)
+        .bind(res_state)
+        .bind(asg_updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_assignment_a11y_issue(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_id: i64,
+    rule_type: &str,
+    node_path: &str,
+    metadata_json: &str,
+    now: NaiveDateTime,
+) -> Result<crate::discussions_store::A11yIssueRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.accessibility_issues \
+            (accessibility_resource_scan_id, course_id, root_account_id, assignment_id, \
+             rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8) \
+         RETURNING id, rule_type, node_path, workflow_state, metadata::text AS metadata",
+    )
+    .bind(scan_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(assignment_id)
+    .bind(rule_type)
+    .bind(node_path)
+    .bind(metadata_json)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn finish_assignment_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+    workflow_state: &str,
+    issue_count: i32,
+    error_message: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<AssignmentA11yScanRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.accessibility_resource_scans SET \
+            workflow_state = $2, issue_count = $3, error_message = $4, \
+            closed_at = CASE WHEN $2 = 'completed' THEN NULL ELSE closed_at END, \
+            updated_at = $5 \
+         WHERE id = $1 \
+         RETURNING id, course_id, assignment_id, resource_name, resource_workflow_state, \
+                   resource_updated_at, workflow_state, error_message, issue_count",
+    )
+    .bind(scan_id)
+    .bind(workflow_state)
+    .bind(issue_count)
+    .bind(error_message)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}

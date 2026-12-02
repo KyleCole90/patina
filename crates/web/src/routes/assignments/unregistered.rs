@@ -1,0 +1,2055 @@
+//! Unregistered `assignments` and `assignments_api` routes (Wave 16 `assignments-tail2`):
+//! - `GET  /api/v1/users/{user_id}/courses/{course_id}/assignments` (`assignments_api#user_index`)
+//! - `GET  /api/v1/courses/{course_id}/assignments/{assignment_id}/users/{user_id}/group_members` (`assignments_api#student_group_members`)
+//! - `POST /api/v1/courses/{course_id}/assignments/{assignment_id}/duplicate` (`assignments_api#duplicate`)
+//! - `POST /api/v1/courses/{course_id}/assignments/{assignment_id}/retry_alignment_clone` (`assignments_api#retry_alignment_clone`)
+//! - `PUT  /api/v1/courses/{course_id}/assignments/bulk_update` (`assignments_api#bulk_update`)
+//! - `POST /api/v1/courses/{course_id}/assignments/{assignment_id}/accessibility/scan` (`assignments_api#accessibility_scan`)
+//! - `POST /api/v1/courses/{course_id}/assignments/{assignment_id}/accessibility/queue_scan` (`assignments_api#accessibility_queue_scan`)
+//! - `GET  /assignments` (`assignments#index`, no-context)
+//! - `GET  /assignments/{id}` (`assignments#show`, no-context)
+//! - `GET  /courses/{course_id}/assignments/{assignment_id}/rubric_data` (`assignments#rubric_data`)
+//! - `POST /courses/{course_id}/assignments/{assignment_id}/peer_reviews/users/{reviewer_id}` (`assignments#assign_peer_review`)
+//! - `GET  /courses/{course_id}/assignments/{assignment_id}/tool_launch` (`assignments#tool_launch`)
+//! - `POST /courses/{course_id}/assignments/publish/quiz` (`assignments#publish_quizzes`)
+//! - `POST /courses/{course_id}/assignments/unpublish/quiz` (`assignments#unpublish_quizzes`)
+
+use std::collections::HashSet;
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::{self, Value as Y};
+use canvas_db::assignment_versions as av;
+use canvas_db::assignments_store as store;
+use canvas_db::discussions_store as ddb;
+use canvas_db::feature_flags::ContextRef;
+use canvas_flags::{Lookup, Target};
+use canvas_policy::coursework_facts::CourseworkScope;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
+use chrono::{Datelike, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
+use serde_json::{Map, Value, json};
+
+use super::super::courses::{
+    Outcome, accept_language, english, english_context, find_course, require_user, ruby_array, unauthorized, view,
+};
+use super::{CwPerm, encryption_key, jwt_encryption_key, parse_id, strip_json};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+
+const MAX_A11Y_HTML_SIZE: usize = 125 * 1024;
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+pub async fn user_index(
+    State(app): State<AppState>,
+    Path((raw_user, raw_course)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| user_index_action(call, raw_user, raw_course, lang)).await
+}
+
+pub async fn student_group_members(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg, raw_user)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        student_group_members_action(call, raw_course, raw_asg, raw_user, lang)
+    })
+    .await
+}
+
+pub async fn duplicate(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| duplicate_action(call, raw_course, raw_asg, lang)).await
+}
+
+pub async fn retry_alignment_clone(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        retry_alignment_clone_action(call, raw_course, raw_asg, lang)
+    })
+    .await
+}
+
+pub async fn bulk_update(
+    State(app): State<AppState>,
+    Path(raw_course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| bulk_update_action(call, raw_course, lang)).await
+}
+
+pub async fn accessibility_scan(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        accessibility_scan_action(call, raw_course, raw_asg, false, lang)
+    })
+    .await
+}
+
+pub async fn accessibility_queue_scan(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        accessibility_scan_action(call, raw_course, raw_asg, true, lang)
+    })
+    .await
+}
+
+pub async fn no_context_index(State(app): State<AppState>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let fullpath = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/assignments".into());
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| no_context_index_action(call, headers, fullpath, lang)).await
+}
+
+pub async fn no_context_show(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let headers = parts.headers.clone();
+    let fullpath = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| format!("/assignments/{raw_id}"));
+    let req = Request::from_parts(parts, body);
+    let wants_html = request_wants_html(&req);
+    let lang = accept_language(&req);
+    if !wants_html {
+        return api::serve_json(app, req, move |call| {
+            no_context_show_non_html(call, raw_id, headers, fullpath, lang)
+        })
+        .await;
+    }
+    crate::page::serve(app, req, move |preq| {
+        no_context_show_action(preq, raw_id, headers, fullpath, facts, lang)
+    })
+    .await
+}
+
+pub async fn rubric_data(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| rubric_data_action(call, raw_course, raw_asg, lang)).await
+}
+
+pub async fn assign_peer_review(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg, raw_reviewer)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let wants_json = super::web_actions::wants_json_request(&req);
+    api::serve_json(app, req, move |call| {
+        assign_peer_review_action(call, raw_course, raw_asg, raw_reviewer, wants_json, lang)
+    })
+    .await
+}
+
+pub async fn tool_launch(
+    State(app): State<AppState>,
+    Path((raw_course, raw_asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    let fullpath = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| req.uri().path().to_string(), |pq| pq.as_str().to_string());
+    crate::page::serve(app, req, move |preq| {
+        tool_launch_action(preq, raw_course, raw_asg, headers, fullpath)
+    })
+    .await
+}
+
+pub async fn publish_quizzes(
+    State(app): State<AppState>,
+    Path(raw_course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let headers = req.headers().clone();
+    let wants_json = super::web_actions::wants_json_request(&req);
+    api::serve_json(app, req, move |call| {
+        publish_or_unpublish_quizzes_action(call, raw_course, true, wants_json, headers, lang)
+    })
+    .await
+}
+
+pub async fn unpublish_quizzes(
+    State(app): State<AppState>,
+    Path(raw_course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let headers = req.headers().clone();
+    let wants_json = super::web_actions::wants_json_request(&req);
+    api::serve_json(app, req, move |call| {
+        publish_or_unpublish_quizzes_action(call, raw_course, false, wants_json, headers, lang)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// 1. `assignments_api#user_index`
+// ---------------------------------------------------------------------------
+
+async fn user_index_action(
+    call: Call,
+    raw_user: String,
+    raw_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let target_id = if raw_user == "self" {
+        me
+    } else {
+        let uid = parse_id(&raw_user, "user_id")?;
+        if canvas_db::users::profile(pool, uid).await?.is_none() {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        uid
+    };
+
+    // `require_user_visibility`:
+    // 1. `@context.grants_right?(@current_user, :view_all_grades) && @context.students_visible_to(@current_user).include?(@user)`
+    // 2. `authorized_action(@user, @current_user, %i[read_as_parent read])`
+    let gscope = GroupScope {
+        users: if target_id == me { vec![UserId(me)] } else { vec![UserId(me), UserId(target_id)] },
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &gscope, &CourseworkScope::default()).await?;
+    let (can_view_all_grades, can_read_user) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let vag = p.grants(c, Some(UserId(me)), "view_all_grades");
+            let u = &p.facts.users[&UserId(target_id)];
+            let ru = p.grants(u, Some(UserId(me)), "read_as_parent")
+                || p.grants(u, Some(UserId(me)), "read");
+            (vag, ru)
+        })
+        .await?;
+    let mut visible = can_read_user;
+    if !visible && can_view_all_grades {
+        if store::user_has_limited_section_visibility(pool, course.id, me).await? {
+            return Err(Fallback("user_index limited section visibility"));
+        }
+        if store::find_active_course_student(pool, course.id, target_id).await?.is_some() {
+            visible = true;
+        }
+    }
+    if !visible {
+        return Ok(unauthorized(&call));
+    }
+
+    super::assignments_action_for_user(call, raw_course, None, Some(target_id), lang).await
+}
+
+// ---------------------------------------------------------------------------
+// 2. `assignments_api#student_group_members`
+// ---------------------------------------------------------------------------
+
+async fn student_group_members_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_user: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(&raw_asg, "assignment_id")?;
+    let user_id = parse_id(strip_json(&raw_user), "user_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(meta) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            let a = p.facts.coursework.assignments.get(&asg_id);
+            a.is_some_and(|a| p.grants(a, me.map(UserId), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(student) = store::find_course_student_basic(pool, course.id, user_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let members = if let Some(gc_id) = meta.group_category_id {
+        store::assignment_group_members_basic(pool, course.id, gc_id, student.id)
+            .await?
+            .unwrap_or_else(|| vec![student])
+    } else {
+        vec![student]
+    };
+    let out: Vec<Value> = members
+        .into_iter()
+        .map(|u| json!({ "id": u.id.to_string(), "name": u.name }))
+        .collect();
+    Ok(call.json(Value::Array(out)))
+}
+
+// ---------------------------------------------------------------------------
+// 3. `assignments_api#duplicate`
+// ---------------------------------------------------------------------------
+
+async fn duplicate_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    // Retries targeting another assignment or course fall back before any write.
+    if call.params.get("target_assignment_id").is_some_and(|s| !s.is_empty())
+        || call.params.get("target_course_id").is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("assignments_api#duplicate retry target"));
+    }
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(old) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "assignment does not exist" }),
+        ));
+    };
+    if store::assignment_has_quiz(pool, asg_id).await? {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "quiz duplication not implemented" }),
+        ));
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (mut gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    gscope.accounts.push(AccountId(course.root_account_id));
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let (can_create, can_add, use_quiz_json) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let a = p.facts.coursework.assignments.get(&asg_id);
+            let cc = a.is_some_and(|a| p.grants(a, me.map(UserId), "create"));
+            let ca = p.grants(c, me.map(UserId), "manage_assignments_add");
+            let nq = call.params.get("result_type") == Some("Quiz")
+                && p.feature_enabled(AccountId(course.root_account_id), "newquizzes_on_quiz_page");
+            (cc, ca, nq)
+        })
+        .await?;
+    if !can_create || !can_add {
+        return Ok(unauthorized(&call));
+    }
+    if use_quiz_json {
+        return Err(Fallback("assignments_api#duplicate quiz result_type"));
+    }
+    // Verify serializer keys before any write so rendering cannot fall back.
+    let _ = encryption_key(&call)?;
+    let _ = jwt_encryption_key()?;
+
+    // Check `can_duplicate?` / unsupported side tables / blueprint retry / horizon / notifications
+    if old.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_"))
+        && old.workflow_state == "failed_to_duplicate"
+    {
+        return Err(Fallback("assignments_api#duplicate blueprint retry"));
+    }
+    if old.moderated_grading || old.anonymous_grading {
+        return Err(Fallback("assignments_api#duplicate audit event"));
+    }
+    if store::any_notifications_exist(pool).await? {
+        return Err(Fallback("assignments_api#duplicate notifications"));
+    }
+    let is_horizon = super::api_crud::course_feature_enabled(&call, course.id, "horizon_course").await?;
+    if store::duplicate_unsupported(pool, asg_id).await?.is_some() {
+        return Err(Fallback("assignments_api#duplicate unsupported side tables"));
+    }
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    let deprioritize = if has_students && call.ctx.app.test_mode {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
+            return Err(Fallback("assignments_api#duplicate test_mode sync SLM edge case"));
+        }
+        let gscope2 = GroupScope {
+            courses: vec![CourseId(course.id)],
+            ..Default::default()
+        };
+        let mut perm2 = CwPerm::load(&call, &gscope2, &CourseworkScope::default()).await?;
+        perm2
+            .ask(|p| {
+                p.feature_enabled(
+                    p.site_admin(),
+                    "deprioritize_section_overrides_for_nonactive_enrollments",
+                )
+            })
+            .await?
+    } else {
+        false
+    };
+
+    let copy_title = assignment_copy_title(pool, course.id, old.title.as_deref().unwrap_or("")).await?;
+    let target_pos = old.position.map(|p| p + 1);
+
+    // `new_assignment.insert_at(target_assignment.position + 1)` shifts items at >= target_pos,
+    // then inserts the new assignment at `target_pos` (saving version 1).
+    if let (Some(gid), Some(pos)) = (old.assignment_group_id, target_pos) {
+        store::shift_group_positions_for_insert(pool, gid, pos).await?;
+    }
+    let new_id = store::insert_duplicate_assignment_at(pool, asg_id, &copy_title, target_pos, now).await?;
+    if is_horizon {
+        canvas_db::modules_rows::copy_estimated_duration(
+            pool,
+            "assignment_id",
+            asg_id,
+            new_id,
+            course.root_account_id,
+            now,
+        )
+        .await?;
+    }
+    store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;
+    let attrs1 = av::load_attrs(pool, new_id)
+        .await
+        .map_err(|_| Fallback("assignments_api#duplicate version yaml"))?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, new_id, &attrs1.new_record_version_yaml(), now).await?;
+    tx.commit().await?;
+    // Rails' `new_assignment.save!` after `insert_at` populates `lti_context_id` and records v2.
+    store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
+    let attrs2 = av::load_attrs(pool, new_id)
+        .await
+        .map_err(|_| Fallback("assignments_api#duplicate version yaml"))?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
+    tx.commit().await?;
+    store::touch_assignment_group_of(pool, new_id, now).await?;
+    if has_students && call.ctx.app.test_mode {
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &[new_id],
+            deprioritize,
+            now,
+        )
+        .await?;
+    } else if has_students {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![new_id],
+            false,
+            me,
+            "rust:assignments_api#duplicate",
+            now,
+        )
+        .await?;
+    }
+    super::refresh_participation_counts(pool, course.id, 1, now).await?;
+
+    let mut positions = Map::new();
+    if let Some(gid) = old.assignment_group_id {
+        for (aid, pos) in store::active_group_positions(pool, gid).await? {
+            positions.insert(aid.to_string(), json!(pos));
+        }
+    }
+
+    let mut result = render_single_assignment_or_quiz(&call, &course, new_id, use_quiz_json, now).await?;
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("new_positions".into(), Value::Object(positions));
+    }
+    Ok(call.json(result))
+}
+
+// ---------------------------------------------------------------------------
+// 4. `assignments_api#retry_alignment_clone`
+// ---------------------------------------------------------------------------
+
+async fn retry_alignment_clone_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    if call.params.get("target_assignment_id").is_some_and(|s| !s.is_empty())
+        || call.params.get("target_course_id").is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("assignments_api#retry_alignment_clone target params"));
+    }
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Err(Fallback("assignments_api#retry_alignment_clone missing assignment"));
+    };
+    if target.workflow_state != "failed_to_clone_outcome_alignment" {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid status" }),
+        ));
+    }
+    // If OutcomesService is configured on the root account, fall back before any write so
+    // Rails performs the outbound HTTP clone request.
+    if outcomes_service_enabled(pool, course.root_account_id).await? {
+        return Err(Fallback("assignments_api#retry_alignment_clone outcomes service enabled"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let gscope = GroupScope {
+        accounts: vec![AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &gscope, &CourseworkScope::default()).await?;
+    let use_quiz_json = perm
+        .ask(|p| {
+            call.params.get("result_type") == Some("Quiz")
+                && p.feature_enabled(AccountId(course.root_account_id), "newquizzes_on_quiz_page")
+        })
+        .await?;
+
+    store::set_assignment_outcome_alignment_cloning(pool, asg_id, now).await?;
+    let attrs = av::load_attrs(pool, asg_id)
+        .await
+        .map_err(|_| Fallback("retry_alignment_clone version yaml"))?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&["workflow_state", "duplication_started_at"]), now)
+        .await?;
+    tx.commit().await?;
+    store::touch_assignment_group_of(pool, asg_id, now).await?;
+
+    let mut result = render_single_assignment_or_quiz(&call, &course, asg_id, use_quiz_json, now).await?;
+    let mut positions = Map::new();
+    positions.insert(asg_id.to_string(), json!(target.position));
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("new_positions".into(), Value::Object(positions));
+    }
+    Ok(call.json(result))
+}
+
+async fn outcomes_service_enabled(pool: &canvas_db::PgPool, root_account_id: i64) -> Result<bool, Fallback> {
+    let Some(raw) = store::account_settings_raw(pool, root_account_id).await? else {
+        return Ok(false);
+    };
+    if raw.trim().is_empty() || !raw.contains("outcomes") {
+        return Ok(false);
+    }
+    let Ok(doc) = yaml::decode(&raw) else {
+        return Err(Fallback("account settings yaml parse"));
+    };
+    fn lookup<'a>(v: &'a Y, key: &str) -> Option<&'a Y> {
+        match v {
+            Y::Hash(entries) | Y::HashWithIndifferentAccess(entries) => entries.iter().find_map(|(k, val)| match k {
+                Y::Str(s) | Y::Symbol(s) if s == key => Some(val),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+    let Some(prov) = lookup(&doc, "provision") else {
+        return Ok(false);
+    };
+    let Some(outcomes) = lookup(prov, "outcomes") else {
+        return Ok(false);
+    };
+    let present = |k: &str| matches!(lookup(outcomes, k), Some(Y::Str(s)) if !s.trim().is_empty());
+    Ok(present("consumer_key") && present("jwt_secret") && present("domain"))
+}
+
+// ---------------------------------------------------------------------------
+// 5. `assignments_api#bulk_update`
+// ---------------------------------------------------------------------------
+
+async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let can_edit = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "manage_assignments_edit"))
+        .await?;
+    if !can_edit {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(Param::List(items)) = call.params.value("_json") else {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "expected array" }),
+        ));
+    };
+
+    let mut asg_ids = Vec::with_capacity(items.len());
+    let mut ruby_data = Vec::with_capacity(items.len());
+    for item in items {
+        let Param::Hash(h) = item else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "missing assignment id" }),
+            ));
+        };
+        let Some(id_param) = h.get("id") else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "missing assignment id" }),
+            ));
+        };
+        let id_str = id_param.text().ok_or(Fallback("bulk_update non-scalar id"))?;
+        let aid = parse_id(id_str, "assignment_id")?;
+        asg_ids.push(aid);
+
+        let mut entry_pairs = vec![(
+            canvas_jobs::ruby::RubyValue::Str("id".into()),
+            param_to_ruby_value(id_param)?,
+        )];
+        if let Some(Param::List(dates)) = h.get("all_dates") {
+            let mut ruby_dates = Vec::with_capacity(dates.len());
+            for d in dates {
+                let Param::Hash(dh) = d else {
+                    return Err(Fallback("bulk_update all_dates element"));
+                };
+                let mut dpairs = Vec::new();
+                for k in ["id", "base", "due_at", "unlock_at", "lock_at"] {
+                    if let Some(v) = dh.get(k) {
+                        dpairs.push((
+                            canvas_jobs::ruby::RubyValue::Str(k.into()),
+                            param_to_ruby_value(v)?,
+                        ));
+                    }
+                }
+                ruby_dates.push(canvas_jobs::ruby::RubyValue::Hash(dpairs));
+            }
+            entry_pairs.push((
+                canvas_jobs::ruby::RubyValue::Str("all_dates".into()),
+                canvas_jobs::ruby::RubyValue::Array(ruby_dates),
+            ));
+        }
+        ruby_data.push(canvas_jobs::ruby::RubyValue::Hash(entry_pairs));
+    }
+
+    let mut unique_ids = asg_ids.clone();
+    unique_ids.sort();
+    unique_ids.dedup();
+    if unique_ids.len() != asg_ids.len() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let found = store::find_active_assignments_by_ids(pool, course.id, &unique_ids).await?;
+    if found.len() != unique_ids.len() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: unique_ids.clone(),
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut aperm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let all_updatable = aperm
+        .ask(|p| {
+            unique_ids.iter().all(|aid| {
+                p.facts
+                    .coursework
+                    .assignments
+                    .get(aid)
+                    .is_some_and(|a| p.grants(a, Some(UserId(me)), "update"))
+            })
+        })
+        .await?;
+    if !all_updatable {
+        return Ok(unauthorized(&call));
+    }
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let gid = default_shard * canvas_core::id::IDS_PER_SHARD + course.id;
+    let mut conn = pool.acquire().await?;
+    let progress = canvas_jobs::progress::create(
+        &mut conn,
+        "assignment_bulk_update",
+        "Course",
+        course.id,
+        None,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("bulk_update progress create"))?;
+    let mut opts = canvas_jobs::ruby::progress_job_options(
+        canvas_jobs::ruby::shard_id_from_default(default_shard),
+    );
+    opts.strand = canvas_jobs::queue::Strand::One(format!("assignment_bulk_update:{gid}"));
+    canvas_jobs::ruby::progress_process_job(
+        &mut conn,
+        &progress,
+        canvas_jobs::ruby::Target::Object {
+            class: "Assignment::BulkUpdate".into(),
+            ivars: vec![
+                (
+                    canvas_jobs::ruby::RubyValue::Str("context".into()),
+                    canvas_jobs::ruby::RubyValue::ActiveRecord {
+                        class: "Course".into(),
+                        id: course.id,
+                    },
+                ),
+                (
+                    canvas_jobs::ruby::RubyValue::Str("current_user".into()),
+                    canvas_jobs::ruby::RubyValue::ActiveRecord {
+                        class: "User".into(),
+                        id: me,
+                    },
+                ),
+            ],
+        },
+        "run",
+        vec![canvas_jobs::ruby::RubyValue::Array(ruby_data)],
+        vec![],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("bulk_update job enqueue"))?;
+
+    let t = |dt: NaiveDateTime| crate::api::json::time(dt.and_utc());
+    Ok(call.json(json!({
+        "id": progress.id,
+        "context_id": progress.context_id,
+        "context_type": progress.context_type,
+        "user_id": progress.user_id,
+        "tag": progress.tag,
+        "completion": progress.completion,
+        "workflow_state": progress.workflow_state,
+        "created_at": t(progress.created_at),
+        "updated_at": t(progress.updated_at),
+        "message": progress.message,
+        "url": format!("{}/api/v1/progress/{}", call.origin, progress.id),
+    })))
+}
+
+fn param_to_ruby_value(p: &Param) -> Result<canvas_jobs::ruby::RubyValue, Fallback> {
+    use canvas_jobs::ruby::RubyValue;
+    match p {
+        Param::Null => Ok(RubyValue::Nil),
+        Param::Bool(b) => Ok(RubyValue::Bool(*b)),
+        Param::Str(s) => Ok(RubyValue::Str(s.clone())),
+        Param::Num(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                Ok(RubyValue::Int(i))
+            } else {
+                Ok(RubyValue::Str(s.clone()))
+            }
+        }
+        _ => Err(Fallback("bulk_update nested param")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6 & 7. `assignments_api#accessibility_scan` & `#accessibility_queue_scan`
+// ---------------------------------------------------------------------------
+
+async fn accessibility_scan_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    queued: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let gscope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &gscope, &CourseworkScope::default()).await?;
+    let can_manage = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let can = |r: &str| p.grants(c, Some(UserId(me)), r);
+            can("manage_course_content_add")
+                || can("manage_course_content_edit")
+                || can("manage_course_content_delete")
+        })
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    let env = &perm.env;
+    let course_target = Target::load(env, ContextRef::Course(course.id))
+        .await?
+        .ok_or(Fallback("a11y course target missing"))?;
+    let account_target = Target::load(env, ContextRef::Account(course.account_id))
+        .await?
+        .ok_or(Fallback("a11y account target missing"))?;
+    let acct_a11y = env.feature_enabled(&account_target, "a11y_checker").await?;
+    let enabled = (acct_a11y
+        && env
+            .lookup(&course_target, "a11y_checker_eap", Lookup::default())
+            .await?
+            .is_some()
+        && env
+            .feature_enabled(&course_target, "a11y_checker_eap")
+            .await?)
+        || env
+            .feature_enabled(&account_target, "a11y_checker_ga1")
+            .await?;
+    if !enabled {
+        return Ok(unauthorized(&call));
+    }
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let Some(asg) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let published = asg.workflow_state == "published";
+    let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
+
+    if queued {
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        if let Some(existing) = store::find_pending_assignment_a11y_scan(&mut tx, asg.id).await? {
+            tx.commit().await?;
+            return Ok(call.json(a11y_assignment_scan_json(&existing, asg.id, &[])?));
+        }
+        let scan = store::upsert_assignment_a11y_scan(
+            &mut tx,
+            course.id,
+            course.root_account_id,
+            asg.id,
+            asg.title.as_deref(),
+            published,
+            asg_updated_at,
+            "queued",
+            now,
+        )
+        .await?;
+        let ivars = vec![(
+            canvas_jobs::ruby::RubyValue::Str("resource".into()),
+            canvas_jobs::ruby::RubyValue::ActiveRecord {
+                class: "Assignment".into(),
+                id: asg.id,
+            },
+        )];
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_object(
+                "Accessibility::ResourceScannerService",
+                ivars,
+                "scan_resource",
+            )
+            .kwarg(
+                "scan",
+                canvas_jobs::ruby::RubyValue::ActiveRecord {
+                    class: "AccessibilityResourceScan".into(),
+                    id: scan.id,
+                },
+            ),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            priority: canvas_jobs::queue::priority::LOW,
+            strand: canvas_jobs::queue::Strand::N(
+                "resource_accessibility_scan".into(),
+                Some(to_gid(course.account_id).to_string()),
+            ),
+            singleton: Some(format!(
+                "resource_accessibility_scan_{}_assignment",
+                to_gid(asg.id)
+            )),
+            shard_id: shard_opt,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("a11y assignment queue_scan enqueue"))?;
+        tx.commit().await?;
+        return Ok(call.json(a11y_assignment_scan_json(&scan, asg.id, &[])?));
+    }
+
+    let site_admin_id = env
+        .site_admin_id
+        .ok_or(Fallback("a11y site_admin missing"))?;
+    let site_admin_target = Target::load(env, ContextRef::Account(site_admin_id))
+        .await?
+        .ok_or(Fallback("a11y site_admin target missing"))?;
+    let ga2 = env
+        .feature_enabled(&site_admin_target, "a11y_checker_ga2_features")
+        .await?;
+    let acct_stats = env
+        .feature_enabled(&site_admin_target, "a11y_checker_account_statistics")
+        .await?
+        && (acct_a11y || ga2);
+
+    let body_html = asg.description.as_deref().unwrap_or("");
+    let checked = if body_html.len() <= MAX_A11Y_HTML_SIZE {
+        Some(
+            canvas_a11y::check_content(body_html)
+                .map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?,
+        )
+    } else {
+        None
+    };
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let scan = store::upsert_assignment_a11y_scan(
+        &mut tx,
+        course.id,
+        course.root_account_id,
+        asg.id,
+        asg.title.as_deref(),
+        published,
+        asg_updated_at,
+        "in_progress",
+        now,
+    )
+    .await?;
+
+    let (final_scan, issues) = match checked {
+        None => {
+            let msg = "This content is too large to check. HTML body must not be greater than 125 KB.";
+            let s = store::finish_assignment_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
+            (s, vec![])
+        }
+        Some(checked) => {
+            ddb::delete_rescannable_a11y_issues(&mut tx, scan.id).await?;
+            if ga2 && !checked.is_empty() {
+                let limit: i64 = canvas_db::settings::get(pool, "a11y_checker_course_issue_limit")
+                    .await?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2500);
+                let active = ddb::count_active_course_a11y_issues(&mut tx, course.id).await?;
+                if active + (checked.len() as i64) > limit {
+                    let s = store::finish_assignment_a11y_scan(
+                        &mut tx,
+                        scan.id,
+                        "failed",
+                        0,
+                        Some("issue_limit_reached"),
+                        now,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(call.json(a11y_assignment_scan_json(&s, asg.id, &[])?));
+                }
+            }
+            for iss in &checked {
+                let meta = json!({ "element": iss.element, "form": iss.form }).to_string();
+                store::insert_assignment_a11y_issue(
+                    &mut tx,
+                    scan.id,
+                    course.id,
+                    course.root_account_id,
+                    asg.id,
+                    iss.rule_id,
+                    &iss.path,
+                    &meta,
+                    now,
+                )
+                .await?;
+            }
+            let s = store::finish_assignment_a11y_scan(
+                &mut tx,
+                scan.id,
+                "completed",
+                checked.len() as i32,
+                None,
+                now,
+            )
+            .await?;
+            if acct_stats {
+                if let Some(stat_id) = ddb::upsert_and_queue_a11y_course_statistic(
+                    &mut tx,
+                    course.id,
+                    course.root_account_id,
+                    now,
+                )
+                .await?
+                {
+                    let delay_secs: i64 = canvas_db::settings::get(
+                        pool,
+                        "accessibility_course_statistics_calculation_delay",
+                    )
+                    .await?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(300);
+                    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                        canvas_jobs::ruby::PerformableMethod::on_class(
+                            "Accessibility::CourseStatisticCalculatorService",
+                            "perform_calculation",
+                        )
+                        .arg(canvas_jobs::ruby::RubyValue::Int(stat_id)),
+                    );
+                    let opts = canvas_jobs::ruby::RubyOptions {
+                        strand: canvas_jobs::queue::Strand::N(
+                            "accessibility_course_statistics".into(),
+                            Some(to_gid(course.account_id).to_string()),
+                        ),
+                        singleton: Some(format!(
+                            "accessibility_course_statistics_{}",
+                            to_gid(course.id)
+                        )),
+                        run_at: Some(now + Duration::seconds(delay_secs)),
+                        shard_id: shard_opt,
+                        ..canvas_jobs::ruby::RubyOptions::default()
+                    };
+                    canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+                        .await
+                        .map_err(|_| Fallback("a11y course statistics enqueue"))?;
+                }
+            }
+            let active_issues = ddb::list_active_a11y_scan_issues(&mut tx, scan.id).await?;
+            (s, active_issues)
+        }
+    };
+
+    tx.commit().await?;
+    Ok(call.json(a11y_assignment_scan_json(&final_scan, asg.id, &issues)?))
+}
+
+fn a11y_assignment_scan_json(
+    scan: &store::AssignmentA11yScanRow,
+    assignment_id: i64,
+    issues: &[ddb::A11yIssueRow],
+) -> Result<Value, Fallback> {
+    use super::a11y_rules;
+    let completed = scan.workflow_state == "completed";
+    let mut issue_vals = Vec::new();
+    if completed {
+        for iss in issues {
+            let meta: Value = serde_json::from_str(&iss.metadata)
+                .map_err(|_| Fallback("a11y issue metadata"))?;
+            let rule = a11y_rules::RULES.iter().find(|r| r.id == iss.rule_type);
+            let why = match rule.and_then(|r| r.why.as_ref()) {
+                None => Value::Null,
+                Some(a11y_rules::Text::One(s)) => json!(s),
+                Some(a11y_rules::Text::Many(v)) => json!(v),
+            };
+            issue_vals.push(json!({
+                "id": iss.id,
+                "rule_id": iss.rule_type,
+                "element": meta.get("element").cloned().unwrap_or(Value::Null),
+                "display_name": rule.and_then(|r| r.display_name),
+                "message": rule.and_then(|r| r.message),
+                "why": why,
+                "path": iss.node_path,
+                "issue_url": rule.and_then(|r| r.link),
+                "form": meta.get("form").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    let mut h = Map::new();
+    h.insert("id".into(), json!(scan.id));
+    h.insert("resource_id".into(), json!(assignment_id));
+    h.insert("resource_type".into(), json!("Assignment"));
+    h.insert("resource_name".into(), json!(scan.resource_name));
+    h.insert(
+        "resource_workflow_state".into(),
+        json!(scan.resource_workflow_state),
+    );
+    h.insert(
+        "resource_updated_at".into(),
+        json!(
+            scan.resource_updated_at
+                .map(|t| api::json::time(Utc.from_utc_datetime(&t)))
+                .unwrap_or_default()
+        ),
+    );
+    h.insert(
+        "resource_url".into(),
+        json!(format!("/courses/{}/assignments/{assignment_id}", scan.course_id)),
+    );
+    h.insert("resource_scan_path".into(), Value::Null);
+    h.insert("workflow_state".into(), json!(scan.workflow_state));
+    h.insert(
+        "error_message".into(),
+        json!(scan.error_message.as_deref().unwrap_or("")),
+    );
+    h.insert(
+        "issue_count".into(),
+        json!(if completed { scan.issue_count } else { 0 }),
+    );
+    h.insert("issues".into(), Value::Array(issue_vals));
+    Ok(Value::Object(h))
+}
+
+// ---------------------------------------------------------------------------
+// 8 & 9. `GET /assignments` & `GET /assignments/:id` (no-context)
+// ---------------------------------------------------------------------------
+
+async fn no_context_index_action(
+    call: Call,
+    headers: HeaderMap,
+    fullpath: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        return login_redirect_store_location(&call, &headers, &fullpath);
+    }
+    // `@context == @current_user` -> `redirect_to(dashboard_url)`
+    let mut res = crate::redirect::found(&format!("{}/", call.origin));
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
+}
+
+async fn no_context_show_non_html(
+    call: Call,
+    raw_id: String,
+    headers: HeaderMap,
+    fullpath: String,
+    lang: Option<String>,
+) -> Outcome {
+    if call.ctx.login.is_none() {
+        english(&call, lang.as_deref()).await?;
+        return login_redirect_store_location(&call, &headers, &fullpath);
+    }
+    let fmt = if raw_id.ends_with(".json")
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"))
+    {
+        "json"
+    } else {
+        return Err(Fallback("assignments#show non-html format"));
+    };
+    let mut res = (StatusCode::BAD_REQUEST, format!("endpoint does not support {fmt}")).into_response();
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
+}
+
+async fn no_context_show_action(
+    preq: crate::page::Req,
+    raw_id: String,
+    headers: HeaderMap,
+    fullpath: String,
+    facts: crate::rescue::RequestFacts,
+    lang: Option<String>,
+) -> Result<Response, Fallback> {
+    if preq.ctx.login.is_none() {
+        let call = Call {
+            ctx: preq.ctx.clone(),
+            params: preq.params.clone(),
+            enc: api::Encoding::default(),
+            origin: preq.base_url(),
+        };
+        english(&call, lang.as_deref()).await?;
+        return login_redirect_store_location(&call, &headers, &fullpath);
+    }
+    let me = preq.ctx.login.as_ref().unwrap().user.id;
+    let act = crate::rescue::Action {
+        controller: "assignments",
+        action: "show",
+        path_params: &[("id", &raw_id)],
+        format_json: false,
+        context: Some(("User", me)),
+    };
+    let raised = crate::rescue::Raised {
+        class: "NoMethodError",
+        message: "undefined method 'assignments' for an instance of User",
+    };
+    let shell = crate::page::Shell::load(&preq).await?;
+    crate::rescue::server_error(&preq, &shell, &facts, &act, &raised, crate::page::Page::default()).await
+}
+
+fn request_wants_html(req: &Request) -> bool {
+    if req.uri().path().ends_with(".json") {
+        return false;
+    }
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if accept.is_empty() || accept.contains("text/html") || accept.contains("*/*") {
+        return true;
+    }
+    false
+}
+
+fn login_redirect_store_location(call: &Call, headers: &HeaderMap, fullpath: &str) -> Outcome {
+    use super::super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
+    if !call.ctx.app.test_mode {
+        return Err(Fallback("assignments login redirect outside test mode"));
+    }
+    let key = call
+        .ctx
+        .app
+        .cookie_key
+        .as_ref()
+        .ok_or(Fallback("assignments login redirect without cookie key"))?;
+    if call
+        .ctx
+        .session
+        .as_ref()
+        .is_some_and(|s| s.page_state_besides_flash || s.require_terms)
+    {
+        return Err(Fallback("assignments login redirect with session state"));
+    }
+    let now = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
+    let url = format!("{}{fullpath}", call.origin);
+    if let Some(clean) = clean_return_to(&url, &call.origin) {
+        sess.set_str("return_to", &clean);
+    }
+    let mut res = crate::redirect::found(&format!("{}/login", call.origin));
+    let (_, csrf_cookie) = fresh_csrf_cookie();
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.append(header::SET_COOKIE, csrf_cookie);
+    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// 10. `assignments#rubric_data`
+// ---------------------------------------------------------------------------
+
+async fn rubric_data_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    if store::find_assignment_for_page(pool, course.id, asg_id).await?.is_none() {
+        return Err(Fallback("assignments#rubric_data html 404"));
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let (can_update, can_manage_rubrics, can_manage_edit) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let a = p.facts.coursework.assignments.get(&asg_id);
+            (
+                a.is_some_and(|a| p.grants(a, me.map(UserId), "update")),
+                p.grants(c, me.map(UserId), "manage_rubrics"),
+                p.grants(c, me.map(UserId), "manage_assignments_edit"),
+            )
+        })
+        .await?;
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    let (assigned_rubric, rubric_association) = match canvas_db::speedgrader_rows::active_rubric_association_for_assignment(pool, asg_id).await? {
+        Some(assoc) => match canvas_db::speedgrader_rows::find_rubric(pool, assoc.rubric_id).await? {
+            Some(rubric) if rubric.workflow_state != "deleted" => {
+                let context_can_edit = match (rubric.context_type.as_deref(), rubric.context_id) {
+                    (Some("Course"), Some(id)) if id == course.id => can_manage_edit || can_manage_rubrics,
+                    (Some("Account"), Some(account_id)) => {
+                        let ascope = GroupScope {
+                            users: me.map(UserId).into_iter().collect(),
+                            accounts: vec![AccountId(account_id)],
+                            ..Default::default()
+                        };
+                        let mut aperm = CwPerm::load(&call, &ascope, &CourseworkScope::default()).await?;
+                        aperm
+                            .ask(|p| {
+                                let a = &p.facts.accounts[&AccountId(account_id)];
+                                p.grants(a, me.map(UserId), "manage_assignments_edit")
+                                    || p.grants(a, me.map(UserId), "manage_rubrics")
+                            })
+                            .await?
+                    }
+                    _ => return Err(Fallback("assignments#rubric_data cross-context rubric")),
+                };
+                let for_grading_count = store::rubric_for_grading_association_count(pool, rubric.id).await?;
+                let can_update_rubric = !rubric.read_only.unwrap_or(false) && for_grading_count < 2 && context_can_edit;
+                let unassessed = store::rubric_is_unassessed(pool, rubric.id).await?;
+                let assoc_count = store::rubric_active_association_count(pool, rubric.id).await?;
+                let data_json = super::rubric_views::decode_rubric_data_pub(rubric.data.as_deref())?;
+
+                let mut rm = Map::new();
+                rm.insert("id".into(), json!(rubric.id));
+                rm.insert("title".into(), rubric.title.as_deref().map_or(Value::Null, |s| json!(s)));
+                rm.insert("context_id".into(), rubric.context_id.map_or(Value::Null, |v| json!(v)));
+                rm.insert("context_type".into(), rubric.context_type.as_deref().map_or(Value::Null, |s| json!(s)));
+                rm.insert("points_possible".into(), rubric.points_possible.map(|f| json!(f)).unwrap_or(Value::Null));
+                rm.insert("reusable".into(), rubric.reusable.map_or(Value::Null, |b| json!(b)));
+                rm.insert("public".into(), rubric.public.map_or(Value::Null, |b| json!(b)));
+                rm.insert("read_only".into(), rubric.read_only.map_or(Value::Null, |b| json!(b)));
+                rm.insert("free_form_criterion_comments".into(), rubric.free_form_criterion_comments.map_or(Value::Null, |b| json!(b)));
+                rm.insert("hide_score_total".into(), rubric.hide_score_total.map_or(Value::Null, |b| json!(b)));
+                rm.insert("data".into(), data_json.clone());
+                rm.insert("rating_order".into(), rubric.rating_order.as_deref().map_or(Value::Null, |s| json!(s)));
+                rm.insert("button_display".into(), rubric.button_display.as_deref().map_or(Value::Null, |s| json!(s)));
+                rm.insert("criteria".into(), data_json);
+                rm.insert("unassessed".into(), json!(unassessed));
+                rm.insert("can_update".into(), json!(can_update_rubric));
+                rm.insert("association_count".into(), json!(assoc_count));
+
+                let mut am = Map::new();
+                am.insert("id".into(), json!(assoc.id));
+                am.insert("rubric_id".into(), json!(assoc.rubric_id));
+                am.insert("association_type".into(), json!(assoc.association_type));
+                am.insert("association_id".into(), json!(assoc.association_id));
+                am.insert("use_for_grading".into(), assoc.use_for_grading.map_or(Value::Null, |b| json!(b)));
+                am.insert("summary_data".into(), assoc.summary_data.as_deref().map_or(Value::Null, |s| json!(s)));
+                am.insert("purpose".into(), assoc.purpose.as_deref().map_or(Value::Null, |s| json!(s)));
+                am.insert("hide_score_total".into(), assoc.hide_score_total.map_or(Value::Null, |b| json!(b)));
+                am.insert("hide_points".into(), assoc.hide_points.map_or(Value::Null, |b| json!(b)));
+                am.insert("hide_outcome_results".into(), assoc.hide_outcome_results.map_or(Value::Null, |b| json!(b)));
+                am.insert("can_update".into(), json!(can_manage_rubrics));
+                am.insert("can_delete".into(), json!(can_manage_rubrics));
+
+                (Value::Object(rm), Value::Object(am))
+            }
+            _ => (Value::Null, Value::Null),
+        },
+        None => (Value::Null, Value::Null),
+    };
+
+    Ok(call.json(json!({
+        "assigned_rubric": assigned_rubric,
+        "rubric_association": rubric_association,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// 11. `assignments#assign_peer_review`
+// ---------------------------------------------------------------------------
+
+async fn assign_peer_review_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_reviewer: String,
+    wants_json: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        if wants_json {
+            return Ok(unauthorized(&call));
+        }
+        return Err(Fallback("assignments#assign_peer_review unauthenticated"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(&raw_asg, "assignment_id")?;
+    let reviewer_id = parse_id(strip_json(&raw_reviewer), "reviewer_id")?;
+    let Some(raw_reviewee) = call.params.get("reviewee_id").filter(|s| !s.is_empty()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let reviewee_id = parse_id(raw_reviewee, "reviewee_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(a) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if store::user_has_limited_section_visibility(pool, course.id, me).await? {
+        return Err(Fallback("assignments#assign_peer_review limited section visibility"));
+    }
+    let Some(_reviewer) = store::find_active_course_student(pool, course.id, reviewer_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(reviewee) = store::find_active_course_student(pool, course.id, reviewee_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let can_grade = perm
+        .ask(|p| {
+            p.facts
+                .coursework
+                .assignments
+                .get(&asg_id)
+                .is_some_and(|af| p.grants(af, Some(UserId(me)), "grade"))
+        })
+        .await?;
+    if !can_grade {
+        if !wants_json {
+            return Err(Fallback("assignments#assign_peer_review unauthorized html"));
+        }
+        return Ok(unauthorized(&call));
+    }
+
+    if a.group_category_id.is_some()
+        || store::assignment_grading_rubric_association_active(pool, asg_id).await?
+        || store::find_peer_review_sub_full(pool, asg_id).await?.is_some()
+        || store::any_notifications_exist(pool).await?
+    {
+        return Err(Fallback("assignments#assign_peer_review complex side effects"));
+    }
+
+    let reviewer_sub = canvas_db::submissions_grading::find_or_create_submission_full(
+        pool,
+        course.id,
+        asg_id,
+        reviewer_id,
+        course.root_account_id,
+        now,
+    )
+    .await?;
+    let reviewee_sub = canvas_db::submissions_grading::find_or_create_submission_full(
+        pool,
+        course.id,
+        asg_id,
+        reviewee_id,
+        course.root_account_id,
+        now,
+    )
+    .await?;
+    let uuid = securish_uuid();
+    let (ar, created) = canvas_db::submissions_rows::assign_peer_review_request(
+        pool,
+        reviewee_sub.id,
+        reviewee_id,
+        reviewer_sub.id,
+        reviewer_id,
+        None,
+        None,
+        &uuid,
+        now,
+    )
+    .await?;
+    if created {
+        let short_names: std::collections::HashMap<i64, Option<String>> =
+            canvas_db::assignments_submittable::user_short_names(pool, &[reviewee_id])
+                .await?
+                .into_iter()
+                .collect();
+        let course_short = ddb::course_code(pool, course.id).await?;
+        let data = Y::Hash(vec![
+            (Y::Str("id".into()), Y::Int(ar.id)),
+            (Y::Str("rubric_assessment_id".into()), Y::Nil),
+            (Y::Str("user_id".into()), Y::Int(ar.user_id)),
+            (Y::Str("asset_id".into()), Y::Int(ar.asset_id)),
+            (Y::Str("asset_type".into()), Y::Str(ar.asset_type.clone())),
+            (Y::Str("assessor_asset_id".into()), Y::Int(ar.assessor_asset_id)),
+            (Y::Str("assessor_asset_type".into()), Y::Str(ar.assessor_asset_type.clone())),
+            (Y::Str("workflow_state".into()), Y::Str(ar.workflow_state.clone())),
+            (Y::Str("created_at".into()), ytime(now)),
+            (Y::Str("updated_at".into()), ytime(now)),
+            (Y::Str("uuid".into()), ar.uuid.as_deref().map_or(Y::Nil, |s| Y::Str(s.into()))),
+            (Y::Str("rubric_association_id".into()), Y::Nil),
+            (Y::Str("assessor_id".into()), Y::Int(ar.assessor_id)),
+            (Y::Str("peer_review_sub_assignment_id".into()), Y::Nil),
+            (Y::Str("context_short_name".into()), course_short.as_deref().map_or(Y::Nil, |s| Y::Str(s.into()))),
+            (Y::Str("type".into()), Y::Str("AssessmentRequest".into())),
+            (
+                Y::Str("user_short_name".into()),
+                short_names
+                    .get(&ar.user_id)
+                    .cloned()
+                    .flatten()
+                    .map_or(Y::Nil, Y::Str),
+            ),
+        ]);
+        canvas_db::assignments_submittable::insert_assessment_request_stream_item(
+            pool,
+            ar.id,
+            course.id,
+            reviewer_id,
+            &yaml::encode(&data),
+            now,
+        )
+        .await?;
+    }
+
+    if wants_json {
+        let raw = store::assessment_request_row_json(pool, ar.id)
+            .await?
+            .ok_or(Fallback("assign_peer_review request row"))?;
+        let mut row = super::web_actions::ar_row_as_json(&raw)?;
+        row.remove("uuid");
+        row.insert("asset_user_name".into(), json!(reviewee.name));
+        return Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })));
+    }
+    let loc = format!("{}/courses/{}/assignments/{}/peer_reviews", call.origin, course.id, asg_id);
+    Ok(crate::redirect::found(&loc))
+}
+
+// ---------------------------------------------------------------------------
+// 12. `assignments#tool_launch`
+// ---------------------------------------------------------------------------
+
+async fn tool_launch_action(
+    preq: crate::page::Req,
+    raw_course: String,
+    raw_asg: String,
+    headers: HeaderMap,
+    fullpath: String,
+) -> Result<Response, Fallback> {
+    if preq.ctx.login.is_none() {
+        return login_redirect_store_location_page(&preq, &headers, &fullpath);
+    }
+    let course_id = parse_id(&raw_course, "course_id")?;
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = preq.ctx.app.db.default_pool();
+    let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
+        return Err(Fallback("assignments#tool_launch missing assignment"));
+    };
+    let has_tool_tag = asg.submission_types.as_deref() == Some("external_tool")
+        && canvas_db::lti_rows::find_assignment_external_tool_tag(pool, asg_id)
+            .await?
+            .is_some();
+    if !has_tool_tag {
+        let loc = format!("{}/courses/{course_id}/assignments", preq.base_url());
+        return redirect_with_flash_page(
+            &preq,
+            &headers,
+            &loc,
+            "error",
+            "The assignment you requested is not associated with an LTI tool.",
+        );
+    }
+    super::pages::show_assignment_borderless(preq, raw_course, raw_asg, headers).await
+}
+
+fn login_redirect_store_location_page(
+    req: &crate::page::Req,
+    headers: &HeaderMap,
+    fullpath: &str,
+) -> Result<Response, Fallback> {
+    use super::super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("assignments login redirect outside test mode"));
+    }
+    let key = req
+        .ctx
+        .app
+        .cookie_key
+        .as_ref()
+        .ok_or(Fallback("assignments login redirect without cookie key"))?;
+    if req
+        .ctx
+        .session
+        .as_ref()
+        .is_some_and(|s| s.page_state_besides_flash || s.require_terms)
+    {
+        return Err(Fallback("assignments login redirect with session state"));
+    }
+    let now = req.ctx.clock.now().timestamp();
+    let origin = req.base_url();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
+    let url = format!("{origin}{fullpath}");
+    if let Some(clean) = clean_return_to(&url, &origin) {
+        sess.set_str("return_to", &clean);
+    }
+    let mut res = crate::redirect::found(&format!("{origin}/login"));
+    let (_, csrf_cookie) = fresh_csrf_cookie();
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.append(header::SET_COOKIE, csrf_cookie);
+    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(res)
+}
+
+fn redirect_with_flash_page(
+    req: &crate::page::Req,
+    headers: &HeaderMap,
+    loc: &str,
+    flash_key: &str,
+    msg: &str,
+) -> Result<Response, Fallback> {
+    use super::super::auth::session_cookie::SessionHash;
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("assignments flash redirect outside test mode"));
+    }
+    let key = req
+        .ctx
+        .app
+        .cookie_key
+        .as_ref()
+        .ok_or(Fallback("assignments flash redirect without cookie key"))?;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    if !sess.flash_keep_set(flash_key, msg) {
+        return Err(Fallback("assignments flash shape"));
+    }
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::redirect::found(loc);
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// 13 & 14. `assignments#publish_quizzes` & `#unpublish_quizzes`
+// ---------------------------------------------------------------------------
+
+async fn publish_or_unpublish_quizzes_action(
+    call: Call,
+    raw_course: String,
+    publish: bool,
+    wants_json: bool,
+    headers: HeaderMap,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        if wants_json {
+            return Ok(unauthorized(&call));
+        }
+        return Err(Fallback("assignments quiz publish unauthenticated"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let now = call.ctx.clock.now_naive();
+    let pool = call.ctx.app.db.default_pool();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let can_edit = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "manage_assignments_edit"))
+        .await?;
+    if !can_edit {
+        if !wants_json {
+            return Err(Fallback("assignments quiz publish unauthorized html"));
+        }
+        return Ok(unauthorized(&call));
+    }
+
+    let raw_ids = ruby_array(&call.params, "quizzes").unwrap_or_default();
+    let mut ids = Vec::with_capacity(raw_ids.len());
+    for raw in &raw_ids {
+        if !raw.is_empty() {
+            ids.push(parse_id(raw, "quiz assignment id")?);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+
+    let mut matched = store::find_active_assignments_by_ids(pool, course.id, &ids).await?;
+    if !publish {
+        matched.retain(|a| a.workflow_state == "published");
+    }
+
+    if !matched.is_empty() {
+        let cmeta = store::course_write_meta(pool, course.id).await?;
+        if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
+            || store::course_is_blueprint_child(pool, course.id).await?
+            || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
+            || store::any_notifications_exist(pool).await?
+        {
+            return Err(Fallback("assignments quiz publish course edge case"));
+        }
+        for a in &matched {
+            if publish && a.workflow_state != "unpublished" {
+                return Err(Fallback("assignments publish_quizzes non-unpublished state"));
+            }
+            if a.has_sub_assignments
+                || store::assignment_has_quiz(pool, a.id).await?
+                || a.submission_types.as_deref() == Some("discussion_topic")
+                || a.submission_types.as_deref() == Some("wiki_page")
+                || store::find_peer_review_sub_full(pool, a.id).await?.is_some()
+                || store::assignment_in_any_context_module(pool, a.id).await?
+            {
+                return Err(Fallback("assignments quiz publish linked submittable"));
+            }
+            if !publish && store::assignment_has_submitted_submissions(pool, a.id).await? {
+                return Err(Fallback("assignments unpublish_quizzes cannot unpublish"));
+            }
+        }
+    }
+
+    let has_students = if matched.is_empty() {
+        false
+    } else {
+        store::course_has_student_enrollments(pool, course.id).await?
+    };
+    let deprioritize = if has_students && call.ctx.app.test_mode {
+        let aids: Vec<i64> = matched.iter().map(|a| a.id).collect();
+        if canvas_db::modules_rows::slm_blockers_with_checkpoints(pool, course.id, &aids).await? {
+            return Err(Fallback("assignments quiz publish SLM edge case"));
+        }
+        let gscope2 = GroupScope {
+            courses: vec![CourseId(course.id)],
+            ..Default::default()
+        };
+        let mut perm2 = CwPerm::load(&call, &gscope2, &CourseworkScope::default()).await?;
+        perm2
+            .ask(|p| {
+                p.feature_enabled(
+                    p.site_admin(),
+                    "deprioritize_section_overrides_for_nonactive_enrollments",
+                )
+            })
+            .await?
+    } else {
+        false
+    };
+
+    let count = matched.len();
+    let msg = match (publish, count) {
+        (true, 1) => "1 quiz successfully published!".to_string(),
+        (true, n) => format!("{n} quizzes successfully published!"),
+        (false, 1) => "1 quiz successfully unpublished!".to_string(),
+        (false, n) => format!("{n} quizzes successfully unpublished!"),
+    };
+
+    // Prepare HTML flash redirect cookie BEFORE any DB write so we never fall back after writing.
+    let html_cookie = if !wants_json {
+        use super::super::auth::session_cookie::SessionHash;
+        if !call.ctx.app.test_mode {
+            return Err(Fallback("assignments quiz publish flash redirect outside test mode"));
+        }
+        let key = call
+            .ctx
+            .app
+            .cookie_key
+            .as_ref()
+            .ok_or(Fallback("assignments quiz publish without cookie key"))?;
+        let ts = call.ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers(key, &headers, ts);
+        if !sess.flash_keep_set("notice", &msg) {
+            return Err(Fallback("assignments quiz publish flash shape"));
+        }
+        Some(sess.to_set_cookie(key, ts))
+    } else {
+        None
+    };
+
+    let target_state = if publish { "published" } else { "unpublished" };
+    for a in &matched {
+        store::set_assignment_workflow_state(pool, a.id, target_state, now).await?;
+        let attrs = av::load_attrs(pool, a.id)
+            .await
+            .map_err(|_| Fallback("assignments quiz publish version yaml"))?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, a.id, &attrs.version_yaml(&["workflow_state"]), now).await?;
+        tx.commit().await?;
+        store::touch_assignment_group_of(pool, a.id, now).await?;
+        if has_students && call.ctx.app.test_mode {
+            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                pool,
+                course.id,
+                course.root_account_id,
+                &[a.id],
+                deprioritize,
+                now,
+            )
+            .await?;
+        } else if has_students {
+            super::enqueue_slm_recompute(
+                pool,
+                course.id,
+                vec![a.id],
+                false,
+                Some(me),
+                "rust:assignments#publish_quizzes",
+                now,
+            )
+            .await?;
+        }
+        super::refresh_participation_counts(pool, course.id, 1, now).await?;
+    }
+
+    if wants_json {
+        return Ok(call.enc.render(StatusCode::OK, json!({})));
+    }
+
+    let loc = format!("{}/courses/{}/quizzes", call.origin, course.id);
+    let mut res = crate::redirect::found(&loc);
+    if let Some(cookie) = html_cookie {
+        res.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+async fn render_single_assignment_or_quiz(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    asg_id: i64,
+    use_quiz_json: bool,
+    now: NaiveDateTime,
+) -> Result<Value, Fallback> {
+    if use_quiz_json {
+        if let Some(q) = crate::routes::quizzes::new_quiz_json_by_id(call, course.id, asg_id).await? {
+            return Ok(q);
+        }
+        return Err(Fallback("assignments_api quiz_json render"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    crate::user_content::prerender_assignments(call, &mut rows, me).await;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+    let map = perm
+        .ask(|p| {
+            let v = view(call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            av.assignment_json(&AssignmentArgs {
+                assignment: asg_id,
+                include_discussion_topic: true,
+                override_dates: true,
+                ..AssignmentArgs::default()
+            })
+        })
+        .await??;
+    Ok(Value::Object(map))
+}
+
+fn normalize_title(s: &str) -> String {
+    s.replace(' ', "-").to_lowercase()
+}
+
+async fn assignment_copy_title(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    entity_title: &str,
+) -> Result<String, Fallback> {
+    let norm = normalize_title(entity_title);
+    let is_multiple_copy = norm
+        .rfind("copy-")
+        .is_some_and(|i| norm[i + 5..].bytes().all(|b| b.is_ascii_digit()));
+    let (potential, mut num) = if norm.ends_with("copy") || is_multiple_copy {
+        let digits: String = norm
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        (entity_title.to_string(), digits.parse::<u64>().map_or(2, |n| n + 1))
+    } else {
+        (format!("{entity_title} Copy"), 2)
+    };
+    let base = if is_multiple_copy {
+        potential.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()
+    } else {
+        format!("{potential} ")
+    };
+    let mut search = base.clone();
+    search.pop();
+    if search.contains(['%', '_', '\\']) {
+        return Err(Fallback("duplicate copy title LIKE pattern"));
+    }
+    let titles = canvas_db::modules_rows::active_assignment_titles_starting_with(pool, course_id, &search).await?;
+    let taken: HashSet<String> = titles.iter().map(|t| normalize_title(t)).collect();
+    if !taken.contains(&normalize_title(&potential)) {
+        return Ok(potential);
+    }
+    loop {
+        let attempt = format!("{base}{num}");
+        num += 1;
+        if !taken.contains(&normalize_title(&attempt)) {
+            return Ok(attempt);
+        }
+    }
+}
+
+fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    u64::from_le_bytes(b)
+}
+
+fn securish_uuid() -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    (0..40)
+        .map(|_| CHARS[(rand_u64() % CHARS.len() as u64) as usize] as char)
+        .collect()
+}
+
+fn ytime(t: NaiveDateTime) -> Y {
+    Y::Time(yaml::Time {
+        year: t.year(),
+        month: t.month() as u8,
+        day: t.day() as u8,
+        hour: t.hour() as u8,
+        min: t.minute() as u8,
+        sec: t.second() as u8,
+        nsec: t.nanosecond(),
+        utc: true,
+        utc_offset: 0,
+    })
+}

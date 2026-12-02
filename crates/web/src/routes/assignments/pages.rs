@@ -301,7 +301,16 @@ pub async fn show_assignment(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| show_assignment_inner(req, course, id, headers)).await
+    page::serve(app, req, move |req| show_assignment_inner(req, course, id, headers, false)).await
+}
+
+pub(super) async fn show_assignment_borderless(
+    req: Req,
+    raw_course: String,
+    raw_asg: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    show_assignment_inner(req, raw_course, raw_asg, headers, true).await
 }
 
 pub async fn new_assignment(
@@ -1884,14 +1893,26 @@ async fn show_assignment_inner(
     raw_course: String,
     raw_asg: String,
     headers: axum::http::HeaderMap,
+    borderless: bool,
 ) -> Result<Response, Fallback> {
     if raw_asg.contains('.') {
         return Err(Fallback("assignments#show format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load_k5_tz(&req).await?;
-    let ctx = CourseShell::load_opts(&req, &shell, course_id, SHOW_RIGHTS, crate::page::LoadOpts { k5: true, time_zone: true, ..Default::default() }).await?;
+    let shell = if borderless {
+        Shell::load_borderless(&req).await?
+    } else {
+        Shell::load_k5_tz(&req).await?
+    };
+    let ctx = CourseShell::load_opts(
+        &req,
+        &shell,
+        course_id,
+        SHOW_RIGHTS,
+        crate::page::LoadOpts { k5: true, time_zone: true, borderless, ..Default::default() },
+    )
+    .await?;
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(&req, &shell);
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
@@ -2128,10 +2149,11 @@ async fn show_assignment_inner(
     let a2_enh_teacher = fenv
         .feature_enabled(&course_target, "assignment_enhancements_teacher_view")
         .await?;
-    let a2_param_ok = req
-        .params
-        .get("assignments_2")
-        .map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "f" | "no"));
+    let a2_param_ok = !borderless
+        && req
+            .params
+            .get("assignments_2")
+            .map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "f" | "no"));
 
     let has_pr_sub = store::peer_review_sub_for_parent(pool, asg_id).await?.is_some();
     let title = a_row.title.clone().unwrap_or_default();
@@ -2439,6 +2461,7 @@ async fn show_assignment_inner(
             has_pr_sub,
             in_module,
             mark_done,
+            borderless,
             now,
         )
         .await;
@@ -2626,6 +2649,7 @@ async fn show_assignment_inner(
             module_tag_id: if in_module { canvas_db::lti13_launch::assignment_first_module_tag_id(pool, asg_id).await? } else { None },
             mark_done,
             rubric_sequence_footer: in_module && !(a2_student && !is_admin),
+            borderless,
             env,
         };
         return tool_page::render(&req, &shell, ctx, page).await;
@@ -3557,6 +3581,7 @@ async fn show_classic_student_view(
     has_pr_sub: bool,
     in_module: bool,
     mark_done: Option<(i64, i64, bool)>,
+    borderless: bool,
     now: NaiveDateTime,
 ) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
@@ -3880,6 +3905,7 @@ async fn show_classic_student_view(
             module_tag_id: if in_module { canvas_db::lti13_launch::assignment_first_module_tag_id(pool, asg_id).await? } else { None },
             mark_done,
             rubric_sequence_footer: in_module && !(a2_student && !ctx.can("read_as_admin")),
+            borderless,
             env,
         };
         return tool_page::render(req, shell, ctx, page).await;

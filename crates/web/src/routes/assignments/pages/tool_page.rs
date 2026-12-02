@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::{Fallback, Page, Req, Shell, templates};
 use crate::page::nav::esc;
 use crate::page::{self, CourseShell, Crumb};
-use crate::routes::lti::{AssignmentLaunchArgs, assignment_launch};
+use crate::routes::lti::{AssignmentLaunchArgs, assignment_launch, assignment_launch_borderless};
 
 /// The student overview (`assignments/_student_assignment_overview`), when
 /// the viewer participates as a student.
@@ -46,6 +46,8 @@ pub(super) struct ToolPage<'a> {
     pub mark_done: Option<(i64, i64, bool)>,
     /// `shared/_rubrics_component`'s sequence footer: module tags and not the A2 student view
     pub rubric_sequence_footer: bool,
+    /// `display=borderless` (`assignments#tool_launch`)
+    pub borderless: bool,
     /// the show page's `js_env` so far
     pub env: Map<String, Value>,
 }
@@ -56,21 +58,21 @@ pub(super) async fn render(
     ctx: CourseShell,
     p: ToolPage<'_>,
 ) -> Result<Response, Fallback> {
-    let launch = assignment_launch(
-        req,
-        shell,
-        &AssignmentLaunchArgs {
-            course_id: p.course_id,
-            assignment_id: p.assignment_id,
-            title: p.title,
-            points_possible: p.points_possible,
-            lti_context_id: p.lti_context_id,
-            submission_types: p.submission_types,
-            quiz_lti: p.quiz_lti,
-            quiz_return_url: p.quiz_return_url.clone(),
-        },
-    )
-    .await?;
+    let args = AssignmentLaunchArgs {
+        course_id: p.course_id,
+        assignment_id: p.assignment_id,
+        title: p.title,
+        points_possible: p.points_possible,
+        lti_context_id: p.lti_context_id,
+        submission_types: p.submission_types,
+        quiz_lti: p.quiz_lti,
+        quiz_return_url: p.quiz_return_url.clone(),
+    };
+    let launch = if p.borderless {
+        assignment_launch_borderless(req, shell, &args).await?
+    } else {
+        assignment_launch(req, shell, &args).await?
+    };
     let cid = p.course_id;
     let base = &shell.base_url;
 
@@ -102,6 +104,37 @@ pub(super) async fn render(
             "context_rubric_associations_url".into(),
             json!(format!("/courses/{cid}/rubric_associations")),
         );
+    }
+
+    if p.borderless {
+        let mut js_bundles = vec!["external_tools_show"];
+        if !launch.new_tab {
+            js_bundles.push("external_tool_redirect");
+        }
+        let mut page = ctx.page_k5_mode(
+            shell,
+            Page {
+                title: Some(p.title.to_string()),
+                js_bundles,
+                css_bundles: vec!["assignments"],
+                body_classes: vec![],
+                env,
+                crumbs: vec![
+                    Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
+                    Crumb::link(p.title.to_string(), format!("{base}/courses/{cid}/assignments/{}", p.assignment_id)),
+                    Crumb { name: p.title.to_string(), url: None },
+                ],
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: launch.html,
+                right_side: None,
+                student_view_button: None,
+                borderless_lti: true,
+                ..Page::default()
+            },
+        );
+        page.borderless_lti = true;
+        return page::render(req, shell, page).await;
     }
 
     let mut html = String::with_capacity(16384);

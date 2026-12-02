@@ -91,6 +91,10 @@ fn yaml_to_json(v: &YamlVal) -> Result<Value, Fallback> {
     }
 }
 
+pub(super) fn decode_rubric_data_pub(raw: Option<&str>) -> Result<Value, Fallback> {
+    decode_rubric_data(raw)
+}
+
 fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
     match raw.filter(|s| !s.trim().is_empty()) {
         None => Ok(Value::Array(vec![])),

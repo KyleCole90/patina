@@ -13,7 +13,7 @@ runner "$web" bash -c "cd /usr/src/app && bin/rails runner $cdir/$t/setup.rb" 2>
 [[ -s $out/$t.json ]] || { tail -20 "$out/$t.setup.log"; exit 2; }
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 status=0
-STEPS_DIR=$d python3 /home/kyle/dev/canvas-lms/rust/scripts/assignments/w16/twin_diff.py "http://$(ip canvas-test-server-$slot):3000" \
+STEPS_DIR=$d python3 "$here/twin_diff.py" "http://$(ip canvas-test-server-$slot):3000" \
   "http://$(ip canvas-rust-test-server-$slot):3000" "$out/$t.json" "$d/steps.py" || status=1
 if [[ -f $d/verify.rb ]]; then
   runner -e FIXTURES="$(cat "$out/$t.json")" "$web" bash -c "cd /usr/src/app && bin/rails runner $cdir/$t/verify.rb" 2>&1 | tee "$out/$t.verify.log" | grep -q "^STATE_OK" || status=1

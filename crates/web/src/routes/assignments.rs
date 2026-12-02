@@ -6,6 +6,7 @@
 //! - `assignment_overrides#{index,show,group_alias,section_alias,create,update,destroy,batch_retrieve,batch_create,batch_update}`
 //! - `learning_object_dates#{show,update}` across assignments, pages, discussion_topics, quizzes
 
+mod a11y_rules;
 pub(crate) mod api_crud;
 mod blueprint;
 pub(crate) mod checkpoints;
@@ -25,6 +26,7 @@ mod peer_review_crud;
 mod resource_links;
 mod rubric_views;
 mod submittable;
+mod unregistered;
 mod web_actions;
 
 pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};
@@ -101,6 +103,14 @@ pub fn routes() -> Router<AppState> {
             ported(get(group_assignments_index)),
         )
         .route(
+            "/assignments",
+            ported(get(unregistered::no_context_index)),
+        )
+        .route(
+            "/assignments/{id}",
+            ported(get(unregistered::no_context_show)),
+        )
+        .route(
             "/courses/{course_id}/assignments",
             ported(get(index_page::assignments_index).post(web_actions::web_create_assignment)),
         )
@@ -111,6 +121,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/assignments/syllabus",
             ported(get(pages::syllabus)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/publish/quiz",
+            ported(post(unregistered::publish_quizzes)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/unpublish/quiz",
+            ported(post(unregistered::unpublish_quizzes)),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}",
@@ -133,6 +151,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::peer_reviews)),
         )
         .route(
+            "/courses/{course_id}/assignments/{assignment_id}/peer_reviews/users/{reviewer_id}",
+            ported(post(unregistered::assign_peer_review)),
+        )
+        .route(
             "/courses/{course_id}/assignments/{assignment_id}/peer_reviews/{id}",
             ported(
                 axum::routing::delete(web_actions::delete_peer_review)
@@ -146,6 +168,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/rubric",
             ported(get(pages::rubric)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric_data",
+            ported(get(unregistered::rubric_data)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/tool_launch",
+            ported(get(unregistered::tool_launch)),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/mute",
@@ -178,6 +208,14 @@ pub fn routes() -> Router<AppState> {
         )
         // Assignments API (+ .json) & Extensions
         .route(
+            "/api/v1/users/{user_id}/courses/{course_id}/assignments",
+            ported(get(unregistered::user_index)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/courses/{course_id}/assignments.json",
+            ported(get(unregistered::user_index)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/assignments",
             ported(get(assignments_index).post(api_crud::create)),
         )
@@ -188,6 +226,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/assignments.json",
             ported(get(assignments_index).post(api_crud::create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/bulk_update",
+            ported(axum::routing::put(unregistered::bulk_update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/bulk_update.json",
+            ported(axum::routing::put(unregistered::bulk_update)),
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/overrides",
@@ -213,6 +259,46 @@ pub fn routes() -> Router<AppState> {
                     .post(api_crud::method_override)
                     .delete(api_crud::destroy),
             ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/duplicate",
+            ported(post(unregistered::duplicate)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/duplicate.json",
+            ported(post(unregistered::duplicate)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/retry_alignment_clone",
+            ported(post(unregistered::retry_alignment_clone)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/retry_alignment_clone.json",
+            ported(post(unregistered::retry_alignment_clone)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/accessibility/scan",
+            ported(post(unregistered::accessibility_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/accessibility/scan.json",
+            ported(post(unregistered::accessibility_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/accessibility/queue_scan",
+            ported(post(unregistered::accessibility_queue_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/accessibility/queue_scan.json",
+            ported(post(unregistered::accessibility_queue_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/users/{user_id}/group_members",
+            ported(get(unregistered::student_group_members)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/users/{user_id}/group_members.json",
+            ported(get(unregistered::student_group_members)),
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/extensions",
@@ -1171,6 +1257,16 @@ async fn assignments_action(
     raw_group: Option<String>,
     lang: Option<String>,
 ) -> Outcome {
+    assignments_action_for_user(call, raw, raw_group, None, lang).await
+}
+
+pub(super) async fn assignments_action_for_user(
+    call: Call,
+    raw: String,
+    raw_group: Option<String>,
+    target_user: Option<i64>,
+    lang: Option<String>,
+) -> Outcome {
     let params = &call.params;
     let search_term = params.get("search_term").filter(|t| !t.is_empty());
     if let Some(t) = search_term {
@@ -1206,10 +1302,17 @@ async fn assignments_action(
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let subject = target_user.or(me);
     let now = call.ctx.clock.now_naive();
 
+    let mut scope_users: Vec<UserId> = subject.map(UserId).into_iter().collect();
+    if let Some(uid) = me {
+        if !scope_users.contains(&UserId(uid)) {
+            scope_users.push(UserId(uid));
+        }
+    }
     let scope = GroupScope {
-        users: me.map(UserId).into_iter().collect(),
+        users: scope_users,
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
@@ -1217,7 +1320,7 @@ async fn assignments_action(
     let (allowed, read_as_admin, can_manage_asgs, can_include_vis, can_manage_grades) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
-            let can = |r: &str| p.grants(c, me.map(UserId), r);
+            let can = |r: &str| p.grants(c, subject.map(UserId), r);
             let gran = can("manage_assignments_add")
                 || can("manage_assignments_edit")
                 || can("manage_assignments_delete");
@@ -1319,7 +1422,7 @@ async fn assignments_action(
         let due: std::collections::HashMap<i64, Option<NaiveDateTime>> = if read_as_admin {
             canvas_db::assignments_store::latest_due_dates(pool, &ids).await?.into_iter().collect()
         } else {
-            let Some(uid) = me else {
+            let Some(uid) = subject else {
                 return Err(Fallback("assignments_api order_by=due_at without user"));
             };
             canvas_db::assignments_store::user_cached_due_dates(pool, &ids, uid).await?.into_iter().collect()
@@ -1365,16 +1468,16 @@ async fn assignments_action(
         let vis_need = AssignmentNeed {
             course: Some(course.id),
             assignments: all_ids.clone(),
-            viewer: me,
+            viewer: subject,
             ..AssignmentNeed::default()
         };
         let vis_rows = AssignmentRows::load(pool, &vis_need, call.ctx.domain_root_account.id, now).await?;
-        let (gs, cw) = vis_rows.policy_scopes(me, call.ctx.domain_root_account.id);
+        let (gs, cw) = vis_rows.policy_scopes(subject, call.ctx.domain_root_account.id);
         let mut vp = CwPerm::load(&call, &gs, &cw).await?;
         let ek = encryption_key(&call)?.to_string();
         let jk = jwt_encryption_key()?;
         vp.ask(|p| {
-            let enrolled_in_course = me.is_some_and(|uid| {
+            let enrolled_in_course = subject.is_some_and(|uid| {
                 p.facts.coursework.cw_enrollments.iter().any(|e| {
                     e.course_id == CourseId(course.id)
                         && e.user_id == UserId(uid)
@@ -1384,7 +1487,8 @@ async fn assignments_action(
             if !enrolled_in_course {
                 return Ok(all_ids.clone());
             }
-            let v = view(&call, p, &vis_rows.base);
+            let mut v = view(&call, p, &vis_rows.base);
+            v.viewer = subject;
             let av = AssignmentView {
                 view: &v,
                 rows: &vis_rows,
@@ -1395,7 +1499,7 @@ async fn assignments_action(
                 all_ids
                     .iter()
                     .copied()
-                    .filter(|id| av.assignment_visible_to_viewer_with_observed(&vis_rows.assignments[id], me))
+                    .filter(|id| av.assignment_visible_to_viewer_with_observed(&vis_rows.assignments[id], subject))
                     .collect(),
             )
         })
@@ -1465,7 +1569,7 @@ async fn assignments_action(
         course: Some(course.id),
         assignments: page_asgs.to_vec(),
         submissions: sub_ids_to_load,
-        viewer: me,
+        viewer: subject,
         include_needs_grading: can_manage_grades,
         include_needs_grading_by_section: can_manage_grades && needs_grading_by_section,
         include_visibility,
@@ -1474,18 +1578,24 @@ async fn assignments_action(
         ..AssignmentNeed::default()
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
-    crate::user_content::prerender_assignments(&call, &mut rows, me).await;
+    crate::user_content::prerender_assignments(&call, &mut rows, subject).await;
 
     let mc_status = if read_as_admin { master_course_status(&rows, course.id) } else { None };
 
-    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let (mut gscope, cw_scope) = rows.policy_scopes(subject, call.ctx.domain_root_account.id);
+    if let Some(uid) = me {
+        if !gscope.users.contains(&UserId(uid)) {
+            gscope.users.push(UserId(uid));
+        }
+    }
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
     let body = perm
         .ask(|p| {
-            let v = view(&call, p, &rows.base);
+            let mut v = view(&call, p, &rows.base);
+            v.viewer = subject;
             let av = AssignmentView {
                 view: &v,
                 rows: &rows,
