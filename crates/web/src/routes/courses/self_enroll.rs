@@ -37,12 +37,12 @@ pub(super) fn enabled(self_enrollment: Option<bool>, sis_source_id: Option<&str>
     false
 }
 
-/// `mt("... **%{course}** ...")` with a plain-text name: escaped, in `<strong>`.
-fn strong(name: &str) -> String {
-    format!("<strong>{}</strong>", html_escape(name))
+/// `mt(key, default, course: name)` with a plain-text course name (`**%{course}**` -> `<strong>`).
+fn mt_course(locale: &str, key: &str, default: &str, name: &str) -> String {
+    crate::i18n::t_wrapped(locale, key, default, &[("course", name)], &["<em>\\1</em>", "<strong>\\1</strong>"])
 }
 
-async fn new_page(req: Req, code: String) -> Result<Response, Fallback> {
+async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let root_id = req.ctx.domain_root_account.id;
     // `infer_signup_info`: an unknown code raises RecordNotFound
@@ -76,7 +76,6 @@ async fn new_page(req: Req, code: String) -> Result<Response, Fallback> {
     if !logged_in && (settings.get("auth_discovery_url").is_some() || !matches!(provider_type.as_str(), "canvas" | "ldap")) {
         return Err(Fallback("self_enrollments#new delegated login"));
     }
-    let login_label = settings.str("login_handle_name").filter(|s| !s.is_empty()).unwrap_or("Email").to_string();
     let base = req.base_url();
     let privacy = canvas_db::settings::get(pool, "privacy_policy_url")
         .await?
@@ -94,22 +93,36 @@ async fn new_page(req: Req, code: String) -> Result<Response, Fallback> {
         canvas_db::auth_rows::ensure_terms_of_service(pool, root_id, !(global_req && acct_req), now).await?;
     let terms_required = !(terms_type == "no_terms" || passive);
 
+    req.ctx.localized = true;
     let shell = if logged_in { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
+    let l = shell.locale.as_str();
     let user_id = req.ctx.login.as_ref().map(|_| shell.user.id);
+    let login_label = settings
+        .str("login_handle_name")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::i18n::t(l, "authentication_provider.default_login_handle_name", "Email", &[]));
 
-    let name_s = strong(&name);
     let enroll_url = format!(
         "{base}/api/v1/courses/{}/enrollments?enrollment%5Bself_enrollment_code%5D={}&amp;enrollment%5Buser_id%5D=self",
         course.id,
         html_escape(&urlencoding_component(&code))
     );
+    let privacy_txt = crate::i18n::t(l, "site.view_privacy_policy", "View Privacy Policy", &[]);
     let privacy_link = format!(
-        "<a href=\"{}\" target=\"_blank\" class=\"footer-info\">View Privacy Policy</a>",
-        html_escape(&privacy)
+        "<a href=\"{}\" target=\"_blank\" class=\"footer-info\">{}</a>",
+        html_escape(&privacy),
+        html_escape(&privacy_txt)
     );
     let mut js_bundles = vec!["self_enrollment"];
     let body = if !self_enrollment_enabled(&course) || course.workflow_state == "completed" || course.is_master {
-        format!("\n<p>Enrollment is closed for {name_s}.</p>\n")
+        let closed = mt_course(
+            l,
+            "self_enrollments.enrollment_closed.enrollment_is_closed",
+            "Enrollment is closed for **%{course}**.",
+            &name,
+        );
+        format!("\n<p>{closed}</p>\n")
     } else if let Some(uid) = user_id
         && db::user_is_student(pool, course.id, uid, true).await?
     {
@@ -120,55 +133,187 @@ async fn new_page(req: Req, code: String) -> Result<Response, Fallback> {
             if req.params.get("just_created").is_some() {
                 return Err(Fallback("self_enrollments#new just_created"));
             }
+            let enrolled_p = mt_course(
+                l,
+                "self_enrollments.successfully_enrolled.already_enrolled",
+                "You have successfully enrolled in **%{course}**.",
+                &name,
+            );
+            let go_dash = html_escape(&crate::i18n::t(
+                l,
+                "self_enrollments.successfully_enrolled.buttons.go_to_dashboard",
+                "Go to your Dashboard",
+                &[],
+            ));
             if current {
+                let go_course = html_escape(&crate::i18n::t(
+                    l,
+                    "self_enrollments.successfully_enrolled.buttons.go_to_course",
+                    "Go to the Course",
+                    &[],
+                ));
                 format!(
-                    "\n\n<div id=\"enroll_form\">\n  <p>You have successfully enrolled in {name_s}.</p>\n\n    \n    <div class=\"ic-Self-enrollment-footer-modal-layout\">\n      <div class=\"ic-Self-enrollment-footer\">\n        <div class=\"ic-Self-enrollment-footer__Primary\">\n          \n          <a class=\"btn\" href=\"{dash}\" target=\"_top\">Go to your Dashboard</a>\n          <a class=\"btn btn-primary\" href=\"{course_url}\" target=\"_top\">Go to the Course</a>\n        </div>\n      </div>\n    </div>\n</div>\n"
+                    "\n\n<div id=\"enroll_form\">\n  <p>{enrolled_p}</p>\n\n    \n    <div class=\"ic-Self-enrollment-footer-modal-layout\">\n      <div class=\"ic-Self-enrollment-footer\">\n        <div class=\"ic-Self-enrollment-footer__Primary\">\n          \n          <a class=\"btn\" href=\"{dash}\" target=\"_top\">{go_dash}</a>\n          <a class=\"btn btn-primary\" href=\"{course_url}\" target=\"_top\">{go_course}</a>\n        </div>\n      </div>\n    </div>\n</div>\n"
                 )
             } else {
+                let not_avail = html_escape(&crate::i18n::t(
+                    l,
+                    "self_enrollments.successfully_enrolled.not_available_yet",
+                    "We'll send you an email shortly before the course begins.",
+                    &[],
+                ));
                 format!(
-                    "\n\n<div id=\"enroll_form\">\n  <p>You have successfully enrolled in {name_s}.</p>\n\n    <p>We&#39;ll send you an email shortly before the course begins.</p>\n    <div class=\"ic-Self-enrollment-footer-modal-layout\">\n      <div class=\"ic-Self-enrollment-footer\">\n        <div class=\"ic-Self-enrollment-footer__Primary\">\n          \n          <a class=\"btn btn-primary\" href=\"{dash}\" target=\"_top\">Go to your Dashboard</a>\n        </div>\n      </div>\n    </div>\n</div>\n"
+                    "\n\n<div id=\"enroll_form\">\n  <p>{enrolled_p}</p>\n\n    <p>{not_avail}</p>\n    <div class=\"ic-Self-enrollment-footer-modal-layout\">\n      <div class=\"ic-Self-enrollment-footer\">\n        <div class=\"ic-Self-enrollment-footer__Primary\">\n          \n          <a class=\"btn btn-primary\" href=\"{dash}\" target=\"_top\">{go_dash}</a>\n        </div>\n      </div>\n    </div>\n</div>\n"
                 )
             }
         } else {
+            let already_p = mt_course(
+                l,
+                "self_enrollments.already_enrolled.already_enrolled",
+                "You are already enrolled in **%{course}**.",
+                &name,
+            );
+            let go_dash = html_escape(&crate::i18n::t(
+                l,
+                "self_enrollments.already_enrolled.buttons.go_to_dashboard",
+                "Go to your Dashboard",
+                &[],
+            ));
             let buttons = if current {
+                let go_course = html_escape(&crate::i18n::t(
+                    l,
+                    "self_enrollments.already_enrolled.buttons.go_to_course",
+                    "Go to the Course",
+                    &[],
+                ));
                 format!(
-                    "          <a class=\"btn\" href=\"{dash}\" target=\"_top\">Go to your Dashboard</a>\n          <a class=\"btn btn-primary\" href=\"{course_url}\" target=\"_top\">Go to the Course</a>\n"
+                    "          <a class=\"btn\" href=\"{dash}\" target=\"_top\">{go_dash}</a>\n          <a class=\"btn btn-primary\" href=\"{course_url}\" target=\"_top\">{go_course}</a>\n"
                 )
             } else {
-                format!("          <a class=\"btn btn-primary\" href=\"{dash}\" target=\"_top\">Go to your Dashboard</a>\n")
+                format!("          <a class=\"btn btn-primary\" href=\"{dash}\" target=\"_top\">{go_dash}</a>\n")
             };
             format!(
-                "\n\n<div id=\"enroll_form\" class=\"ic-Self-enrollment-form\">\n  <p>You are already enrolled in {name_s}.</p>\n\n  <div class=\"ic-Self-enrollment-footer-modal-layout\">\n    <div class=\"ic-Self-enrollment-footer\">\n      <div class=\"ic-Self-enrollment-footer__Primary\">\n{buttons}      </div>\n    </div>\n  </div>\n\n</div>\n"
+                "\n\n<div id=\"enroll_form\" class=\"ic-Self-enrollment-form\">\n  <p>{already_p}</p>\n\n  <div class=\"ic-Self-enrollment-footer-modal-layout\">\n    <div class=\"ic-Self-enrollment-footer\">\n      <div class=\"ic-Self-enrollment-footer__Primary\">\n{buttons}      </div>\n    </div>\n  </div>\n\n</div>\n"
             )
         }
     } else if let Some(limit) = course.self_enrollment_limit
         && db::self_enrolled_count(pool, course.id).await? >= i64::from(limit)
     {
-        format!("\n<div id=\"enroll_form\">\n  <p>Enrollment has filled up for {name_s}. We apologize for the inconvenience.</p>\n</div>")
+        let full = mt_course(
+            l,
+            "self_enrollments.course_full.class_full",
+            "Enrollment has filled up for **%{course}**. We apologize for the inconvenience.",
+            &name,
+        );
+        format!("\n<div id=\"enroll_form\">\n  <p>{full}</p>\n</div>")
     } else if logged_in {
+        let starting = mt_course(
+            l,
+            "self_enrollments.confirm_enrollments.getting_started",
+            "You are enrolling in **%{course}**",
+            &name,
+        );
+        let cta = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.confirm_enrollments.buttons.enroll_in_course",
+            "Enroll in Course",
+            &[],
+        ));
         format!(
-            "\n\n<form action=\"{enroll_url}\" method=\"post\" class=\"ic-Self-enrollment-form\" id=\"enroll_form\">\n  <input type=\"hidden\" name=\"initial_action\" value=\"enroll\">\n  <div>You are enrolling in {name_s}</div>\n  <div class=\"ic-Self-enrollment-footer-modal-layout\">\n\n    <div class=\"ic-Self-enrollment-footer\">\n      <div class=\"ic-Self-enrollment-footer__Secondary\">\n        {privacy_link}\n      </div>\n      <div class=\"ic-Self-enrollment-footer__Primary\">\n        <button class=\"btn btn-primary\" type=\"submit\">\n          Enroll in Course\n        </button>\n      </div>\n    </div>\n\n  </div>\n</form>\n"
+            "\n\n<form action=\"{enroll_url}\" method=\"post\" class=\"ic-Self-enrollment-form\" id=\"enroll_form\">\n  <input type=\"hidden\" name=\"initial_action\" value=\"enroll\">\n  <div>{starting}</div>\n  <div class=\"ic-Self-enrollment-footer-modal-layout\">\n\n    <div class=\"ic-Self-enrollment-footer\">\n      <div class=\"ic-Self-enrollment-footer__Secondary\">\n        {privacy_link}\n      </div>\n      <div class=\"ic-Self-enrollment-footer__Primary\">\n        <button class=\"btn btn-primary\" type=\"submit\">\n          {cta}\n        </button>\n      </div>\n    </div>\n\n  </div>\n</form>\n"
         )
     } else if jit == Some(true) {
         let label = html_escape(&login_label);
         let terms = if terms_required {
             js_bundles.push("terms_of_service_modal");
-            "\n        <div class=\"ic-Checkbox-group\">\n          <div class=\"ic-Form-control ic-Form-control--checkbox\">\n            <input type=\"checkbox\" id=\"selfEnrollmentAuthRegLoginAgreeTerms\" name=\"user[terms_of_use]\" value=\"1\">\n            <label class=\"ic-Label\" for=\"selfEnrollmentAuthRegLoginAgreeTerms\">I agree to the <span class=\"terms_of_service_link\">Acceptable Use Policy</span>.</label>\n          </div>\n        </div>\n"
+            let agree = crate::i18n::t_wrapped(
+                l,
+                "",
+                "I agree to the *Acceptable Use Policy*.",
+                &[],
+                &["<span class=\"terms_of_service_link\">\\1</span>"],
+            );
+            format!(
+                "\n        <div class=\"ic-Checkbox-group\">\n          <div class=\"ic-Form-control ic-Form-control--checkbox\">\n            <input type=\"checkbox\" id=\"selfEnrollmentAuthRegLoginAgreeTerms\" name=\"user[terms_of_use]\" value=\"1\">\n            <label class=\"ic-Label\" for=\"selfEnrollmentAuthRegLoginAgreeTerms\">{agree}</label>\n          </div>\n        </div>\n"
+            )
         } else {
-            "\n"
+            "\n".into()
         };
+        let starting = mt_course(
+            l,
+            "self_enrollments.authenticate_or_register.getting_started",
+            "You are enrolling in **%{course}**.",
+            &name,
+        );
+        let prompt = html_escape(&crate::i18n::t_inferred(
+            l,
+            "Please enter your %{label_name}:",
+            &[("label_name", &login_label)],
+        ));
+        let new_user = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate_or_register.new_user",
+            "I am a new user",
+            &[],
+        ));
+        let existing_user = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate_or_register.existing_user",
+            "I already have a %{institution_name} login",
+            &[("institution_name", &short_name(&root))],
+        ));
+        let password_l = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate_or_register.labels.password",
+            "Password",
+            &[],
+        ));
+        let name_l = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate_or_register.labels.name",
+            "Full Name",
+            &[],
+        ));
+        let cta = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate_or_register.buttons.enroll_in_course",
+            "Enroll in Course",
+            &[],
+        ));
         format!(
-            "\n\n<form action=\"{enroll_url}\" method=\"post\" id=\"enroll_form\" class=\"ic-Self-enrollment-form\">\n  <div>You are enrolling in {name_s}.</div>\n  <p>Please enter your {label}:</p>\n  <input type=\"hidden\" name=\"user[initial_enrollment_type]\" value=\"student\">\n  <div class=\"ic-Form-group ic-Form-group--horizontal\">\n    <div class=\"ic-Form-control\" id=\"email_info\">\n      <label class=\"ic-Label\" for=\"student_email\">{label}</label>\n      <input type=\"text\" class=\"ic-Input\" id=\"student_email\" name=\"pseudonym[unique_id]\" placeholder=\"{label}\">\n    </div>\n    <div class=\"ic-Form-control ic-Form-control--radio\" id=\"initial_action\">\n      <div class=\"ic-Radio\">\n        <input id=\"selfEnrollmentAuthRegCreate\" type=\"radio\" name=\"initial_action\" value=\"create\">\n        <label for=\"selfEnrollmentAuthRegCreate\" class=\"ic-Label\">I am a new user</label>\n      </div>\n      <div class=\"ic-Radio\">\n        <input id=\"selfEnrollmentAuthRegLogin\" type=\"radio\" name=\"initial_action\" value=\"log_in\">\n        <label for=\"selfEnrollmentAuthRegLogin\" class=\"ic-Label\">\n          I already have a {} login\n        </label>\n      </div>\n    </div>\n    <div class=\"user_info\" id=\"log_in_user_info\" style=\"display: none;\">\n      <div class=\"ic-Form-control\">\n        <label class=\"ic-Label\" for=\"student_password\">Password</label>\n        <input class=\"ic-Input\" type=\"password\" id=\"student_password\" name=\"pseudonym[password]\">\n      </div>\n    </div>\n    <div class=\"user_info\" id=\"create_user_info\" style=\"display: none;\">\n      <div class=\"ic-Form-control\">\n        <label class=\"ic-Label\" for=\"student_name\">Full Name</label>\n        <input class=\"ic-Input\" type=\"text\" id=\"student_name\" name=\"user[name]\">\n      </div>{terms}    </div>\n  </div>\n  <div class=\"ic-Self-enrollment-footer\">\n    <div class=\"ic-Self-enrollment-footer__Secondary\">\n      {privacy_link}\n    </div>\n    <div class=\"ic-Self-enrollment-footer__Primary\">\n      <button class=\"btn btn-primary\" style=\"visibility: hidden\" id=\"submit_button\" type=\"submit\">Enroll in Course</button>\n    </div>\n  </div>\n</form>\n",
-            html_escape(&short_name(&root))
+            "\n\n<form action=\"{enroll_url}\" method=\"post\" id=\"enroll_form\" class=\"ic-Self-enrollment-form\">\n  <div>{starting}</div>\n  <p>{prompt}</p>\n  <input type=\"hidden\" name=\"user[initial_enrollment_type]\" value=\"student\">\n  <div class=\"ic-Form-group ic-Form-group--horizontal\">\n    <div class=\"ic-Form-control\" id=\"email_info\">\n      <label class=\"ic-Label\" for=\"student_email\">{label}</label>\n      <input type=\"text\" class=\"ic-Input\" id=\"student_email\" name=\"pseudonym[unique_id]\" placeholder=\"{label}\">\n    </div>\n    <div class=\"ic-Form-control ic-Form-control--radio\" id=\"initial_action\">\n      <div class=\"ic-Radio\">\n        <input id=\"selfEnrollmentAuthRegCreate\" type=\"radio\" name=\"initial_action\" value=\"create\">\n        <label for=\"selfEnrollmentAuthRegCreate\" class=\"ic-Label\">{new_user}</label>\n      </div>\n      <div class=\"ic-Radio\">\n        <input id=\"selfEnrollmentAuthRegLogin\" type=\"radio\" name=\"initial_action\" value=\"log_in\">\n        <label for=\"selfEnrollmentAuthRegLogin\" class=\"ic-Label\">\n          {existing_user}\n        </label>\n      </div>\n    </div>\n    <div class=\"user_info\" id=\"log_in_user_info\" style=\"display: none;\">\n      <div class=\"ic-Form-control\">\n        <label class=\"ic-Label\" for=\"student_password\">{password_l}</label>\n        <input class=\"ic-Input\" type=\"password\" id=\"student_password\" name=\"pseudonym[password]\">\n      </div>\n    </div>\n    <div class=\"user_info\" id=\"create_user_info\" style=\"display: none;\">\n      <div class=\"ic-Form-control\">\n        <label class=\"ic-Label\" for=\"student_name\">{name_l}</label>\n        <input class=\"ic-Input\" type=\"text\" id=\"student_name\" name=\"user[name]\">\n      </div>{terms}    </div>\n  </div>\n  <div class=\"ic-Self-enrollment-footer\">\n    <div class=\"ic-Self-enrollment-footer__Secondary\">\n      {privacy_link}\n    </div>\n    <div class=\"ic-Self-enrollment-footer__Primary\">\n      <button class=\"btn btn-primary\" style=\"visibility: hidden\" id=\"submit_button\" type=\"submit\">{cta}</button>\n    </div>\n  </div>\n</form>\n"
         )
     } else {
         let label = html_escape(&login_label);
+        let starting = mt_course(
+            l,
+            "self_enrollments.authenticate.getting_started",
+            "You are enrolling in **%{course}**.",
+            &name,
+        );
+        let prompt = html_escape(&crate::i18n::t_inferred(
+            l,
+            "Please enter your %{label_name} and password:",
+            &[("label_name", &login_label)],
+        ));
+        let password_l = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate.labels.password",
+            "Password",
+            &[],
+        ));
+        let cta = html_escape(&crate::i18n::t(
+            l,
+            "self_enrollments.authenticate.buttons.enroll_in_course",
+            "Enroll in Course",
+            &[],
+        ));
         format!(
-            "\n\n<form action=\"{enroll_url}\" method=\"post\" id=\"enroll_form\" class=\"ic-Self-enrollment-form\">\n  <div>You are enrolling in {name_s}.</div>\n\n  <p>Please enter your {label} and password:</p>\n  <input type=\"hidden\" name=\"initial_action\" value=\"log_in\">\n\n  <div class=\"ic-Form-control\" id=\"email_info\">\n    <label class=\"ic-Label\" for=\"student_email\">{label}</label>\n    <input type=\"text\" class=\"ic-Input\" id=\"student_email\" name=\"pseudonym[unique_id]\">\n  </div>\n\n  <div class=\"ic-Form-control\">\n    <label class=\"ic-Label\" for=\"student_password\">Password</label>\n    <input type=\"password\" id=\"student_password\" class=\"ic-Input\" name=\"pseudonym[password]\">\n  </div>\n\n  <div class=\"ic-Self-enrollment-footer-modal-layout\">\n    <div class=\"ic-Self-enrollment-footer\">\n      <div class=\"ic-Self-enrollment-footer__Secondary\">\n        {privacy_link}\n      </div>\n      <div class=\"ic-Self-enrollment-footer__Primary\">\n        <button class=\"btn btn-primary\" type=\"submit\">Enroll in Course</button>\n      </div>\n    </div>\n  </div>\n</form>\n"
+            "\n\n<form action=\"{enroll_url}\" method=\"post\" id=\"enroll_form\" class=\"ic-Self-enrollment-form\">\n  <div>{starting}</div>\n\n  <p>{prompt}</p>\n  <input type=\"hidden\" name=\"initial_action\" value=\"log_in\">\n\n  <div class=\"ic-Form-control\" id=\"email_info\">\n    <label class=\"ic-Label\" for=\"student_email\">{label}</label>\n    <input type=\"text\" class=\"ic-Input\" id=\"student_email\" name=\"pseudonym[unique_id]\">\n  </div>\n\n  <div class=\"ic-Form-control\">\n    <label class=\"ic-Label\" for=\"student_password\">{password_l}</label>\n    <input type=\"password\" id=\"student_password\" class=\"ic-Input\" name=\"pseudonym[password]\">\n  </div>\n\n  <div class=\"ic-Self-enrollment-footer-modal-layout\">\n    <div class=\"ic-Self-enrollment-footer\">\n      <div class=\"ic-Self-enrollment-footer__Secondary\">\n        {privacy_link}\n      </div>\n      <div class=\"ic-Self-enrollment-footer__Primary\">\n        <button class=\"btn btn-primary\" type=\"submit\">{cta}</button>\n      </div>\n    </div>\n  </div>\n</form>\n"
         )
     };
 
-    let title = format!("Enroll in {name}");
+    let title = crate::i18n::t(l, "self_enrollments.new.titles.course_enrollment", "Enroll in %{course}", &[("course", &name)]);
     let mut content = String::with_capacity(body.len() + 1024);
     if logged_in {
         content.push_str("\n\n<div\n  id=\"modal-box\"\n  \n>\n  \n");

@@ -81,7 +81,8 @@ const ASSET_PROCESSOR_SCOPES: &[&str] = &[
     "https://purl.imsglobal.org/spec/lti/scope/eula/user",
 ];
 
-async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fallback> {
+async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let account = page::account_id_param(&req, &account).await?;
     let shell = Shell::load(&req).await?;
     // account_context: the domain root, or site admin with its own tabs
@@ -131,12 +132,13 @@ async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fall
         })? && !ctx.can("modify_site_admin_developer_keys")
     };
     env.insert("devKeysReadOnly".into(), json!(read_only));
+    let l = shell.locale.as_str();
     let page = ctx.page(Page {
-        title: Some("Developer Keys".into()),
+        title: Some(crate::i18n::t(l, "developer_keys.index.title", "Developer Keys", &[])),
         js_bundles: vec!["developer_keys_v2"],
         css_bundles: vec!["developer_keys"],
         env,
-        crumbs: vec![Crumb::text("Developer Keys")],
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.developer_keys", "Developer Keys", &[]))],
         active_tab: Some("developer_keys"),
         content: r#"<div id="reactContent"></div>"#.into(),
         ..Page::default()
@@ -152,7 +154,8 @@ async fn accessibility(State(app): State<AppState>, Path(course): Path<String>, 
 /// `Course::MAX_ACCESSIBILITY_SCAN_RESOURCES`.
 const MAX_SCAN_RESOURCES: i64 = 1000;
 
-async fn accessibility_page(req: Req, course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn accessibility_page(mut req: Req, course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let course = id(&course)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course, &["update"]).await?;
@@ -171,11 +174,13 @@ async fn accessibility_page(req: Req, course: String, headers: axum::http::Heade
     let count = canvas_db::nav_tabs::accessibility_resource_count(pool, course).await?;
     let mut env = Map::new();
     env.insert("SCAN_DISABLED".into(), json!(count > MAX_SCAN_RESOURCES));
+    let l = shell.locale.as_str();
+    let a11y_title = crate::i18n::t_inferred(l, "Accessibility Checker", &[]);
     let page = ctx.page(Page {
-        title: Some("Accessibility Checker".into()),
+        title: Some(a11y_title.clone()),
         js_bundles: vec!["accessibility_checker"],
         env,
-        crumbs: vec![Crumb::text("Accessibility Checker")],
+        crumbs: vec![Crumb::text(a11y_title)],
         active_tab: Some("accessibility"),
         ..Page::default()
     });

@@ -410,18 +410,19 @@ const SHOW_JOB: &str = r##"<div id="show-job">
 </div>"##;
 
 /// `options_for_select(pairs, selected)`.
-fn options(pairs: &[(&str, &str)], selected: &str) -> String {
+fn options(pairs: &[(String, &str)], selected: &str) -> String {
     pairs
         .iter()
         .map(|(label, value)| {
             let sel = if *value == selected { "selected=\"selected\" " } else { "" };
-            format!("<option {sel}value=\"{}\">{label}</option>", html_escape(value))
+            format!("<option {sel}value=\"{}\">{}</option>", html_escape(value), html_escape(label))
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub async fn index_page(req: Req) -> Result<Response, Fallback> {
+pub async fn index_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `set_site_admin_context`; `require_site_admin_with_permission(:view_jobs)`
     let ctx = AccountShell::load_site_admin(&req, &shell, &["manage_jobs"]).await?;
@@ -453,21 +454,120 @@ pub async fn index_page(req: Req) -> Result<Response, Fallback> {
     let mut env = Map::new();
     env.insert("JOBS".into(), json!({ "opts": jobs_opts, "running_opts": running_opts, "tags_opts": tags_opts }));
 
-    let manage_buttons = if manage {
-        "\n      <button id='select-all-jobs'>select all</button>\n      With Selection: \n      <button id='hold-jobs'>hold</button>\n      <button id='un-hold-jobs'>un-hold</button>\n      <button id='delete-jobs'>delete</button>"
-    } else {
-        ""
-    };
-    let content = format!(
-        r##"{STYLE}
+    let l = shell.locale.as_str();
+    let left = crate::i18n::direction(l, "left");
+    let right = crate::i18n::direction(l, "right");
+    let style = STYLE
+        .replace("float:left;", "__FLOAT_LEFT__")
+        .replace("float:right;", &format!("float:{right};"))
+        .replace("__FLOAT_LEFT__", &format!("float:{left};"))
+        .replace("padding-left:", &format!("padding-{left}:"))
+        .replace("margin-left:", &format!("margin-{left}:"));
+    let t = |k: &str, d: &str| html_escape(&crate::i18n::t(l, k, d, &[]));
+    let bl = |k: &str, d: &str| html_escape(&crate::i18n::before_label(l, &crate::i18n::t(l, k, d, &[])));
+    let show_job = format!(
+        r##"<div id="show-job">
+  <h2>{sel_job}</h2>
+  <h4>{id_lbl} <a href="#" id="job-id-link"><span id="job-id" class="show-field">&nbsp;</span></a></h4>
+  <h4>{tag_lbl} <span id='job-tag' class='show-field'>&nbsp;</span></h4>
+  <h4>{strand_lbl} <span id='job-strand' class='show-field'>&nbsp;</span></h4>
+  <h4>{singleton_lbl} <span id='job-singleton' class='show-field'>&nbsp;</span></h4>
+  <h4>{shard_lbl} <span id='job-shard_id' class='show-field'>&nbsp;</span></h4>
+  <table id='job-attributes' cellspacing="0">
+    <tr>
+      <td width="150">{priority_lbl}</td>
+      <td id="job-priority" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{attempts_lbl}</td>
+      <td id="job-attempts" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{max_attempts_lbl}</td>
+      <td id="job-max_attempts" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{locked_by_lbl}</td>
+      <td id="job-locked_by" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{run_at_lbl}</td>
+      <td id="job-run_at" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{locked_at_lbl}</td>
+      <td id="job-locked_at" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{failed_at_lbl}</td>
+      <td id="job-failed_at" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{orig_id_lbl}</td>
+      <td id="job-original_job_id" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>{handler_lbl}</td>
+      <td><div id='job-handler-wrapper' /></td>
+    </tr>
+    <tr>
+      <td>{last_err_lbl}</td>
+      <td><div id='job-last_error-wrapper' /></td>
+    </tr>
+  </table>
+</div>"##,
+        sel_job = t("jobs.index.headings.selected_job", "Selected Job"),
+        id_lbl = bl("jobs.index.labels.id", "id"),
+        tag_lbl = bl("jobs.index.labels.tag", "tag"),
+        strand_lbl = bl("jobs.index.labels.strand", "strand"),
+        singleton_lbl = bl("jobs.index.labels.singleton", "singleton"),
+        shard_lbl = bl("jobs.index.labels.shard", "shard"),
+        priority_lbl = bl("jobs.index.labels.priority", "Priority"),
+        attempts_lbl = bl("jobs.index.labels.num_attempts", "Attempts"),
+        max_attempts_lbl = bl("jobs.index.labels.max_attempts", "Max Attempts"),
+        locked_by_lbl = bl("jobs.index.labels.locked_by", "Locked By"),
+        run_at_lbl = bl("jobs.index.labels.run_at", "Run At"),
+        locked_at_lbl = bl("jobs.index.labels.locked_at", "Locked At"),
+        failed_at_lbl = bl("jobs.index.labels.failed_at", "Failed At"),
+        orig_id_lbl = bl("jobs.index.labels.original_job_id", "Original Job ID"),
+        handler_lbl = bl("jobs.index.labels.handler", "Handler"),
+        last_err_lbl = bl("jobs.index.labels.last_error", "Last Error"),
+    );
 
-<div id="running-wrapper" style="float:left">
-  <h2>Running Jobs</h2>
+    let manage_buttons = if manage {
+        format!(
+            "\n      <button id='select-all-jobs'>{}</button>\n      {} \n      <button id='hold-jobs'>{}</button>\n      <button id='un-hold-jobs'>{}</button>\n      <button id='delete-jobs'>{}</button>",
+            t("jobs.index.buttons.select_all", "select all"),
+            bl("jobs.index.labels.with_selection", "With Selection"),
+            t("jobs.index.buttons.hold", "hold"),
+            t("jobs.index.buttons.un_hold", "un-hold"),
+            t("jobs.index.buttons.delete", "delete"),
+        )
+    } else {
+        String::new()
+    };
+    let tag_pairs = [
+        (crate::i18n::t(l, "jobs.index.job_options.current", "Current", &[]), "current"),
+        (crate::i18n::t(l, "jobs.index.job_options.all", "All", &[]), "all"),
+    ];
+    let job_pairs = [
+        (crate::i18n::t(l, "jobs.index.job_options.current", "Current", &[]), "current"),
+        (crate::i18n::t(l, "jobs.index.job_options.future", "Future", &[]), "future"),
+        (crate::i18n::t(l, "jobs.index.job_options.failed", "Failed", &[]), "failed"),
+        (crate::i18n::t(l, "jobs.index.job_options.id", "ID", &[]), "id"),
+        (crate::i18n::t(l, "jobs.index.job_options.strand", "Strand", &[]), "strand"),
+        (crate::i18n::t(l, "jobs.index.job_options.tag", "Tag", &[]), "tag"),
+    ];
+    let content = format!(
+        r##"{style}
+
+<div id="running-wrapper" style="float:{left}">
+  <h2>{running_h}</h2>
   <div id="running-grid" style="width:700px; height:250px;" class='grid'>
   </div>
 </div>
-<div id="tags-wrapper" style="float:right">
-  <h2>Popular Tags</h2>
+<div id="tags-wrapper" style="float:{right}">
+  <h2>{tags_h}</h2>
   <select id="tags-flavor">
     {tags}
   </select>
@@ -475,38 +575,49 @@ pub async fn index_page(req: Req) -> Result<Response, Fallback> {
   </div>
 </div>
 <div style="clear:both">
-  <h2>Jobs List</h2>
+  <h2>{jobs_h}</h2>
   <div id="jobs-grid-controls">
     <select id="jobs-flavor">
       {jobs}
     </select>
-    <input type='search' results='15' placeholder='Search Jobs' autosave='canvas-jobs-search' id='jobs-search' name='q' value="{qv}" />
-    <button id='jobs-refresh'>refresh</button>
-    Total: <span id='jobs-total'></span>{manage_buttons}
+    <input type='search' results='15' placeholder='{search_ph}' autosave='canvas-jobs-search' id='jobs-search' name='q' value="{qv}" />
+    <button id='jobs-refresh'>{refresh_btn}</button>
+    {total_lbl} <span id='jobs-total'></span>{manage_buttons}
   </div>
   <div id="jobs-grid" style="width:700px; height:300px;" class='grid'>
   </div>
-{SHOW_JOB}
+{show_job}
 </div>
 "##,
-        tags = options(&[("Current", "current"), ("All", "all")], &flavor),
-        jobs = options(
-            &[("Current", "current"), ("Future", "future"), ("Failed", "failed"), ("ID", "id"), ("Strand", "strand"), ("Tag", "tag")],
-            &flavor
-        ),
+        running_h = t("jobs.index.headings.running_jobs", "Running Jobs"),
+        tags_h = t("jobs.index.headings.popular_tags", "Popular Tags"),
+        jobs_h = t("jobs.index.headings.jobs_list", "Jobs List"),
+        search_ph = t("jobs.index.search_jobs", "Search Jobs"),
+        refresh_btn = t("buttons.refresh", "refresh"),
+        total_lbl = bl("jobs.index.labels.total_jobs", "Total"),
+        tags = options(&tag_pairs, &flavor),
+        jobs = options(&job_pairs, &flavor),
         qv = q.as_deref().map(html_escape).unwrap_or_default(),
     );
-    let page = ctx.page(Page {
-        title: Some("Jobs CP".into()),
+    let _ = SHOW_JOB;
+    let mut page = ctx.page(Page {
+        title: Some(crate::i18n::t(l, "jobs.index.title", "Jobs CP", &[])),
         css_bundles: vec!["slickgrid"],
         deferred_js_bundles: vec!["jobs"],
         env,
-        crumbs: vec![Crumb::text("Jobs")],
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.jobs", "Jobs", &[]))],
         active_tab: Some("jobs"),
         js_env_from_view: true,
         content,
         ..Page::default()
     });
+    // `set_site_admin_context` adds the crumb with `t("#crumbs.site_admin", "Site Admin"), url_for(Account.site_admin)`
+    for c in &mut page.crumbs {
+        if c.url.as_deref() == Some("/accounts/site_admin") {
+            c.name = crate::i18n::t(l, "crumbs.site_admin", "Site Admin", &[]);
+            c.url = Some(format!("{}/accounts/site_admin", req.base_url()));
+        }
+    }
     page::render(&req, &shell, page).await
 }
 }

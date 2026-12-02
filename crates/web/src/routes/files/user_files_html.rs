@@ -84,8 +84,9 @@ async fn root_folder(req: &Req, shell: &Shell, kind: &str, id: i64, root_account
     Ok((folder.id, can))
 }
 
-async fn user_files_page(req: Req) -> Result<Response, Fallback> {
+async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
     use crate::page::env_helpers::{course_inherited_bool, insert_tutorial_js_env};
+    req.ctx.localized = true;
     if req.params.has("only_contexts") {
         return Err(Fallback("files#index only_contexts"));
     }
@@ -129,9 +130,10 @@ async fn user_files_page(req: Req) -> Result<Response, Fallback> {
     } else {
         (Value::Null, Value::Null)
     };
+    let l = shell.locale.as_str();
     contexts.push(json!({
         "asset_string": format!("user_{me}"),
-        "name": "My Files",
+        "name": crate::i18n::t(l, "files.my_files", "My Files", &[]),
         "usage_rights_required": user_urr,
         "permissions": {"manage_files_add": true, "manage_files_edit": true, "manage_files_delete": true},
         "file_menu_tools": user_tools("file_menu", &["accept_media_types"]).await?,
@@ -212,7 +214,7 @@ async fn user_files_page(req: Req) -> Result<Response, Fallback> {
     )
     .await?;
     let page = Page {
-        title: Some("Files".into()),
+        title: Some(crate::i18n::t(l, "files.files_page_title", "Files", &[])),
         js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
         css_bundles: vec!["react_files"],
         env,

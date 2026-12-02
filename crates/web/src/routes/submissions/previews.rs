@@ -1641,15 +1641,35 @@ pub(crate) enum PreviewMode {
 }
 
 /// `submissions/show_preview.html.erb`'s body for a [`PreviewMode`].
-pub(crate) fn render_preview_body(m: &PreviewMode) -> Result<String, Fallback> {
+pub(crate) fn render_preview_body(m: &PreviewMode, locale: &str) -> Result<String, Fallback> {
     let (mode, submission_url) = match m {
         PreviewMode::OnlineUrl(u) => ("online_url", u.as_str()),
         PreviewMode::NoPreviewAvailable => ("no_preview_available", ""),
         PreviewMode::NoSubmission => ("no_submission", ""),
     };
+    let t_external_url = crate::i18n::t(locale, "submissions.show_preview.external_url_submission", "This submission was a URL to an external page.", &[]);
+    let t_entry_with_image = crate::i18n::t(locale, "submissions.show_preview.entry_with_image", "We've included a snapshot of what the page looked like when it was submitted.", &[]);
+    let t_entry_no_image = crate::i18n::t(locale, "submissions.show_preview.entry_no_image", "Keep in mind that this page may have changed since the submission originally occurred.", &[]);
+    let t_view_new_tab = crate::i18n::t(locale, "submissions.show_preview.view_in_a_new_tab", "(View in a new tab)", &[]);
+    let t_external_link_title = crate::i18n::t(locale, "submissions.show_preview.titles.external_link", "Links to an external site.", &[]);
+    let t_no_preview = crate::i18n::t(locale, "submissions.show_preview.no_preview_available", "No Preview Available", &[]);
+    let t_no_submission = crate::i18n::t(locale, "submissions.show_preview.no_submission", "No Submission", &[]);
     templates()
         .get_template("show_preview.html")
-        .and_then(|t| t.render(context! { mode, submission_url, url_has_image => false }))
+        .and_then(|t| {
+            t.render(context! {
+                mode,
+                submission_url,
+                url_has_image => false,
+                t_external_url,
+                t_entry_with_image,
+                t_entry_no_image,
+                t_view_new_tab,
+                t_external_link_title,
+                t_no_preview,
+                t_no_submission,
+            })
+        })
         .map_err(|e| {
             tracing::error!("show_preview template: {e:#}");
             Fallback("submissions/previews#show template error")

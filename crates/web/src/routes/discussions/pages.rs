@@ -293,26 +293,49 @@ pub(crate) async fn render_course_unauthorized(
         }
     }
 
+    let l = shell.locale.as_str();
     let content = if has_enrollment && cenv.workflow_state == "claimed" {
-        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_unpublished.svg\">\n      <h1>Not Yet Available</h1>\n      <p>This course has not been published by the instructor yet.</p>\n</div>".to_string()
+        let heading = crate::i18n::t(l, "shared.unauthorized.headings.unpublished", "Not Yet Available", &[]);
+        let msg = crate::i18n::t(
+            l,
+            "application.errors.unauthorized.unpublished",
+            "This course has not been published by the instructor yet.",
+            &[],
+        );
+        format!(
+            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_unpublished.svg\">\n      <h1>{}</h1>\n      <p>{}</p>\n</div>",
+            page::nav::esc(&heading),
+            page::nav::esc(&msg),
+        )
     } else if has_enrollment && has_pending_enrollment {
         return Err(Fallback("unauthorized pending enrollment start_date"));
     } else {
+        let access_denied = page::nav::esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
         let heading = if req.params.has("embedded") {
-            "        <h3>Access Denied</h3>"
+            format!("        <h3>{access_denied}</h3>")
         } else {
-            "        <h1>Access Denied</h1>"
+            format!("        <h1>{access_denied}</h1>")
         };
         let pub_line = if cenv.is_public.unwrap_or(false) {
             let name = page::nav::esc(cenv.name.as_deref().unwrap_or(""));
-            format!(
-                "          This page is part of the content for the course, <strong>{name}</strong>.\n"
-            )
+            let line = crate::i18n::t_wrapped(
+                l,
+                "shared.unauthorized.public_course",
+                "This page is part of the content for the course, **%{course}**.",
+                &[("course", &name)],
+                &["<em>\\1</em>", "<strong>\\1</strong>"],
+            );
+            format!("          {line}\n")
         } else {
             String::new()
         };
+        let no_access = page::nav::esc(&crate::i18n::t_inferred(
+            l,
+            "You don't have access to view this resource.",
+            &[],
+        ));
         format!(
-            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        You don&#39;t have access to view this resource.\n      </p>\n</div>"
+            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        {no_access}\n      </p>\n</div>"
         )
     };
 
@@ -328,10 +351,11 @@ pub(crate) async fn render_course_unauthorized(
         body_classes.push("embedded");
     }
     body_classes.push("full-width");
+    let unauth_title = crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]);
     let mut page = ctx.page_k5_mode(
         shell,
         Page {
-            title: Some("  Unauthorized\n".into()),
+            title: Some(format!("  {unauth_title}\n")),
             env: opts.env,
             body_classes,
             active_tab: opts.active_tab,

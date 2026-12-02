@@ -184,6 +184,10 @@ pub struct Page {
     /// `@js_env`, so `_head` omits its cookie consent script and `_foot` its
     /// `Object.assign(ENV, ...)`.
     pub js_env_from_view: bool,
+    /// The template clears `@content_for_*` (`404_message`, `500_message`,
+    /// `AUT_message`), dropping `<link rel="preload">` for the locale JSON
+    /// while keeping the controller's `js_env` and cookie consent script.
+    pub skip_translation_preload: bool,
     /// How many leading `crumbs` `get_context` added, which it adds only for
     /// an HTML request.
     pub context_crumbs: usize,

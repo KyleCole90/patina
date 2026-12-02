@@ -35,17 +35,19 @@ pub(super) async fn graphiql(State(app): State<AppState>, req: Request) -> Respo
     page::serve(app, req, graphiql_page).await
 }
 
-async fn graphiql_page(req: Req) -> Result<Response, Fallback> {
+async fn graphiql_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     if req.ctx.login.is_none() {
         let mut res = crate::routes::auth::login_redirect::redirect_to_login(&req, None)?;
         res.headers_mut().append(header::SET_COOKIE, fresh_csrf_cookie().1);
         return Ok(res);
     }
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let content = "\n\n<style>\n  html, body, #graphiql { height: 100% }\n  body { margin: 0 }\n</style>\n\n<div id=\"graphiql\"></div>\n".to_string();
     // the action never calls `js_env`
     let page = Page {
-        title: Some("GraphiQL".into()),
+        title: Some(crate::i18n::t_inferred(l, "GraphiQL", &[])),
         js_bundles: vec!["graphiql"],
         bare: true,
         js_env_from_view: true,

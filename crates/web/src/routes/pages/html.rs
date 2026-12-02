@@ -249,7 +249,7 @@ pub(crate) async fn course_front_page(
     page::serve(app, req, move |req| front_page_inner(req, course)).await
 }
 
-async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn front_page_inner(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
@@ -300,6 +300,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     };
 
     // Front page exists: render wiki_pages/show HTML
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     if !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
@@ -379,8 +380,9 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
 
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(page::nav::TAB_PAGES))
         .then(|| format!("/courses/{cid}/student_view/1"));
-    let pages_crumb = pages_crumb_for(&ctx, cid);
-    let title = join_title(pg.title.as_deref().unwrap_or(""), course.name.as_deref().unwrap_or(""));
+    let l = shell.locale.as_str();
+    let pages_crumb = pages_crumb_for(l, &ctx, cid);
+    let title = crate::i18n::join_title(l, &[pg.title.as_deref().unwrap_or(""), course.name.as_deref().unwrap_or("")]);
     let mut js_bundles = Vec::new();
     if needs_prereq_js {
         js_bundles.push("prerequisites_lookup");
@@ -414,11 +416,12 @@ pub(crate) async fn course_index(
 }
 
 async fn course_index_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let opts = LoadOpts { any_root: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS, opts).await?;
@@ -426,9 +429,6 @@ async fn course_index_inner(
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
-    }
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let fenv = flag_env(&req, &shell);
     let me = UserId(shell.user.id);
@@ -560,8 +560,10 @@ async fn course_index_inner(
 
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(page::nav::TAB_PAGES))
         .then(|| format!("/courses/{cid}/student_view/1"));
-    let pages_crumb = pages_crumb_for(&ctx, cid);
-    let title = join_title(course.name.as_deref().unwrap_or(""), "Pages");
+    let l = shell.locale.as_str();
+    let pages_crumb = pages_crumb_for(l, &ctx, cid);
+    let pages_title = crate::i18n::t(l, "wiki_pages.index.titles.pages", "Pages", &[]);
+    let title = crate::i18n::join_title(l, &[course.name.as_deref().unwrap_or(""), &pages_title]);
     let page = ctx.page(Page {
         title: Some(title),
         js_bundles: vec!["wiki_page_index"],
@@ -588,7 +590,7 @@ pub(crate) async fn course_show(
 }
 
 async fn course_show_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_id: String,
     headers: header::HeaderMap,
@@ -597,15 +599,13 @@ async fn course_show_inner(
         return Err(Fallback("wiki_pages#new"));
     }
     let cid = parse_id(&raw_course)?;
+    req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
     let Some(mut course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
     if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
         return Err(Fallback("course state or horizon/homeroom"));
-    }
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
     }
     let now = req.ctx.clock.now_naive();
     let wiki = ensure_course_wiki(pool, &course, now).await?;
@@ -701,13 +701,8 @@ async fn course_show_inner(
     // carries their env (rights, wiki data, conditional release); built below
     if can_read_page && !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
         let loc = format!("{}/courses/{cid}/pages", shell.base_url);
-        return redirect_with_flash(
-            &req,
-            &headers,
-            &loc,
-            "error",
-            "You do not have access to the requested resource.",
-        );
+        let msg = crate::i18n::t_inferred(&shell.locale, "You do not have access to the requested resource.", &[]);
+        return redirect_with_flash(&req, &headers, &loc, "error", &msg);
     }
 
     let page_is_locked = eval_page_locked_deep_for(&req, &fenv, &facts, pg.id, me, now).await?;
@@ -842,9 +837,10 @@ async fn course_show_inner(
     let student_view_button = ctx
         .can("use_student_view")
         .then(|| format!("/courses/{cid}/student_view/1"));
-    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let l = shell.locale.as_str();
+    let pages_crumb = pages_crumb_for(l, &ctx, cid);
     let page_title = pg.title.as_deref().unwrap_or("");
-    let title = join_title(page_title, course.name.as_deref().unwrap_or(""));
+    let title = crate::i18n::join_title(l, &[page_title, course.name.as_deref().unwrap_or("")]);
     let mut js_bundles = Vec::new();
     if needs_prereq_js {
         js_bundles.push("prerequisites_lookup");
@@ -896,21 +892,19 @@ pub(crate) async fn course_edit(
 }
 
 async fn course_edit_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(mut course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
-    }
     let bp_status = pedb::course_blueprint_status(pool, cid).await?;
     let now = req.ctx.clock.now_naive();
     let wiki = ensure_course_wiki(pool, &course, now).await?;
@@ -977,7 +971,12 @@ async fn course_edit_inner(
             }
             .to_string();
             let body = if is_front_page {
-                Some("Welcome to your new course wiki!".to_string())
+                Some(crate::i18n::t(
+                    &shell.locale,
+                    "application.wiki_front_page_default_content_course",
+                    "Welcome to your new course wiki!",
+                    &[],
+                ))
             } else {
                 None
             };
@@ -1064,13 +1063,8 @@ async fn course_edit_inner(
     }
     if pg.id != 0 && !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
         let loc = format!("{}/courses/{cid}/pages", shell.base_url);
-        return redirect_with_flash(
-            &req,
-            &headers,
-            &loc,
-            "error",
-            "You do not have access to the requested resource.",
-        );
+        let msg = crate::i18n::t_inferred(&shell.locale, "You do not have access to the requested resource.", &[]);
+        return redirect_with_flash(&req, &headers, &loc, "error", &msg);
     }
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
@@ -1168,9 +1162,10 @@ async fn course_edit_inner(
     )
     .await?;
 
-    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let l = shell.locale.as_str();
+    let pages_crumb = pages_crumb_for(l, &ctx, cid);
     let page_title = pg.title.as_deref().unwrap_or("");
-    let title = join_title(page_title, course.name.as_deref().unwrap_or(""));
+    let title = crate::i18n::join_title(l, &[page_title, course.name.as_deref().unwrap_or("")]);
     let page = ctx.page(Page {
         csp,
         title: Some(title),
@@ -1197,7 +1192,7 @@ pub(crate) async fn course_new(
 }
 
 async fn course_new_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -1205,15 +1200,13 @@ async fn course_new_inner(
         return Err(Fallback("wiki_pages#new format suffix"));
     }
     let cid = parse_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
-    }
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let fenv = flag_env(&req, &shell);
     let me = UserId(shell.user.id);
@@ -1276,13 +1269,16 @@ async fn course_new_inner(
         return Err(Fallback("wiki_pages#new unauthorized double render"));
     }
 
-    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let l = shell.locale.as_str();
+    let pages_crumb = pages_crumb_for(l, &ctx, cid);
+    let pages_t = crate::i18n::t(l, "wiki_pages.new.titles.pages", "Pages", &[]);
+    let new_page_t = crate::i18n::t(l, "wiki_pages.new.titles.new_page", "New Page", &[]);
     let page = ctx.page(Page {
-        title: Some(join_title("Pages", "New Page")),
+        title: Some(crate::i18n::join_title(l, &[&pages_t, &new_page_t])),
         js_bundles: vec!["pages"],
         css_bundles: vec!["tinymce", "pages"],
         env,
-        crumbs: vec![pages_crumb, Crumb::text("New Page")],
+        crumbs: vec![pages_crumb, Crumb::text(new_page_t)],
         active_tab: Some("pages"),
         collapse_course_menu: true,
         content: String::new(),
@@ -1302,21 +1298,19 @@ pub(crate) async fn course_revisions(
 }
 
 async fn course_revisions_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_page: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
-    }
     let Some(wid) = course.wiki_id else {
         return Err(Fallback("wiki_pages#revisions missing wiki"));
     };
@@ -1339,13 +1333,8 @@ async fn course_revisions_inner(
     }
     if !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
         let loc = format!("{}/courses/{cid}/pages", shell.base_url);
-        return redirect_with_flash(
-            &req,
-            &headers,
-            &loc,
-            "error",
-            "You do not have access to the requested resource.",
-        );
+        let msg = crate::i18n::t_inferred(&shell.locale, "You do not have access to the requested resource.", &[]);
+        return redirect_with_flash(&req, &headers, &loc, "error", &msg);
     }
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
@@ -1388,17 +1377,19 @@ async fn course_revisions_inner(
         },
     );
 
-    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let l = shell.locale.as_str();
+    let pages_crumb = pages_crumb_for(l, &ctx, cid);
     let page_title = pg.title.as_deref().unwrap_or("");
     let page_url = format!(
         "{}/courses/{cid}/pages/{}",
         shell.base_url,
         escape_url_segment(&effective_url)
     );
-    let title = format!(
-        "{} revisions: {}",
-        page_title,
-        course.name.as_deref().unwrap_or("")
+    let title = crate::i18n::t(
+        l,
+        "wiki_pages.revisions.page_revisions_title",
+        "%{title} revisions: %{context_name}",
+        &[("title", page_title), ("context_name", course.name.as_deref().unwrap_or(""))],
     );
     let page = ctx.page(Page {
         csp,
@@ -1409,7 +1400,7 @@ async fn course_revisions_inner(
         crumbs: vec![
             pages_crumb,
             Crumb::link(page_title, page_url),
-            Crumb::text("Revisions"),
+            Crumb::text(crate::i18n::t(l, "crumbs.revisions", "Revisions", &[])),
         ],
         active_tab: Some("pages"),
         content: "<div id=\"wiki_page_revisions\" class=\"clearfix\">\n</div>".into(),
@@ -1762,9 +1753,13 @@ pub(super) async fn missing_page_redirect(
         .await?
         .is_some_and(|p| p.workflow_state == "deleted");
 
+    let l = shell.locale.as_str();
     if can_edit {
-        let msg = format!(
-            "The page \"{title}\" does not exist, but you can create it below"
+        let msg = crate::i18n::t(
+            l,
+            "wiki_pages.notices.create_non_existent_page",
+            "The page \"%{title}\" does not exist, but you can create it below",
+            &[("title", &title)],
         );
         let mut loc = format!("{}/{}/pages/{raw_id}/edit", shell.base_url, m.context_path);
         if let Some(t) = req.params.get("titleize") {
@@ -1773,9 +1768,19 @@ pub(super) async fn missing_page_redirect(
         redirect_with_flash(req, headers, &loc, "info", &msg)
     } else {
         let msg = if existing_deleted {
-            format!("The page \"{title}\" has been deleted.")
+            crate::i18n::t(
+                l,
+                "wiki_pages.notices.page_deleted",
+                "The page \"%{title}\" has been deleted.",
+                &[("title", &title)],
+            )
         } else {
-            format!("The page \"{title}\" does not exist.")
+            crate::i18n::t(
+                l,
+                "wiki_pages.notices.page_does_not_exist",
+                "The page \"%{title}\" does not exist.",
+                &[("title", &title)],
+            )
         };
         let loc = format!("{}/{}/pages", shell.base_url, m.context_path);
         redirect_with_flash(req, headers, &loc, "warning", &msg)
@@ -2192,11 +2197,12 @@ fn can_manage_tags(ctx: &CourseShell) -> bool {
     ctx.can("manage_tags_add") || ctx.can("manage_tags_manage") || ctx.can("manage_tags_delete")
 }
 
-fn pages_crumb_for(ctx: &CourseShell, course_id: i64) -> Crumb {
+fn pages_crumb_for(locale: &str, ctx: &CourseShell, course_id: i64) -> Crumb {
+    let label = crate::i18n::t(locale, "crumbs.wiki_pages", "Pages", &[]);
     if ctx.can("read") {
-        Crumb::link("Pages", format!("/courses/{course_id}/pages"))
+        Crumb::link(label, format!("/courses/{course_id}/pages"))
     } else {
-        Crumb::text("Pages")
+        Crumb::text(label)
     }
 }
 

@@ -1184,16 +1184,31 @@ async fn unauthorized_page_inner(
     if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
         return Err(Fallback("unauthorized return_to"));
     }
+    let l = shell.locale.as_str();
+    let access_denied = esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
     let heading = if req.params.has("embedded") {
-        "        <h3>Access Denied</h3>"
+        format!("        <h3>{access_denied}</h3>")
     } else {
-        "        <h1>Access Denied</h1>"
+        format!("        <h1>{access_denied}</h1>")
     };
     let pub_line = public_name.map_or(String::new(), |n| {
-        format!("          This page is part of the content for the course, <strong>{}</strong>.\n", esc(n))
+        let name = esc(n);
+        let line = crate::i18n::t_wrapped(
+            l,
+            "shared.unauthorized.public_course",
+            "This page is part of the content for the course, **%{course}**.",
+            &[("course", &name)],
+            &["<em>\\1</em>", "<strong>\\1</strong>"],
+        );
+        format!("          {line}\n")
     });
     let message = if with_context {
-        format!("\n      <p>\n{pub_line}        You don&#39;t have access to view this resource.\n      </p>")
+        let no_access = esc(&crate::i18n::t_inferred(
+            l,
+            "You don't have access to view this resource.",
+            &[],
+        ));
+        format!("\n      <p>\n{pub_line}        {no_access}\n      </p>")
     } else {
         String::new()
     };
@@ -1211,8 +1226,9 @@ async fn unauthorized_page_inner(
         body_classes.push("embedded");
     }
     body_classes.push("full-width");
+    let unauth_title = crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]);
     let mut page = wrap(Page {
-        title: Some("  Unauthorized\n".into()),
+        title: Some(format!("  {unauth_title}\n")),
         body_classes,
         active_tab,
         context_in_env: true,

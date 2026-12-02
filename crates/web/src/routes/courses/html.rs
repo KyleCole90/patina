@@ -66,38 +66,48 @@ const ROSTER_RIGHTS: &[&str] = &[
     "use_student_view",
 ];
 
-const BUILTIN_ROLES: &[(&str, &str, &str, &str, &str)] = &[
+const BUILTIN_ROLES: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     (
         "StudentEnrollment",
+        "roles.student",
         "Student",
+        "roles.students",
         "Students",
         "add_student_to_course",
         "remove_student_from_course",
     ),
     (
         "TeacherEnrollment",
+        "roles.teacher",
         "Teacher",
+        "roles.teachers",
         "Teachers",
         "add_teacher_to_course",
         "remove_teacher_from_course",
     ),
     (
         "TaEnrollment",
+        "roles.ta",
         "TA",
+        "roles.tas",
         "TAs",
         "add_ta_to_course",
         "remove_ta_from_course",
     ),
     (
         "DesignerEnrollment",
+        "roles.designer",
         "Designer",
+        "roles.designers",
         "Designers",
         "add_designer_to_course",
         "remove_designer_from_course",
     ),
     (
         "ObserverEnrollment",
+        "roles.observer",
         "Observer",
+        "roles.observers",
         "Observers",
         "add_observer_to_course",
         "remove_observer_from_course",
@@ -152,8 +162,9 @@ async fn account_flag_enabled(req: &Req, shell: &Shell, account_id: i64, name: &
         .map_err(|_| Fallback("feature flag lookup"))
 }
 
-async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn link_validator_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
+    req.ctx.localized = true;
     // the page shows no times and reads only the domain root
     let shell = Shell::load_tz(&req).await?;
     if shell.fake_student() {
@@ -187,21 +198,22 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
     env.insert("validation_poll_timeout_initial".into(), json!(poll_timeout_initial));
     env.insert("VALIDATION_CONFETTI_ENABLED".into(), json!(confetti));
 
-    let content = concat!(
-        "<div id=\"link_validator\">\n",
-        "  <h1>\n",
-        "    Course Link Validator\n",
-        "  </h1>\n",
-        "  <div>\n",
-        "    The course link validator searches course content for invalid or unreachable links and images.\n",
-        "  </div>\n",
-        "  <div id=\"link_validator_wrapper\"></div>\n",
-        "</div>",
-    )
-    .to_string();
+    let l = shell.locale.as_str();
+    let heading = crate::i18n::t(l, "courses.link_validator.link_validator", "Course Link Validator", &[]);
+    let desc = crate::i18n::t_inferred(
+        l,
+        "The course link validator searches course content for invalid or unreachable links and images.",
+        &[],
+    );
+    let page_title_prefix = crate::i18n::t(l, "courses.link_validator.page_title", "Course Link Validator", &[]);
+    let content = format!(
+        "<div id=\"link_validator\">\n  <h1>\n    {}\n  </h1>\n  <div>\n    {}\n  </div>\n  <div id=\"link_validator_wrapper\"></div>\n</div>",
+        crate::redirect::html_escape(&heading),
+        crate::redirect::html_escape(&desc),
+    );
 
     let page = ctx.page(Page {
-        title: Some(format!("Course Link Validator: {course_name}")),
+        title: Some(crate::i18n::join_title(l, &[&page_title_prefix, &course_name])),
         // the action calls no `js_env`; the view's first call copies a nil `@js_env`
         js_env_from_view: true,
         js_bundles: vec!["course_link_validator"],
@@ -213,8 +225,9 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
     page::render(&req, &shell, page).await
 }
 
-async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `get_context` finds a course under any root; below, `@context.root_account`
     // is the course's root, `@domain_root_account` the shell's
@@ -266,7 +279,7 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
         .collect();
     if BUILTIN_ROLES
         .iter()
-        .any(|(name, _, _, _, _)| !builtin_role_ids.contains_key(*name))
+        .any(|(name, _, _, _, _, _, _)| !builtin_role_ids.contains_key(*name))
     {
         return Err(Fallback("missing built-in role row"));
     }
@@ -310,8 +323,9 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
             .collect()
     };
 
+    let l = shell.locale.as_str();
     let mut all_roles: Vec<Value> = Vec::with_capacity(BUILTIN_ROLES.len() + custom_roles.len());
-    for &(base, label, plural, add_right, del_right) in BUILTIN_ROLES {
+    for &(base, label_key, label_def, plural_key, plural_def, add_right, del_right) in BUILTIN_ROLES {
         let bp_blocked = is_master_course
             && matches!(base, "StudentEnrollment" | "ObserverEnrollment");
         let addable = ctx.can(add_right) && !bp_blocked;
@@ -319,8 +333,8 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
         all_roles.push(json!({
             "base_role_name": base,
             "name": base,
-            "label": label,
-            "plural_label": plural,
+            "label": crate::i18n::t(l, label_key, label_def, &[]),
+            "plural_label": crate::i18n::t(l, plural_key, plural_def, &[]),
             "id": builtin_role_ids[base],
             "count": role_counts.get(base).copied().unwrap_or(0),
             "addable_by_user": addable,
@@ -621,12 +635,13 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_PEOPLE))
         .then(|| format!("/courses/{cid}/student_view/1"));
 
+    let people_t = crate::i18n::t_inferred(l, "People", &[]);
     if modernized_people {
         // `context_controller.rb:169`: `add_crumb t("People"), ...; js_bundle :course_people_new; render html: "", layout: true`
         let page = ctx.page(Page {
             js_bundles: vec!["course_people_new"],
             env,
-            crumbs: vec![Crumb::link("People", format!("/courses/{cid}/users"))],
+            crumbs: vec![Crumb::link(people_t, format!("/courses/{cid}/users"))],
             active_tab: Some("people"),
             content: String::new(),
             instui_topnav: true,
@@ -646,23 +661,31 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
         || ctx.can("manage_students")
         || ctx.can("read_prior_roster")
     {
+        let txt = crate::i18n::t_inferred(l, "View Prior Enrollments", &[]);
         menu.push_str(&format!(
-            "        <li role=\"presentation\">\n        <a href=\"/courses/{cid}/users/prior\"><i class=\"icon-clock\"></i>View Prior Enrollments</a>\n        </li>\n"
+            "        <li role=\"presentation\">\n        <a href=\"/courses/{cid}/users/prior\"><i class=\"icon-clock\"></i>{}</a>\n        </li>\n",
+            crate::redirect::html_escape(&txt),
         ));
     }
     if user_is_instructor && ctx.can("read_reports") && ctx.can("view_all_grades") {
+        let txt = crate::i18n::t_inferred(l, "Student Interactions Report", &[]);
         menu.push_str(&format!(
-            "        <li role=\"presentation\">\n        <a href=\"{base_url}/users/{me}/teacher_activity/course/{cid}\"><i class=\"icon-user\"></i>Student Interactions Report</a>\n        </li>\n"
+            "        <li role=\"presentation\">\n        <a href=\"{base_url}/users/{me}/teacher_activity/course/{cid}\"><i class=\"icon-user\"></i>{}</a>\n        </li>\n",
+            crate::redirect::html_escape(&txt),
         ));
     }
     if ctx.can("read_roster") {
+        let txt = crate::i18n::t(l, "context.roster_right_side.links.view_services", "View Registered Services", &[]);
         menu.push_str(&format!(
-            "      <li role=\"presentation\">\n      <a href=\"/courses/{cid}/user_services\"><i class=\"icon-link\"></i>View Registered Services</a>\n      </li>\n"
+            "      <li role=\"presentation\">\n      <a href=\"/courses/{cid}/user_services\"><i class=\"icon-link\"></i>{}</a>\n      </li>\n",
+            crate::redirect::html_escape(&txt),
         ));
     }
     if self_registration && ctx.can("generate_observer_pairing_code") {
+        let txt = crate::i18n::t_inferred(l, "Export Pairing Codes", &[]);
         menu.push_str(&format!(
-            "      <li role=\"presentation\">\n      <a href=\"{base_url}/courses/{cid}/observer_pairing_codes.csv\"><i class=\"icon-export\"></i>Export Pairing Codes</a>\n      </li>\n"
+            "      <li role=\"presentation\">\n      <a href=\"{base_url}/courses/{cid}/observer_pairing_codes.csv\"><i class=\"icon-export\"></i>{}</a>\n      </li>\n",
+            crate::redirect::html_escape(&txt),
         ));
     }
 
@@ -670,7 +693,7 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
         concat!(
             "<div class=\"ic-Action-header\">\n",
             "  <div class=\"ic-Action-header__Primary\">\n",
-            "    <h1 class=\"screenreader-only\">People</h1>\n",
+            "    <h1 class=\"screenreader-only\">{people}</h1>\n",
             "  </div>\n",
             "  <div class=\"ic-Action-header__Secondary\">\n",
             "    <div id=\"people-options\" class=\"al-dropdown__container\" style=\"position: relative;\">\n",
@@ -685,15 +708,17 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
             "  </div>\n",
             "</div>"
         ),
+        people = crate::redirect::html_escape(&people_t),
         menu = menu,
     );
 
+    let roster_title = crate::i18n::t_inferred(l, "Course Roster", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Course Roster: {course_name}")),
+        title: Some(crate::i18n::join_title(l, &[&roster_title, &course_name])),
         js_bundles: vec!["roster"],
         css_bundles: vec!["roster", "addpeople"],
         env,
-        crumbs: vec![Crumb::link("People", format!("/courses/{cid}/users"))],
+        crumbs: vec![Crumb::link(people_t, format!("/courses/{cid}/users"))],
         active_tab: Some("people"),
         content,
         instui_topnav: true,

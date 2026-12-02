@@ -132,20 +132,20 @@
     </div>
 {% elif mode == "online_url" -%}
   <div style="text-align: center; width: 500px; margin: 10px auto; font-size: 0.8em;">
-    This submission was a URL to an external page.
+    {{ t_external_url | default("This submission was a URL to an external page.") }}
     {% if url_has_image -%}
-      We&#39;ve included a snapshot of what the page looked like when it was submitted.
+      {{ t_entry_with_image | default("We've included a snapshot of what the page looked like when it was submitted.") }}
     {% else -%}
-      Keep in mind that this page may have changed since the submission originally occurred.
+      {{ t_entry_no_image | default("Keep in mind that this page may have changed since the submission originally occurred.") }}
     {% endif -%}
     <div style="font-size: 1.4em; margin: 10px;">
       <a class="not_external" href="{{ submission_url }}">{{ submission_url }}</a>
     </div>
     <div style="font-size: 1.4em; margin: 10px;">
-      <a class="open_in_a_new_tab" target="_blank" href="{{ submission_url }}">(View in a new tab)</a>
+      <a class="open_in_a_new_tab" target="_blank" href="{{ submission_url }}">{{ t_view_new_tab | default("(View in a new tab)") }}</a>
 
       <span style="display: inline-block;" class="ui-icon ui-icon-extlink ui-icon-inline"
-        title="Links to an external site."/>
+        title="{{ t_external_link_title | default("Links to an external site.") }}"/>
     </div>
   </div>
   <div style="text-align: center;">
@@ -236,10 +236,10 @@
   <div class="media_comment_id" style="display: none;">{{ media_comment_id }}</div>
 {% elif mode == "no_preview_available" -%}
   <div style="margin: 20px auto; width: 400px; height: 50px; font-size: 1.5em;  font-weight: bold;">
-    No Preview Available
+    {{ t_no_preview | default("No Preview Available") }}
   </div>
 {% else -%}
   <div style="margin: 20px auto; width: 200px; height: 50px; font-size: 1.5em;  font-weight: bold;">
-    No Submission
+    {{ t_no_submission | default("No Submission") }}
   </div>
 {% endif -%}

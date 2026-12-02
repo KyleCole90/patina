@@ -75,9 +75,10 @@ async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -
         return Ok(res);
     }
     let Call { ctx, params, .. } = call;
-    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     match view? {
         Loaded::Page(v) => {
+            req.ctx.localized = true;
             let (att, module_read) = (v.att.clone(), v.module_read);
             let res = render(&req, v).await?;
             // the page rendered: now its writes, so a fallback can't repeat them
@@ -322,7 +323,8 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     };
     let ping_q = vq.as_ref().map(|q| format!("?{q}")).unwrap_or_default();
     let ct = att.content_type.as_deref().unwrap_or("");
-    let size = crate::file_store::number_to_human_size(att.size.unwrap_or(0));
+    let l = shell.locale.as_str();
+    let size = crate::i18n::number_to_human_size(l, att.size.unwrap_or(0));
     let (body, bundle) = if let Some(src) = &v.iframe {
         // `js_env.dig(:FEATURES, :disable_iframe_sandbox_file_show)` drops the attribute
         let sandbox = if shell.flag(crate::page::Owner::Root, "disable_iframe_sandbox_file_show") {
@@ -332,10 +334,12 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
         } else {
             " sandbox=\"allow-scripts allow-same-origin\""
         };
+        let file_content = crate::i18n::t_inferred(l, "File Content", &[]);
         (
             format!(
-                "<iframe id=\"file_content\"{sandbox} src=\"{}\" style=\"width: 100%; height: 400px;\" title=\"File Content\">\n    </iframe>",
-                h(src)
+                "<iframe id=\"file_content\"{sandbox} src=\"{}\" style=\"width: 100%; height: 400px;\" title=\"{}\">\n    </iframe>",
+                h(src),
+                h(&file_content)
             ),
             Some("file"),
         )
@@ -381,13 +385,25 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     let mut js_bundles = vec!["module_sequence_footer"];
     js_bundles.extend(bundle);
     let mut crumbs = vec![
-        Crumb::link("Files", format!("/{prefix}/{}/files", v.cid)),
+        Crumb::link(crate::i18n::t(l, "crumbs.files", "Files", &[]), format!("/{prefix}/{}/files", v.cid)),
         Crumb::link(name.clone(), base.clone()),
     ];
     let page = match ctx {
         Some(ctx) => {
-            let title = format!("{name}: {}", ctx.course.name.clone().unwrap_or_default());
-            ctx.page(Page { title: Some(title), js_bundles, crumbs, active_tab: Some("files"), content, ..Page::default() })
+            let title = crate::i18n::join_title(l, &[&name, ctx.course.name.as_deref().unwrap_or("")]);
+            let student_view_button = (ctx.can("use_student_view")
+                && !ctx.tab_hidden(crate::page::nav::TAB_FILES))
+            .then(|| format!("/courses/{}/student_view/1", v.cid));
+            ctx.page(Page {
+                title: Some(title),
+                js_bundles,
+                crumbs,
+                active_tab: Some("files"),
+                content,
+                js_env_from_view: true,
+                student_view_button,
+                ..Page::default()
+            })
         }
         None => {
             let me = shell.user.id;
@@ -405,7 +421,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
                 }),
             );
             Page {
-                title: Some(format!("{name}: {}", shell.user.name.clone().unwrap_or_default())),
+                title: Some(crate::i18n::join_title(l, &[&name, shell.user.name.as_deref().unwrap_or("")])),
                 js_bundles,
                 crumbs,
                 active_tab: Some("files"),
@@ -413,6 +429,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
                 env,
                 context_asset: Some(format!("user_{me}")),
                 context_in_env: true,
+                js_env_from_view: true,
                 extra_features: vec![("canvas_k6_theme", serde_json::json!(false)), ("lti_asset_processor_course", serde_json::json!(false))],
                 ..Page::default()
             }

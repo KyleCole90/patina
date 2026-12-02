@@ -9,7 +9,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use serde_json::{Map, Value, json};
 
-use super::html::{eval_page_locked_deep, eval_wiki_and_page_rights, flag_env, flag_on, join_title, resolve_effective_url};
+use super::html::{eval_page_locked_deep, eval_wiki_and_page_rights, flag_env, flag_on, resolve_effective_url};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::env_helpers::{
@@ -40,7 +40,7 @@ pub(crate) async fn group_index(
 }
 
 async fn group_index_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -48,6 +48,7 @@ async fn group_index_inner(
         return Err(Fallback("wiki_pages#index format suffix"));
     }
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course = ctx.parent_course.as_ref().ok_or(Fallback("wiki_pages#index account group"))?;
@@ -186,13 +187,16 @@ async fn group_index_inner(
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
 
+    let l = shell.locale.as_str();
+    let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
     let crumb = if ctx.can("read") {
-        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+        Crumb::link(pages_crumb_label, format!("/groups/{gid}/pages"))
     } else {
-        Crumb::text("Pages")
+        Crumb::text(pages_crumb_label)
     };
+    let pages_title = crate::i18n::t(l, "wiki_pages.index.titles.pages", "Pages", &[]);
     let page = ctx.page(Page {
-        title: Some(join_title(&gname, "Pages")),
+        title: Some(crate::i18n::join_title(l, &[&gname, &pages_title])),
         js_bundles: vec!["wiki_page_index"],
         css_bundles: vec!["wiki_page", "tinymce"],
         env,
@@ -225,7 +229,7 @@ pub(crate) async fn group_edit(
 
 /// `WikiPagesController#show` and `#edit` for an existing, canonical-URL group page.
 async fn group_page_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     raw_id: String,
     edit: bool,
@@ -238,6 +242,7 @@ async fn group_page_inner(
         return Err(Fallback("wiki_pages#show group params"));
     }
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course_id = ctx
@@ -302,7 +307,7 @@ async fn group_page_inner(
         // `get_wiki_page` builds the page `edit` renders
         None => {
             let mut facts = load_wiki(pool, &scope(vec![])).await?;
-            let pg = new_group_page(&req, &fenv, &mut facts, &wiki, &ctx, &raw_id, now).await?;
+            let pg = new_group_page(&req, &shell.locale, &fenv, &mut facts, &wiki, &ctx, &raw_id, now).await?;
             (pg, facts)
         }
     };
@@ -502,10 +507,12 @@ async fn group_page_inner(
     }
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
 
+    let l = shell.locale.as_str();
+    let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
     let crumb = if ctx.can("read") {
-        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+        Crumb::link(pages_crumb_label, format!("/groups/{gid}/pages"))
     } else {
-        Crumb::text("Pages")
+        Crumb::text(pages_crumb_label)
     };
     let page_title = pg.title.clone().unwrap_or_default();
     let (js_bundles, css_bundles, content) = if edit {
@@ -523,7 +530,7 @@ async fn group_page_inner(
         )
     };
     let page = ctx.page(Page {
-        title: Some(join_title(&page_title, &gname)),
+        title: Some(crate::i18n::join_title(l, &[&page_title, &gname])),
         js_bundles,
         css_bundles,
         env,
@@ -547,7 +554,7 @@ pub(crate) async fn group_new(
 }
 
 async fn group_new_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -555,6 +562,7 @@ async fn group_new_inner(
         return Err(Fallback("wiki_pages#new format suffix"));
     }
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -633,17 +641,21 @@ async fn group_new_inner(
         return Err(Fallback("wiki_pages#new unauthorized double render"));
     }
 
+    let l = shell.locale.as_str();
+    let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
     let crumb = if ctx.can("read") {
-        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+        Crumb::link(pages_crumb_label, format!("/groups/{gid}/pages"))
     } else {
-        Crumb::text("Pages")
+        Crumb::text(pages_crumb_label)
     };
+    let pages_t = crate::i18n::t(l, "wiki_pages.new.titles.pages", "Pages", &[]);
+    let new_page_t = crate::i18n::t(l, "wiki_pages.new.titles.new_page", "New Page", &[]);
     let page = ctx.page(Page {
-        title: Some(join_title("Pages", "New Page")),
+        title: Some(crate::i18n::join_title(l, &[&pages_t, &new_page_t])),
         js_bundles: vec!["pages"],
         css_bundles: vec!["tinymce", "pages"],
         env,
-        crumbs: vec![crumb, Crumb::text("New Page")],
+        crumbs: vec![crumb, Crumb::text(new_page_t)],
         active_tab: Some("pages"),
         collapse_course_menu: true,
         content: String::new(),
@@ -663,7 +675,7 @@ pub(crate) async fn group_front_page(
 }
 
 async fn group_front_page_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -671,6 +683,7 @@ async fn group_front_page_inner(
         return Err(Fallback("wiki_pages#front_page group format"));
     }
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course_id = ctx
@@ -887,10 +900,12 @@ async fn group_front_page_inner(
     }
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
 
+    let l = shell.locale.as_str();
+    let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
     let crumb = if ctx.can("read") {
-        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+        Crumb::link(pages_crumb_label, format!("/groups/{gid}/pages"))
     } else {
-        Crumb::text("Pages")
+        Crumb::text(pages_crumb_label)
     };
     let page_title = pg.title.clone().unwrap_or_default();
     let mut js_bundles = Vec::new();
@@ -899,7 +914,7 @@ async fn group_front_page_inner(
     }
     js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
-        title: Some(join_title(&page_title, &gname)),
+        title: Some(crate::i18n::join_title(l, &[&page_title, &gname])),
         js_bundles,
         css_bundles: vec!["wiki_page"],
         env,
@@ -922,7 +937,7 @@ pub(crate) async fn group_revisions(
 }
 
 async fn group_revisions_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     raw_page: String,
 ) -> Result<Response, Fallback> {
@@ -930,6 +945,7 @@ async fn group_revisions_inner(
         return Err(Fallback("wiki_pages#revisions group format"));
     }
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course_id = ctx
@@ -1079,14 +1095,21 @@ async fn group_revisions_inner(
         json!(format!("/groups/{gid}/pages/{esc}/revisions")),
     );
 
+    let l = shell.locale.as_str();
+    let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
     let pages_crumb = if ctx.can("read") {
-        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+        Crumb::link(pages_crumb_label, format!("/groups/{gid}/pages"))
     } else {
-        Crumb::text("Pages")
+        Crumb::text(pages_crumb_label)
     };
     let page_title = pg.title.as_deref().unwrap_or("");
     let page_url = format!("{}/groups/{gid}/pages/{esc}", shell.base_url);
-    let title = format!("{page_title} revisions: {gname}");
+    let title = crate::i18n::t(
+        l,
+        "wiki_pages.revisions.page_revisions_title",
+        "%{title} revisions: %{context_name}",
+        &[("title", page_title), ("context_name", &gname)],
+    );
     let page = ctx.page(Page {
         title: Some(title),
         js_bundles: vec!["wiki_page_revisions"],
@@ -1095,7 +1118,7 @@ async fn group_revisions_inner(
         crumbs: vec![
             pages_crumb,
             Crumb::link(page_title, page_url),
-            Crumb::text("Revisions"),
+            Crumb::text(crate::i18n::t(l, "crumbs.revisions", "Revisions", &[])),
         ],
         active_tab: Some("pages"),
         content: "<div id=\"wiki_page_revisions\" class=\"clearfix\">\n</div>".into(),
@@ -1108,6 +1131,7 @@ async fn group_revisions_inner(
 /// `Wiki#build_wiki_page(user, url:)` with `initialize_wiki_page` for a group.
 async fn new_group_page(
     req: &Req,
+    locale: &str,
     fenv: &canvas_flags::Env<'_>,
     facts: &mut canvas_policy::facts::Facts,
     wiki: &canvas_db::pages_store::WikiRow,
@@ -1149,7 +1173,9 @@ async fn new_group_page(
         id: 0,
         wiki_id: wid,
         title: Some(title),
-        body: is_front_page.then(|| "Welcome to your new group wiki!".to_string()),
+        body: is_front_page.then(|| {
+            crate::i18n::t(locale, "application.wiki_front_page_default_content_group", "Welcome to your new group wiki!", &[])
+        }),
         workflow_state,
         user_id: None,
         created_at: now,

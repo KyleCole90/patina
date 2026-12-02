@@ -220,9 +220,11 @@ pub fn direction(locale: &str, side: &str) -> &'static str {
     }
 }
 
-/// `ApplicationHelper#join_title`: joins parts with `t("#title_separator", ": ")`.
+/// `ApplicationHelper#join_title`: joins non-blank parts with `t("#title_separator", ": ")`.
 pub fn join_title(locale: &str, parts: &[&str]) -> String {
-    parts.join(&t(locale, "title_separator", ": ", &[]))
+    let sep = t(locale, "title_separator", ": ", &[]);
+    let non_blank: Vec<&str> = parts.iter().copied().filter(|s| !s.trim().is_empty()).collect();
+    non_blank.join(&sep)
 }
 
 /// `I18n.fallbacks[locale]`, as `ENV.LOCALES` lists it.
@@ -341,6 +343,10 @@ pub fn t_inferred(locale: &str, default: &str, vars: &[(&str, &str)]) -> String 
 /// first locale in the chain with the entry decides, and a missing form is
 /// `""`. `%{count}` is the count with the locale's delimiter.
 pub fn t_count(locale: &str, key: &str, one: &str, other: &str, count: i64, vars: &[(&str, &str)]) -> String {
+    unprotect(&t_count_protected(locale, key, one, other, count, vars))
+}
+
+fn t_count_protected(locale: &str, key: &str, one: &str, other: &str, count: i64, vars: &[(&str, &str)]) -> String {
     let form = |c: &Catalogue| -> Option<Option<String>> {
         let get = |f: &str| c.scalars.get(&format!("{key}.{f}")).cloned();
         let (zero, o, ot) = (get("zero"), get("one"), get("other"));
@@ -366,7 +372,22 @@ pub fn t_count(locale: &str, key: &str, one: &str, other: &str, count: i64, vars
     for (k, v) in vars {
         s = s.replace(&format!("%{{{k}}}"), v);
     }
-    unprotect(&s.replace("\\\\", "\u{E124}").replace("\\*", "\u{E123}"))
+    s.replace("\\\\", "\u{E124}").replace("\\*", "\u{E123}")
+}
+
+/// [`t_count`] with HTML escaping and i18nliner wrappers applied.
+pub fn t_count_wrapped(
+    locale: &str,
+    key: &str,
+    one: &str,
+    other: &str,
+    count: i64,
+    vars: &[(&str, &str)],
+    wrappers: &[&str],
+) -> String {
+    let key = if key.is_empty() { inferred_key(other).unwrap_or_default() } else { key.to_string() };
+    let escaped = crate::redirect::html_escape(&t_count_protected(locale, &key, one, other, count, vars));
+    unprotect(&wrap(&escaped, wrappers))
 }
 
 /// [`t_count`] with the key inferred from `other`.
@@ -662,6 +683,42 @@ pub fn datetime_string_verbose(locale: &str, dt: NaiveDateTime) -> String {
     let d = date_format(locale, dt, "medium", "%b %-d, %Y");
     let tm = time_string(locale, dt);
     t(locale, "time.event", "%{date} at %{time}", &[("date", &d), ("time", &tm)])
+}
+
+/// `ActionView::Helpers::NumberHelper#number_to_human_size` in `locale`.
+pub fn number_to_human_size(locale: &str, size: i64) -> String {
+    let fmt = t(locale, "number.human.storage_units.format", "%n %u", &[]);
+    if size < 1024 {
+        let count = size.max(0);
+        let unit = t_count(locale, "number.human.storage_units.units.byte", "Byte", "Bytes", count, &[]);
+        return fmt.replace("%n", &count.to_string()).replace("%u", &unit);
+    }
+    const KEYS: [&str; 7] = ["byte", "kb", "mb", "gb", "tb", "pb", "eb"];
+    const DEFAULTS: [&str; 7] = ["Bytes", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let (mut val, mut unit) = (size as f64, 0);
+    while val >= 1024.0 && unit + 1 < KEYS.len() {
+        val /= 1024.0;
+        unit += 1;
+    }
+    let before = (val.log10().floor() as usize) + 1;
+    let decimals = 3usize.saturating_sub(before);
+    let mut s = format!("{val:.decimals$}");
+    if s.contains('.') {
+        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    if s.contains('.') {
+        let sep = t(locale, "number.format.separator", ".", &[]);
+        if sep != "." {
+            s = s.replace('.', &sep);
+        }
+    }
+    let unit_str = t(
+        locale,
+        &format!("number.human.storage_units.units.{}", KEYS[unit]),
+        DEFAULTS[unit],
+        &[],
+    );
+    fmt.replace("%n", &s).replace("%u", &unit_str)
 }
 
 #[cfg(test)]

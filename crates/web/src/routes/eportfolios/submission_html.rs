@@ -46,7 +46,8 @@ async fn submission_page(
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
     let view = load(&call, &ep, &entry, &sub, &headers, &path).await;
     let Call { ctx, params, .. } = call;
-    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    req.ctx.localized = true;
     render(&req, view?).await
 }
 
@@ -126,15 +127,17 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
         },
     )
     .await?;
+    let l = shell.locale.as_str();
+    let preview_t = crate::i18n::t_inferred(l, "Submission Preview", &[]);
     let page = Page {
         // `use_new_math_equation_handling?` is false in `eportfolio_entries`
         legacy_math: true,
-        title: Some(format!("{}: Submission Preview", v.title)),
+        title: Some(crate::i18n::join_title(l, &[&v.title, &preview_t])),
         js_bundles: vec!["submissions_show_preview_asset_report_status"],
         css_bundles: vec!["submission"],
         env,
         context_asset: Some(format!("course_{}", v.course_id)),
-        content: render_preview_body(&v.mode)?,
+        content: render_preview_body(&v.mode, l)?,
         no_headers: true,
         ..Page::default()
     };

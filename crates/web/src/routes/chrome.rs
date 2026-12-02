@@ -1098,19 +1098,27 @@ async fn routing_not_found(app: AppState, req: Request) -> Response {
 
 /// `shared/errors/404_message` in the layout, status 404.
 async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Response {
-    page::serve(app, req, move |r| async move {
+    page::serve(app, req, move |mut r| async move {
         // logged out: the same page in the logged-out layout
+        r.ctx.localized = true;
         let mut shell = if r.ctx.login.is_some() { page::Shell::load(&r).await? } else { page::Shell::load_anonymous(&r).await? };
         // `ExceptionsApp` renders with `PATH_INFO` set to `/404`
         shell.fullpath = match shell.fullpath.split_once('?') {
             Some((_, q)) => format!("/404?{q}"),
             None => "/404".into(),
         };
+        let l = shell.locale.as_str();
+        let title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
+        let heading = crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]);
         let mut p = page::Page {
-            title: Some("Page Not Found".into()),
+            title: Some(title),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+            content: format!(
+                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>",
+                crate::page::nav::esc(&heading)
+            ),
+            skip_translation_preload: true,
             ..Default::default()
         };
         // ApplicationController#render_rescue_action checks `if ActionController::InvalidAuthenticityToken`

@@ -4076,7 +4076,7 @@ async fn course_files_html_path(
 }
 
 async fn course_files_html_inner(
-    req: crate::page::Req,
+    mut req: crate::page::Req,
     raw_cid: String,
     cookie: Option<String>,
 ) -> Result<Response, Fallback> {
@@ -4085,6 +4085,7 @@ async fn course_files_html_inner(
     use crate::page::{CourseShell, Owner, Page, Shell};
 
     let cid = parse_numeric_id(&raw_cid)?;
+    req.ctx.localized = true;
     // logged out: a public course renders with the anonymous shell
     let shell = if req.ctx.login.is_some() {
         Shell::load(&req).await?
@@ -4260,7 +4261,7 @@ async fn course_files_html_inner(
     .then(|| format!("/courses/{cid}/student_view/1"));
 
     let page = ctx.page(Page {
-        title: Some("Files".into()),
+        title: Some(crate::i18n::t(&shell.locale, "files.files_page_title", "Files", &[])),
         js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
         css_bundles: vec!["react_files"],
         env: js_env,
@@ -4296,7 +4297,7 @@ async fn group_files_html_path(
 }
 
 async fn group_files_html_inner(
-    req: crate::page::Req,
+    mut req: crate::page::Req,
     raw_gid: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -4306,6 +4307,7 @@ async fn group_files_html_inner(
     use crate::page::{GroupShell, Owner, Page, Shell};
 
     let gid = parse_numeric_id(&raw_gid)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let extra = &[
@@ -4456,7 +4458,7 @@ async fn group_files_html_inner(
     .await?;
 
     let page = ctx.page(Page {
-        title: Some("Files".into()),
+        title: Some(crate::i18n::t(&shell.locale, "files.files_page_title", "Files", &[])),
         js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
         css_bundles: vec!["react_files"],
         env: js_env,
@@ -5492,7 +5494,8 @@ async fn media_preview_page(req: crate::page::Req, kind: &'static str, raw_cid: 
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: api::Encoding::default() };
     let checked = preview_checks(&call, kind, &raw_cid, &raw_id).await.map(|(att, rctx, user_id, _)| (att, rctx, user_id));
     let Call { ctx, params, .. } = call;
-    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    req.ctx.localized = true;
     let (att, rctx, user_id) = checked?;
     let pool = req.ctx.app.db.default_pool();
     let ct = att.content_type.as_deref().unwrap_or("");

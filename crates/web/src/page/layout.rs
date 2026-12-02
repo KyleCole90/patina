@@ -427,7 +427,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `preload_translation_file`, pushed onto `@content_for_head` by the
     // first `js_env` call
     let head_extra = match js_env.get("LOCALE_TRANSLATION_FILE").and_then(Value::as_str) {
-        Some(file) if !js_env_off && !page.js_env_from_view && shell.locale != "en" => {
+        Some(file) if !js_env_off && !page.js_env_from_view && !page.skip_translation_preload && shell.locale != "en" => {
             let link = format!(r#"<link rel="preload" href="{file}" as="fetch" type="application/json" crossorigin="anonymous">"#);
             if page.head_extra.is_empty() { link } else { format!("{link}\n  {}", page.head_extra) }
         }

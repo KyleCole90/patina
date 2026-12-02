@@ -17,11 +17,12 @@ pub(super) async fn index_html(State(app): State<AppState>, Path(raw_cid): Path<
     crate::page::serve(app, req, move |req| index_page(req, raw_cid)).await
 }
 
-async fn index_page(req: Req, raw_cid: String) -> Result<Response, Fallback> {
+async fn index_page(mut req: Req, raw_cid: String) -> Result<Response, Fallback> {
     let cid: i64 = raw_cid.parse().map_err(|_| Fallback("non-numeric id"))?;
     if !req.ctx.app.test_mode {
         return Err(Fallback("content_exports#index authenticity_token"));
     }
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load_any_root(&req, &shell, cid, &["read_as_admin"]).await?;
@@ -52,15 +53,24 @@ async fn index_page(req: Req, raw_cid: String) -> Result<Response, Fallback> {
         return Err(Fallback("content_exports#index with exports"));
     }
 
+    let l = shell.locale.as_str();
     // `Courses::ExportWarnings#export_warnings`
     let (archived_scheme, archived_asg_scheme) =
         canvas_db::migrations_rows::course_export_warning_flags(pool, cid).await?;
     let mut warnings = Vec::new();
     if archived_scheme {
-        warnings.push("The course is associated with an archived or deleted grading scheme and the grading scheme may not be exported.");
+        warnings.push(crate::i18n::t_inferred(
+            l,
+            "The course is associated with an archived or deleted grading scheme and the grading scheme may not be exported.",
+            &[],
+        ));
     }
     if archived_asg_scheme {
-        warnings.push("Some assignments are associated with an archived or deleted grading scheme and the grading scheme may not be exported.");
+        warnings.push(crate::i18n::t_inferred(
+            l,
+            "Some assignments are associated with an archived or deleted grading scheme and the grading scheme may not be exported.",
+            &[],
+        ));
     }
 
     // `@context.quizzes.active` (`order(:lock_at, :title, :id)`)
@@ -70,12 +80,14 @@ async fn index_page(req: Req, raw_cid: String) -> Result<Response, Fallback> {
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(30);
 
-    let content = render(cid, &warnings, &quizzes, expire_days);
+    let title = crate::i18n::t(l, "content_exports.index.content_exports", "Content Exports", &[]);
+    let content = render(l, cid, &warnings, &quizzes, expire_days);
     let page = ctx.page(Page {
-        title: Some("Content Exports".into()),
-        crumbs: vec![Crumb::text("Content Exports")],
+        title: Some(title.clone()),
+        crumbs: vec![Crumb::text(title)],
         active_tab: Some("settings"),
         js_bundles: vec!["content_exports"],
+        js_env_from_view: true,
         context_in_env: true,
         content,
         ..Page::default()
@@ -86,8 +98,9 @@ async fn index_page(req: Req, raw_cid: String) -> Result<Response, Fallback> {
 /// `content_exports/index.html.erb` with no exports and no running export.
 /// `form_tag` writes no `authenticity_token` with forgery protection off
 /// (the test environment).
-fn render(cid: i64, warnings: &[&str], quizzes: &[(i64, Option<String>)], expire_days: i64) -> String {
-    let mut o = String::from("\n\n\n\n\n\n<div>\n  <h1>Content Exports</h1>\n\n\n");
+fn render(l: &str, cid: i64, warnings: &[String], quizzes: &[(i64, Option<String>)], expire_days: i64) -> String {
+    let heading = crate::i18n::t(l, "content_exports.index.content_exports", "Content Exports", &[]);
+    let mut o = format!("\n\n\n\n\n\n<div>\n  <h1>{}</h1>\n\n\n", esc(&heading));
     if !warnings.is_empty() {
         o.push_str("    <div class=\"export_messages\">\n      <div class=\"alert\">\n");
         for w in warnings {
@@ -99,25 +112,47 @@ fn render(cid: i64, warnings: &[&str], quizzes: &[(i64, Option<String>)], expire
         "\n  <div class=\"export_messages\" style=\"display: none;\">\n    <div class=\"alert-error error_message\"></div>\n  </div>\n\n  <hr aria-hidden=\"true\"/>\n\n  <div id=\"export_files\">\n  </div>\n\n",
     );
     if expire_days > 0 {
-        let _ = write!(
-            o,
-            "    <p><em>Content export files cannot be downloaded after {expire_days} days.</em></p>\n"
+        let days_str = expire_days.to_string();
+        let notice = crate::i18n::t_inferred(
+            l,
+            "Content export files cannot be downloaded after %{days} days.",
+            &[("days", &days_str)],
         );
+        let _ = write!(o, "    <p><em>{}</em></p>\n", esc(&notice));
     }
+    let dir_left = crate::i18n::direction(l, "left");
+    let export_type = crate::i18n::t(l, "content_exports.index.export_type", "Export Type", &[]);
+    let course_label = crate::i18n::t(l, "content_exports.index.labels.course", "Course", &[]);
+    let quiz_label = crate::i18n::t(l, "content_exports.index.labels.quiz", "Quiz", &[]);
+    let select_quizzes = crate::i18n::t(l, "content_exports.quiz_export_checklist.select_quizzes", "Select Quizzes to Export", &[]);
+    let all_quizzes = crate::i18n::t(l, "content_exports.quiz_export_checklist.labels.all_quizzes", "All Quizzes", &[]);
+    let create_export = crate::i18n::t(l, "content_exports.index.buttons.create", "Create Export", &[]);
+    let progress_msg = crate::i18n::t_wrapped(
+        l,
+        "content_exports.index.message.export_started",
+        "The export process has started. This can take a while for large courses. *You can leave the page* and you'll get an email when the export is complete.",
+        &[],
+        &["<em>\\1</em>"],
+    );
     let _ = write!(
         o,
         "\n  <hr aria-hidden=\"true\"/>\n\n  <div class=\"form\" style=\"\">\n      \
 <form id=\"exporter_form\" action=\"/courses/{cid}/content_exports\" accept-charset=\"UTF-8\" method=\"post\">\
 <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\n        <fieldset>\n          \
-<h2>Export Type</h2>\n          <div>\n            \
+<h2>{}</h2>\n          <div>\n            \
 <input type=\"radio\" name=\"export_type\" value=\"common_cartridge\" id=\"cc_export_radio\" checked>\n            \
-<label for=\"cc_export_radio\">Course</label>\n          </div>\n          <div>\n            \
+<label for=\"cc_export_radio\">{}</label>\n          </div>\n          <div>\n            \
 <input type=\"radio\" name=\"export_type\" value=\"qti\" id=\"qti_export_radio\">\n            \
-<label for=\"qti_export_radio\">Quiz</label>\n            <div id=\"quiz_selection\" style=\"display:none;\">\n              \n\
-<fieldset>\n  <legend>Select Quizzes to Export</legend>\n    <div style=\"overflow: auto; max-height: 200px\">\n    \
+<label for=\"qti_export_radio\">{}</label>\n            <div id=\"quiz_selection\" style=\"display:none;\">\n              \n\
+<fieldset>\n  <legend>{}</legend>\n    <div style=\"overflow: auto; max-height: 200px\">\n    \
 <input name=\"copy[all_quizzes]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" />\
 <input class=\"copy_all\" type=\"checkbox\" value=\"1\" checked=\"checked\" name=\"copy[all_quizzes]\" id=\"copy_all_quizzes\" />\
-<label for=\"copy_all_quizzes\">All Quizzes</label>\n    <ul class=\"unstyled_list\" style=\"margin-left: 20px;\">\n"
+<label for=\"copy_all_quizzes\">{}</label>\n    <ul class=\"unstyled_list\" style=\"margin-{dir_left}: 20px;\">\n",
+        esc(&export_type),
+        esc(&course_label),
+        esc(&quiz_label),
+        esc(&select_quizzes),
+        esc(&all_quizzes),
     );
     for (id, title) in quizzes {
         // `mig_id(quiz, global: true)`: no CC export exists yet, so
@@ -132,15 +167,17 @@ fn render(cid: i64, warnings: &[&str], quizzes: &[(i64, Option<String>)], expire
             esc(title.as_deref().unwrap_or(""))
         );
     }
-    o.push_str(
+    let _ = write!(
+        o,
         "    </ul>\n  </div>\n</fieldset>\n\n            </div>\n          </div>\n        </fieldset>\n\n        \
 <div style=\"margin-top: 20px;\">\n          \
-<button type=\"submit\" class=\"submit_button btn btn-primary\">Create Export</button>\n        </div>\n        \
+<button type=\"submit\" class=\"submit_button btn btn-primary\">{}</button>\n        </div>\n        \
 <div class=\"clear\"></div>\n</form>  </div>\n\n  \
 <div class=\"progress_bar_holder\" style=\"display: none; margin-top: 10px;\">\n      \
 <div class=\"export_progress\"></div>\n        <div class=\"progress_message\">\n          \
-The export process has started. This can take a while for large courses. <em>You can leave the page</em> and you&#39;ll get an email when the export is complete.\n        \
+{progress_msg}\n        \
 </div>\n  </div>\n\n</div>\n\n",
+        esc(&create_export),
     );
     o
 }
