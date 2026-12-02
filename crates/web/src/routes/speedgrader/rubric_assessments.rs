@@ -1019,7 +1019,7 @@ async fn submit_peer_review(
         submission_type: Some("peer_review"),
         body: None,
         url: None,
-        attachment_ids: vec![],
+        attachment_ids: None,
         media_comment_id: None,
         media_comment_type: None,
         submitted_at,

@@ -2648,7 +2648,7 @@ async fn create_submission_action(
         submission_type: st_opt,
         body: clean_body.as_deref(),
         url: raw_url,
-        attachment_ids: copied_att_ids,
+        attachment_ids: Some(copied_att_ids),
         media_comment_id: sub_map
             .and_then(|h| h.get("media_comment_id"))
             .and_then(Param::text),

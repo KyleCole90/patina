@@ -116,6 +116,8 @@ pub mod users_merge_enrollments;
 pub mod gradebook_rows;
 pub mod gradebook_rubrics_rows;
 pub mod grade_calculator;
+pub mod score_statistics;
+pub mod submission_callbacks;
 pub mod lti13_launch;
 pub mod lti_ags;
 pub mod lti13_resource_links;

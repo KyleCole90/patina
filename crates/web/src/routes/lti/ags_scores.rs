@@ -407,7 +407,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             submission_type: listed.then_some(submission_type.as_str()),
             body: (submission_type == "online_text_entry").then_some(body_or_url.as_deref()).flatten(),
             url: matches!(submission_type.as_str(), "basic_lti_launch" | "online_url").then_some(body_or_url.as_deref()).flatten(),
-            attachment_ids: vec![],
+            attachment_ids: None,
             media_comment_id: None,
             media_comment_type: None,
             submitted_at,

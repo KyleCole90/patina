@@ -38,20 +38,33 @@ pub fn ruby_round(x: f64, digits: i32) -> f64 {
     if res == 0.0 { 0.0 } else { res }
 }
 
-/// Ruby `BigDecimal#to_d` summation helper: sums `f64` values via decimal
-/// fixed-point (`10^9` scale, `i128`) to eliminate binary float drift in
-/// `score.to_d + s.to_d`, matching Ruby `BigDecimal(x, 15)`.
-const DEC_SCALE: i128 = 1_000_000_000;
+/// Ruby `Float#to_d` summation: `to_d` keeps a float's shortest decimal
+/// representation exactly, and `BigDecimal` sums it without drift. Fixed
+/// point at `10^20` (`i128`) holds every Canvas score exactly.
+const DEC_DIGITS: usize = 20;
 
-#[inline]
-fn f64_to_dec(v: f64) -> i128 {
-    // Round to 9 decimal places (Canvas points/scores have <= 6 places)
-    (v * (DEC_SCALE as f64)).round() as i128
+pub(crate) fn f64_to_dec(v: f64) -> i128 {
+    if !v.is_finite() {
+        return 0;
+    }
+    // `{}` prints the shortest round-trip digits without an exponent
+    let s = format!("{}", v.abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
+    let mut frac = frac.to_string();
+    frac.truncate(DEC_DIGITS);
+    while frac.len() < DEC_DIGITS {
+        frac.push('0');
+    }
+    let d: i128 = format!("{int}{frac}").parse().unwrap_or(0);
+    if v < 0.0 { -d } else { d }
 }
 
-#[inline]
+/// `BigDecimal#to_f`: the nearest float to the exact decimal.
 fn dec_to_f64(d: i128) -> f64 {
-    (d as f64) / (DEC_SCALE as f64)
+    let digits = format!("{:0>width$}", d.unsigned_abs(), width = DEC_DIGITS + 1);
+    let (int, frac) = digits.split_at(digits.len() - DEC_DIGITS);
+    let v: f64 = format!("{int}.{frac}").parse().unwrap_or(0.0);
+    if d < 0 { -v } else { v }
 }
 
 /// `LatePolicy#points_deducted` (`app/models/late_policy.rb:41`).
@@ -1076,6 +1089,11 @@ fn compute_and_save_branch<'a>(
             .await?;
         }
 
+        // `update_score_statistics`: course final scores only
+        if grading_period.is_none() && ignore_muted {
+            crate::score_statistics::update(pool, shared.course.id, shared.now).await?;
+        }
+
         if ignore_muted {
             compute_and_save_branch(pool, shared, batch, grading_period, false, false, false)
                 .await?;
@@ -1616,6 +1634,16 @@ async fn save_scores_in_tx(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decimal_sums_like_bigdecimal() {
+        use super::{dec_to_f64, f64_to_dec};
+        // Ruby: (6.666636363636364.to_d + 0.to_d).to_f, (0.1.to_d + 0.2.to_d).to_f
+        assert_eq!(dec_to_f64(f64_to_dec(6.666636363636364)), 6.666636363636364);
+        assert_eq!(dec_to_f64(f64_to_dec(0.1) + f64_to_dec(0.2)), 0.3);
+        assert_eq!(dec_to_f64(f64_to_dec(-2.5) + f64_to_dec(1.25)), -1.25);
+        assert_eq!(dec_to_f64(f64_to_dec(123456.78901234568)), 123456.78901234568);
+    }
+
     use super::*;
 
     #[test]

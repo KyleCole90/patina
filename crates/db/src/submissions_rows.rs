@@ -1120,6 +1120,27 @@ pub async fn participate_submission(
     content_posted: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    participate_submission_counted(
+        pool, submission_id, course_id, user_id, root_account_id, content_item, workflow_state, content_posted, None, now,
+    )
+    .await
+}
+
+/// [`participate_submission`] with the unread count a new count row starts
+/// from, when the caller counted it before its own writes (`None`: count now).
+#[allow(clippy::too_many_arguments)]
+pub async fn participate_submission_counted(
+    pool: &PgPool,
+    submission_id: i64,
+    course_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    content_item: &str,
+    workflow_state: &str,
+    content_posted: bool,
+    unread_before: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let existing = content_participations_for_submissions(pool, &[submission_id], user_id).await?;
     let mut offset: i32 = 0;
     let mut changed = false;
@@ -1186,7 +1207,7 @@ pub async fn participate_submission(
 
     if changed {
         let effective_offset = if content_posted { offset } else { 0 };
-        update_participation_count(pool, course_id, user_id, root_account_id, effective_offset, now)
+        update_participation_count(pool, course_id, user_id, root_account_id, effective_offset, unread_before, now)
             .await?;
     }
     Ok(())
@@ -1198,6 +1219,7 @@ async fn update_participation_count(
     user_id: i64,
     root_account_id: i64,
     offset: i32,
+    unread_before: Option<i32>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let existing: Option<(i64, Option<i32>)> = sqlx::query_as(
@@ -1229,7 +1251,10 @@ async fn update_participation_count(
             .await?;
         }
     } else {
-        let unread = compute_unread_submission_count(pool, course_id, user_id).await?;
+        let unread = match unread_before {
+            Some(n) => n,
+            None => compute_unread_submission_count(pool, course_id, user_id).await?,
+        };
         let next = unread.max(0);
         sqlx::query(
             "INSERT INTO public.content_participation_counts

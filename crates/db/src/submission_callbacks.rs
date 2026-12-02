@@ -1,0 +1,391 @@
+//! `Submission` save callbacks that write outside the submission row: the
+//! stream item (`on_update_send_to_streams`), `touch_user`, and the jobs
+//! `touch_graders`, `update_assignment`, `queue_websnap` and
+//! `update_body_word_count_later` enqueue. `submissions_grading` runs them
+//! from its one save path, so every grade and submit write gets them.
+
+use canvas_core::yaml::{self, RubyValue as R};
+use chrono::{Duration, NaiveDateTime};
+use sqlx::PgPool;
+
+use crate::submissions_grading::SubmissionFullRow;
+
+/// `on_update_send_to_streams { user_id if graded_at > 5.minutes.ago }`:
+/// `StreamItem.generate_all(submission, [user_id])`. `leading` is the
+/// in-memory attribute order (see `SubmissionFullRow::loaded_ruby_entries`).
+pub async fn send_to_stream(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    leading: &[&str],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if !sub.graded_at.is_some_and(|g| g > now - Duration::minutes(5)) || sub.workflow_state == "deleted" {
+        return Ok(());
+    }
+    let course_id = sub.course_id;
+    let (data, suppress_assignment) = stream_data(pool, sub, leading, course_id).await?;
+
+    // `generate_or_update`: regenerate the submission's item, or insert one
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM public.stream_items WHERE asset_type = 'Submission' AND asset_id = $1")
+            .bind(sub.id)
+            .fetch_optional(pool)
+            .await?;
+    let item_id = match existing {
+        Some(id) => {
+            sqlx::query("UPDATE public.stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
+                .bind(id)
+                .bind(&data)
+                .bind(course_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            id
+        }
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id)
+                 VALUES ($1, $2, $2, 'Course', $3, 'Submission', $4) RETURNING id",
+            )
+            .bind(&data)
+            .bind(now)
+            .bind(course_id)
+            .bind(sub.id)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+
+    // the owner's instance is hidden until the grade is posted
+    let hidden = sub.posted_at.is_none() || suppress_assignment;
+    let state = read_state(pool, sub).await?;
+    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = $2")
+        .bind(item_id)
+        .bind(sub.user_id)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id)
+         VALUES ($1, $2, $3, $4, 'Course', $5)",
+    )
+    .bind(item_id)
+    .bind(sub.user_id)
+    .bind(hidden)
+    .bind(state)
+    .bind(course_id)
+    .execute(pool)
+    .await?;
+    // `touch_all_skip_locked`
+    sqlx::query(
+        "UPDATE public.users SET updated_at = $2 WHERE id IN (
+           SELECT id FROM public.users WHERE id = $1 ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)",
+    )
+    .bind(sub.user_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `StreamItem#generate_data` for a `Submission`.
+async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], course_id: i64) -> Result<(String, bool), sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Asg {
+        title: Option<String>,
+        due_at: Option<NaiveDateTime>,
+        points_possible: Option<f64>,
+        submission_types: Option<String>,
+        group_category_id: Option<i64>,
+        suppress_assignment: bool,
+    }
+    let asg: Asg = sqlx::query_as(
+        "SELECT title, due_at, points_possible, submission_types, group_category_id,
+                COALESCE(suppress_assignment, FALSE) AS suppress_assignment
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(sub.assignment_id)
+    .fetch_one(pool)
+    .await?;
+    let course_short: Option<String> = sqlx::query_scalar("SELECT course_code FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    let user_short: Option<String> = sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1")
+        .bind(sub.user_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+
+    let opt_str = |v: Option<String>| v.map_or(R::Nil, R::Str);
+    let mut res: Vec<(R, R)> = sub
+        .loaded_ruby_entries(leading)
+        .into_iter()
+        .filter(|(k, _)| !matches!(k, R::Str(s) if s == "body"))
+        .collect();
+    // the document's times share the first one's zone (always written: created_at)
+    let due_at = match asg.due_at {
+        Some(t) => R::Object {
+            class: "ActiveSupport::TimeWithZone".into(),
+            ivars: vec![
+                (R::Str("utc".into()), R::Time(ruby_time(t))),
+                (R::Str("zone".into()), R::Alias(1)),
+                (R::Str("time".into()), R::Time(ruby_time(t))),
+            ],
+        },
+        None => R::Nil,
+    };
+    res.push((
+        R::Str("assignment".into()),
+        R::Hash(vec![
+            (R::Str("id".into()), R::Int(sub.assignment_id)),
+            (R::Str("title".into()), opt_str(asg.title)),
+            (R::Str("due_at".into()), due_at),
+            (R::Str("points_possible".into()), asg.points_possible.map_or(R::Nil, R::Float)),
+            (R::Str("submission_types".into()), opt_str(asg.submission_types)),
+            (R::Str("group_category_id".into()), asg.group_category_id.map_or(R::Nil, R::Int)),
+        ]),
+    ));
+    res.push((R::Symbol("course_id".into()), R::Int(course_id)));
+    res.push((R::Str("context_short_name".into()), R::Str(course_short.unwrap_or_default())));
+    res.push((R::Str("type".into()), R::Str("Submission".into())));
+    res.push((R::Str("user_short_name".into()), opt_str(user_short)));
+    Ok((yaml::encode_ruby(&R::Hash(res)), asg.suppress_assignment))
+}
+
+/// `Submission#read_state(user)` for the submission's own student.
+async fn read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<&'static str, sqlx::Error> {
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT workflow_state FROM public.content_participations
+         WHERE content_type = 'Submission' AND content_id = $1 AND user_id = $2",
+    )
+    .bind(sub.id)
+    .bind(sub.user_id)
+    .fetch_all(pool)
+    .await?;
+    if !states.is_empty() {
+        return Ok(if states.iter().any(|s| s == "unread") { "unread" } else { "read" });
+    }
+    let asg_deleted: bool =
+        sqlx::query_scalar("SELECT workflow_state = 'deleted' FROM public.assignments WHERE id = $1")
+            .bind(sub.assignment_id)
+            .fetch_one(pool)
+            .await?;
+    if asg_deleted || sub.posted_at.is_none() {
+        return Ok("read");
+    }
+    if sub.grade.is_some() || sub.score.is_some() {
+        return Ok("unread");
+    }
+    let comments: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.submission_comments
+         WHERE submission_id = $1 AND draft = FALSE AND hidden = FALSE AND provisional_grade_id IS NULL
+           AND author_id <> $2)",
+    )
+    .bind(sub.id)
+    .bind(sub.user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(if comments { "unread" } else { "read" })
+}
+
+fn ruby_time(t: NaiveDateTime) -> yaml::Time {
+    use chrono::{Datelike, Timelike};
+    yaml::Time {
+        year: t.year(),
+        month: t.month() as u8,
+        day: t.day() as u8,
+        hour: t.hour() as u8,
+        min: t.minute() as u8,
+        sec: t.second() as u8,
+        nsec: t.nanosecond(),
+        utc: true,
+        utc_offset: 0,
+    }
+}
+
+/// `touch_user`.
+pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// What a save changed, for the job callbacks.
+pub struct SavedChanges {
+    pub attempt_changed: bool,
+    pub body_changed: bool,
+}
+
+/// The after_save jobs, in callback order: `update_body_word_count_later`,
+/// `touch_graders`, `update_assignment`, `queue_websnap`.
+pub async fn enqueue_after_save_jobs(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    course_id: i64,
+    root_account_id: i64,
+    changes: &SavedChanges,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let get_word_count_from_body =
+        sub.body.is_some() && !matches!(sub.submission_type.as_deref(), Some("online_quiz" | "online_upload"));
+    if changes.body_changed && get_word_count_from_body && site_admin_flag_on(pool, "use_body_word_count").await? {
+        let strand = format!("Submission#update_body_word_count/{root_account_id}");
+        enqueue(
+            pool,
+            Job {
+                class: "Submission",
+                id: sub.id,
+                method: "update_body_word_count",
+                args: None,
+                permanent_fail_cb: Some("set_body_word_count_to_zero"),
+                priority: 10,
+                run_at: now,
+                strand: Some(&strand),
+                singleton: format!("update_body_word_count{}", sub.id),
+            },
+            now,
+        )
+        .await?;
+    }
+    // `touch_graders`: `course.clear_todo_list_cache_later(:admins)`
+    enqueue(
+        pool,
+        Job {
+            class: "Course",
+            id: course_id,
+            method: "clear_todo_list_cache",
+            args: Some(":admins"),
+            permanent_fail_cb: None,
+            priority: 10,
+            run_at: now + Duration::seconds(15),
+            strand: None,
+            singleton: format!("course_clear_cache_{course_id}_admins"),
+        },
+        now,
+    )
+    .await?;
+    // `update_assignment`
+    enqueue(
+        pool,
+        Job {
+            class: "Submission",
+            id: sub.id,
+            method: "context_module_action",
+            args: None,
+            permanent_fail_cb: None,
+            priority: 10,
+            run_at: now,
+            strand: None,
+            singleton: format!("submission_context_module_action_{}", sub.id),
+        },
+        now,
+    )
+    .await?;
+    // `queue_websnap`
+    if sub.attachment_id.is_none()
+        && changes.attempt_changed
+        && sub.url.is_some()
+        && sub.submission_type.as_deref() == Some("online_url")
+    {
+        insert_job(pool, &handler("Submission", sub.id, "get_web_snapshot", None, None), "Submission#get_web_snapshot", 20, now, None, None, now)
+            .await?;
+    }
+    Ok(())
+}
+
+/// An `allowed_on` Site Admin flag: on unless Site Admin turned it off.
+async fn site_admin_flag_on(pool: &PgPool, feature: &str) -> Result<bool, sqlx::Error> {
+    let Some(site_admin) = crate::accounts::special(pool, "site_admin").await? else {
+        return Ok(true);
+    };
+    let off: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.feature_flags
+         WHERE context_type = 'Account' AND context_id = $1 AND feature = $2 AND state = 'off')",
+    )
+    .bind(site_admin.id)
+    .bind(feature)
+    .fetch_one(pool)
+    .await?;
+    Ok(!off)
+}
+
+struct Job<'a> {
+    class: &'a str,
+    id: i64,
+    method: &'a str,
+    /// one symbol argument, as yaml (`:admins`)
+    args: Option<&'a str>,
+    permanent_fail_cb: Option<&'a str>,
+    priority: i32,
+    run_at: NaiveDateTime,
+    strand: Option<&'a str>,
+    singleton: String,
+}
+
+/// `delay(singleton:, on_conflict: :loose)` (and `:use_earliest`, which
+/// keeps the queued job's earlier `run_at`): a queued singleton wins.
+async fn enqueue(pool: &PgPool, job: Job<'_>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let tag = format!("{}#{}", job.class, job.method);
+    let h = handler(job.class, job.id, job.method, job.args, job.permanent_fail_cb);
+    insert_job(pool, &h, &tag, job.priority, job.run_at, job.strand, Some(&job.singleton), now).await
+}
+
+/// A `Delayed::PerformableMethod` on a record, as Psych dumps it.
+fn handler(class: &str, id: i64, method: &str, arg: Option<&str>, permanent_fail_cb: Option<&str>) -> String {
+    let args = match arg {
+        Some(a) => format!("args:\n- {a}\n"),
+        None => "args: []\n".to_string(),
+    };
+    let pfc = permanent_fail_cb.map(|c| format!(":{c}")).unwrap_or_default();
+    format!(
+        "--- !ruby/struct:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:{class} {id}\nmethod: :{method}\n{args}kwargs: {{}}\nfail_cb: \npermanent_fail_cb: {pfc}\nsender: \nsender_is_object: true\nsender_is_class: true\n"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_job(
+    pool: &PgPool,
+    handler: &str,
+    tag: &str,
+    priority: i32,
+    run_at: NaiveDateTime,
+    strand: Option<&str>,
+    singleton: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let conflict = if singleton.is_some() {
+        " ON CONFLICT (singleton) WHERE singleton IS NOT NULL AND locked_by IS NULL DO NOTHING"
+    } else {
+        ""
+    };
+    sqlx::query(&format!(
+        "INSERT INTO public.delayed_jobs
+           (priority, handler, queue, run_at, created_at, updated_at, tag, max_attempts, strand, singleton, max_concurrent)
+         VALUES ($1, $2, 'canvas_queue', $3, $4, $4, $5, 1, $6, $7, 1){conflict}"
+    ))
+    .bind(priority)
+    .bind(handler)
+    .bind(run_at)
+    .bind(now)
+    .bind(tag)
+    .bind(strand)
+    .bind(singleton)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn handler_like_psych() {
+        assert_eq!(
+            super::handler("Course", 7, "clear_todo_list_cache", Some(":admins"), None),
+            "--- !ruby/struct:Delayed::PerformableMethod\nobject: !ruby/ActiveRecord:Course 7\nmethod: :clear_todo_list_cache\nargs:\n- :admins\nkwargs: {}\nfail_cb: \npermanent_fail_cb: \nsender: \nsender_is_object: true\nsender_is_class: true\n"
+        );
+    }
+}

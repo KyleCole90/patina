@@ -1026,6 +1026,12 @@ impl SubmissionFullRow {
     /// saved: Rails lists the attributes the save assigned (`leading`) first,
     /// and its times are `ActiveSupport::TimeWithZone`s sharing one zone.
     pub fn to_loaded_version_yaml(&self, leading: &[&str]) -> String {
+        yaml::encode_ruby(&canvas_core::yaml::RubyValue::Hash(self.loaded_ruby_entries(leading)))
+    }
+
+    /// The in-memory `attributes` of [`Self::to_loaded_version_yaml`], for
+    /// documents that embed them (the submission's stream item data).
+    pub fn loaded_ruby_entries(&self, leading: &[&str]) -> Vec<(canvas_core::yaml::RubyValue, canvas_core::yaml::RubyValue)> {
         use canvas_core::yaml::RubyValue as R;
         let mut entries = self.version_entries();
         let key_is = |k: &Yaml, name: &str| matches!(k, Yaml::Str(s) if s == name);
@@ -1037,7 +1043,7 @@ impl SubmissionFullRow {
         }
         ordered.extend(entries);
         let mut zone_written = false;
-        let out = ordered
+        let out: Vec<(R, R)> = ordered
             .into_iter()
             .map(|(k, v)| {
                 let v = match v {
@@ -1062,7 +1068,7 @@ impl SubmissionFullRow {
                 (R::from(k), v)
             })
             .collect();
-        yaml::encode_ruby(&R::Hash(out))
+        out
     }
 
     fn version_entries(&self) -> Vec<(Yaml, Yaml)> {
@@ -1184,6 +1190,7 @@ async fn check_write_guards(
     pool: &PgPool,
     assignment_id: i64,
     user_ids: &[i64],
+    autograded: bool,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     if crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
@@ -1237,7 +1244,8 @@ async fn check_write_guards(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    if has_line_items {
+    // `update_line_item_result` skips `autograded?` saves (a tool's grade)
+    if has_line_items && !autograded {
         return Err(GradeError::Fallback("grade_student lti line items"));
     }
 
@@ -1948,6 +1956,56 @@ struct SaveOpts<'a> {
     loaded_version_leading: Option<&'a [&'a str]>,
 }
 
+/// `update_muted_status!`'s save: `muted`, then what Assignment's
+/// before_save callbacks assign, in order.
+const MUTED_SAVE_LEADING: &[&str] = &[
+    "muted",
+    "workflow_state",
+    "final_grader_id",
+    "grader_count",
+    "grader_names_visible_to_final_grader",
+    "grader_comments_visible_to_graders",
+    "graders_anonymous_to_graders",
+    "group_category_id",
+    "turnitin_enabled",
+    "vericite_enabled",
+    "anonymous_grading",
+    "moderated_grading",
+    "lti_context_id",
+    "title",
+    "peer_review_count",
+    "peer_reviews",
+    "context_type",
+    "points_possible",
+];
+
+/// `find_or_create_submissions` assigns `assignment` and `user`, then
+/// `grade_student` the grade: the in-memory attribute order Rails versions.
+const GRADE_LEADING: &[&str] = &["assignment_id", "user_id", "grade", "grader_id", "excused", "score"];
+/// `submit_homework`'s assignments, in order.
+const SUBMIT_LEADING: &[&str] = &[
+    "assignment_id",
+    "user_id",
+    "body",
+    "url",
+    "submission_type",
+    "media_comment_id",
+    "media_comment_type",
+    "submitted_at",
+    "attachment_ids",
+    "late_policy_status",
+    "seconds_late_override",
+    "proxy_submitter_id",
+    "grade_matches_current_submission",
+    "attachment_id",
+    "processed",
+    "workflow_state",
+    "group_id",
+    "lti_user_id",
+    "resource_link_lookup_uuid",
+    "grade",
+];
+
 async fn save_submission_with_callbacks(
     pool: &PgPool,
     course: &GradingCourseRow,
@@ -2217,6 +2275,14 @@ async fn save_submission_with_callbacks(
         || sub.published_grade != before.published_grade
         || sub.lti_id != before.lti_id;
 
+    // `ContentParticipationCount.unread_count_for` reads on the secondary,
+    // which can't see this save's transaction: count before writing
+    let unread_before = if score_changed || grade_changed || excused_changed {
+        Some(crate::submissions_rows::compute_unread_submission_count(pool, course.id, sub.user_id).await?)
+    } else {
+        None
+    };
+
     if any_changed {
         sub.updated_at = Some(now);
         sqlx::query(
@@ -2307,6 +2373,28 @@ async fn save_submission_with_callbacks(
         .execute(pool)
         .await?;
     }
+    if !any_changed {
+        sub.updated_at = before.updated_at;
+    }
+
+    // after_update `queue_update_stream_items` (before the after_save callbacks)
+    let leading = opts.loaded_version_leading.unwrap_or(&[]);
+    crate::submission_callbacks::send_to_stream(pool, sub, leading, now).await?;
+    // after_save `update_body_word_count_later`, `touch_user`, `touch_graders`,
+    // `update_assignment`, `queue_websnap`
+    crate::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
+    crate::submission_callbacks::enqueue_after_save_jobs(
+        pool,
+        sub,
+        course.id,
+        course.root_account_id,
+        &crate::submission_callbacks::SavedChanges {
+            attempt_changed: sub.attempt != before.attempt,
+            body_changed: sub.body != before.body,
+        },
+        now,
+    )
+    .await?;
 
     // 7. simply_versioned
     let current = max_submission_version_number(pool, sub.id).await?;
@@ -2385,7 +2473,7 @@ async fn save_submission_with_callbacks(
             } else {
                 true
             };
-            sdb::participate_submission(
+            sdb::participate_submission_counted(
                 pool,
                 sub.id,
                 course.id,
@@ -2394,6 +2482,7 @@ async fn save_submission_with_callbacks(
                 "grade",
                 "unread",
                 content_posted,
+                unread_before,
                 now,
             )
             .await?;
@@ -2764,7 +2853,8 @@ async fn grade_student_full(
     };
 
     // Pre-write guards before mutating any row
-    check_write_guards(pool, asg.id, &students, now).await?;
+    let autograded = grader.is_some_and(|g| g < 0);
+    check_write_guards(pool, asg.id, &students, autograded, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -2783,7 +2873,7 @@ async fn grade_student_full(
             .bind(s.id)
             .fetch_one(pool)
             .await?;
-            if has_lti_result {
+            if has_lti_result && !autograded {
                 return Err(GradeError::Fallback("grade_student lti result"));
             }
             if s.workflow_state == "deleted" {
@@ -2894,7 +2984,7 @@ async fn grade_student_full(
                 ignore_unposted_anonymous,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
-                loaded_version_leading: None,
+                loaded_version_leading: Some(GRADE_LEADING),
             },
             now,
         )
@@ -2942,7 +3032,7 @@ pub async fn quiz_grade_guards(
     if asg.auditable() || asg.has_sub_assignments {
         return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
     }
-    check_write_guards(pool, asg.id, &[user_id], now).await
+    check_write_guards(pool, asg.id, &[user_id], false, now).await
 }
 
 /// The assignment submission save a classic quiz completion triggers
@@ -2964,7 +3054,7 @@ pub async fn save_quiz_submission_grade(
     if asg.auditable() || asg.has_sub_assignments {
         return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
     }
-    check_write_guards(pool, asg.id, &[user_id], now).await?;
+    check_write_guards(pool, asg.id, &[user_id], false, now).await?;
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let before =
@@ -3199,7 +3289,7 @@ pub async fn apply_status_and_sticker(
         target_subs.push(eff_sub);
     }
 
-    check_write_guards(pool, target_asg.id, &user_ids, now).await?;
+    check_write_guards(pool, target_asg.id, &user_ids, false, now).await?;
 
     for before in target_subs {
         let mut sub = before.clone();
@@ -3417,7 +3507,7 @@ pub async fn post_submissions(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    sqlx::query(
+    let muted_changed = sqlx::query(
         "UPDATE public.assignments SET muted = $2, updated_at = $3
          WHERE id = $1 AND COALESCE(muted, FALSE) IS DISTINCT FROM $2",
     )
@@ -3425,7 +3515,27 @@ pub async fn post_submissions(
     .bind(has_unposted)
     .bind(now)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected()
+        > 0;
+    if muted_changed {
+        // `update!(muted:)`: simply_versioned and `touch_assignment_group`
+        let attrs = crate::assignment_versions::load_attrs(pool, assignment_id).await.map_err(|e| match e {
+            crate::assignment_versions::VersionError::Db(e) => e,
+            crate::assignment_versions::VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
+        })?;
+        let mut tx = pool.begin().await?;
+        crate::assignment_versions::insert_version(&mut tx, assignment_id, &attrs.version_yaml(MUTED_SAVE_LEADING), now).await?;
+        tx.commit().await?;
+        sqlx::query(
+            "UPDATE public.assignment_groups SET updated_at = $2
+             WHERE id = (SELECT assignment_group_id FROM public.assignments WHERE id = $1)",
+        )
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
 
     if !skip_content_participation_refresh && !prev_unposted_ids.is_empty() {
         sqlx::query(
@@ -4082,7 +4192,9 @@ pub struct SubmitHomeworkOpts<'a> {
     pub submission_type: Option<&'a str>,
     pub body: Option<&'a str>,
     pub url: Option<&'a str>,
-    pub attachment_ids: Vec<i64>,
+    /// `opts[:attachments]`; `None` when the caller passes no such key, so
+    /// `attachment_ids` stays NULL rather than `""`
+    pub attachment_ids: Option<Vec<i64>>,
     pub media_comment_id: Option<&'a str>,
     pub media_comment_type: Option<&'a str>,
     pub submitted_at: Option<NaiveDateTime>,
@@ -4109,6 +4221,23 @@ pub struct SubmitHomeworkResult {
 /// The checks [`submit_homework`] makes before it writes, for a caller that
 /// writes something else first (a discussion entry) and must not fall back
 /// after that write.
+/// A submit can only change the score through the late policy, so
+/// `update_line_item_result` stays quiet when no submission has a score, or
+/// when each score is a tool's (`autograded?`).
+async fn submit_keeps_results(pool: &PgPool, assignment_id: i64, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM public.submissions
+            WHERE assignment_id = $1 AND user_id = ANY($2)
+              AND score IS NOT NULL AND (grader_id IS NULL OR grader_id >= 0)
+         )",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn submit_homework_precheck(
     pool: &PgPool,
     assignment_id: i64,
@@ -4128,7 +4257,7 @@ pub async fn submit_homework_precheck(
         return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
     }
     let (_, students) = group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, now).await
+    check_write_guards(pool, asg.id, &students, submit_keeps_results(pool, asg.id, &students).await?, now).await
 }
 
 pub async fn submit_homework(
@@ -4173,7 +4302,7 @@ pub async fn submit_homework(
 
     let (group_id, students) =
         group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, now).await?;
+    check_write_guards(pool, asg.id, &students, submit_keeps_results(pool, asg.id, &students).await?, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -4183,18 +4312,15 @@ pub async fn submit_homework(
         Some("online_url") | Some("basic_lti_launch") => {
             normalized_url.as_deref().is_some_and(|u| !u.trim().is_empty())
         }
-        Some("online_upload") => !opts.attachment_ids.is_empty(),
+        Some("online_upload") => opts.attachment_ids.as_ref().is_some_and(|a| !a.is_empty()),
         _ => true,
     };
     let target_wf = if submitted { "submitted" } else { "unsubmitted" };
     let homework_submitted_at = opts.submitted_at.unwrap_or(now);
-    let att_ids_csv = Some(
-        opts.attachment_ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
+    let att_ids_csv = opts
+        .attachment_ids
+        .as_ref()
+        .map(|a| a.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(","));
     let clean_media_id = opts
         .media_comment_id
         .map(str::trim)
@@ -4318,7 +4444,7 @@ pub async fn submit_homework(
             ignore_unposted_anonymous: false,
             suspend_delete_submission_drafts: group_id.is_some(),
             request_id: opts.request_id,
-            loaded_version_leading: None,
+            loaded_version_leading: Some(SUBMIT_LEADING),
         };
         save_submission_with_callbacks(
             pool,
@@ -4351,7 +4477,7 @@ pub async fn submit_homework(
 
         // Ensure `attachment_associations` rows exist for `opts.attachment_ids` and `sub.attachment_id`
         // (mirrors `Submission#after_save` attachment association tracking).
-        let mut assoc_att_ids: Vec<i64> = opts.attachment_ids.to_vec();
+        let mut assoc_att_ids: Vec<i64> = opts.attachment_ids.clone().unwrap_or_default();
         if let Some(aid) = sub.attachment_id {
             if !assoc_att_ids.contains(&aid) {
                 assoc_att_ids.push(aid);

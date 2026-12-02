@@ -569,7 +569,7 @@ async fn submit_first_entry(
         submission_type: Some("discussion_topic"),
         body: None,
         url: None,
-        attachment_ids: vec![],
+        attachment_ids: None,
         media_comment_id: None,
         media_comment_type: None,
         submitted_at,
