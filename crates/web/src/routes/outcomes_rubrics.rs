@@ -24,6 +24,7 @@ mod outcome_results;
 mod outcomes_api;
 mod outcomes_html_extra;
 mod rubrics_api;
+mod rubrics_llm;
 mod rubrics_upload_tail;
 pub(crate) mod rubrics_writes;
 
@@ -43,6 +44,7 @@ pub fn routes() -> Router<AppState> {
     use outcomes_api as oa;
     use outcomes_html_extra as ohe;
     use rubrics_api as ra;
+    use rubrics_llm as rllm;
     use rubrics_upload_tail as rut;
     use rubrics_writes as rw;
 
@@ -196,6 +198,14 @@ pub fn routes() -> Router<AppState> {
                     .patch(rut::root_assessment_questions_no_context)
                     .delete(rut::root_assessment_questions_no_context),
             ),
+        )
+        .route(
+            "/courses/{course_id}/rubrics/llm_criteria",
+            ported(post(rllm::llm_criteria)),
+        )
+        .route(
+            "/courses/{course_id}/rubrics/llm_regenerate_criteria",
+            ported(post(rllm::llm_regenerate_criteria)),
         )
         .route("/api/v1/courses/{course_id}/rubric_associations", ported(post(rw::course_api_assoc_create)))
         .route("/courses/{course_id}/rubric_associations", ported(post(rw::course_assoc_create)))
