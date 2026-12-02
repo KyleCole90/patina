@@ -7,14 +7,14 @@
   <div id="select_context_content_dialog" style="display: none;">
     <div style="margin-bottom: 5px; display: none;">
       <a href="/courses/{{ course_id }}/external_tools/%7B%7B%20id%20%7D%7D/resource_selection" id="select_content_resource_selection_url" style="display: none;">&nbsp;</a>
-Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-label="Select the type of content to add.">
-        <option value="context_external_tool" class="context_module_content">External Tool</option>
+{{ add_before }}       <select style="margin-bottom: 0px" id="add_module_item_select" aria-label="{{ t("Select the type of content to add.", key="shared.select_content_dialog.select_item_type_label") }}">
+        <option value="context_external_tool" class="context_module_content">{{ t("External Tool", key="shared.select_content_dialog.external_tool_item") }}</option>
       </select>
- to <span class="holder_name">module</span>    </div>
+{{ add_after }}    </div>
       <div id="context_external_tools_select" class="module_item_option">
         <div style="font-size: 0.8em;" role="alert">
           <i class="icon-link"></i>
-          Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this <span class="holder_type">module</span>.
+          {{ t("Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this *module*.", key="shared.select_content_dialog.external_tool_notice", wrapper='<span class="holder_type">\\1</span>') }}
         </div>
         <a href="/api/v1/courses/{{ course_id }}/lti_apps/launch_definitions?per_page=100&amp;placements%5B%5D=assignment_selection&amp;placements%5B%5D=resource_selection" class="external_tools_url" style="display: none;">&nbsp;</a>
         <input type="hidden" name="custom_params" id="external_tool_create_custom_params" />
@@ -30,7 +30,7 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
           <tr>
             <td colspan="2">
               <ul class="tools" style="max-height: 250px; overflow: auto;">
-                <li class="message" style="margin: 10px 0;">Loading...</li>
+                <li class="message" style="margin: 10px 0;">{{ t("Loading...", key="shared.select_content_dialog.loading") }}</li>
                 <li class="tool" style="display: none;">
                   <a href="#" class="name"></a>
                   <div class="description"></div>
@@ -39,29 +39,29 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
             </td>
           </tr>
           <tr>
-            <td><label for="external_tool_create_url">URL:</label></td>
+            <td><label for="external_tool_create_url">{{ label("URL", key="shared.select_content_dialog.labels.url") }}</label></td>
             <td>
               <input type="text" name="url" id="external_tool_create_url" style="width: 200px;"/>
               <div class="domain_message" style="font-size: 0.8em; display: none;">
-                to use this tool the domain must match <span class="domain">&nbsp;</span>
+                {{ t_html("to use this tool the domain must match %{domain}", key="shared.select_content_dialog.domain_match_notice", domain='<span class="domain">&nbsp;</span>') }}
               </div>
             </td>
           </tr>
           <tr class='select_item_name'>
-            <td><label for="external_tool_create_title">Page Name:</label></td>
+            <td><label for="external_tool_create_title">{{ label("Page Name", key="shared.select_content_dialog.labels.page_name") }}</label></td>
             <td><input type="text" name="title" id="external_tool_create_title" style="width: 120px;"/></td>
           </tr>
           <tr>
               <td colspan="2">
               <input type="checkbox" name="new_tab" id="external_tool_create_new_tab" {% if module_links_default_new_tab %}checked{% endif %} />
-              <label for="external_tool_create_new_tab">Load in a new tab</label>
+              <label for="external_tool_create_new_tab">{{ t("Load in a new tab", key="shared.select_content_dialog.new_tab") }}</label>
             </td>
           </tr>
         </table>
       </div>
     <div class="button-container">
-      <button type="button" class="cancel_button btn">Cancel</button>
-      <button type="button" class="add_item_button btn btn-primary">Add Item</button>
+      <button type="button" class="cancel_button btn">{{ t("Cancel", key="buttons.cancel") }}</button>
+      <button type="button" class="add_item_button btn btn-primary">{{ t("Add Item", key="buttons.add_item") }}</button>
     </div>
   </div>
 
@@ -72,30 +72,30 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
       <div style="float: right;" class="displaying links">
         <a href="#"
            class="find_grading_standard_link no-hover"
-           aria-label="Find an Existing Grading Scheme"
-           title="Find an Existing Grading Scheme">
-          <img alt="Find" src="{{ find_png }}" /> Select Another Scheme
+           aria-label="{{ t("Find an Existing Grading Scheme") }}"
+           title="{{ t("Find an Existing Grading Scheme") }}">
+          <img alt="{{ t("Find", key="shared.grading_standard.find") }}" src="{{ find_png }}" /> {{ t("Select Another Scheme", key="shared.grading_standard.select_another_scheme") }}
         </a>
         <a
-          aria-label="Edit Grading Scheme {{ gs_title }}"
+          aria-label="{{ t("Edit Grading Scheme %{title}", title=gs_title) }}"
           class="edit_grading_standard_link no-hover {% if gs_read_only %}read_only{% endif %}"
           href="#"
-          title="Edit Grading Scheme {{ gs_title }}"
+          title="{{ t("Edit Grading Scheme %{title}", title=gs_title) }}"
         >
           <i class="icon-edit standalone-icon"></i>
         </a>
         <a
-          aria-label="Remove Grading Scheme {{ gs_title }}"
+          aria-label="{{ t("Remove Grading Scheme %{title}", title=gs_title) }}"
           class="remove_grading_standard_link no-hover "
           href="#"
-          title="Remove Grading Scheme {{ gs_title }}"
+          title="{{ t("Remove Grading Scheme %{title}", title=gs_title) }}"
         >
          <i class="icon-end standalone-icon"></i>
         </a>
       </div>
-      <strong class="displaying title">{{ gs_title }}</strong>
+      <strong class="displaying title">{% if gs_default %}{{ t("Default Grading Scheme") }}{% else %}{{ gs_title }}{% endif %}</strong>
       <div class="editing_box">
-        <label for="grading_standard_title">Scheme Name:</label>
+        <label for="grading_standard_title">{{ label("Scheme Name", key="shared.grading_standard.labels.scheme_name") }}</label>
         <input type="text"
                id="grading_standard_title"
                name="grading_standard[title]"
@@ -106,13 +106,13 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
     </div>
     <table style="width: 100%; margin-bottom: 20px;" class="grading_standard_data">
       <caption class="screenreader-only">
-        Current grading scheme for this assignment
+        {{ t("Current grading scheme for this assignment") }}
       </caption>
       <thead>
         <tr>
-          <th id="name_header" style="text-align: left; padding-right: 10px; width: 25%;">Name:</th>
+          <th id="name_header" style="text-align: left; padding-right: 10px; width: 25%;">{{ label("Name", key="shared.grading_standard.labels.name") }}</th>
           <th colspan="3" style="width: 75%;">
-            <div style="float: left; margin-left: 10px;">Range:</div>
+            <div style="float: left; margin-left: 10px;">{{ label("Range", key="shared.grading_standard.labels.range") }}</div>
             <div class="clear"></div>
           </th>
         </tr>
@@ -120,11 +120,11 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
       <tr class="insert_grading_standard" style="display: none; font-size: 0.7em; line-height: 0.6em;">
         <td colspan="4">
           <a
-            aria-label="insert above {{ gs_first_name }}"
+            aria-label="{{ t("insert above %{row}", row=gs_first_name) }}"
             class="insert_grading_standard_link"
             href="#"
           >
-            insert here
+            {{ t("insert here") }}
           </a>
         </td>
       </tr>
@@ -138,7 +138,7 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
               {{ row.name }}
             </div>
           </td>
-          <td style="padding: 2px 5px; width: 25%;" class="max_score_cell" aria-label="Upper limit of range">
+          <td style="padding: 2px 5px; width: 25%;" class="max_score_cell" aria-label="{{ t("Upper limit of range", key="shared.grading_standard.range_upper") }}">
             <div class="editing_box" aria-hidden="true">
               <span class="edit_max_score">
                 {{ row.upper }}
@@ -152,28 +152,28 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
           </td>
           <td style="padding: 2px 5px; width: 25%;">
             <div class="editing_box">
-              <span style="padding-right: 5px;" aria-hidden="true"> to </span>
+              <span style="padding-right: 5px;" aria-hidden="true">{{ to_range }}</span>
               <input
                 type="text"
                 class="standard_value"
-                title="Lower limit of range"
-                aria-label="Lower limit of range"
+                title="{{ t("Lower limit of range", key="shared.grading_standard.range_lower") }}"
+                aria-label="{{ t("Lower limit of range", key="shared.grading_standard.range_lower") }}"
                 name="grading_standard[standard_data][scheme_{{ loop.index0 }}][value]"
                 value="{{ row.lower_raw }}"
                 style="width: 37px;"/>%
             </div>
             <div class="displaying">
-              <span style="padding-right: 5px;"> to </span>
+              <span style="padding-right: 5px;">{{ to_range }}</span>
               <span class="min_score">{{ row.lower }}</span>%
             </div>
           </td>
           <td class="editing_box" style="padding: 2px 5px 2px 15px; width: 25%;">
             <a
-              aria-label="Remove row {{ row.name }}"
+              aria-label="{{ t("Remove row %{row}", row=row.name) }}"
               class="delete_row_link no-hover"
               href="#"
               tabindex="0"
-              title="Remove row"
+              title="{{ t("Remove row") }}"
             >
               <i class="icon-end standalone-icon"></i>
             </a>
@@ -182,11 +182,11 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
         <tr class="insert_grading_standard" style="display: none; font-size: 0.7em; line-height: 0.6em;">
           <td colspan="4">
             <a
-              aria-label="insert below {{ row.name }}"
+              aria-label="{{ t("insert below %{row}", row=row.name) }}"
               class="insert_grading_standard_link"
               href="#"
             >
-              insert here
+              {{ t("insert here", key="shared.grading_standard.insert_here") }}
             </a>
           </td>
         </tr>
@@ -202,11 +202,11 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
         </td>
         <td style="padding: 2px 5px;">
           <div class="editing_box">
-            <span style="padding-right: 5px;"> to </span>
+            <span style="padding-right: 5px;">{{ to_range }}</span>
             <span class="edit_max_score">&nbsp;</span>%
           </div>
           <div class="displaying">
-            <span style="padding-right: 5px;"> to </span>
+            <span style="padding-right: 5px;">{{ to_range }}</span>
             <span class="max_score">&nbsp;</span>%
           </div>
         </td>
@@ -224,18 +224,18 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
       </tr>
     </table>
     <div class="displaying" style="text-align: right;">
-        <a href="/courses/{{ course_id }}/grading_standards">manage grading schemes</a>
-      <button type="button" class="done_button btn">Done</button>
+        <a href="/courses/{{ course_id }}/grading_standards">{{ t("manage grading schemes", key="shared.grading_standard.managing_grading_standards") }}</a>
+      <button type="button" class="done_button btn">{{ t("Done", key="shared.grading_standard.buttons.done") }}</button>
     </div>
     <div class="editing_box form-actions">
-      <button type="button" class="btn cancel_button">Cancel</button>
-      <button type="button" class="btn btn-primary save_button">Save</button>
+      <button type="button" class="btn cancel_button">{{ t("Cancel", key="buttons.cancel") }}</button>
+      <button type="button" class="btn btn-primary save_button">{{ t("Save", key="shared.grading_standard.buttons.save") }}</button>
     </div>
   </div>
   <div style="display: none;" class="find_grading_standard">
     <a href="/courses/{{ course_id }}/grading_standards" rel="nofollow" class="grading_standards_url" style="display: none;">&nbsp;</a>
     <div class="loading_message" style="margin: 10px; text-align: center;">
-      Loading Grading Schemes...
+      {{ t("Loading Grading Schemes...") }}
     </div>
     <table class="side_tabs_table grading_standards_holder" style="display: none;">
       <tr>
@@ -243,10 +243,10 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
           <ul class="grading_standards_select unstyled_list side_tabs">
             <li class="grading_standard_select blank" style="display: none;">
               <a href="#">
-                <span class="title">Some standard</span>
+                <span class="title">{{ t("Some standard", key="shared.grading_standard.some_standard") }}</span>
                 <span class="id" style="display: none;">&nbsp;</span>
               </a>
-              <div class="display_name" style="font-size: 0.8em;">Full name, smaller text</div>
+              <div class="display_name" style="font-size: 0.8em;">{{ t("Full name, smaller text", key="shared.grading_standard.full_name") }}</div>
             </li>
           </ul>
         </td>
@@ -269,18 +269,18 @@ Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-la
                   <tr class="details_row blank" style="display: none;">
                     <td class="name" style="padding-right: 20px;">&nbsp;</td>
                     <td style="padding: 2px 5px;"><span class="value">&nbsp;</span>%</td>
-                    <td style="padding: 2px 5px;"> to </td>
+                    <td style="padding: 2px 5px;">{{ to_range }}</td>
                     <td style="padding: 2px 5px;"><span class="next_value">&nbsp;</span>%</td>
                   </tr>
                 </table>
               </div>
-              <button type="button" class="btn select_grading_standard_link">Use This Grading Scheme</button>
+              <button type="button" class="btn select_grading_standard_link">{{ t("Use This Grading Scheme") }}</button>
             </div>
           </div>
         </td>
       </tr>
     </table>
-    <div style="margin-top: 5px; text-align: right"><a href="#" class="cancel_find_grading_standard_link">Cancel</a></div>
+    <div style="margin-top: 5px; text-align: right"><a href="#" class="cancel_find_grading_standard_link">{{ t("Cancel", key="buttons.cancel") }}</a></div>
   </div>
   <a href="{{ gs_update_url }}" style="display: none;" class="update_grading_standard_url">&nbsp;</a>
   <textarea id="default_grading_standard_data" style="display: none;">[[&quot;A&quot;,0.94],[&quot;A-&quot;,0.9],[&quot;B+&quot;,0.87],[&quot;B&quot;,0.84],[&quot;B-&quot;,0.8],[&quot;C+&quot;,0.77],[&quot;C&quot;,0.74],[&quot;C-&quot;,0.7],[&quot;D+&quot;,0.67],[&quot;D&quot;,0.64],[&quot;D-&quot;,0.61],[&quot;F&quot;,0.0]]</textarea>

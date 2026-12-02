@@ -1,4 +1,15 @@
-{% if can_update %}<a href="/courses/{{ course_id }}/rubrics" id="add_rubric_url" style="display: none;"></a>{% endif %}
+{% set crit_points_input %}
+            <input
+              type="text"
+              aria-label="{{ t("Points") }}"
+              value="5"
+              class="criterion_points span1 no-margin-bottom"
+            />
+          {% endset %}{% set total_points_html %}
+            <span class="rubric_total">
+              5
+            </span>
+{% endset %}{% if can_update %}<a href="/courses/{{ course_id }}/rubrics" id="add_rubric_url" style="display: none;"></a>{% endif %}
 
   <div id="rubrics" class="mathjax_ignore" style="margin-bottom: 10px;">
     {% if active_rubric_html %}{{ active_rubric_html|safe }}{% endif %}
@@ -10,11 +21,11 @@
       {% if can_update %}
 
 <div class="rubric_dialog mathjax_ignore" id="rubric_dialog" style="display: none;">
-  <h2 class="pull-left">Find a Rubric</h2>
+  <h2 class="pull-left">{{ t("Find a Rubric", key="shared.rubric_dialog.titles.find_a_rubric") }}</h2>
   <a style="float: right;"
      role="button"
      href="/courses/{{ course_id }}/rubrics">
-    Manage Rubrics
+    {{ t("Manage Rubrics", key="shared.rubric_dialog.links.manage_rubrics") }}
   </a>
   <a href="/courses/{{ course_id }}/grading_rubrics" class="grading_rubrics_url" style="display: none;">&nbsp;</a>
   <div class="clear"></div>
@@ -43,8 +54,8 @@
               <span class="id" style="display: none;">&nbsp;</span>
             </a>
             <div class="rubrics" style="font-size: 0.8em; color: #aaa;">
-              <span class="criterion_count">&nbsp;</span> criteria<br/>
-              <span class="points_possible">&nbsp;</span> points possible
+              {{ t_html("%{count} criteria", key="shared.rubric_dialog.criterion_count", count='<span class="criterion_count">&nbsp;</span>') }}<br/>
+              {{ t_html("%{points} points possible", key="shared.rubric_dialog.points_possible", points='<span class="points_possible">&nbsp;</span>') }}
             </div>
           </li>
         </ul>
@@ -66,51 +77,51 @@
               <div style="margin-left: 5px;" class="details">
                 
 <div class="rubric_container rubric rubric_summary " id="default_rubric_summary" style="">
-  <div class="screenreader-only"><h3>Rubric</h3></div>
+  <div class="screenreader-only"><h3>{{ t("Rubric", key="shared.rubric_summary.rubric") }}</h3></div>
   <div class="rubric_title" style="display: none;">
-    <span class="title">Title</span>
+    <span class="title">{{ t("Title", key="shared.rubric_summary.defaults.title") }}</span>
     <span class="id" style="display: none;">&nbsp;</span>
   </div>
 <table class="rubric_table">
 <caption>
   <div class="screenreader-only">
-    <span class="title">Title</span>
+    <span class="title">{{ t("Title", key="shared.rubric_summary.defaults.title") }}</span>
   </div>
 </caption>
 <thead>
   <tr>
-    <th>Criteria</th>
-    <th>Assessment</th>
+    <th>{{ t("Criteria", key="shared.rubric_summary.headers.criteria") }}</th>
+    <th>{{ t("Assessment", key="shared.rubric_summary.headers.assessment") }}</th>
   </tr>
 </thead>
 <tbody>
     
 <tr id="criterion_blank" class="criterion blank criterion_blank  ">
   <td class="criterion_description">
-    <span class="description_title">Description of criterion</span>
+    <span class="description_title">{{ t("Description of criterion", key="shared.rubric_summary_criterion.defaults.description") }}</span>
     <span class="learning_outcome_id" style="display: none;">&nbsp;</span>
     <span class="criterion_id" style="display: none;"></span>
     <div class="long_description_holder editing empty">
-      <a href="#" class="long_description_link">view longer description</a>
-      <textarea aria-label="Long Description" class="long_description" style="display: none;"></textarea>
+      <a href="#" class="long_description_link">{{ t("view longer description", key="shared.rubric_summary_criterion.links.view_longer_description") }}</a>
+      <textarea aria-label="{{ t("Long Description", key="shared.rubric_summary_criterion.labels.long_description") }}" class="long_description" style="display: none;"></textarea>
     </div>
   </td>
   <td class="points_form">
       <div class="ratings">
-        <div class="rating_holder"><span id="rating_blank" class="rating edge_rating">Full Marks</span></div>
-        <div class="rating_holder"><span id="rating_blank_2" class="rating edge_rating">No Marks</span></div>
+        <div class="rating_holder"><span id="rating_blank" class="rating edge_rating">{{ t("Full Marks", key="shared.rubric_summary_criterion.full_marks") }}</span></div>
+        <div class="rating_holder"><span id="rating_blank_2" class="rating edge_rating">{{ t("No Marks", key="shared.rubric_summary_criterion.no_marks") }}</span></div>
       </div>
       <div class="rating description" style="display: none;"></div>
       <a
         href="#"
         class="rating_comments_dialog_link"
-        title="Click to see full comments"
+        title="{{ t("Click to see full comments", key="shared.rubric_summary_criterion.titles.full_comments") }}"
         style="margin-top: 5px;"
       ><span class="rating rating_custom"></span></a>
       <div class="displaying">
-        <span class="nobr x_out_of_x">
-            <span class="criterion_points" style="display: none;">5</span>/
-            <span class="criterion_points_possible">5</span> pts
+        <span class="nobr x_out_of_x">{{ t_html("%{points}/%{total} pts", key="shared.rubric_summary_criterion.out_of_points", points='
+            <span class="criterion_points" style="display: none;">5</span>', total='
+            <span class="criterion_points_possible">5</span>') }}
         </span>
       </div>
       <div class="ignoring">
@@ -121,27 +132,27 @@
 
   <tr class="summary" style="">
     <td colspan="2" style="padding-right: 10px; text-align: right;">
-      Total Points:
-      <span class='rubric_total' style='display: none;'>5</span> out of <span class='points_possible'>5</span>
+      {{ label("Total Points", key="shared.rubric_summary.labels.total_points") }}
+      {{ t_html("*%{points}* out of **%{total}**", points="5", total="5", wrapper="<span class='rubric_total' style='display: none;'>\\1</span>", wrapper2="<span class='points_possible'>\\1</span>") }}
     </td>
   </tr>
 </tbody>
 </table>
 </div>
 <div class="button-container" style="display: none;">
-  <button class="toggle_full_rubric edit btn">Edit Assessment</button>
+  <button class="toggle_full_rubric edit btn">{{ t("Edit Assessment", key="shared.rubric_summary.buttons.edit_assessment") }}</button>
 </div>
 
               </div>
               <div class="clear"></div>
             </div>
-            <button type="button" class="btn select_rubric_link">Use This Rubric</button>
+            <button type="button" class="btn select_rubric_link">{{ t("Use This Rubric", key="shared.rubric_dialog.buttons.use_this_rubric") }}</button>
           </div>
         </div>
       </td>
     </tr>
   </table>
-  <div style="margin-top: 5px; text-align: right; display: none;"><a href="#" class="cancel_find_rubric_link">Cancel</a></div>
+  <div style="margin-top: 5px; text-align: right; display: none;"><a href="#" class="cancel_find_rubric_link">{{ t("Cancel", key="buttons.cancel") }}</a></div>
   <div style="display: none;">
     <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}" style="display: none;" class="update_rubric_url">&nbsp;</a>
     <a href="/courses/{{ course_id }}/rubric_associations" class="select_rubric_url">&nbsp;</a>
@@ -156,22 +167,22 @@
   <div class="editing">
     <form id="edit_criterion_form" class="no-margin-bottom">
       <div>
-        <label class="rating_form_label">Description
+        <label class="rating_form_label">{{ t("Description") }}
           <textarea class="description" rows="1" name="description"></textarea>
         </label>
         <i class="icon-warning icon-Solid description_error_message"
            aria-hidden="true" style="color: red; display: none">
-          Please include a description
+          {{ t("Please include a description") }}
         </i>
       </div>
       <div>
-        <label class="rating_form_label">Long Description
+        <label class="rating_form_label">{{ t("Long Description") }}
           <textarea class="long_description" rows="4" name="long_description"></textarea>
         </label>
       </div>
       <div class="button-container">
-        <button type="button" class="btn btn button-secondary cancel_button">Cancel</button>
-        <button type="button" class="btn save_button btn-primary">Update Criterion</button>
+        <button type="button" class="btn btn button-secondary cancel_button">{{ t("Cancel") }}</button>
+        <button type="button" class="btn save_button btn-primary">{{ t("Update Criterion") }}</button>
       </div>
     </form>
   </div>
@@ -188,7 +199,7 @@
   ></div>
   <div class="editing">
     <label for="criterion_comments_textarea">
-      Additional Comments:
+      {{ label("Additional Comments", key="shared.rubric_criterion_dialog.labels.additional_comments") }}
     </label>
     <textarea
       id="criterion_comments_textarea"
@@ -196,12 +207,12 @@
       name="criterion_comments"
       style="width: 370px;"></textarea>
     <div class="button-container">
-      <button type="button" class="btn btn button-secondary cancel_button">Cancel</button>
-      <button type="button" class="btn save_button">Update Comments</button>
+      <button type="button" class="btn btn button-secondary cancel_button">{{ t("Cancel") }}</button>
+      <button type="button" class="btn save_button">{{ t("Update Comments") }}</button>
     </div>
   </div>
   <div class="displaying">
-    Additional Comments:
+    {{ label("Additional Comments", key="shared.rubric_criterion_dialog.labels.additional_comments") }}
     <div class="criterion_comments" style="margin-top: 10px;">
     </div>
   </div>
@@ -213,27 +224,27 @@
   <div class="editing">
     <form id="edit_rating_form" class="no-margin-bottom">
       <div class="toggle_for_hide_points">
-        <div><label id='rating_form_score_label' class="rating_form_label">Rating Score</label></div>
-        <span id='rating_form_max_score_label' hidden>Rating max score</span>
+        <div><label id='rating_form_score_label' class="rating_form_label">{{ t("Rating Score") }}</label></div>
+        <span id='rating_form_max_score_label' hidden>{{ t("Rating max score") }}</span>
         <input id="points" aria-labelledby="rating_form_score_label" type="text" size="2" name="points" class="no-margin-bottom span1" />
-        <span class="range_rating">to >
-          <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/>
-        </span>pts
+        <span class="range_rating">{{ t("to") }} >
+          <input aria-label="{{ t("Rating min score") }}" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="{{ t("min") }}"/>
+        </span>{{ t("pts") }}
       </div>
       <div>
-        <label for="rating_form_title" class="rating_form_label">Rating Title</label>
+        <label for="rating_form_title" class="rating_form_label">{{ t("Rating Title") }}</label>
         <input id="rating_form_title" type="text" class="rating_description" style="width: 90%;" name="description"/>
         <i class="icon-warning icon-Solid description_error_message" aria-hidden="true" style="color: red; display: none">
-          Please include a rating title
+          {{ t("Please include a rating title") }}
         </i>
       </div>
       <div>
-        <label for="rating_form_description" class="rating_form_label">Rating Description</label>
+        <label for="rating_form_description" class="rating_form_label">{{ t("Rating Description") }}</label>
         <textarea id="rating_form_description" rows="4" style="width: 90%;" class="rating_long_description" name="rating_long_description" form="edit_rating_form"></textarea>
       </div>
       <div class="button-container">
-        <button type="button" class="btn button-secondary cancel_button">Cancel</button>
-        <button type="button" class="btn btn-primary save_button ok_button">Update Rating</button>
+        <button type="button" class="btn button-secondary cancel_button">{{ t("Cancel") }}</button>
+        <button type="button" class="btn btn-primary save_button ok_button">{{ t("Update Rating") }}</button>
       </div>
     </form>
   </div>
@@ -248,26 +259,26 @@
   >
     <div class="screenreader-only rubric-screenreader-title">
       <h2>
-        Rubric
+        {{ t("Rubric", key="shared.rubric.rubric") }}
       </h2>
     </div>
     <div class="rubric_title">
       <div class="editing" style="text-align: left">
         <label class="rubric-title-label">
-          Title:
+          {{ t("Title:", key="shared.rubric.title") }}
           <input id="rubric-title" type="text" class="no-margin-bottom" name="title"
-                value="Some Rubric"
+                value="{{ t("Some Rubric", key="shared.rubric.defaults.rubric_title") }}"
                 style="width: 200px;" maxlength="255" />
         </label>
         <a href="{{ base_url }}/search/rubrics?q=" style="display: none;" aria-hidden="true">
-          <img alt="" src="{{ find_png }}" /> Find Rubric
+          <img alt="" src="{{ find_png }}" /> {{ t("Find Rubric", key="shared.rubric.links.find_rubric") }}
         </a>
         <div class="editing">
           <i class="icon-warning icon-Solid title_error_message"
             aria-hidden="true"
             style="color: #AE1B1F; padding: 5px 0 5px 35px; vertical-align: middle; font-weight: normal;
                     display: none; align-items: center; gap: 5px; font-size: 14px;">
-            Please include a title
+            {{ t("Please include a title") }}
           </i>
         </div>
       </div>
@@ -276,16 +287,16 @@
         <a href="{{ base_url }}/search/rubrics?q="
            class="find_rubric_link icon-search"
            role="button"
-           style="" title="Find Existing Rubric">
-          Find a Rubric
+           style="" title="{{ t("Find Existing Rubric", key="shared.rubric.titles.find_existing_rubric") }}">
+          {{ t("Find a Rubric", key="shared.rubric.links.find_a_rubric") }}
         </a>
       </div>
 
       <div class="displaying">
-        <span class="title" tabindex="-1">Title</span>
+        <span class="title" tabindex="-1">{{ t("Title", key="shared.rubric.rubric_title") }}</span>
       </div>
       <div class="has-assessments-warning" style="display: none;">
-        You&#39;ve already rated students with this rubric.  Any major changes could affect their assessment results.
+        {{ t("You've already rated students with this rubric.  Any major changes could affect their assessment results.", key="shared.rubric.messages.rubric_in_use2") }}
       </div>
 
       <div style="{% if not can_update %}display: none;{% endif %}" class="links displaying pull-right" >
@@ -293,24 +304,24 @@
           href="/courses/{{ course_id }}/rubrics/%7B%7B%20id%20%7D%7D"
           class=" edit_rubric_link no-print no-hover"
           style=""
-          title="Edit Rubric"
-          aria-label="Edit Rubric"
+          title="{{ t("Edit Rubric", key="shared.rubric.links.edit") }}"
+          aria-label="{{ t("Edit Rubric", key="shared.rubric.links.edit") }}"
           role="button"
         ><i class="icon-edit standalone-icon"></i></a>
         <a
           href="{{ base_url }}/search/rubrics?q="
           class="find_rubric_link no-print no-hover"
           style=""
-          title="Find Another Rubric"
-          aria-label="Find Another Rubric"
+          title="{{ t("Find Another Rubric", key="shared.rubric.links.find_another_rubric") }}"
+          aria-label="{{ t("Find Another Rubric", key="shared.rubric.links.find_another_rubric") }}"
           role="button"
         ><i class="icon-search standalone-icon"></i></a>
           <a
             href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20rubric_association_id%20%7D%7D"
             class="delete_rubric_link no-print no-hover"
             style=""
-            title="Delete Rubric"
-            aria-label="Delete Rubric"
+            title="{{ t("Delete Rubric", key="shared.rubric.links.delete") }}"
+            aria-label="{{ t("Delete Rubric", key="shared.rubric.links.delete") }}"
             role="button"
           ><i class="icon-trash standalone-icon"></i></a>
         <div style="display: none;">
@@ -328,7 +339,7 @@
         </div>
       </div>
       <div style="font-size: 0.8em; display: none"class="links displaying locked">
-        <span style="{% if can_update %}display: none;{% endif %}">Can&#39;t change a rubric once you&#39;ve started using it.</span>
+        <span style="{% if can_update %}display: none;{% endif %}">{{ t("Can't change a rubric once you've started using it.", key="shared.rubric.messages.locked") }}</span>
           <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20association_id%20%7D%7D" class="delete_rubric_url" style="display: none;">&nbsp;</a>
       </div>
     </div>
@@ -336,15 +347,15 @@
     <table class="rubric_table">
       <caption>
         <div class="screenreader-only">
-          <span class="title">Title</span>
+          <span class="title">{{ t("Title", key="shared.rubric.rubric_title") }}</span>
         </div>
       </caption>
       <thead>
         <tr>
-          <th scope="col">Criteria</th>
-          <th scope="col">Ratings</th>
+          <th scope="col">{{ t("Criteria", key="shared.rubric.headers.criteria") }}</th>
+          <th scope="col">{{ t("Ratings", key="shared.rubric.headers.ratings") }}</th>
           <th scope="col" class="toggle_for_hide_points ">
-            Pts
+            {{ t("Pts", key="shared.rubric.headers.points") }}
           </th>
         </tr>
       </thead>
@@ -352,29 +363,29 @@
         
 <tr id="criterion_blank" class="criterion blank  " style="display: none;">
   <td class="criterion_description hover-container pad-box-micro"
-      aria-label="description of criterion">
+      aria-label="{{ t("description of criterion") }}">
     <div class="criterion_description_container">
       <div class="description_content">
         <span class="outcome_sr_content" aria-hidden="true">
           <i class="learning_outcome_flag icon-outcomes" aria-hidden="true"></i>
-          <span class="screenreader-only">This criterion is linked to a Learning Outcome</span>
+          <span class="screenreader-only">{{ t("This criterion is linked to a Learning Outcome") }}</span>
         </span>
         <span role="text">
-          <span class="description description_title">Description of criterion</span>
+          <span class="description description_title">{{ t("Description of criterion", key="shared.rubric_criterion.defaults.description") }}</span>
           <span class="learning_outcome_id" style="display: none;"></span>
           <span class="criterion_id" style="display: none;"></span>
             <div class="long_description small_description"></div>
           <div role="text" class="threshold toggle_for_hide_points ">
-            threshold:
-            <span class="mastery_points">5</span> pts
+            {{ label("threshold", key="shared.rubric_criterion.labels.threshold") }}
+            {{ t_html("%{points} pts", key="shared.rubric_criterion.points", points='<span class="mastery_points">5</span>') }}
           </div>
         </span>
         <div class="hide_when_learning_outcome hidden">
           <div class="criterion_use_range_div editing toggle_for_hide_points ">
-            <label class="criterion_range_label" aria-label="Range">
+            <label class="criterion_range_label" aria-label="{{ t("Range") }}">
               <input type="checkbox" class="criterion_use_range" />
               <span aria-hidden="true">
-                Range
+                {{ t("Range") }}
               </span>
             </label>
           </div>
@@ -382,12 +393,12 @@
       </div>
 
       <div class="links editing">
-          <a href="#" class="edit_criterion_link" role="button"><i class="icon-edit standalone-icon"></i><span class="screenreader-only">Edit criterion description</span></a>
-          <a href="#" class="delete_criterion_link" role="button"><i class="icon-trash standalone-icon"></i><span class="screenreader-only">Delete criterion row</span></a>
+          <a href="#" class="edit_criterion_link" role="button"><i class="icon-edit standalone-icon"></i><span class="screenreader-only">{{ t("Edit criterion description") }}</span></a>
+          <a href="#" class="delete_criterion_link" role="button"><i class="icon-trash standalone-icon"></i><span class="screenreader-only">{{ t("Delete criterion row") }}</span></a>
       </div>
     </div>
   </td>
-  <td style="padding: 0;" aria-label="criterion ratings">
+  <td style="padding: 0;" aria-label="{{ t("criterion ratings") }}">
       <div class="ratings" style="">
           <div class="rating edge_rating
                 
@@ -398,23 +409,23 @@
                 <span role="text" class="rating-content-wrapper">
                   <span class="nobr toggle_for_hide_points ">
                     <span class="points">5</span>
-                    <span class="range_rating" style="display: none;">to ><span class="min_points">0</span></span> pts
+                    <span class="range_rating" style="display: none;">{{ t("to") }} ><span class="min_points">0</span></span> {{ t("pts") }}
                   </span>
-                  <span class="description rating_description_value">Full Marks</span>
+                  <span class="description rating_description_value">{{ t("Full Marks", key="shared.rubric_criterion.full_marks") }}</span>
                   <span class="rating_long_description small_description"></span>
                 </span>
                 <span class="rating_id" style="display: none;">blank</span>
                   <div class="editing links">
-                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="{{ t("Edit rating") }}">
                       <i class="icon-edit standalone-icon" aria-hidden="true"></i>
                     </a>
-                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" aria-hidden=true >
+                    <a href="#" class="delete_rating_link" role="button" aria-label="{{ t("Delete rating") }}" aria-hidden=true >
                       <i class="icon-trash standalone-icon" aria-hidden="true"></i>
                     </a>
                   </div>
               </div>
                 <div class="editing links add_rating_link">
-                  <a href="#" class="add_rating_link_after" aria-label="Add rating" role="button"><i class="icon-add icon-Solid"></i></a>
+                  <a href="#" class="add_rating_link_after" aria-label="{{ t("Add rating") }}" role="button"><i class="icon-add icon-Solid"></i></a>
                 </div>
             </div>
           </div>
@@ -427,17 +438,17 @@
                 <span role="text" class="rating-content-wrapper">
                   <span class="nobr toggle_for_hide_points ">
                     <span class="points">0</span>
-                    <span class="range_rating" style="display: none;">to ><span class="min_points">0</span></span> pts
+                    <span class="range_rating" style="display: none;">{{ t("to") }} ><span class="min_points">0</span></span> {{ t("pts") }}
                   </span>
-                  <span class="description rating_description_value">No Marks</span>
+                  <span class="description rating_description_value">{{ t("No Marks", key="shared.rubric_criterion.no_marks") }}</span>
                   <span class="rating_long_description small_description"></span>
                 </span>
                 <span class="rating_id" style="display: none;">blank_2</span>
                   <div class="editing links">
-                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="{{ t("Edit rating") }}">
                       <i class="icon-edit standalone-icon" aria-hidden="true"></i>
                     </a>
-                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" aria-hidden=true >
+                    <a href="#" class="delete_rating_link" role="button" aria-label="{{ t("Delete rating") }}" aria-hidden=true >
                       <i class="icon-trash standalone-icon" aria-hidden="true"></i>
                     </a>
                   </div>
@@ -446,21 +457,14 @@
           </div>
       </div>
       <div style="display: none; font-size: 0.8em; margin: 5px;" class="custom_ratings">
-        This area will be used by the assessor to leave comments related to this criterion.
+        {{ t("This area will be used by the assessor to leave comments related to this criterion.") }}
       </div>
   </td>
   <td class="nobr points_form toggle_for_hide_points "
-      aria-label="criterion points">
+      aria-label="{{ t("criterion points") }}">
     <div class="editing" style="white-space: normal">
       <span style="white-space: nowrap; font-size: 0.8em">
-          
-            <input
-              type="text"
-              aria-label="Points"
-              value="5"
-              class="criterion_points span1 no-margin-bottom"
-            />
-           pts
+          {{ t_html("%{points} pts", key="shared.rubric_criterion.points", points=crit_points_input) }}
       </span><br />
     </div>
     <div class="displaying" role="text">
@@ -468,15 +472,15 @@
         <span class="criterion_rating_points_holder" style="display: none;">
           <span class="criterion_rating_points">&nbsp;</span> /
         </span>
-        <span class="display_criterion_points">5</span> pts<br />
+        {{ t_html("%{points} pts", key="shared.rubric_criterion.points", points='<span class="display_criterion_points">5</span>') }}<br />
       </span>
     </div>
     <div class="ignoring">
       <span> -- </span>
     </div>
     <div class="criterion_comments">
-        <a href="#" class="no-hover criterion_comments_link" title="Additional Comments">
-          <img alt="Additional Comments" src="{{ rubric_comment_png }}" />
+        <a href="#" class="no-hover criterion_comments_link" title="{{ t("Additional Comments") }}">
+          <img alt="{{ t("Additional Comments") }}" src="{{ rubric_comment_png }}" />
         </a>
         <div class="custom_rating" style="display: none;"></div>
     </div>
@@ -486,56 +490,52 @@
       </tbody>
     </table>
 
-    <div class="rubric-footer" aria-label="Rubric criteria configuration">
+    <div class="rubric-footer" aria-label="{{ t("Rubric criteria configuration") }}">
       <div class="editing pull-left">
         <span id="add_criterion_holder" class="criterion_link"></span>
       </div>
       <div class="total_points_holder toggle_for_hide_points "
         style="">
-        <span role="text">Total Points:
-            <span class="rubric_total">
-              5
-            </span>
- <span class="assessing">out of 5</span>        </span>
+        <span role="text">{{ label("Total Points", key="shared.rubric.labels.total_points") }}{{ t_html("%{points} *out of %{total}*", key="shared.rubric.out_of", wrapper='<span class="assessing">\\1</span>', points=total_points_html, total="5") }}        </span>
       </div>
     </div>
   </div>
   <div id="edit_rubric" style="display: none;">
-    <form id="edit_rubric_form" class="edit-rubric-form no-margin-bottom" aria-label="Rubric configuration">
+    <form id="edit_rubric_form" class="edit-rubric-form no-margin-bottom" aria-label="{{ t("Rubric configuration") }}">
       <div class="rubric_custom_ratings" style="">
         <label>
           <input type="checkbox" id="rubric_custom_rating" class="rubric_custom_rating" />
-          I&#39;ll write free-form comments when assessing students
+          {{ t("I'll write free-form comments when assessing students") }}
         </label>
       </div>
         {% if non_scoring_rubrics %}<div class="hide_points" style="">
           <label>
             <input type="checkbox" id="hide_points" name="hide_points" class="hide_points_checkbox" />
-            Remove points from rubric
+            {{ t("Remove points from rubric") }}
           </label>
         </div>
         <div class="hide_outcome_results" style="">
           <label>
             <input type="checkbox" id="hide_outcome_results" class="hide_outcome_results_checkbox" />
-            Don&#39;t post Outcomes results to Learning Mastery Gradebook
+            {{ t("Don't post Outcomes results to Learning Mastery Gradebook") }}
           </label>
         </div>{% endif %}
         {% if show_grading %}<div class="rubric_grading" style="">
           <label>
             <input type="checkbox" id="grading_rubric" class="grading_rubric_checkbox" />
-            Use this rubric for assignment grading
+            {{ t("Use this rubric for assignment grading", key="shared.rubric.labels.grading_rubric") }}
           </label>
         </div>{% endif %}
       <div class="totalling_rubric" style="">
         <label>
           <input type="checkbox" id="totalling_rubric" class="totalling_rubric_checkbox" />
-          Hide score total for assessment results
+          {{ t("Hide score total for assessment results") }}
         </label>
       </div>
       <div class="ic-Action-header ic-Action-header--half-margin">
         <div class="ic-Action-header__Primary">
-          <button type="button" class="Button cancel_button">Cancel</button>
-          <button type="submit" class="Button Button--primary save_button">Create Rubric</button>
+          <button type="button" class="Button cancel_button">{{ t("Cancel", key="buttons.cancel") }}</button>
+          <button type="submit" class="Button Button--primary save_button">{{ t("Create Rubric", key="shared.rubric.buttons.create") }}</button>
         </div>
       </div>
     </form>
@@ -544,6 +544,6 @@
 
   {% if show_external_tools_div %}<div id="assignment_external_tools"></div>{% endif %}
     {% if can_update %}<div style="text-align: center; font-size: 1.2em; margin-top: 10px; display: none;">
-      <a href="/courses/{{ course_id }}/rubrics" class="add_rubric_link rubric" style="{% if has_active_rubric %}display: none;{% endif %}">Assign Rubric</a>
+      <a href="/courses/{{ course_id }}/rubrics" class="add_rubric_link rubric" style="{% if has_active_rubric %}display: none;{% endif %}">{{ t("Assign Rubric", key="shared.rubrics_component.links.assign_rubric") }}</a>
     </div>{% endif %}
 {% if has_module_tags %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}

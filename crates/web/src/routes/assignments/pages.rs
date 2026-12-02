@@ -131,6 +131,9 @@ fn templates() -> &'static Environment<'static> {
             }
             Ok(())
         });
+        e.add_function("t", crate::page::layout::template_t);
+        e.add_function("label", crate::page::layout::template_label);
+        e.add_function("t_html", crate::page::layout::template_t_html);
         e.add_template("edit.html", include_str!("../../../templates/assignments/edit.html"))
             .expect("edit.html template");
         e.add_template(
@@ -1547,54 +1550,59 @@ fn page_encryption_key(req: &Req) -> Result<&str, Fallback> {
         .ok_or(Fallback("no encryption key"))
 }
 
-fn readable_submission_types(raw: Option<&str>) -> Option<String> {
+fn readable_submission_types(l: &str, raw: Option<&str>) -> Option<String> {
     let s = raw.unwrap_or("").trim();
     if s.is_empty() || matches!(s, "none" | "not_graded" | "wiki_page") {
         return None;
     }
-    let parts: Vec<&str> = s
+    let parts: Vec<String> = s
         .split(',')
-        .filter_map(|t| match t.trim() {
-            "online_quiz" => Some("a quiz"),
-            "online_upload" => Some("a file upload"),
-            "online_text_entry" => Some("a text entry box"),
-            "online_url" => Some("a website url"),
-            "student_annotation" => Some("a student annotation"),
-            "discussion_topic" => Some("a discussion post"),
-            "wiki_page" => Some("a content page"),
-            "media_recording" => Some("a media recording"),
-            "on_paper" => Some("on paper"),
-            "external_tool" => Some("an external tool"),
-            "peer_review" => Some("a peer review"),
-            _ => None,
+        .filter_map(|t| {
+            let (key, default) = match t.trim() {
+                "online_quiz" => ("submission_types.a_quiz", "a quiz"),
+                "online_upload" => ("submission_types.a_file_upload", "a file upload"),
+                "online_text_entry" => ("submission_types.a_text_entry_box", "a text entry box"),
+                "online_url" => ("submission_types.a_website_url", "a website url"),
+                "student_annotation" => ("student_annotation", "a student annotation"),
+                "discussion_topic" => ("submission_types.a_discussion_post", "a discussion post"),
+                "wiki_page" => ("submission_types.a_content_page", "a content page"),
+                "media_recording" => ("submission_types.a_media_recording", "a media recording"),
+                "on_paper" => ("submission_types.on_paper", "on paper"),
+                "external_tool" => ("submission_types.external_tool", "an external tool"),
+                "peer_review" => ("submission_types.peer_review", "a peer review"),
+                _ => return None,
+            };
+            Some(crate::i18n::t(l, &format!("assignment.{key}"), default, &[]))
         })
         .collect();
-    to_sentence(&parts, " or ")
+    to_sentence(l, &parts.iter().map(String::as_str).collect::<Vec<_>>(), true)
 }
 
-fn to_sentence(parts: &[&str], last_sep: &str) -> Option<String> {
+/// `Array#to_sentence` (`:or` for Canvas' `ToSentenceWithSimpleOr`)
+fn to_sentence(l: &str, parts: &[&str], or: bool) -> Option<String> {
+    let conn = |name: &str, default: &str| {
+        let key = if or && name != "words_connector" { format!("support.array.or.{name}") } else { format!("support.array.{name}") };
+        crate::i18n::t(l, &key, default, &[])
+    };
     match parts.len() {
         0 => None,
         1 => Some(parts[0].to_string()),
-        2 => Some(format!("{}{}{}", parts[0], last_sep, parts[1])),
-        n => {
-            let head = parts[..n - 1].join(", ");
-            let connector = if last_sep == " or " { ", or " } else { ", and " };
-            Some(format!("{head}{connector}{}", parts[n - 1]))
-        }
+        2 => Some(format!("{}{}{}", parts[0], conn("two_words_connector", if or { " or " } else { " and " }), parts[1])),
+        n => Some(format!(
+            "{}{}{}",
+            parts[..n - 1].join(&conn("words_connector", ", ")),
+            conn("last_word_connector", if or { ", or " } else { ", and " }),
+            parts[n - 1]
+        )),
     }
 }
 
-fn format_points_display(pts: Option<f64>) -> String {
+/// `n(round_if_whole(points)) || t(:no_points, "None")`
+fn format_points_display(l: &str, pts: Option<f64>) -> String {
     match pts {
-        None => "None".into(),
-        Some(v) => {
-            if (v - v.round()).abs() < 1e-9 {
-                format!("{}", v.round() as i64)
-            } else {
-                format!("{v}")
-            }
-        }
+        None => crate::i18n::t(l, "assignments.show.no_points", "None", &[]),
+        Some(v) if (v - v.round()).abs() < 1e-9 => format!("{}", v.round() as i64),
+        Some(v) => format!("{v}").replace('.', &crate::i18n::t(l, "number.format.separator", ".", &[])),
     }
 }
 
@@ -1650,6 +1658,7 @@ async fn override_list_rows(
     can_manage: bool,
     cr_enabled: bool,
     now: NaiveDateTime,
+    l: &str,
 ) -> Result<(Vec<Value>, Option<NaiveDateTime>), Fallback> {
     struct Date {
         id: Option<i64>,
@@ -1763,7 +1772,7 @@ async fn override_list_rows(
             everyone.retain(|d| !d.base);
         }
         let mut e = everyone.swap_remove(0);
-        e.title = Some(if result.is_empty() { "Everyone" } else { "Everyone else" }.to_string());
+        e.title = Some(crate::i18n::t_inferred(l, if result.is_empty() { "Everyone" } else { "Everyone else" }, &[]));
         result.push(e);
     }
     // Rails' stable `sort_by`: dated first, ascending, undated last
@@ -1780,15 +1789,19 @@ async fn override_list_rows(
         .into_iter()
         .map(|d| {
             let due_for = match d.id.and_then(|id| counts.get(&id)) {
-                Some(1) => "1 student".to_string(),
-                Some(n) => format!("{n} students"),
+                Some(&n) => crate::i18n::t_count(l, "assignment_override.student_count", "%{count} student", "%{count} students", n, &[]),
                 None => d.title.clone().unwrap_or_else(|| {
-                    if multiple_due_dates { "Everyone else" } else { "Everyone" }.to_string()
+                    if multiple_due_dates {
+                        crate::i18n::t(l, "overrides.everyone_else", "Everyone else", &[])
+                    } else {
+                        crate::i18n::t(l, "overrides.everyone", "Everyone", &[])
+                    }
                 }),
             };
-            let (d_str, d_sr, d_tip) = format_override_date_cell(d.due_at, now, true);
-            let (u_str, u_sr, u_tip) = format_override_date_cell(d.unlock_at, now, false);
-            let (l_str, l_sr, l_tip) = format_override_date_cell(d.lock_at, now, false);
+            let na = crate::i18n::t_inferred(l, "N/A", &[]);
+            let (d_str, d_sr, d_tip) = format_override_date_cell(d.due_at, now, true, &na);
+            let (u_str, u_sr, u_tip) = format_override_date_cell(d.unlock_at, now, false, &na);
+            let (l_str, l_sr, l_tip) = format_override_date_cell(d.lock_at, now, false, &na);
             json!({
                 "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
                 "due_for": due_for,
@@ -1861,9 +1874,10 @@ fn format_override_date_cell(
     dt: Option<NaiveDateTime>,
     now: NaiveDateTime,
     is_due: bool,
+    na: &str,
 ) -> (String, String, Option<String>) {
     match dt {
-        None => ("-".into(), "N/A".into(), None),
+        None => ("-".into(), na.into(), None),
         Some(t) => {
             let full = datetime_string_utc(t, now);
             let display = if is_due && is_fancy_midnight(t) {
@@ -1889,7 +1903,7 @@ fn ruby_round_if_whole_attr(pts: Option<f64>) -> String {
 // ---------------------------------------------------------------------------
 
 async fn show_assignment_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_asg: String,
     headers: axum::http::HeaderMap,
@@ -1900,6 +1914,7 @@ async fn show_assignment_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
+    req.ctx.localized = true;
     let shell = if borderless {
         Shell::load_borderless(&req).await?
     } else {
@@ -2158,6 +2173,10 @@ async fn show_assignment_inner(
     let has_pr_sub = store::peer_review_sub_for_parent(pool, asg_id).await?.is_some();
     let title = a_row.title.clone().unwrap_or_default();
 
+    // only the classic teacher view puts its strings through the catalogue
+    if shell.locale != "en" && !is_admin {
+        return Err(Fallback("assignments#show student view in a locale"));
+    }
     // --- Branch A: A2 Student View (`render_a2_student_view?`) ---
     if a2_student
         && !is_admin
@@ -2604,6 +2623,9 @@ async fn show_assignment_inner(
         );
     }
     if is_external_tool {
+        if shell.locale != "en" {
+            return Err(Fallback("assignments#show view in a locale"));
+        }
         // `content_tag_redirect` runs before the RCE env and the A2 teacher views
         let desc = a_row.description.as_deref().unwrap_or("");
         tool_page::guard(
@@ -2705,6 +2727,9 @@ async fn show_assignment_inner(
 
     // --- Branch B: A2 Teacher View ---
     if a2_teacher && a2_param_ok {
+        if shell.locale != "en" {
+            return Err(Fallback("assignments#show view in a locale"));
+        }
         let page = ctx.page_k5_mode(
             &shell,
             Page {
@@ -2735,6 +2760,9 @@ async fn show_assignment_inner(
         return Ok(resp);
     }
     if a2_enh_teacher {
+        if shell.locale != "en" {
+            return Err(Fallback("assignments#show view in a locale"));
+        }
         let page = ctx.page_k5_mode(
             &shell,
             Page {
@@ -2766,9 +2794,18 @@ async fn show_assignment_inner(
     }
 
     // --- Branch C: Classic Teacher View ---
+    let l = shell.locale.as_str();
+    // `_submit_assignment`'s strings aren't through the catalogue yet
+    if can_submit && l != "en" {
+        return Err(Fallback("assignments#show teacher submit form in a locale"));
+    }
     let active_rubric =
         super::rubric_views::load_active_rubric(&req, &shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
+    // the active rubric's partial isn't through the catalogue yet
+    if has_active_rubric && l != "en" {
+        return Err(Fallback("assignments#show teacher active rubric in a locale"));
+    }
     let enh_rubrics_site = fenv
         .feature_enabled(&site_admin_target, "enhanced_rubrics_assignments")
         .await?;
@@ -2845,6 +2882,10 @@ async fn show_assignment_inner(
             .iter()
             .any(|o| o.due_at.is_some() || o.unlock_at.is_some() || o.lock_at.is_some());
     if has_any_date {
+        // the override table's dates aren't localized yet
+        if l != "en" {
+            return Err(Fallback("assignments#show teacher dates in a locale"));
+        }
         let cmeta = store::course_write_meta(pool, course_id).await?;
         if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
             return Err(Fallback("assignments#show non-UTC course time zone"));
@@ -3012,7 +3053,7 @@ async fn show_assignment_inner(
         false,
     );
     let (ov_rows, viewer_due_at) =
-        override_list_rows(pool, course_id, asg_id, a_row, !active_ovs.is_empty(), can_manage, cr_enabled, now).await?;
+        override_list_rows(pool, course_id, asg_id, a_row, !active_ovs.is_empty(), can_manage, cr_enabled, now, l).await?;
 
     // Sidebar data
     let can_view_grades = ctx.can("view_all_grades");
@@ -3046,6 +3087,10 @@ async fn show_assignment_inner(
         st.contains("online_upload") || st.contains("online_text_entry") || st.contains("online_url")
     });
     let show_download_submissions = submitted_count > 0 && st_supports_dl && downloadable;
+    // `_submission_download` and the re-submission count aren't through the catalogue yet
+    if (show_download_submissions || resubmitted_count > 0) && l != "en" {
+        return Err(Fallback("assignments#show teacher sidebar downloads in a locale"));
+    }
     let submissions_downloaded = if show_download_submissions {
         store::assignment_submissions_downloads(pool, asg_id).await? > 0
     } else {
@@ -3068,14 +3113,14 @@ async fn show_assignment_inner(
     let show_paces_notice =
         course_setting_bool(course_env.settings.as_deref(), "enable_course_paces") && in_module;
     let description_html = if desc_raw.trim().is_empty() {
-        "No additional details were added for this assignment.".to_string()
+        crate::i18n::t_inferred(l, "No additional details were added for this assignment.", &[])
     } else {
         desc_raw.to_string()
     };
     // `allowed_extensions.to_sentence` when the assignment takes uploads
     let file_types_display = if a_row.submission_types.as_deref().is_some_and(|st| st.contains("online_upload")) {
         let exts = allowed_extensions(a_row)?;
-        to_sentence(&exts.iter().map(String::as_str).collect::<Vec<_>>(), " and ")
+        to_sentence(l, &exts.iter().map(String::as_str).collect::<Vec<_>>(), false)
     } else {
         None
     };
@@ -3146,6 +3191,7 @@ async fn show_assignment_inner(
                 show_external_tools_div => true,
                 active_rubric_html => &active_rubric_html,
                 has_active_rubric => has_active_rubric,
+                locale => l,
             })
             .map_err(|_| Fallback("rubrics_component render"))?
     } else {
@@ -3176,8 +3222,8 @@ async fn show_assignment_inner(
             can_direct_share => can_direct_share,
             description_html => &description_html,
             restrict_quantitative_data => false,
-            points_display => format_points_display(a_row.points_possible),
-            submitting_display => readable_submission_types(a_row.submission_types.as_deref()).unwrap_or_else(|| "Nothing".into()),
+            points_display => format_points_display(l, a_row.points_possible),
+            submitting_display => readable_submission_types(l, a_row.submission_types.as_deref()).unwrap_or_else(|| crate::i18n::t(l, "assignments.show.no_submission", "Nothing", &[])),
             file_types_display => file_types_display,
             allowed_attempts => allowed_attempts,
             show_paces_notice => show_paces_notice,
@@ -3192,6 +3238,7 @@ async fn show_assignment_inner(
             legacy_rubrics_html => &legacy_rubrics_html,
             show_rubric_self_assessment => false,
             has_module_tags => in_module,
+            locale => l,
             show_submit_button => show_submit_button,
             submit_button_text => submit_button_text,
             submit_late_class => submit_late_class,
@@ -3226,6 +3273,7 @@ async fn show_assignment_inner(
             graded_count => graded_count,
             resubmitted_count => resubmitted_count,
             show_crs_graphs => ctx.can("view_all_grades") && triggers_mastery_paths,
+            locale => l,
         })
         .map_err(|_| Fallback("show_sidebar render"))?;
 
@@ -3275,7 +3323,7 @@ async fn show_assignment_inner(
             env,
             crumbs: vec![
                 Crumb::link(
-                    "Assignments",
+                    crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]),
                     format!("/courses/{course_id}/assignments"),
                 ),
                 Crumb::link(
@@ -3876,8 +3924,8 @@ async fn show_classic_student_view(
                 format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, now);
             Some(tool_page::Overview {
                 due: eff_due_at.map(|d| (present_date_utc(d, now, false), present_time_utc(d))),
-                points: (!rqd).then(|| format_points_display(a_row.points_possible)),
-                submitting: readable_submission_types(a_row.submission_types.as_deref()).unwrap_or_default(),
+                points: (!rqd).then(|| format_points_display("en", a_row.points_possible)),
+                submitting: readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
                 available: available.map(|a| (a, duration)),
             })
         } else {
@@ -4102,7 +4150,7 @@ async fn show_classic_student_view(
     let allowed_ext_vec = allowed_extensions(a_row)?;
     let file_types_display = if has_online_upload && !allowed_ext_vec.is_empty() {
         let refs: Vec<&str> = allowed_ext_vec.iter().map(String::as_str).collect();
-        to_sentence(&refs, " and ")
+        to_sentence("en", &refs, false)
     } else {
         None
     };
@@ -4246,9 +4294,9 @@ async fn show_classic_student_view(
             locked_due_display => locked_due_display,
             locked_points_display => format_locked_points(a_row.points_possible),
             restrict_quantitative_data => rqd,
-            points_display => format_points_display(a_row.points_possible),
+            points_display => format_points_display("en", a_row.points_possible),
             expects_submission_or_external => expects_submission_or_external,
-            submitting_display => readable_submission_types(a_row.submission_types.as_deref()).unwrap_or_default(),
+            submitting_display => readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
             file_types_display => file_types_display,
             current_attempts => current_attempts,
             allowed_attempts => allowed_attempts,
@@ -4398,7 +4446,7 @@ async fn show_classic_student_view(
                 show_grade => show_grade,
                 grade_display => grade_display,
                 rqd_grade => rqd_grade.is_some(),
-                points_possible_display => format_points_display(a_row.points_possible),
+                points_possible_display => format_points_display("en", a_row.points_possible),
                 graded_anonymously => sub.graded_anonymously == Some(true),
                 has_rubric_assessment => has_rubric_assessment,
                 has_peer_reviews => a_row.peer_reviews && sub.user_id == me,
@@ -4522,11 +4570,12 @@ fn append_index_edit_query(mut loc: String, params: &crate::api::Params) -> Stri
     loc
 }
 
-async fn new_assignment_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("assignments#new format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load_k5_tz(&req).await?;
     let ctx = CourseShell::load_opts(
         &req,
@@ -4573,6 +4622,9 @@ async fn new_assignment_inner(req: Req, raw_course: String, headers: axum::http:
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
     if enh_edit {
+        if shell.locale != "en" {
+            return Err(Fallback("assignments enhanced edit in a locale"));
+        }
         let mut env = Map::new();
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), Value::Null);
@@ -4596,7 +4648,7 @@ async fn new_assignment_inner(req: Req, raw_course: String, headers: axum::http:
 }
 
 async fn edit_assignment_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_asg: String,
     headers: axum::http::HeaderMap,
@@ -4606,6 +4658,7 @@ async fn edit_assignment_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load_k5_tz(&req).await?;
     let ctx = CourseShell::load_opts(
         &req,
@@ -4649,6 +4702,9 @@ async fn edit_assignment_inner(
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
     if enh_edit {
+        if shell.locale != "en" {
+            return Err(Fallback("assignments enhanced edit in a locale"));
+        }
         let mut env = Map::new();
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), json!(raw_asg));
@@ -5590,6 +5646,38 @@ async fn render_classic_edit_or_new(
         .url_for("images/find.png")
         .unwrap_or_else(|| "/images/find.png".into());
 
+    let l = shell.locale.as_str();
+    // `I18n.n`: the locale's decimal separator (the bounds stay under 1,000)
+    let sep = crate::i18n::lookup(l, "number.format.separator").unwrap_or_else(|| ".".into());
+    let localized_rows: Vec<serde_json::Value> = gs_form
+        .rows
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            for k in ["upper", "lower", "lower_raw"] {
+                if let Some(v) = r.get(k).and_then(serde_json::Value::as_str).map(|v| v.replace('.', &sep)) {
+                    r[k] = json!(v);
+                }
+            }
+            r
+        })
+        .collect();
+    // `ot :add_to_module, "Add %{item} to *module*"` around the type select
+    let add = crate::i18n::t_wrapped(
+        l,
+        "shared.select_content_dialog.add_to_module",
+        "Add %{item} to *module*",
+        &[("item", "\u{1}")],
+        &[r#"<span class="holder_name">\1</span>"#],
+    );
+    let (add_before, add_after) = add.split_once('\u{1}').ok_or(Fallback("assignments#edit add_to_module"))?;
+    let (add_before, add_after) = (add_before.to_string(), add_after.to_string());
+    let to_range = crate::i18n::t(
+        l,
+        "shared.grading_standard.range_of_numbers",
+        "%{lower_number} to %{higher_number}",
+        &[("lower_number", ""), ("higher_number", "")],
+    );
     let content = templates()
         .get_template("edit.html")
         .map_err(|_| Fallback("edit.html template"))?
@@ -5603,36 +5691,42 @@ async fn render_classic_edit_or_new(
             gs_title => &gs_form.title,
             gs_read_only => gs_form.read_only,
             gs_first_name => &gs_form.first_name,
-            gs_rows => &gs_form.rows,
+            gs_rows => &localized_rows,
+            gs_default => gs_form.id.is_none(),
             find_png => &find_png,
+            locale => &shell.locale,
+            add_before => minijinja::Value::from_safe_string(add_before.clone()),
+            add_after => minijinja::Value::from_safe_string(add_after.clone()),
+            to_range => &to_range,
         })
         .map_err(|_| Fallback("edit.html render"))?;
 
+    let create_title = crate::i18n::t_inferred(l, "Create Assignment", &[]);
     let page_title = match asg_id {
-        None => "Create Assignment".to_string(),
+        None => create_title,
         Some(aid) => {
             if rows.assignments.get(&aid).and_then(|a| a.title.as_deref()).is_none() {
-                "Create Assignment".to_string()
+                create_title
             } else {
-                "Edit Assignment".to_string()
+                crate::i18n::t_inferred(l, "Edit Assignment", &[])
             }
         }
     };
     let mut crumbs = vec![Crumb::link(
-        "Assignments",
+        crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]),
         format!("/courses/{course_id}/assignments"),
     )];
     match asg_id {
         None => {
-            crumbs.push(Crumb::text(if instui_nav {
-                "Create New Assignment"
-            } else {
-                "Create new"
-            }));
+            crumbs.push(Crumb::text(crate::i18n::t_inferred(
+                l,
+                if instui_nav { "Create New Assignment" } else { "Create new" },
+                &[],
+            )));
         }
         Some(aid) => {
             if instui_nav {
-                crumbs.push(Crumb::text("Edit Assignment"));
+                crumbs.push(Crumb::text(crate::i18n::t_inferred(l, "Edit Assignment", &[])));
             } else {
                 let t = rows
                     .assignments

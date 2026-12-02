@@ -54,7 +54,7 @@ fn templates() -> &'static Environment<'static> {
 /// i18nliner infers from `default`. With `wrapper`, the escaped text's
 /// `*runs*` become the wrapper's HTML (`\\1` is the run) and the result is
 /// safe HTML.
-fn template_t(state: &minijinja::State, default: String, kwargs: minijinja::value::Kwargs) -> Result<Tpl, minijinja::Error> {
+pub(crate) fn template_t(state: &minijinja::State, default: String, kwargs: minijinja::value::Kwargs) -> Result<Tpl, minijinja::Error> {
     let locale = state.lookup("locale").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en".into());
     let key: Option<String> = kwargs.get("key")?;
     let wrapper: Option<String> = kwargs.get("wrapper")?;
@@ -75,6 +75,48 @@ fn template_t(state: &minijinja::State, default: String, kwargs: minijinja::valu
         Some(k) => crate::i18n::t(&locale, &k, &default, &vars),
         None => crate::i18n::t_inferred(&locale, &default, &vars),
     }))
+}
+
+/// `before_label(key, default)` in a template: the label's translation
+/// through `#before_label_wrapper` ("%{text}:").
+pub(crate) fn template_label(state: &minijinja::State, default: String, kwargs: minijinja::value::Kwargs) -> Result<Tpl, minijinja::Error> {
+    let locale = state.lookup("locale").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en".into());
+    let key: String = kwargs.get("key")?;
+    kwargs.assert_all_used()?;
+    Ok(Tpl::from(crate::i18n::before_label(&locale, &crate::i18n::t(&locale, &key, &default, &[]))))
+}
+
+/// `t(key, default, var: html_safe)` in a template: the escaped translation
+/// with each (already safe) HTML var put in as is. Without `key`, the key
+/// i18nliner infers from `default`; `wrapper`/`wrapper2` wrap `*`/`**` runs.
+pub(crate) fn template_t_html(state: &minijinja::State, default: String, kwargs: minijinja::value::Kwargs) -> Result<Tpl, minijinja::Error> {
+    let locale = state.lookup("locale").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en".into());
+    let key: Option<String> = kwargs.get("key")?;
+    let key = key.or_else(|| crate::i18n::inferred_key(&default)).unwrap_or_default();
+    let wrappers: Vec<String> = ["wrapper", "wrapper2"]
+        .iter()
+        .map(|n| kwargs.get::<Option<String>>(n))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut html = Vec::new();
+    for name in kwargs.args() {
+        if !matches!(name, "key" | "wrapper" | "wrapper2") {
+            let v: String = kwargs.get(name)?;
+            html.push((name.to_string(), v));
+        }
+    }
+    kwargs.assert_all_used()?;
+    let marks: Vec<(String, String)> = html.iter().enumerate().map(|(i, (n, _))| (n.clone(), format!("\u{1}{i}\u{1}"))).collect();
+    let vars: Vec<(&str, &str)> = marks.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let escaped = crate::redirect::html_escape(&crate::i18n::t(&locale, &key, &default, &vars));
+    let wrappers: Vec<&str> = wrappers.iter().map(String::as_str).collect();
+    let mut out = crate::i18n::wrap(&escaped, &wrappers);
+    for (i, (_, v)) in html.iter().enumerate() {
+        out = out.replace(&format!("\u{1}{i}\u{1}"), v);
+    }
+    Ok(Tpl::from_safe_string(out))
 }
 
 macro_rules! svg {

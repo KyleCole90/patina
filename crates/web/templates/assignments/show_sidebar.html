@@ -1,6 +1,6 @@
 <div id="sidebar_content">
 {% if can_view_grades or can_grade %}<ul class='page-action-list'>
-  <h2>Related Items</h2>
+  <h2>{{ t("Related Items", key="assignments.grade_assignment.titles.related_items") }}</h2>
   {% if can_view_speed_grader_link %}<li id="assignment-speedgrader-link">
       <div id="student_group_filter_mount_point"></div>
       <div id="speed_grader_link_mount_point"></div>
@@ -37,12 +37,12 @@
 </form>{% endif %}</li>
   {% endif %}{% if show_legacy_peer_reviews_link %}<li>
       <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews"
-        class="assignment_peer_reviews_link icon-peer-review">Peer Reviews</a>
+        class="assignment_peer_reviews_link icon-peer-review">{{ t("Peer Reviews", key="assignments.grade_assignment.links.peer_reviews") }}</a>
     </li>
   {% endif %}</ul>
 {% if can_grade and submitted_count > 0 %}<div style="margin-top: 10px;">
     <span class="graded_count" id="ratio_of_submissions_graded" style="{% if graded_count < submitted_count %}font-weight: bold;{% endif %}">
-      {{ graded_count }} <span style="font-size: 0.8em;">out of</span> {{ submitted_count }} Submissions Graded
+      {{ t_html("%{graded_count} *out of* %{total} Submissions Graded", key="assignments.grade_assignment.graded_count", wrapper='<span style="font-size: 0.8em;">\\1</span>', graded_count=graded_count|string, total=submitted_count|string) }}
     </span>
     {% if resubmitted_count == 1 %}<b><br />1 Ungraded Re-submission</b>
     {% elif resubmitted_count > 1 %}<b><br />{{ resubmitted_count }} Ungraded Re-submissions</b>

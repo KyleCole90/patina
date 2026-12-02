@@ -20,7 +20,7 @@
 </style>
 
 {% if omit_from_final_grade %}<div class="alert alert-info omit-from-final-warning">
-    This assignment does not count toward the final grade.
+    {{ t("This assignment does not count toward the final grade.") }}
   </div>
 {% endif %}<div id="assignment_show" class="assignment content_underline_links" data-lti-page-content="true">
     <div class='assignment-title'>
@@ -45,10 +45,10 @@
             data-assignment-context-id="{{ course_id }}"
             data-assignment-id="{{ assignment_id }}"
             data-assignment-points-possible="{{ points_possible_attr }}"></span>
-            <i class='icon-permissions'></i> Assign To
+            <i class='icon-permissions'></i> {{ t("Assign To") }}
           </button>
         {% endif %}{% if can_manage_assignments_edit %}<a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/edit" class='btn edit_assignment_link{% if not can_update %} disabled{% endif %}'>
-            <i class='icon-edit'></i> Edit
+            <i class='icon-edit'></i> {{ t("Edit", key="assignments.show.links.edit") }}
             {% if not can_update %}<span class="screenreader-only">You do not have permissions to edit this moderated assignment</span>{% endif %}
           </a>
         {% endif %}{% if show_submit_button %}<button type="button" class="Button Button--primary submit_assignment_link {{ submit_late_class }}"{% if submit_disabled %} disabled="disabled"{% endif %}{% if first_annotation_submission %} style="display: none;"{% endif %}>{{ submit_button_text }}</button>
@@ -58,23 +58,23 @@
             class='Button'
             style='{% if not published %}display:none{% endif %}'
           >
-            Moderate
+            {{ t("Moderate") }}
           </a>
         {% endif %}{% if show_more_menu %}<button class="al-trigger btn" aria-haspopup="true" aria-owns="toolbar-1">
             <i class="icon-more" aria-hidden="true"></i>
-            <span class="screenreader-only">Manage</span>
+            <span class="screenreader-only">{{ t("Manage", key="assignments.show.manage") }}</span>
           </button>
           <ul id="toolbar-1" class="al-options" role="menu" tabindex="0" aria-hidden="true" aria-expanded="false">
             {% if can_link_to_speed_grader %}<li id="speed-grader-link-container" role="presentation" class='{% if not published %}hidden{% endif %}'>
                 <a href="/courses/{{ course_id }}/gradebook/speed_grader?assignment_id={{ assignment_id }}" target="_blank" rel="noopener" class="speed-grader-link-assignment icon-speed-grader">
-                  SpeedGrader
+                  {{ t("SpeedGrader", key="assignments.show.speed_grader") }}
                 </a>
               </li>
             {% endif %}{% if can_direct_share %}<li role="presentation">
-                <a href="#" class="icon-user direct-share-send-to-menu-item">Send To...</a>
+                <a href="#" class="icon-user direct-share-send-to-menu-item">{{ t("Send To...") }}</a>
               </li>
               <li role="presentation">
-                <a href="#" class="icon-duplicate direct-share-copy-to-menu-item">Copy To...</a>
+                <a href="#" class="icon-duplicate direct-share-copy-to-menu-item">{{ t("Copy To...") }}</a>
               </li>
             {% endif %}</ul>
         {% endif %}</div>
@@ -88,7 +88,7 @@
 
   {% if annotated_document %}<div class="accessibility_warning">
       <span id="accessibility_warning" class="screenreader-only" tabindex="0">
-        Warning: For improved accessibility with Annotated Assignments, please use File Upload or Text Entry to leave comments.
+        {{ t("Warning: For improved accessibility with Annotated Assignments, please use File Upload or Text Entry to leave comments.") }}
       </span>
     </div>
   {% endif %}<div class="description user_content teacher-version" data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
@@ -98,25 +98,25 @@
     <form class="form-horizontal bootstrap-form display-only" style="margin-top:18px;">
       <fieldset>
       {% if not restrict_quantitative_data %}<div class="control-group">
-          <div class="control-label">Points</div>
+          <div class="control-label">{{ t("Points", key="assignments.show.points") }}</div>
           <div class="controls">
             <span class="value points_possible">{{ points_display }}</span>
           </div>
         </div>
         {% endif %}<div class="control-group">
-          <div class="control-label">Submitting</div>
+          <div class="control-label">{{ t("Submitting", key="assignments.show.submitting") }}</div>
           <div class="controls">
             <span class="value">{{ submitting_display }}</span>
           </div>
         </div>
         {% if file_types_display %}<div class="control-group">
-            <div class="control-label">File Types</div>
+            <div class="control-label">{{ t("File Types", key="assignments.show.submission_types") }}</div>
             <div class="controls">
               <span class="value">{{ file_types_display }}</span>
             </div>
           </div>
         {% endif %}{% if allowed_attempts %}<div class="control-group">
-            <div class="control-label">Allowed Attempts</div>
+            <div class="control-label">{{ t("Allowed Attempts", key="assignments.show.allowed_attempts") }}</div>
             <div class="controls">
               <span class="value">{{ allowed_attempts }}</span>
             </div>
@@ -128,10 +128,10 @@
     {% else %}<table class="ic-Table assignment_dates">
         <thead>
           <tr>
-            <th scope="col">Due</th>
-            <th scope="col">For</th>
-            <th scope="col">Available from</th>
-            <th scope="col">Until</th>
+            <th scope="col">{{ t("Due", key="assignments.show.due") }}</th>
+            <th scope="col">{{ t("For", key="assignments.show.for") }}</th>
+            <th scope="col">{{ t("Available from", key="assignments.show.available_from") }}</th>
+            <th scope="col">{{ t("Until", key="assignments.show.until") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -162,8 +162,8 @@
           class="add_rubric_link Button icon-plus"
           style="{% if has_active_rubric %}display: none;{% endif %}"
         >
-          <span aria-hidden="true">Rubric</span>
-          <span class="screenreader-only">Add Rubric</span>
+          <span aria-hidden="true">{{ t("Rubric", key="assignments.show.links.add_rubric") }}</span>
+          <span class="screenreader-only">{{ t("Add Rubric") }}</span>
         </a>
       </div>
     {% endif %}{% endif %}{% if show_peer_review_widget %}<div id="peer-review-assignment-widget-mount-point"></div>
