@@ -166,9 +166,20 @@ pub(crate) async fn create_discussion_checkpoint(
     Ok(id)
 }
 
-/// `DiscussionCheckpointUpdaterService#call` for a checkpoint with no
-/// overrides and one "everyone" date: only the attributes that changed are
-/// assigned (`checkpoint_attributes_for_update`), then saved and versioned.
+pub(crate) struct CheckpointUpdateResult {
+    pub checkpoint_id: i64,
+    pub overrides_changed: bool,
+    pub override_destroyed: bool,
+    pub points_changed: bool,
+    pub parent_visibility_changed: bool,
+}
+
+/// `DiscussionCheckpointUpdaterService#call`: only the attributes that changed
+/// are assigned (`checkpoint_attributes_for_update`), overrides updated, parent
+/// updated if visibility changed, `compute_due_dates_and_create_submissions`
+/// runs before the checkpoint's save (matching Rails' order so `points_possible`
+/// re-saves see created submissions), then the checkpoint saves and versions.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_discussion_checkpoint(
     call: &Call,
     course_id: i64,
@@ -178,7 +189,35 @@ pub(crate) async fn update_discussion_checkpoint(
     current_required_replies: i32,
     input: &CheckpointInput,
     now: NaiveDateTime,
-) -> Result<(), Fallback> {
+) -> Result<CheckpointUpdateResult, Fallback> {
+    update_discussion_checkpoint_with_parent(
+        call,
+        course_id,
+        root_account_id,
+        parent_id,
+        topic_id,
+        current_required_replies,
+        input,
+        [true; 3],
+        None,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn update_discussion_checkpoint_with_parent(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    parent_id: i64,
+    topic_id: i64,
+    current_required_replies: i32,
+    input: &CheckpointInput,
+    dates_present: [bool; 3],
+    parent_submittable: Option<&super::submittable::Plan>,
+    now: NaiveDateTime,
+) -> Result<CheckpointUpdateResult, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if input.tag == REPLY_TO_ENTRY && (current_required_replies <= 0 || current_required_replies != input.replies_required) {
         cdb::set_reply_to_entry_required_count(pool, topic_id, input.replies_required, now).await?;
@@ -190,8 +229,10 @@ pub(crate) async fn update_discussion_checkpoint(
     let blank_s = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
     let differs_s = |a: &Option<String>, b: &Option<String>| a != b && !(blank_s(a) && blank_s(b));
     let secs = |t: Option<NaiveDateTime>| t.map(|t| t.and_utc().timestamp());
-    let due_at = input.due_at;
-    let lock_at = input.lock_at;
+    let [has_due, has_unlock, has_lock] = dates_present;
+    let due_at = if has_due { input.due_at } else { c.due_at };
+    let unlock_at = if has_unlock { input.unlock_at } else { c.p_unlock_at };
+    let lock_at = if has_lock { input.lock_at } else { c.p_lock_at };
     let mut ch = cdb::CheckpointChanges::default();
     let mut lead: Vec<&str> = vec!["parent_assignment_id"];
     if c.c_assignment_group_id != c.p_assignment_group_id {
@@ -234,8 +275,8 @@ pub(crate) async fn update_discussion_checkpoint(
         ch.workflow_state = Some(c.p_workflow_state.clone());
         lead.push("workflow_state");
     }
-    if secs(c.unlock_at) != secs(input.unlock_at) {
-        ch.unlock_at = Some(input.unlock_at);
+    if secs(c.unlock_at) != secs(unlock_at) {
+        ch.unlock_at = Some(unlock_at);
         lead.push("unlock_at");
     }
     if secs(c.lock_at) != secs(lock_at) {
@@ -247,7 +288,7 @@ pub(crate) async fn update_discussion_checkpoint(
         ch.points_possible = Some(input.points_possible);
         lead.push("points_possible");
     }
-    let due_changed = secs(c.due_at) != secs(due_at);
+    let due_changed = has_due && secs(c.due_at) != secs(due_at);
     if due_changed {
         let (all_day, all_day_date) = super::all_day_interpretation(due_at, c.due_at, c.all_day, c.all_day_date);
         ch.due_at = Some((due_at, all_day, all_day_date));
@@ -259,7 +300,26 @@ pub(crate) async fn update_discussion_checkpoint(
     }
     // the override services run before the checkpoint's own save
     let published = c.c_workflow_state == "published";
-    let touched = replace_checkpoint_overrides(pool, course_id, root_account_id, c.id, parent_id, published, &input.overrides, now).await?;
+    let (touched, overrides_changed) =
+        replace_checkpoint_overrides(pool, course_id, root_account_id, c.id, parent_id, published, &input.overrides, now).await?;
+    // `update_assignment`: saves parent when `only_visible_to_overrides` changes
+    let (ov_was, _, _, all_day_was, all_day_date_was) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
+    let parent_visibility_changed = ov_was != Some(input.only_visible);
+    if parent_visibility_changed {
+        cdb::update_checkpoint_parent(pool, parent_id, input.only_visible, all_day_was, all_day_date_was, now).await?;
+        let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&["only_visible_to_overrides", "has_sub_assignments", "due_at"]), now).await?;
+        tx.commit().await?;
+        store::touch_assignment_group_of(pool, parent_id, now).await?;
+        if let Some(plan) = parent_submittable {
+            super::submittable::apply(pool, plan, now).await?;
+        }
+        store::mark_course_progressions_outdated(pool, course_id).await?;
+        recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[parent_id], true, true, now).await?;
+    }
+    // `compute_due_dates_and_create_submissions` runs before `checkpoint.save!`
+    recompute_checkpoint_due_dates(call, course_id, root_account_id, c.id, parent_id, now).await?;
     let changed = lead.len() > 1;
     // the destroys' `touch_assignment` dirties the checkpoint's `updated_at`
     if touched {
@@ -294,18 +354,28 @@ pub(crate) async fn update_discussion_checkpoint(
     }
     if due_changed || ch.workflow_state.is_some() || ch.only_visible_to_overrides.is_some() {
         store::mark_course_progressions_outdated(pool, course_id).await?;
+        if call.ctx.app.test_mode {
+            recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[c.id], true, false, now).await?;
+        }
     }
-    recompute_checkpoint_due_dates(call, course_id, root_account_id, c.id, parent_id, now).await
+    Ok(CheckpointUpdateResult {
+        checkpoint_id: c.id,
+        overrides_changed,
+        override_destroyed: touched,
+        points_changed,
+        parent_visibility_changed,
+    })
 }
 
-/// `compute_due_dates_and_create_submissions`: SubmissionLifecycleManager for
-/// the checkpoint and its parent (inline in test mode).
-async fn recompute_checkpoint_due_dates(
+/// `SubmissionLifecycleManager.recompute` / `recompute_course` inline in test
+/// mode (or enqueued outside test mode).
+async fn recompute_slm_for_checkpoint_call(
     call: &Call,
     course_id: i64,
     root_account_id: i64,
-    checkpoint_id: i64,
-    parent_id: i64,
+    assignment_ids: &[i64],
+    update_grades: bool,
+    create_sub_assignment_submissions: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -315,20 +385,64 @@ async fn recompute_checkpoint_due_dates(
         let deprioritize = perm
             .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?;
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+        canvas_db::modules_rows::recompute_slm_with_checkpoints(
             pool,
             course_id,
             root_account_id,
-            &[checkpoint_id, parent_id],
+            assignment_ids,
+            update_grades,
             deprioritize,
+            create_sub_assignment_submissions,
             now,
         )
         .await?;
     } else {
-        super::enqueue_slm_recompute(pool, course_id, vec![checkpoint_id, parent_id], true, None, "rust:checkpoints#update", now)
-            .await?;
+        super::enqueue_slm_recompute(
+            pool,
+            course_id,
+            assignment_ids.to_vec(),
+            update_grades,
+            None,
+            "rust:checkpoints#update",
+            now,
+        )
+        .await?;
     }
     Ok(())
+}
+
+/// `AssignmentOverride#after_commit :update_cached_due_dates` for checkpoint
+/// overrides changed during a request (inline in test mode).
+pub(crate) async fn finish_checkpoint_overrides_slm(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    parent_id: i64,
+    changed_checkpoint_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if !call.ctx.app.test_mode || changed_checkpoint_ids.is_empty() {
+        return Ok(());
+    }
+    recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[parent_id], false, true, now).await?;
+    for &cid in changed_checkpoint_ids {
+        recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[cid], false, false, now).await?;
+    }
+    Ok(())
+}
+
+/// `compute_due_dates_and_create_submissions`: SubmissionLifecycleManager for
+/// the checkpoint and its parent (inline in test mode,
+/// `create_sub_assignment_submissions: false`).
+async fn recompute_checkpoint_due_dates(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    checkpoint_id: i64,
+    parent_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[checkpoint_id, parent_id], true, false, now).await
 }
 
 /// Pre-write checks for [`update_discussion_checkpoint`]: both checkpoints
@@ -546,7 +660,7 @@ async fn replace_checkpoint_overrides(
     published: bool,
     overrides: &[CheckpointOverride],
     now: NaiveDateTime,
-) -> Result<bool, Fallback> {
+) -> Result<(bool, bool), Fallback> {
     let keep: Vec<i64> = overrides.iter().filter_map(|o| o.id).collect();
     // `checkpoint.assignment_overrides`: deleted ones included
     let doomed: Vec<(i64, String, Option<i64>)> =
@@ -561,13 +675,15 @@ async fn replace_checkpoint_overrides(
         destroy_override(pool, p, None, now).await?;
     }
     let mut touched = !doomed.is_empty();
+    let mut created = false;
     for o in overrides.iter().filter(|o| o.id.is_some()) {
         touched |= update_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await?;
     }
     for o in overrides.iter().filter(|o| o.id.is_none()) {
         create_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await?;
+        created = true;
     }
-    Ok(touched)
+    Ok((touched, touched || created))
 }
 
 /// The override a date's id names and its parent shell, for the updater

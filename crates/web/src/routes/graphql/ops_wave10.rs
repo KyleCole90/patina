@@ -3001,22 +3001,33 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         }
     }
 
-    // Graded: check and run `update_api_assignment` before the topic's writes.
-    // `update_ungraded_discussion` (ungraded course topics; Rails runs it after the
-    // topic's save, the ported update validates before writing)
-    let ungraded_before = match &ungraded_overrides {
-        Some(list) if topic.assignment_id.is_none() && graded_input.is_none() => Some(
-            super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await?,
-        ),
-        Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
-        None => None,
-    };
     let removing = graded_input.is_some_and(|i| matches!(i.get("setAssignment"), Some(Value::Bool(false))));
     let graded_remove = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if removing => {
             Some(super::ops_w12_writes::plan_graded_remove(&req.call, input, asg_id, topic.id).await?)
         }
         _ => None,
+    };
+    // `update_ungraded_discussion` (ungraded course topics, or a graded topic
+    // being ungraded here; validate before any write)
+    let (ungraded_before, deferred_ungraded) = match &ungraded_overrides {
+        Some(list) if topic.assignment_id.is_none() && graded_input.is_none() => (
+            Some(super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await?),
+            None,
+        ),
+        Some(list) if graded_remove.is_some() => {
+            if !canvas_db::assignment_versions::topic_override_stamps(pool, topic.id)
+                .await
+                .map_err(db_err)?
+                .is_empty()
+            {
+                return fb("graphql: UpdateDiscussionTopic overrides");
+            }
+            super::ops_w12_writes::check_create_ungraded_overrides(req, course.id, list, unlock_at, lock_at).await?;
+            (None, Some(list.as_slice()))
+        }
+        Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
+        None => (None, None),
     };
     let graded = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if !removing => {
@@ -3292,9 +3303,15 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         if plan.checkpointed {
             dt.insert("replyToEntryRequiredCount".into(), json!(0));
         }
+        if let Some(list) = deferred_ungraded {
+            super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await?;
+        }
     }
     if let (Some(list), Some((plan, _, _))) = (&update_checkpoints, &graded) {
         let mut required = fresh.reply_to_entry_required_count;
+        let mut changed_override_cps = Vec::new();
+        let mut any_destroyed = false;
+        let mut aggregate_points = plan.converting;
         for c in list {
             if plan.converting {
                 crate::routes::assignments::checkpoints::create_discussion_checkpoint(
@@ -3309,7 +3326,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 )
                 .await?;
             } else {
-                crate::routes::assignments::checkpoints::update_discussion_checkpoint(
+                let res = crate::routes::assignments::checkpoints::update_discussion_checkpoint(
                     &req.call,
                     course.id,
                     topic.root_account_id,
@@ -3320,12 +3337,30 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     now,
                 )
                 .await?;
+                if res.overrides_changed {
+                    changed_override_cps.push(res.checkpoint_id);
+                }
+                any_destroyed |= res.override_destroyed;
+                if res.points_changed && !any_destroyed {
+                    aggregate_points = true;
+                }
             }
             if c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY {
                 required = c.replies_required;
             }
         }
-        canvas_db::checkpoint_writes::aggregate_checkpoint_parent(pool, plan.assignment.id).await.map_err(db_err)?;
+        crate::routes::assignments::checkpoints::finish_checkpoint_overrides_slm(
+            &req.call,
+            course.id,
+            topic.root_account_id,
+            plan.assignment.id,
+            &changed_override_cps,
+            now,
+        )
+        .await?;
+        if aggregate_points {
+            canvas_db::checkpoint_writes::aggregate_checkpoint_parent(pool, plan.assignment.id).await.map_err(db_err)?;
+        }
         dt.insert("replyToEntryRequiredCount".into(), json!(required));
     }
     if let (Some(list), Some((asg_id, _, _))) = (&update_checkpoints, &graded_create) {

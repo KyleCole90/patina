@@ -56,40 +56,84 @@ pub(super) async fn update_checkpointed_topic(
         return Err(Fallback("learning_object_dates checkpoint required replies"));
     }
 
-    let inputs = prepare_checkpoints_dates(call, pool, required).await?;
+    let (inputs, dates_present) = prepare_checkpoints_dates(call, pool, required).await?;
     let diff_tags = crate::routes::groups_collab::account_allows_diff_tags(call, course.account_id).await?;
     cp::check_lod_checkpoint_overrides(pool, course.id, parent_id, effective_gc, diff_tags, &inputs).await?;
     // the reply_to_entry save's `sync_with_parent` (the first is `saved_by: :transaction`)
     let entry_was = cdb::checkpoint_pair(pool, parent_id, REPLY_TO_ENTRY).await?.ok_or(Fallback("checkpoint update creates a checkpoint"))?;
-    // a parent save would save the topic too (`update_submittable`)
-    if inputs.first().is_some_and(|i| parent.only_visible_to_overrides != i.only_visible) {
-        return Err(Fallback("learning_object_dates checkpoint parent visibility change"));
-    }
+    let parent_submittable = if let Some(first) = inputs.first().filter(|i| parent.only_visible_to_overrides != i.only_visible) {
+        let Some(linked) = super::submittable::Linked::find(pool, parent_id, "discussion_topic").await? else {
+            return Err(Fallback("learning_object_dates checkpoint parent topic"));
+        };
+        let saved = super::submittable::Saved {
+            course_id: course.id,
+            assignment_id: parent_id,
+            title: parent.title.as_deref().unwrap_or(""),
+            description: parent.description.as_deref(),
+            due_at: parent.due_at,
+            unlock_at: parent.unlock_at,
+            lock_at: parent.lock_at,
+            points_possible: parent.points_possible,
+            assignment_group_id: parent.assignment_group_id,
+            published: parent.workflow_state == "published",
+            only_visible_to_overrides: first.only_visible,
+            dates_changed: false,
+        };
+        Some(super::submittable::plan(pool, &linked, &saved, now).await?)
+    } else {
+        None
+    };
     let (_, sub_was, due_was, _, _) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
     if !sub_was || due_was.is_some() {
         return Err(Fallback("learning_object_dates checkpoint parent state"));
     }
 
     let root_account_id = course.root_account_id;
-    for input in &inputs {
-        cp::update_discussion_checkpoint(call, course.id, root_account_id, parent_id, topic_id, required, input, now).await?;
+    let mut changed_override_cps = Vec::new();
+    let mut parent_vis_changed = false;
+    for (input, dp) in inputs.iter().zip(dates_present.iter().copied()) {
+        let res = cp::update_discussion_checkpoint_with_parent(
+            call,
+            course.id,
+            root_account_id,
+            parent_id,
+            topic_id,
+            required,
+            input,
+            dp,
+            parent_submittable.as_ref(),
+            now,
+        )
+        .await?;
+        if res.overrides_changed {
+            changed_override_cps.push(res.checkpoint_id);
+        }
+        parent_vis_changed |= res.parent_visibility_changed;
     }
     let (mut unlock_at, mut lock_at) = (parent.unlock_at, parent.lock_at);
-    if let Some(entry) = inputs.iter().find(|i| i.tag == REPLY_TO_ENTRY) {
+    if let Some((entry, dp)) = inputs.iter().zip(dates_present.iter().copied()).find(|(i, _)| i.tag == REPLY_TO_ENTRY) {
         let secs = |t: Option<NaiveDateTime>| t.map(|t| t.and_utc().timestamp());
-        let unlock_changed = secs(entry_was.unlock_at) != secs(entry.unlock_at);
-        let lock_changed = secs(entry_was.lock_at) != secs(entry.lock_at);
+        let target_unlock = if dp[1] { entry.unlock_at } else { entry_was.p_unlock_at };
+        let target_lock = if dp[2] { entry.lock_at } else { entry_was.p_lock_at };
+        let unlock_changed = secs(entry_was.unlock_at) != secs(target_unlock);
+        let lock_changed = secs(entry_was.lock_at) != secs(target_lock);
         if unlock_changed {
-            unlock_at = entry.unlock_at;
+            unlock_at = target_unlock;
         }
         if lock_changed {
-            lock_at = entry.lock_at;
+            lock_at = target_lock;
         }
         if unlock_changed || lock_changed {
             // the parent was read through the checkpoint's `parent_assignment`
-            sync_parent_dates(pool, parent_id, unlock_at, lock_at, now).await?;
+            let lead: &[&str] = if parent_vis_changed {
+                &["only_visible_to_overrides", "has_sub_assignments", "due_at"]
+            } else {
+                &["parent_assignment_id"]
+            };
+            sync_parent_dates(pool, parent_id, unlock_at, lock_at, lead, now).await?;
         }
     }
+    cp::finish_checkpoint_overrides_slm(call, course.id, root_account_id, parent_id, &changed_override_cps, now).await?;
     cdb::aggregate_checkpoint_parent(pool, parent_id).await?;
     store::prefer_assignment_availability_dates_on_discussion(pool, topic_id, unlock_at.is_some(), lock_at.is_some(), now).await?;
     let mut res = Response::new(axum::body::Body::empty());
@@ -104,12 +148,13 @@ async fn sync_parent_dates(
     parent_id: i64,
     unlock_at: Option<NaiveDateTime>,
     lock_at: Option<NaiveDateTime>,
+    lead: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     cdb::set_parent_availability(pool, parent_id, unlock_at, lock_at, now).await?;
     let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
     let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&["parent_assignment_id"]), now).await?;
+    av::insert_version(&mut tx, parent_id, &attrs.version_yaml(lead), now).await?;
     tx.commit().await?;
     store::touch_assignment_group_of(pool, parent_id, now).await?;
     Ok(())
@@ -140,7 +185,7 @@ async fn prepare_checkpoints_dates(
     call: &Call,
     pool: &canvas_db::PgPool,
     required: i32,
-) -> Result<Vec<CheckpointInput>, Fallback> {
+) -> Result<(Vec<CheckpointInput>, Vec<[bool; 3]>), Fallback> {
     let params = &call.params;
     let items: Vec<&Param> = match params.value("assignment_overrides") {
         None | Some(Param::Null) => vec![],
@@ -149,7 +194,7 @@ async fn prepare_checkpoints_dates(
     };
     // per checkpoint: its override dates, and a Course override's date (`everyone_date` prefers it)
     let mut overrides: [Vec<CheckpointOverride>; 2] = [vec![], vec![]];
-    let mut course_dates: [Option<Dates>; 2] = [None, None];
+    let mut course_dates: [Option<(Dates, [bool; 3])>; 2] = [None, None];
     let due_keys = ["reply_to_topic_due_at", "required_replies_due_at"];
     for item in items {
         let Param::Hash(h) = item else {
@@ -199,11 +244,7 @@ async fn prepare_checkpoints_dates(
             }
             let absent = [!has(due_keys[n]), !has("unlock_at"), !has("lock_at")];
             if set_type == "Course" {
-                // `everyone_date` slices only the given dates; the rest inherit
-                if absent.contains(&true) {
-                    return Err(Fallback("learning_object_dates checkpoint partial course dates"));
-                }
-                course_dates[n].get_or_insert((due_at, unlock_at, lock_at));
+                course_dates[n].get_or_insert(((due_at, unlock_at, lock_at), [!absent[0], !absent[1], !absent[2]]));
             }
             overrides[n].push(CheckpointOverride {
                 id,
@@ -220,19 +261,18 @@ async fn prepare_checkpoints_dates(
     }
     let only_visible_param = !matches!(params.value("only_visible_to_overrides"), None | Some(Param::Null) | Some(Param::Bool(false)));
     let mut out = Vec::with_capacity(2);
+    let mut present_out = Vec::with_capacity(2);
     for (n, tag) in [REPLY_TO_TOPIC, REPLY_TO_ENTRY].into_iter().enumerate() {
         let list = std::mem::take(&mut overrides[n]);
-        let everyone: Option<Dates> = if only_visible_param {
+        let everyone: Option<(Dates, [bool; 3])> = if only_visible_param {
             None
         } else {
-            // a key the request leaves out keeps the inherited (or current) value
-            if !params.has("unlock_at") || !params.has("lock_at") || !params.has(due_keys[n]) {
-                return Err(Fallback("learning_object_dates checkpoint partial everyone dates"));
-            }
-            Some((date(params.value(due_keys[n]))?, date(params.value("unlock_at"))?, date(params.value("lock_at"))?))
+            let present = [params.has(due_keys[n]), params.has("unlock_at"), params.has("lock_at")];
+            Some(((date(params.value(due_keys[n]))?, date(params.value("unlock_at"))?, date(params.value("lock_at"))?), present))
         };
         let only_visible = everyone.is_none() && !list.is_empty();
-        let (due_at, unlock_at, lock_at) = course_dates[n].or(everyone).unwrap_or((None, None, None));
+        let ((due_at, unlock_at, lock_at), dates_present) =
+            course_dates[n].or(everyone).unwrap_or(((None, None, None), [true; 3]));
         out.push(CheckpointInput {
             tag,
             points_possible: None,
@@ -244,6 +284,7 @@ async fn prepare_checkpoints_dates(
             only_visible,
             overrides: list,
         });
+        present_out.push(dates_present);
     }
-    Ok(out)
+    Ok((out, present_out))
 }

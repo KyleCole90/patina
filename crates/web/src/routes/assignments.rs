@@ -32,6 +32,9 @@ pub(crate) use date_details::{
     apply_quiz_override_batch, check_new_topic_overrides, prepare_quiz_override_batch,
     update_discussion_overrides,
 };
+pub(crate) use overrides::{
+    PreparedOverrideSync, apply_sync_assignment_overrides, prepare_sync_assignment_overrides,
+};
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

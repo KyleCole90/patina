@@ -5685,7 +5685,7 @@ pub async fn context_enrollment_type(pool: &PgPool, course_id: i64, user_id: i64
 
 /// `submissions.find_each` ids, every row (`update_submissions`).
 pub async fn assignment_submission_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM submissions WHERE assignment_id = $1 ORDER BY id")
+    sqlx::query_scalar("SELECT id FROM submissions WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id")
         .bind(assignment_id)
         .fetch_all(pool)
         .await

@@ -1171,14 +1171,16 @@ pub(super) async fn graded_topic_assignment_json(
 
 /// `set_discussion_assignment_association` with `set_assignment: false`: the
 /// topic's early save syncs, `assignment.destroy`, then `UpdateAssignment`
-/// still applies the input to the deleted row (only an unchanged input here).
+/// still applies the input (including any override batch) to the deleted row.
 pub(crate) struct GradedRemovePlan {
     asg_id: i64,
     course_id: i64,
     group_id: Option<i64>,
+    root_account_id: Option<i64>,
     pre: canvas_db::assignment_versions::AssignmentAttrs,
     /// `DiscussionCheckpointDeleterService` runs before the destroy
     pub checkpointed: bool,
+    override_plan: Option<crate::routes::assignments::PreparedOverrideSync>,
 }
 
 pub(crate) async fn plan_graded_remove(
@@ -1199,7 +1201,16 @@ pub(crate) async fn plan_graded_remove(
         return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
     }
     let checkpointed = a.has_sub_assignments;
-    if wdb::assignment_remove_blockers(pool, assignment_id).await.map_err(db_err)?
+    let mut rest = input.clone();
+    rest.remove("setAssignment");
+    let ap = map_assignment_input(&rest, false, a.suppress_assignment)?;
+    let has_ov_batch = !checkpointed && ap.contains_key("assignment_overrides");
+    let remove_blocked = if has_ov_batch {
+        wdb::assignment_remove_blockers_besides_overrides(pool, assignment_id).await.map_err(db_err)?
+    } else {
+        wdb::assignment_remove_blockers(pool, assignment_id).await.map_err(db_err)?
+    };
+    if remove_blocked
         || canvas_db::assignments_store::assignment_has_submittables_besides(pool, assignment_id, topic_id, checkpointed)
             .await
             .map_err(db_err)?
@@ -1221,10 +1232,7 @@ pub(crate) async fn plan_graded_remove(
     let pre = av::load_attrs(pool, assignment_id)
         .await
         .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment version"))?;
-    // the input `UpdateAssignment` applies must leave the deleted row as it is
-    let mut rest = input.clone();
-    rest.remove("setAssignment");
-    let ap = map_assignment_input(&rest, false, a.suppress_assignment)?;
+    // the input `UpdateAssignment` applies must leave the deleted row's own columns as they are
     let num = |y: Option<&Y>| match y {
         Some(Y::Float(f)) => Some(*f),
         Some(Y::Int(i)) => Some(*i as f64),
@@ -1251,18 +1259,71 @@ pub(crate) async fn plan_graded_remove(
             "due_at" | "lock_at" | "unlock_at" => same_time(k),
             "grading_standard_id" => v.is_null() && matches!(pre.get(k), Some(Y::Nil)),
             "peer_reviews" => v.is_null() && !a.peer_reviews,
-            "asset_processors" | "assignment_overrides" => v.as_array().is_some_and(Vec::is_empty),
+            "asset_processors" => v.as_array().is_some_and(Vec::is_empty),
+            "assignment_overrides" => v.is_array() && (!checkpointed || v.as_array().is_some_and(Vec::is_empty)),
             _ => false,
         };
         if !ok {
             return Err(fb("graphql: UpdateDiscussionTopic remove assignment with changes"));
         }
     }
-    Ok(GradedRemovePlan { asg_id: assignment_id, course_id: a.context_id, group_id: a.assignment_group_id, pre, checkpointed })
+    let (override_plan, root_account_id) = if has_ov_batch {
+        let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(fb("graphql: UpdateDiscussionTopic no user"))?;
+        let Some(asg_meta) = canvas_db::assignments_store::find_active_assignment_meta(pool, a.context_id, assignment_id)
+            .await
+            .map_err(db_err)?
+        else {
+            return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
+        };
+        let sec_ids = canvas_db::assignments_store::active_course_section_ids(pool, a.context_id)
+            .await
+            .map_err(db_err)?;
+        let scope = canvas_policy::enrollment_facts::GroupScope {
+            users: vec![canvas_policy::ids::UserId(me)],
+            courses: vec![canvas_policy::ids::CourseId(a.context_id)],
+            course_sections: sec_ids,
+            ..Default::default()
+        };
+        let mut perm = crate::routes::assignments::CwPerm::load(
+            call,
+            &scope,
+            &canvas_policy::coursework_facts::CourseworkScope::default(),
+        )
+        .await?;
+        let mut ov_map = Map::new();
+        ov_map.insert("assignment_overrides".into(), ap.get("assignment_overrides").cloned().unwrap_or(Value::Array(vec![])));
+        let ov_params = crate::api::Params::from_query("").with_json(ov_map);
+        let plan = crate::routes::assignments::prepare_sync_assignment_overrides(
+            pool,
+            a.context_id,
+            &asg_meta,
+            asg_meta.group_category_id,
+            false,
+            ov_params.value("assignment_overrides"),
+            &mut perm,
+            me,
+            asg_meta.due_at,
+            asg_meta.unlock_at,
+            asg_meta.lock_at,
+        )
+        .await?;
+        (Some(plan), asg_meta.root_account_id)
+    } else {
+        (None, None)
+    };
+    Ok(GradedRemovePlan {
+        asg_id: assignment_id,
+        course_id: a.context_id,
+        group_id: a.assignment_group_id,
+        root_account_id,
+        pre,
+        checkpointed,
+        override_plan,
+    })
 }
 
 /// The payload still carries the destroyed assignment (`discussion_topic.assignment
-/// = assignment_result[:assignment]`), which has no overrides here.
+/// = assignment_result[:assignment]`), applying any active overrides to `dueAt`.
 pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemovePlan, checkpoints_enabled: bool) -> Result<Value, Fallback> {
     use canvas_core::yaml::Value as Y;
     let pool = req.call.ctx.app.db.default_pool();
@@ -1270,13 +1331,12 @@ pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemov
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
-    let due = match plan.pre.get("due_at") {
-        Some(Y::Time(t)) => Value::String(format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year, t.month, t.day, t.hour, t.min, t.sec
-        )),
-        _ => Value::Null,
+    let base_due = match plan.pre.get("due_at") {
+        Some(Y::Time(t)) => chrono::NaiveDate::from_ymd_opt(t.year, t.month as u32, t.day as u32)
+            .and_then(|d| d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)),
+        _ => None,
     };
+    let due = super::helpers::opt_iso8601_utc(base_due);
     let api = json!({
         "due_at": due,
         "can_duplicate": true,
@@ -1287,7 +1347,8 @@ pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemov
 }
 
 /// `update_assignment_version`: GraphQL's `UpdateAssignment` saves the
-/// deleted row again; REST's `apply_assignment_parameters` does not.
+/// deleted row again (and applies any override batch to it); REST's
+/// `apply_assignment_parameters` does not.
 pub(crate) async fn finish_graded_remove(
     call: &crate::api::Call,
     plan: &GradedRemovePlan,
@@ -1348,6 +1409,52 @@ pub(crate) async fn finish_graded_remove(
     av::insert_version_now(pool, plan.asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now)
         .await
         .map_err(db_err)?;
+    canvas_db::assignments_store::touch_assignment_group_of(pool, plan.asg_id, now)
+        .await
+        .map_err(db_err)?;
+    if let Some(ov_plan) = &plan.override_plan {
+        if ov_plan.affected_count() > 0 {
+            let pre_overrides = av::override_stamps(pool, plan.asg_id).await.map_err(db_err)?;
+            let version = av::max_version_number(pool, "Assignment", plan.asg_id).await.map_err(db_err)?;
+            crate::routes::assignments::apply_sync_assignment_overrides(
+                pool,
+                root_account_id,
+                plan.asg_id,
+                version,
+                plan.root_account_id,
+                ov_plan,
+                now,
+            )
+            .await?;
+            for (id, stamp) in av::override_stamps(pool, plan.asg_id).await.map_err(db_err)? {
+                let before = pre_overrides.iter().find(|(pid, _)| *pid == id);
+                if before.is_some_and(|(_, s)| *s == stamp) {
+                    continue;
+                }
+                canvas_db::assignments_store::set_override_assignment_version(pool, id, version)
+                    .await
+                    .map_err(db_err)?;
+                let attrs = av::load_override_attrs(pool, id)
+                    .await
+                    .map_err(|_| Fallback("graphql: UpdateDiscussionTopic override version"))?;
+                let body = if before.is_none() {
+                    attrs.new_record_version_yaml()
+                } else {
+                    let adhoc = matches!(attrs.get("set_type"), Some(Y::Str(t)) if t == "ADHOC");
+                    let mut lead = vec!["assignment_id", "workflow_state", "assignment_version", "quiz_id"];
+                    if !adhoc && !matches!(attrs.get("set_id"), None | Some(Y::Nil)) {
+                        lead.push("title");
+                    }
+                    attrs.version_yaml(&lead)
+                };
+                let mut tx = pool.begin().await.map_err(db_err)?;
+                av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now)
+                    .await
+                    .map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1472,9 +1579,10 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
             let due_at = graded_dt(d.get("dueAt"))?;
             let unlock_at = graded_dt(d.get("unlockAt"))?;
             let lock_at = graded_dt(d.get("lockAt"))?;
+            let present = [d.contains_key("dueAt"), d.contains_key("unlockAt"), d.contains_key("lockAt")];
             match d.get("type").and_then(Value::as_str) {
                 Some("everyone") => {
-                    everyone.get_or_insert((due_at, unlock_at, lock_at));
+                    everyone.get_or_insert(((due_at, unlock_at, lock_at), present));
                 }
                 Some("override") => {
                     let set_type = match d.get("setType").and_then(Value::as_str) {
@@ -1484,7 +1592,7 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
                         _ => return Err(fb("graphql: checkpoints override set type")),
                     };
                     if set_type == "Course" {
-                        course_date.get_or_insert((due_at, unlock_at, lock_at));
+                        course_date.get_or_insert(((due_at, unlock_at, lock_at), present));
                     }
                     let int = |v: Option<&Value>| -> Result<Option<i64>, Fallback> {
                         match v {
@@ -1508,7 +1616,7 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
                         unlock_at,
                         lock_at,
                         unassign_item: false,
-                        absent: [false; 3],
+                        absent: [!present[0], !present[1], !present[2]],
                     });
                 }
                 _ => return Err(fb("graphql: checkpoints dates")),
@@ -1516,7 +1624,8 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
         }
         // `everyone_date`: a course override's date, else the "everyone" one
         let only_visible = everyone.is_none() && !overrides.is_empty();
-        let (due_at, unlock_at, lock_at) = course_date.or(everyone).unwrap_or((None, None, None));
+        let ((due_at, unlock_at, lock_at), _dates_present) =
+            course_date.or(everyone).unwrap_or(((None, None, None), [true; 3]));
         let replies_required = match m.get("repliesRequired") {
             None | Some(Value::Null) => 1,
             Some(Value::Number(n)) => n.as_i64().filter(|r| *r >= 1).ok_or(fb("graphql: checkpoints replies"))? as i32,

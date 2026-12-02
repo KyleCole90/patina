@@ -2339,14 +2339,19 @@ async fn update_action_as(
     // From a topic, `SubmissionLifecycleManager.recompute` runs the way Rails runs
     // `delay_if_production` work: inline in test mode, as a job otherwise.
     let inline_slm = call.ctx.app.test_mode && needs_slm;
-    let deprioritize_nonactive = if inline_slm {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
+    let (deprioritize_nonactive, checkpoints_enabled) = if inline_slm {
+        if canvas_db::modules_rows::slm_blockers_with_checkpoints(pool, course.id, &[asg_id]).await? {
             return Err(Fallback("assignment update test_mode sync SLM edge case"));
         }
-        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
-            .await?
+        let dep = perm
+            .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?;
+        let cp = perm
+            .ask(|p| p.feature_enabled(AccountId(course.account_id), "discussion_checkpoints"))
+            .await?;
+        (dep, cp)
     } else {
-        false
+        (false, false)
     };
 
     let new_peer_reviews = ap
@@ -2878,12 +2883,14 @@ async fn update_action_as(
     }
 
     if inline_slm {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+        canvas_db::modules_rows::recompute_slm_with_checkpoints(
             pool,
             course.id,
             course.root_account_id,
             &[asg_id],
+            true,
             deprioritize_nonactive,
+            checkpoints_enabled,
             now,
         )
         .await?;

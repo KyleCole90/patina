@@ -129,6 +129,8 @@ pub struct CheckpointPair {
     pub p_workflow_state: String,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
+    pub p_unlock_at: Option<NaiveDateTime>,
+    pub p_lock_at: Option<NaiveDateTime>,
     pub points_possible: Option<f64>,
     pub due_at: Option<NaiveDateTime>,
     pub only_visible_to_overrides: bool,
@@ -150,7 +152,8 @@ pub async fn checkpoint_pair(pool: &PgPool, parent_id: i64, tag: &str) -> Result
            c.position AS c_position, p.position AS p_position, \
            c.submission_types AS c_submission_types, p.submission_types AS p_submission_types, \
            c.title AS c_title, p.title AS p_title, c.workflow_state AS c_workflow_state, p.workflow_state AS p_workflow_state, \
-           c.unlock_at, c.lock_at, c.points_possible, c.due_at, COALESCE(c.only_visible_to_overrides, FALSE) AS only_visible_to_overrides, \
+           c.unlock_at, c.lock_at, p.unlock_at AS p_unlock_at, p.lock_at AS p_lock_at, \
+           c.points_possible, c.due_at, COALESCE(c.only_visible_to_overrides, FALSE) AS only_visible_to_overrides, \
            COALESCE(c.all_day, FALSE) AS all_day, c.all_day_date \
          FROM assignments c JOIN assignments p ON p.id = c.parent_assignment_id \
          WHERE c.parent_assignment_id = $1 AND c.sub_assignment_tag = $2 AND c.workflow_state <> 'deleted' AND c.type = 'SubAssignment' \

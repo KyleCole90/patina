@@ -2062,7 +2062,7 @@ async fn batch_update_write(
 // Shared `batch_update_assignment_overrides` helper for `api_crud` & `date_details`
 // ---------------------------------------------------------------------------
 
-pub(super) struct PreparedOverrideSync {
+pub(crate) struct PreparedOverrideSync {
     pub(super) to_delete: Vec<i64>,
     pub(super) to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)>,
     pub(super) to_create: Vec<ParsedOverrideInput>,
@@ -2094,7 +2094,7 @@ impl PreparedOverrideSync {
         (ids, rows)
     }
 
-    pub(super) fn affected_count(&self) -> usize {
+    pub(crate) fn affected_count(&self) -> usize {
         self.to_delete.len() + self.to_update.len() + self.to_create.len()
     }
 
@@ -2501,7 +2501,7 @@ pub(super) async fn apply_sync_object_overrides(
 
 /// Read-only validation and planning for `assignment_overrides` batch sync on an Assignment.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_sync_assignment_overrides(
+pub(crate) async fn prepare_sync_assignment_overrides(
     pool: &canvas_db::PgPool,
     course_id: i64,
     asg: &store::AssignmentWriteMeta,
@@ -2533,7 +2533,7 @@ pub(super) async fn prepare_sync_assignment_overrides(
 }
 
 /// Apply a validated [`PreparedOverrideSync`] (delete -> update -> create -> touch assignment).
-pub(super) async fn apply_sync_assignment_overrides(
+pub(crate) async fn apply_sync_assignment_overrides(
     pool: &canvas_db::PgPool,
     course_root_account_id: i64,
     asg_id: i64,
