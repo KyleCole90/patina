@@ -661,9 +661,6 @@ pub(crate) async fn create(
     // Check DiscussionTopic#user_can_create
     let course_settings = match &ctx {
         ResolvedContext::Course(c) => {
-            if ddb::course_is_blueprint_child(pool, c.id).await? {
-                return Err(Fallback("discussion_topic#create blueprint child"));
-            }
             let cenv = canvas_db::page_env_store::course_env(pool, c.id)
                 .await?
                 .ok_or(Fallback("discussion_topic#create course env"))?;
@@ -1343,9 +1340,6 @@ pub(crate) async fn update(
     }
 
     if let ResolvedContext::Course(c) = &ctx {
-        if ddb::course_is_blueprint_child(pool, c.id).await? {
-            return Err(Fallback("discussion_topic#update blueprint child"));
-        }
         let cenv = canvas_db::page_env_store::course_env(pool, c.id)
             .await?
             .ok_or(Fallback("discussion_topic#update course env"))?;
@@ -1928,6 +1922,42 @@ pub(crate) async fn update(
         }
     }
 
+    let topic_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic.id).await?;
+    let mut mc_changed_cols: Vec<&'static str> = Vec::new();
+    if canvas_db::master_courses::is_child_content(topic_mid.as_deref()) {
+        if topic.title.as_deref().unwrap_or("") != new_title.as_str() { mc_changed_cols.push("title"); }
+        if topic.message.as_deref() != new_message.as_deref() { mc_changed_cols.push("message"); }
+        if topic.require_initial_post != new_require_initial_post { mc_changed_cols.push("require_initial_post"); }
+        if topic.discussion_type.as_deref().unwrap_or("side_comment") != new_discussion_type.as_str() { mc_changed_cols.push("discussion_type"); }
+        if topic.pinned != new_pinned { mc_changed_cols.push("pinned"); }
+        if topic.locked != new_locked { mc_changed_cols.push("locked"); }
+        if topic.allow_rating != new_allow_rating { mc_changed_cols.push("allow_rating"); }
+        if topic.only_graders_can_rate != new_only_graders_can_rate { mc_changed_cols.push("only_graders_can_rate"); }
+        if topic.sort_by_rating != new_sort_by_rating { mc_changed_cols.push("sort_by_rating"); }
+        if topic.sort_order != new_sort_order { mc_changed_cols.push("sort_order"); }
+        if topic.expanded != new_expanded { mc_changed_cols.push("expanded"); }
+        if topic.sort_order_locked != new_sort_order_locked { mc_changed_cols.push("sort_order_locked"); }
+        if topic.expanded_locked != new_expanded_locked { mc_changed_cols.push("expanded_locked"); }
+        if topic.group_category_id != new_group_category { mc_changed_cols.push("group_category_id"); }
+        if topic.workflow_state != new_ws { mc_changed_cols.push("workflow_state"); }
+        if topic.unlock_at != new_unlock_at { mc_changed_cols.push("unlock_at"); }
+        if topic.delayed_post_at != new_delayed_post_at { mc_changed_cols.push("delayed_post_at"); }
+        if topic.lock_at != new_lock_at { mc_changed_cols.push("lock_at"); }
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            topic_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+            &mc_changed_cols,
+        )
+        .await?
+        {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                crate::master_courses::locked_error_reporter_json(&msg),
+            ));
+        }
+    }
+
     let new_editor_id = if only_pinning {
         topic.editor_id
     } else {
@@ -2023,6 +2053,17 @@ pub(crate) async fn update(
             section_ids: &new_section_ids,
             now,
         },
+    )
+    .await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "DiscussionTopic",
+        topic.id,
+        topic_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+        &mc_changed_cols,
+        false,
+        now,
     )
     .await?;
     if let Some(plan) = &removing_plan {
@@ -2341,10 +2382,18 @@ pub(crate) async fn destroy(
     if ddb::topic_has_content_tags(pool, topic.id, class_name).await? {
         return Err(Fallback("discussion_topic#destroy with content_tags"));
     }
+    let topic_mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic.id).await?;
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        topic_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
+    {
+        return Ok(unauthorized(&call));
+    }
     if let ResolvedContext::Course(c) = &ctx {
-        if ddb::course_is_blueprint_child(pool, c.id).await? {
-            return Err(Fallback("discussion_topic#destroy blueprint child"));
-        }
         if topic.is_announcement()
             && !topic.locked
             && ddb::course_may_lock_all_announcements(pool, c.id).await?
@@ -2360,6 +2409,17 @@ pub(crate) async fn destroy(
         ctx.id(),
         class_name,
         call.ctx.app.test_mode,
+        now,
+    )
+    .await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "DiscussionTopic",
+        topic.id,
+        topic_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+        &["workflow_state"],
+        true,
         now,
     )
     .await?;
@@ -2379,7 +2439,7 @@ pub(crate) async fn destroy(
         None => None,
     };
 
-    Ok(call.json(topic_raw_as_json(&deleted, user_name)))
+    Ok(call.json(topic_raw_as_json(&deleted, user_name, topic_mid)))
 }
 
 /// `SendToStream#clear_stream_items`: `delay_if_production` runs it inline in test mode.
@@ -2980,7 +3040,7 @@ pub(crate) async fn reorder(
 }
 
 /// Matches `@topic.as_json(include: { user: { only: :name } })` returned by `destroy`.
-fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>) -> Value {
+fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>, migration_id: Option<String>) -> Value {
     use canvas_serializers::time;
     let opt_s = |o: Option<String>| o.map_or(Value::Null, Value::String);
     let opt_i = |o: Option<i64>| o.map_or(Value::Null, Value::from);
@@ -3006,7 +3066,7 @@ fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>) -> Value {
     m.insert("cloned_item_id".into(), opt_i(t.cloned_item_id));
     m.insert("context_code".into(), opt_s(t.context_code.clone()));
     m.insert("position".into(), opt_i32(t.position));
-    m.insert("migration_id".into(), Value::Null);
+    m.insert("migration_id".into(), opt_s(migration_id));
     m.insert("old_assignment_id".into(), Value::Null);
     m.insert("subtopics_refreshed_at".into(), Value::Null);
     m.insert("last_assignment_id".into(), Value::Null);
