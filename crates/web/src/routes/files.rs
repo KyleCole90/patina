@@ -28,6 +28,7 @@ use super::ported;
 
 mod canvadoc_session;
 mod file_session;
+mod inline_view;
 mod media_objects;
 mod media_player;
 mod media_tracks;
@@ -60,6 +61,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(super::chrome::routing_not_found_route)),
         )
         .route("/media_attachments_iframe/{attachment_id}", ported(get(media_player::iframe)))
+        .route("/assignments/{assignment_id}/files/{id}/inline_view", ported(post(inline_view::inline_view)))
         .route("/media_attachments/{attachment_id}/info", ported(get(media_player::info)))
         // ---- Media Objects ----
         .route(
