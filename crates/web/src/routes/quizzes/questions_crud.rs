@@ -72,14 +72,6 @@ pub async fn web_questions_create(
     if is_xhr { res } else { add_web_no_store(res) }
 }
 
-pub async fn web_questions_update(
-    state: State<AppState>,
-    path: Path<(String, String, String)>,
-    req: Request,
-) -> Response {
-    add_web_no_store(questions_update(state, path, req).await)
-}
-
 pub async fn web_questions_post_item(
     state: State<AppState>,
     path: Path<(String, String, String)>,
@@ -769,11 +761,11 @@ fn build_question_data(
                 let weight = ruby_to_i64(fetch_any(ans, &["answer_weight", "weight"]));
 
                 let mut m = Map::new();
-                m.insert("id".into(), Value::Number(id.into()));
-                m.insert("text".into(), Value::String(text));
                 m.insert("comments".into(), Value::String(comments));
                 m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("text".into(), Value::String(text));
                 m.insert("weight".into(), Value::Number(weight.into()));
+                m.insert("id".into(), Value::Number(id.into()));
                 parsed_answers.push(m);
             }
         }

@@ -9,6 +9,7 @@
 //! - `gradebook_history_api`
 //! - `late_policy`
 
+mod bulk_writes;
 mod custom_columns;
 mod data_endpoints;
 mod grade_summary;
@@ -236,8 +237,24 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::gradebook_uploads_new).post(uploads::create)),
         )
         .route(
+            "/courses/{course_id}/gradebook_uploads/{id}",
+            ported(get(uploads::show_by_id)),
+        )
+        .route(
             "/courses/{course_id}/gradebook_upload",
-            ported(get(uploads::show)),
+            ported(get(uploads::show).post(uploads::create)),
+        )
+        .route(
+            "/courses/{course_id}/gradebook_upload/new",
+            ported(get(pages::gradebook_uploads_new)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/update_final_grade_overrides",
+            ported(put(bulk_writes::update_final_grade_overrides)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/apply_score_to_ungraded_submissions",
+            ported(put(bulk_writes::apply_score_to_ungraded_submissions)),
         )
         // Gradebook history API (7 + 2 + 1 + 1 = 11 reqs)
         .route(

@@ -23,6 +23,18 @@ use crate::redirect::found;
 
 const MAX_UPLOAD_BODY: usize = 16 * 1024 * 1024;
 
+/// `GET /courses/{course_id}/gradebook_uploads/{id}` (`gradebook_uploads#show`).
+pub async fn show_by_id(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if id.contains('.') {
+        return crate::proxy::forward(State(app), req).await;
+    }
+    show(State(app), Path(course_id), req).await
+}
+
 /// `GET /courses/{course_id}/gradebook_upload` (`gradebook_uploads#show`).
 pub async fn show(
     State(app): State<AppState>,
@@ -53,10 +65,14 @@ async fn handle_show(
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(upload) = db::find_gradebook_upload(pool, course_id, shell.user.id).await? else {
-        return Ok(found(&format!(
-            "{}/courses/{course_id}/gradebook_uploads/new",
+        let mut res = found(&format!(
+            "{}/courses/{course_id}/gradebook_upload/new",
             shell.base_url
-        )));
+        ));
+        let h = res.headers_mut();
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        return Ok(res);
     };
     let Some(progress) = db::find_progress(pool, upload.progress_id).await? else {
         return Err(Fallback("gradebook_uploads#show missing progress"));
@@ -352,7 +368,14 @@ async fn render_show(
     let course_name = ctx.course.name.as_deref().unwrap_or("");
     let title = format!("Upload Gradebook: {course_name}");
     let title_esc = html_escape(&title);
-    let csrf_esc = html_escape(&masked_csrf(&req.ctx.csrf.token));
+    let csrf_input = if req.ctx.csrf.protect {
+        format!(
+            r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#,
+            html_escape(&masked_csrf(&req.ctx.csrf.token))
+        )
+    } else {
+        String::new()
+    };
     let gb_url = html_escape(&format!("{}/courses/{course_id}/gradebook", shell.base_url));
     let form_action = html_escape(&req.path);
     let cancel_href = html_escape(referer.unwrap_or("javascript:history.back()"));
@@ -426,7 +449,7 @@ async fn render_show(
 
 </div>
 
-<form id="gradebook_grid_form" style="display:none;" action="{form_action}" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="put" autocomplete="off" /><input type="hidden" name="authenticity_token" value="{csrf_esc}" autocomplete="off" />
+<form id="gradebook_grid_form" style="display:none;" action="{form_action}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}
   <div id="gradebook_uploader_container">
     <div id="grid">
       <div id="gradebook_grid_header"></div>
@@ -495,7 +518,14 @@ async fn render_new_with_error(
             html_escape(&title)
         )
     };
-    let csrf_esc = html_escape(&masked_csrf(&req.ctx.csrf.token));
+    let csrf_input = if req.ctx.csrf.protect {
+        format!(
+            r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#,
+            html_escape(&masked_csrf(&req.ctx.csrf.token))
+        )
+    } else {
+        String::new()
+    };
     let msg_esc = html_escape(no_file_message);
     let content = format!(
         r#"<div class="grid-row">
@@ -507,7 +537,7 @@ async fn render_new_with_error(
       </div>
     </div>
 
-    <form class="ic-Form-group" title="Choose a CSV file to upload:" id="new_gradebook_upload" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input type="hidden" name="authenticity_token" value="{csrf_esc}" autocomplete="off" />
+    <form class="ic-Form-group" id="new_gradebook_upload" title="Choose a CSV file to upload:" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
       <p style="margin-top: 0">
         <a class="icon-question" target="_blank" href="https://community.canvaslms.com/t5/Instructor-Guide/How-do-I-import-grades-in-the-Gradebook/ta-p/807">What should the CSV file look like?</a>
       </p>
@@ -537,6 +567,7 @@ async fn render_new_with_error(
         title: Some(title),
         crumbs,
         context_in_env: true,
+        js_env_from_view: true,
         content,
         ..Default::default()
     });

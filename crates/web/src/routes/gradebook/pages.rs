@@ -1752,10 +1752,14 @@ async fn handle_gradebook_uploads_new(
         if stale {
             db::delete_gradebook_upload(pool, prev.id).await?;
         } else {
-            return Ok(found(&format!(
+            let mut res = found(&format!(
                 "{}/courses/{course_id}/gradebook_upload",
                 shell.base_url
-            )));
+            ));
+            let h = res.headers_mut();
+            h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+            h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            return Ok(res);
         }
     }
 
@@ -1778,8 +1782,14 @@ async fn handle_gradebook_uploads_new(
             html_escape(&title)
         )
     };
-    let csrf = masked_csrf(&req.ctx.csrf.token);
-    let csrf_esc = html_escape(&csrf);
+    let csrf_input = if req.ctx.csrf.protect {
+        format!(
+            r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#,
+            html_escape(&masked_csrf(&req.ctx.csrf.token))
+        )
+    } else {
+        String::new()
+    };
     let content = format!(
         r#"<div class="grid-row">
   <div class="col-xs-12 col-md-8">
@@ -1790,7 +1800,7 @@ async fn handle_gradebook_uploads_new(
       </div>
     </div>
 
-    <form class="ic-Form-group" title="Choose a CSV file to upload:" id="new_gradebook_upload" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input type="hidden" name="authenticity_token" value="{csrf_esc}" autocomplete="off" />
+    <form class="ic-Form-group" id="new_gradebook_upload" title="Choose a CSV file to upload:" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
       <p style="margin-top: 0">
         <a class="icon-question" target="_blank" href="https://community.canvaslms.com/t5/Instructor-Guide/How-do-I-import-grades-in-the-Gradebook/ta-p/807">What should the CSV file look like?</a>
       </p>
@@ -1810,6 +1820,7 @@ async fn handle_gradebook_uploads_new(
         title: Some(title),
         crumbs,
         context_in_env: true,
+        js_env_from_view: true,
         content,
         ..Default::default()
     });

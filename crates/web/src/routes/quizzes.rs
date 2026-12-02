@@ -144,7 +144,7 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/groups/{id}",
             ported(
-                put(groups_questions_api::groups_update)
+                put(web_groups_update)
                     .post(groups_questions_api::groups_post_item)
                     .get(web_groups_show)
                     .patch(web_groups_update)
@@ -159,7 +159,8 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/quizzes/{quiz_id}/questions/{id}",
             ported(
                 get(groups_questions_api::web_questions_show)
-                    .put(questions_crud::web_questions_update)
+                    .put(web_questions_update)
+                    .patch(web_questions_update)
                     .post(questions_crud::web_questions_post_item)
                     .delete(groups_questions_api::questions_destroy),
             ),
@@ -374,8 +375,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(show_page::quizzes_show)
                     .post(classic_writes::classic_quizzes_post_item)
-                    .put(classic_writes::classic_quizzes_put_item)
-                    .patch(web_quizzes_patch)
+                    .put(web_quizzes_update)
+                    .patch(web_quizzes_update)
                     .delete(index_page::quizzes_web_destroy),
             ),
         )
@@ -579,13 +580,18 @@ async fn web_groups_reorder(state: axum::extract::State<AppState>, ids: Ids3, re
     super::grading_content::web_alias(state.0, req, |a, r| groups_questions_api::groups_reorder(axum::extract::State(a), ids, r)).await
 }
 
-/// `PATCH /courses/:course_id/quizzes/:id`: `quizzes#update`, as PUT.
-async fn web_quizzes_patch(
+/// `PUT`/`PATCH /courses/:course_id/quizzes/:id`: `quizzes#update` off the API.
+async fn web_quizzes_update(
     state: axum::extract::State<AppState>,
     ids: axum::extract::Path<(String, String)>,
     req: axum::extract::Request,
 ) -> axum::response::Response {
     super::grading_content::web_alias(state.0, req, |a, r| classic_writes::classic_quizzes_put_item(axum::extract::State(a), ids, r)).await
+}
+
+/// `PUT`/`PATCH /courses/:course_id/quizzes/:quiz_id/questions/:id`: `quiz_questions#update` off the API.
+async fn web_questions_update(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| questions_crud::questions_update(axum::extract::State(a), ids, r)).await
 }
 
 /// `PATCH /courses/:course_id/quizzes/:quiz_id/submissions/:id`: `quiz_submissions#update`, as PUT.
