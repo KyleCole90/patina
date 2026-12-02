@@ -1438,7 +1438,21 @@ async fn course_show_page(
             let (wiki_pages, folders, quizzes, asg_groups, asgs, discussions, default_new_tab) =
                 if classic_can_add_or_edit {
                     let wp = cdb::course_dialog_wiki_pages(pool, cid).await?;
-                    let fl = cdb::course_dialog_folders(pool, cid).await?;
+                    let mut fl = cdb::course_dialog_folders(pool, cid).await?;
+                    if fl.is_empty() {
+                        if !req.ctx.localized && shell.locale != "en" {
+                            return Err(Fallback("page in a locale"));
+                        }
+                        let _ = canvas_db::files_store::get_or_create_root_folder(
+                            pool,
+                            "Course",
+                            cid,
+                            course.root_account_id,
+                            now,
+                        )
+                        .await?;
+                        fl = cdb::course_dialog_folders(pool, cid).await?;
+                    }
                     let qz = cdb::course_dialog_quizzes(pool, cid).await?;
                     let ag = cdb::course_dialog_assignment_groups(pool, cid).await?;
                     let asg = cdb::course_dialog_assignments(pool, cid).await?;
