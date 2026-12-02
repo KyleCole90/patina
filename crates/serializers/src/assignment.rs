@@ -2314,10 +2314,15 @@ impl AssignmentView<'_> {
 
     /// `AbstractAssignment#low_level_locked_for?(user, check_policies: true)` -> `Option<LockInfo>`.
     pub fn assignment_lock_info(&self, a: &adb::Assignment) -> Result<Option<LockInfo>, Unported> {
-        let course_id = a.context_id;
-        if self.view.course_can(course_id, "read_as_admin") {
+        if self.view.course_can(a.context_id, "read_as_admin") {
             return Ok(None);
         }
+        self.assignment_lock_info_unchecked(a)
+    }
+
+    /// [`Self::assignment_lock_info`] without `check_policies` (`locked_for?(user)`).
+    pub fn assignment_lock_info_unchecked(&self, a: &adb::Assignment) -> Result<Option<LockInfo>, Unported> {
+        let course_id = a.context_id;
         let now = self.view.p.now();
         let (unlock_at, lock_at, _) = self.overridden_dates_for(a, self.view.viewer);
         let paces = self.course_enable_paces(course_id);
