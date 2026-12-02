@@ -300,21 +300,15 @@ async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<St
         // (surveys go through `quizzes_next_json`, which only does it with new quizzes)
         let qtype = q.quiz_type.as_deref().unwrap_or("assignment");
         let mut obj = obj;
-        if ctx.can("manage_assignments_edit") && qtype != "survey" && qtype != "graded_survey" {
-            if newquizzes_on_quiz_page && qtype == "assignment" {
-                if blueprint_course {
-                    return Err(Fallback("quizzes#index master course"));
-                }
-            } else if blueprint_course {
-                if let (Some(Value::Object(mc)), Some(o)) = (
-                    super::common::quiz_master_course_data(pool, course_id, q, ctx.can("read_as_admin"))
-                        .await?,
-                    obj.as_object_mut(),
-                ) {
-                    for (k, v) in mc {
-                        if k != "default_restrictions" {
-                            o.insert(k, v);
-                        }
+        if ctx.can("manage_assignments_edit") && qtype != "survey" && qtype != "graded_survey" && blueprint_course {
+            if let (Some(Value::Object(mc)), Some(o)) = (
+                super::common::quiz_master_course_data(pool, course_id, q, ctx.can("read_as_admin"))
+                    .await?,
+                obj.as_object_mut(),
+            ) {
+                for (k, v) in mc {
+                    if k != "default_restrictions" {
+                        o.insert(k, v);
                     }
                 }
             }
@@ -345,9 +339,11 @@ async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<St
         let only_pub = !(cp.read_as_admin || cp.may_manage_assignments());
         let nqs = qdb::list_course_new_quiz_assignments_full(pool, course_id, only_pub, None).await?;
         if !nqs.is_empty() {
-            if blueprint_course && can_manage {
-                return Err(Fallback("quizzes#index new quizzes in a master course"));
-            }
+            let nq_bp_status = if blueprint_course && can_manage {
+                canvas_db::master_courses::course_blueprint_status(pool, course_id).await?
+            } else {
+                canvas_db::master_courses::BlueprintStatus::None
+            };
             let nq_ids: Vec<i64> = nqs.iter().map(|n| n.id).collect();
             let nq_ovs_all = qdb::active_overrides_for_quizzes(pool, &[], &nq_ids).await?;
             let nq_ov_ids: Vec<i64> = nq_ovs_all.iter().map(|o| o.id).collect();
@@ -378,11 +374,31 @@ async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<St
                 if !newquizzes_on_quiz_page {
                     continue;
                 }
-                let v = super::overrides_api::serialize_new_quiz_json(
+                let mut v = super::overrides_api::serialize_new_quiz_json(
                     &shell.base_url, viewer, pool, &perms, &course_row, nq, &cp, &ovs, &nq_ov_students,
                     &student_secs, active_sections_count, in_paced, &has_gp_periods, now,
                 )
                 .await?;
+                if !matches!(nq_bp_status, canvas_db::master_courses::BlueprintStatus::None) {
+                    let nq_mid =
+                        canvas_db::master_courses::content_migration_id(pool, "Assignment", nq.id)
+                            .await?;
+                    let mc_data = crate::master_courses::load_api_restriction_data(
+                        pool,
+                        course_id,
+                        nq_bp_status,
+                        "Assignment",
+                        nq.id,
+                        nq_mid.as_deref(),
+                        canvas_db::master_courses::RestrictedModel::Assignment,
+                    )
+                    .await?;
+                    if let Some(o) = v.as_object_mut() {
+                        for (k, val) in mc_data {
+                            o.insert(k, val);
+                        }
+                    }
+                }
                 let survey_type = nq
                     .settings
                     .as_deref()
@@ -793,8 +809,15 @@ pub(super) async fn quizzes_web_destroy_action(
     if !rights.delete {
         return Ok(unauthorized(&call));
     }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quizzes#destroy master course"));
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
+    {
+        return Ok(unauthorized(&call));
     }
     // `for_assignment? && !assignment.deleted?`: (id, assignment group)
     let mut live_asg = None;
@@ -820,6 +843,17 @@ pub(super) async fn quizzes_web_destroy_action(
 
     let now = call.ctx.clock.now_naive();
     qdb::soft_delete_quiz(pool, quiz.id, now).await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await?;
     if let Some((aid, group_id)) = live_asg {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`; the version's
         // leading keys are the quiz sync's attribute writes

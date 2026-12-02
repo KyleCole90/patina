@@ -439,10 +439,8 @@ async fn create_action(
         return Ok(unauthorized(&call));
     }
 
-    if qdb::course_has_master_course(pool, course.id).await?
-        || qdb::course_is_horizon(pool, course.id).await?
-    {
-        return Err(Fallback("quizzes_api create master or horizon course"));
+    if qdb::course_is_horizon(pool, course.id).await? {
+        return Err(Fallback("quizzes_api create horizon course"));
     }
 
     let now = call.ctx.clock.now_naive();
@@ -1147,9 +1145,7 @@ async fn update_action(
     if !rights.update {
         return Ok(unauthorized(&call));
     }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quizzes_api update master_course"));
-    }
+    let orig_quiz = quiz.clone();
 
     let qparams = if jsonapi {
         match call.params.value("quizzes") {
@@ -1585,6 +1581,48 @@ async fn update_action(
     }
 
     if !obj.is_empty() {
+        let mut mc_changed: Vec<&'static str> = Vec::new();
+        if quiz.title != orig_quiz.title { mc_changed.push("title"); }
+        if quiz.description != orig_quiz.description { mc_changed.push("description"); }
+        if quiz.quiz_type != orig_quiz.quiz_type { mc_changed.push("quiz_type"); }
+        if quiz.assignment_group_id != orig_quiz.assignment_group_id { mc_changed.push("assignment_group_id"); }
+        if quiz.shuffle_answers != orig_quiz.shuffle_answers { mc_changed.push("shuffle_answers"); }
+        if quiz.time_limit != orig_quiz.time_limit { mc_changed.push("time_limit"); }
+        if quiz.disable_timer_autosubmission != orig_quiz.disable_timer_autosubmission { mc_changed.push("disable_timer_autosubmission"); }
+        if quiz.anonymous_submissions != orig_quiz.anonymous_submissions { mc_changed.push("anonymous_submissions"); }
+        if quiz.scoring_policy != orig_quiz.scoring_policy { mc_changed.push("scoring_policy"); }
+        if quiz.allowed_attempts != orig_quiz.allowed_attempts { mc_changed.push("allowed_attempts"); }
+        if quiz.hide_results != orig_quiz.hide_results { mc_changed.push("hide_results"); }
+        if quiz.one_time_results != orig_quiz.one_time_results { mc_changed.push("one_time_results"); }
+        if quiz.show_correct_answers != orig_quiz.show_correct_answers { mc_changed.push("show_correct_answers"); }
+        if quiz.show_correct_answers_last_attempt != orig_quiz.show_correct_answers_last_attempt { mc_changed.push("show_correct_answers_last_attempt"); }
+        if quiz.show_correct_answers_at != orig_quiz.show_correct_answers_at { mc_changed.push("show_correct_answers_at"); }
+        if quiz.hide_correct_answers_at != orig_quiz.hide_correct_answers_at { mc_changed.push("hide_correct_answers_at"); }
+        if quiz.one_question_at_a_time != orig_quiz.one_question_at_a_time { mc_changed.push("one_question_at_a_time"); }
+        if quiz.cant_go_back != orig_quiz.cant_go_back { mc_changed.push("cant_go_back"); }
+        if quiz.access_code != orig_quiz.access_code { mc_changed.push("access_code"); }
+        if quiz.ip_filter != orig_quiz.ip_filter { mc_changed.push("ip_filter"); }
+        if quiz.require_lockdown_browser != orig_quiz.require_lockdown_browser { mc_changed.push("require_lockdown_browser"); }
+        if quiz.require_lockdown_browser_for_results != orig_quiz.require_lockdown_browser_for_results { mc_changed.push("require_lockdown_browser_for_results"); }
+        if quiz.due_at != orig_quiz.due_at { mc_changed.push("due_at"); }
+        if quiz.lock_at != orig_quiz.lock_at { mc_changed.push("lock_at"); }
+        if quiz.unlock_at != orig_quiz.unlock_at { mc_changed.push("unlock_at"); }
+        if quiz.points_possible != orig_quiz.points_possible { mc_changed.push("points_possible"); }
+        if quiz.workflow_state != orig_quiz.workflow_state { mc_changed.push("workflow_state"); }
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            orig_quiz.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Quiz,
+            &mc_changed,
+        )
+        .await?
+        {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                crate::master_courses::locked_error_reporter_json(&msg),
+            ));
+        }
+
         let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
         qdb::update_quiz_full_fields(
             pool,
@@ -1635,6 +1673,17 @@ async fn update_action(
             quiz.unpublished_question_count = Some(qcount);
         }
         canvas_db::quiz_versions::after_save(pool, Some(&before), quiz.id, now).await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "Quizzes::Quiz",
+            quiz.id,
+            orig_quiz.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Quiz,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
 
         if let Some(aid) = quiz.assignment_id {
             let asg_ws = if quiz.is_published() {
@@ -1747,11 +1796,18 @@ async fn destroy_action(
     if !rights.delete {
         return Ok(unauthorized(&call));
     }
-
-    // If master course, in modules, or has linked assignment submissions, let Rails handle cascading destroy callbacks
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quizzes_api destroy master course"));
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
+    {
+        return Ok(unauthorized(&call));
     }
+
+    // If in modules, or has linked assignment submissions, let Rails handle cascading destroy callbacks
     let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
     if mod_ids.contains(&quiz.id) {
         return Err(Fallback("quizzes_api destroy module item"));
@@ -1783,6 +1839,17 @@ async fn destroy_action(
 
     let now = call.ctx.clock.now_naive();
     qdb::soft_delete_quiz(pool, quiz.id, now).await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await?;
     if let Some((aid, group_id)) = live_asg {
         // `Quizzes::Quiz#destroy` -> `assignment.destroy`
         crate::routes::assignments::api_crud::destroy_assignment_saves(

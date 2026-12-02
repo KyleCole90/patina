@@ -252,7 +252,7 @@ async fn resolve_bank_ctx(
 }
 
 fn add_web_no_store(mut resp: Response) -> Response {
-    if resp.status().is_success() {
+    if resp.status().is_success() || resp.status() == StatusCode::BAD_REQUEST {
         resp.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-store"),
@@ -2068,9 +2068,6 @@ async fn bank_update_action(
     if !ctx.can_update_bank() {
         return Ok(unauthorized(&call));
     }
-    if ctx.ctx_type == "Course" && qdb::course_has_master_course(pool, ctx.ctx_id).await? {
-        return Err(Fallback("question_banks#update master course"));
-    }
 
     let Some(Param::Hash(h)) = call.params.value("assessment_question_bank") else {
         return Err(Fallback("question_banks#update missing bank hash"));
@@ -2130,7 +2127,37 @@ async fn bank_update_action(
         }
     }
     if Some(new_title.as_str()) != bank.title.as_deref() {
+        let bank_mid = canvas_db::master_courses::content_migration_id(
+            pool,
+            "AssessmentQuestionBank",
+            bank.id,
+        )
+        .await?;
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            bank_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::AssessmentQuestionBank,
+            &["title"],
+        )
+        .await?
+        {
+            return Ok(add_web_no_store(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                crate::master_courses::locked_error_active_model_json(&msg),
+            )));
+        }
         qdb::update_assessment_question_bank_title(pool, bank.id, &new_title, now).await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "AssessmentQuestionBank",
+            bank.id,
+            bank_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::AssessmentQuestionBank,
+            &["title"],
+            false,
+            now,
+        )
+        .await?;
     }
     // `@bank.reload` and `as_json(include: { learning_outcome_alignments: { include: :learning_outcome } })`
     let body = bank_json_with_alignments(pool, bank.id).await?;
@@ -2241,15 +2268,29 @@ async fn bank_destroy_action(
     if !ctx.can_delete_bank() {
         return Ok(unauthorized(&call));
     }
-    if ctx.ctx_type == "Course" && qdb::course_has_master_course(pool, ctx.ctx_id).await? {
-        return Err(Fallback("question_banks#destroy master course"));
-    }
     if qdb::bank_has_learning_outcome_alignments(pool, bank.id).await? {
         return Err(Fallback("question_banks#destroy with alignments"));
     }
 
     let now = call.ctx.clock.now_naive();
     let deleted = qdb::soft_delete_assessment_question_bank(pool, bank.id, now).await?;
+    let bank_mid = canvas_db::master_courses::content_migration_id(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+    )
+    .await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+        bank_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssessmentQuestionBank,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await?;
     Ok(add_web_no_store(call.json(serialize_bank_json(&deleted, None, None))))
 }
 
@@ -2401,9 +2442,6 @@ async fn bank_move_questions_action(
     if !ctx.can_update_bank() {
         return Ok(unauthorized(&call));
     }
-    if ctx.ctx_type == "Course" && qdb::course_has_master_course(pool, ctx.ctx_id).await? {
-        return Err(Fallback("question_banks#update master course"));
-    }
     let dest_same_ctx = new_bank.context_type.as_deref() == Some(ctx.ctx_type)
         && new_bank.context_id == Some(ctx.ctx_id);
     if !dest_same_ctx {
@@ -2438,7 +2476,39 @@ async fn bank_move_questions_action(
     if call.params.get("move") == Some("1") {
         qdb::move_assessment_questions_to_bank(pool, bank.id, &ids, new_bank.id).await?;
     } else {
+        let dest_mid = canvas_db::master_courses::content_migration_id(
+            pool,
+            "AssessmentQuestionBank",
+            new_bank.id,
+        )
+        .await?;
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            dest_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+            &["name", "question_data"],
+        )
+        .await?
+        {
+            return Ok(add_web_no_store(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                crate::master_courses::locked_error_active_model_json(&msg),
+            )));
+        }
         qdb::copy_assessment_questions_to_bank(pool, bank.id, &ids, new_bank.id, now).await?;
+        if !ids.is_empty() {
+            crate::master_courses::mark_collection_downstream_if_child(
+                pool,
+                "AssessmentQuestionBank",
+                new_bank.id,
+                dest_mid.as_deref(),
+                canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+                &["name", "question_data"],
+                true,
+                now,
+            )
+            .await?;
+        }
     }
     qdb::touch_assessment_question_banks(pool, &[bank.id, new_bank.id], now).await?;
     Ok(add_web_no_store(call.json(json!({}))))
@@ -2611,8 +2681,24 @@ async fn aq_create_action(
     if !ctx.manage_assignments_add && !ctx.manage_assignments_edit {
         return Ok(unauthorized(&call));
     }
-    if ctx.ctx_type == "Course" && qdb::course_has_master_course(pool, ctx.ctx_id).await? {
-        return Err(Fallback("assessment_questions#create master course"));
+    let bank_mid = canvas_db::master_courses::content_migration_id(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+    )
+    .await?;
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        bank_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+        &["name", "question_data"],
+    )
+    .await?
+    {
+        return Ok(add_web_no_store(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        )));
     }
 
     let incoming = extract_aq_form_data(&call)?;
@@ -2638,6 +2724,17 @@ async fn aq_create_action(
     let ver_yaml = build_aq_version_yaml(&aq);
     qdb::insert_assessment_question_version(pool, aq.id, &ver_yaml, now).await?;
     qdb::touch_assessment_question_banks(pool, &[bank.id], now).await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+        bank_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+        &["name", "question_data"],
+        true,
+        now,
+    )
+    .await?;
     Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&aq)?)))
 }
 
@@ -2682,9 +2779,6 @@ async fn aq_update_action(
     if !ctx.manage_assignments_edit {
         return Ok(unauthorized(&call));
     }
-    if ctx.ctx_type == "Course" && qdb::course_has_master_course(pool, ctx.ctx_id).await? {
-        return Err(Fallback("assessment_questions#update master course"));
-    }
 
     let incoming = extract_aq_form_data(&call)?;
     let prev_val = decode_yaml_json(existing.question_data.as_deref())?;
@@ -2696,6 +2790,28 @@ async fn aq_update_action(
         .unwrap_or("Question")
         .to_string();
     let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata)));
+    let bank_mid = canvas_db::master_courses::content_migration_id(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+    )
+    .await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if existing.name.as_deref() != Some(aq_name.as_str()) { mc_changed.push("name"); }
+    if existing.question_data.as_deref() != Some(aq_yaml.as_str()) { mc_changed.push("question_data"); }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        bank_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(add_web_no_store(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        )));
+    }
     let now = call.ctx.clock.now_naive();
     let updated = qdb::update_assessment_question_independent(
         pool,
@@ -2708,6 +2824,17 @@ async fn aq_update_action(
     let ver_yaml = build_aq_version_yaml(&updated);
     qdb::insert_assessment_question_version(pool, updated.id, &ver_yaml, now).await?;
     qdb::touch_assessment_question_banks(pool, &[bank.id], now).await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+        bank_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await?;
     Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&updated)?)))
 }
 
@@ -2752,13 +2879,27 @@ async fn aq_destroy_action(
     if !ctx.manage_assignments_delete && !ctx.manage_assignments_edit {
         return Ok(unauthorized(&call));
     }
-    if ctx.ctx_type == "Course" && qdb::course_has_master_course(pool, ctx.ctx_id).await? {
-        return Err(Fallback("assessment_questions#destroy master course"));
-    }
 
     let now = call.ctx.clock.now_naive();
     let deleted = qdb::soft_delete_assessment_question(pool, existing.id, now).await?;
     qdb::touch_assessment_question_banks(pool, &[bank.id], now).await?;
+    let bank_mid = canvas_db::master_courses::content_migration_id(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+    )
+    .await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "AssessmentQuestionBank",
+        bank.id,
+        bank_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssessmentQuestion,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await?;
     Ok(add_web_no_store(call.json(serialize_aq_json(
         &deleted,
         bank.context_type.as_deref(),

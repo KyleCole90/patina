@@ -1580,9 +1580,6 @@ async fn ungraded_quiz_todo_json(
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("todo quiz master course"));
-    }
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
     let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;
     let am = quiz.assignment_id.and_then(|aid| asg_meta_map.get(&aid));

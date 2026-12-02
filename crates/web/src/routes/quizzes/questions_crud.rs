@@ -1322,9 +1322,6 @@ async fn questions_create_action(
     if !rights.update {
         return Ok(unauthorized(&call));
     }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quiz_questions create master course"));
-    }
     if call.params.get("existing_questions").is_some() {
         return add_existing_questions_action(&call, &course, &quiz, me.unwrap_or(0)).await;
     }
@@ -1430,6 +1427,46 @@ async fn questions_create_action(
         },
     };
 
+    let qq_locked = crate::master_courses::check_child_write_restrictions(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizQuestion,
+        &["question_data", "position", "quiz_group_id", "workflow_state"],
+    )
+    .await?
+    .is_some();
+    if qq_locked {
+        if quiz.workflow_state == "created" {
+            let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+            let points = if quiz.is_survey() { quiz.points_possible } else { points };
+            qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
+        }
+        let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+        let unsaved = qdb::QuizQuestionRow {
+            id: 0,
+            quiz_id: Some(quiz.id),
+            quiz_group_id,
+            assessment_question_id: None,
+            assessment_question_version: None,
+            position: Some(position),
+            workflow_state: Some("active".to_string()),
+            question_data: Some(qq_yaml),
+            created_at: None,
+            updated_at: None,
+            migration_id: None,
+            root_account_id: Some(root_account_id),
+            duplicate_index: None,
+        };
+        let include_bank_id =
+            site_admin_feature_enabled(&call, "ams_add_question_bank_to_quiz_question").await?;
+        let mut val = serialize_question_json(&unsaved, None, false, include_bank_id, None, true)?;
+        if let Value::Object(ref mut m) = val {
+            m.insert("id".into(), Value::Null);
+            m.insert("assessment_question".into(), Value::Null);
+        }
+        return Ok(call.json(val));
+    }
+
     let is_text_only = qdata.get("question_type").and_then(Value::as_str)
         == Some("text_only_question");
 
@@ -1508,6 +1545,17 @@ async fn questions_create_action(
     }
 
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizQuestion,
+        &["question_data", "position", "quiz_group_id", "workflow_state"],
+        true,
+        now,
+    )
+    .await?;
     if quiz.workflow_state == "created" {
         let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
         let points = if quiz.is_survey() { quiz.points_possible } else { points };
@@ -1567,9 +1615,6 @@ async fn questions_update_action(
 
     if !rights.update {
         return Ok(unauthorized(&call));
-    }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quiz_questions update master course"));
     }
 
     let Some(existing) = qdb::find_active_quiz_question(pool, quiz.id, question_id).await? else {
@@ -1662,8 +1707,28 @@ async fn questions_update_action(
     let is_text_only = qdata.get("question_type").and_then(Value::as_str)
         == Some("text_only_question");
 
-    // Update or create linked AssessmentQuestion when editable
-    let aq_row = if is_text_only {
+    let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if existing.question_data.as_deref() != Some(qq_yaml.as_str()) {
+        mc_changed.push("question_data");
+    }
+    if existing.position != Some(new_position) {
+        mc_changed.push("position");
+    }
+    if existing.quiz_group_id != new_group_id {
+        mc_changed.push("quiz_group_id");
+    }
+    let qq_locked = crate::master_courses::check_child_write_restrictions(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizQuestion,
+        &mc_changed,
+    )
+    .await?
+    .is_some();
+
+    // Update or create linked AssessmentQuestion when editable (only runs in before_save, after validation)
+    let aq_row = if qq_locked || is_text_only {
         existing_aq
     } else if let Some(aq) = existing_aq {
         let bank_title = match aq.assessment_question_bank_id {
@@ -1723,29 +1788,51 @@ async fn questions_update_action(
         Some(aq)
     };
 
-    let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
-    let updated_qq = qdb::update_quiz_question(
-        pool,
-        existing.id,
-        new_group_id,
-        aq_row.as_ref().map(|a| a.id),
-        existing.assessment_question_version.or(Some(0)),
-        new_position,
-        &qq_yaml,
-        now,
-    )
-    .await?;
+    let updated_qq = if qq_locked {
+        qdb::QuizQuestionRow {
+            quiz_group_id: new_group_id,
+            position: Some(new_position),
+            question_data: Some(qq_yaml),
+            ..existing.clone()
+        }
+    } else {
+        let saved = qdb::update_quiz_question(
+            pool,
+            existing.id,
+            new_group_id,
+            aq_row.as_ref().map(|a| a.id),
+            existing.assessment_question_version.or(Some(0)),
+            new_position,
+            &qq_yaml,
+            now,
+        )
+        .await?;
+        crate::master_courses::mark_collection_downstream_if_child(
+            pool,
+            "Quizzes::Quiz",
+            quiz.id,
+            quiz.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::QuizQuestion,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
+        saved
+    };
 
-    if let Some(option) = regrade_option(&incoming) {
-        // `update_question_regrade`: the quiz version's regrade, then this question's option
-        let uid = me.ok_or(Fallback("quiz_questions regrade without a user"))?;
-        let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
-        qdb::record_question_regrade(pool, quiz.id, ver as i32, uid, existing.id, option, now).await?;
+    if !qq_locked {
+        if let Some(option) = regrade_option(&incoming) {
+            // `update_question_regrade`: the quiz version's regrade, then this question's option
+            let uid = me.ok_or(Fallback("quiz_questions regrade without a user"))?;
+            let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+            qdb::record_question_regrade(pool, quiz.id, ver as i32, uid, existing.id, option, now).await?;
+        }
+        if let Some(plan) = &assoc {
+            plan.apply(&crate::user_content::Req::from(&call), existing.id).await?;
+        }
+        qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     }
-    if let Some(plan) = &assoc {
-        plan.apply(&crate::user_content::Req::from(&call), existing.id).await?;
-    }
-    qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     if quiz.workflow_state == "created" {
         let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
         let points = if quiz.is_survey() { quiz.points_possible } else { points };

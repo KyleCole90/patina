@@ -352,9 +352,6 @@ async fn groups_create_action(
     if !rights.update {
         return Ok(unauthorized(&call));
     }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quiz_groups create master course restrictions"));
-    }
 
     let fields = extract_group_params(&call)?;
     let bank_id = match fields.bank_id_raw.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -417,6 +414,23 @@ async fn groups_create_action(
     };
 
     let now = call.ctx.clock.now_naive();
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if name_val.is_some() { mc_changed.push("name"); }
+    if pick_count.is_some() { mc_changed.push("pick_count"); }
+    if question_points.is_some() { mc_changed.push("question_points"); }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizGroup,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.enc.render(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": { "base": msg } }),
+        ));
+    }
     let pos = qdb::root_entries_max_position(pool, quiz.id).await? + 1;
     let group = qdb::insert_quiz_group(
         pool,
@@ -431,6 +445,17 @@ async fn groups_create_action(
     )
     .await?;
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizGroup,
+        &mc_changed,
+        true,
+        now,
+    )
+    .await?;
 
     Ok(call.enc.render(
         StatusCode::CREATED,
@@ -474,9 +499,6 @@ async fn groups_update_action(
 
     if !rights.update {
         return Ok(unauthorized(&call));
-    }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quiz_groups update master course restrictions"));
     }
 
     let Some(existing) = qdb::find_quiz_group(pool, quiz.id, group_id).await? else {
@@ -525,6 +547,24 @@ async fn groups_update_action(
         existing.question_points
     };
 
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_name != existing.name { mc_changed.push("name"); }
+    if final_pc != existing.pick_count { mc_changed.push("pick_count"); }
+    if final_qp != existing.question_points { mc_changed.push("question_points"); }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizGroup,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.enc.render(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": { "base": msg } }),
+        ));
+    }
+
     let now = call.ctx.clock.now_naive();
     let updated = qdb::update_quiz_group(
         pool,
@@ -536,6 +576,17 @@ async fn groups_update_action(
     )
     .await?;
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizGroup,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await?;
 
     Ok(call.json(json!({ "quiz_groups": [serialize_quiz_group_json(&updated)] })))
 }
@@ -1018,12 +1069,31 @@ pub(super) async fn questions_destroy_action(
     let Some(question) = qdb::find_active_quiz_question(pool, quiz.id, question_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quiz_questions destroy master course"));
+    if crate::master_courses::check_child_write_restrictions(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizQuestion,
+        &["workflow_state"],
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
     let now = call.ctx.clock.now_naive();
     qdb::soft_delete_quiz_question(pool, question.id, now).await?;
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+    crate::master_courses::mark_collection_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::QuizQuestion,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

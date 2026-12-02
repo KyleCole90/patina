@@ -810,9 +810,6 @@ async fn quizzes_take_get_inner(
             .await;
         }
     }
-    if qdb::course_has_master_course(pool, course_id).await? {
-        return Err(Fallback("quizzes#take master course"));
-    }
 
     let course_env = penv::course_env(pool, course_id)
         .await?

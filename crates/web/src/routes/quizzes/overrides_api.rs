@@ -355,9 +355,6 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
         return Ok(call.error(ApiError::NotFound));
     }
 
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("all_quizzes master course restrictions"));
-    }
     // `log_api_asset_access(["quizzes.next", @context], ...)`: not for the
     // app's own requests (`in_app?`) or pages after the first
     let logs = crate::routes::groups_collab::is_token_request(&call)

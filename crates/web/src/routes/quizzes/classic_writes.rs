@@ -778,10 +778,8 @@ async fn classic_quizzes_create_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if qdb::course_has_master_course(pool, course.id).await?
-        || qdb::course_has_grading_periods(pool, course.id).await?
-    {
-        return Err(Fallback("classic quizzes#create master course or grading periods"));
+    if qdb::course_has_grading_periods(pool, course.id).await? {
+        return Err(Fallback("classic quizzes#create grading periods"));
     }
     if !is_empty_overrides_param(call.params.value("assignment_overrides")) {
         return Err(Fallback("classic quizzes#create assignment_overrides"));
@@ -1137,9 +1135,6 @@ async fn classic_quizzes_publish_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quizzes publish master course"));
-    }
 
     let raw_ids = ruby_array(&call.params, "quizzes").unwrap_or_default();
     let mut quiz_ids = Vec::new();
@@ -1162,6 +1157,24 @@ async fn classic_quizzes_publish_action(
         }
     }
 
+    for q in &targets {
+        let target_ws = if publish { "available" } else { "unpublished" };
+        if q.workflow_state != target_ws {
+            if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+                pool,
+                q.migration_id.as_deref(),
+                canvas_db::master_courses::RestrictedModel::Quiz,
+                &["workflow_state"],
+            )
+            .await?
+            {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    crate::master_courses::locked_error_reporter_json(&msg),
+                ));
+            }
+        }
+    }
     let mut befores = Vec::with_capacity(targets.len());
     for q in &targets {
         befores.push(canvas_db::quiz_versions::snapshot(pool, q.id).await?);
@@ -1228,6 +1241,19 @@ async fn classic_quizzes_publish_action(
                 )
                 .await?;
             }
+            if q.workflow_state != "available" {
+                crate::master_courses::mark_downstream_if_child(
+                    pool,
+                    "Quizzes::Quiz",
+                    q.id,
+                    q.migration_id.as_deref(),
+                    canvas_db::master_courses::RestrictedModel::Quiz,
+                    &["workflow_state"],
+                    false,
+                    now,
+                )
+                .await?;
+            }
         } else if q.is_published() {
             qdb::update_quiz_full_fields(
                 pool,
@@ -1286,6 +1312,17 @@ async fn classic_quizzes_publish_action(
                 )
                 .await?;
             }
+            crate::master_courses::mark_downstream_if_child(
+                pool,
+                "Quizzes::Quiz",
+                q.id,
+                q.migration_id.as_deref(),
+                canvas_db::master_courses::RestrictedModel::Quiz,
+                &["workflow_state"],
+                false,
+                now,
+            )
+            .await?;
         }
         canvas_db::quiz_versions::after_save(pool, Some(before), q.id, now).await?;
     }
@@ -1431,8 +1468,8 @@ async fn classic_quizzes_update_action(
         return Ok(unauthorized(&call));
     }
 
-    if qdb::course_has_master_course(pool, course.id).await? || has_gp {
-        return Err(Fallback("classic quizzes#update master course or grading periods"));
+    if has_gp {
+        return Err(Fallback("classic quizzes#update grading periods"));
     }
     if !is_empty_overrides_param(call.params.value("assignment_overrides"))
         || call.params.get("suppress_assignment").is_some_and(|s| s == "1")
@@ -1779,6 +1816,48 @@ async fn classic_quizzes_update_action(
         false
     };
 
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_title != quiz.title { mc_changed.push("title"); }
+    if new_desc != quiz.description { mc_changed.push("description"); }
+    if new_quiz_type != quiz.quiz_type { mc_changed.push("quiz_type"); }
+    if new_ag_id != quiz.assignment_group_id { mc_changed.push("assignment_group_id"); }
+    if new_shuffle != quiz.shuffle_answers { mc_changed.push("shuffle_answers"); }
+    if new_time_limit != quiz.time_limit { mc_changed.push("time_limit"); }
+    if new_disable_auto != quiz.disable_timer_autosubmission { mc_changed.push("disable_timer_autosubmission"); }
+    if new_anon != quiz.anonymous_submissions { mc_changed.push("anonymous_submissions"); }
+    if new_scoring_policy != quiz.scoring_policy { mc_changed.push("scoring_policy"); }
+    if new_allowed_attempts != quiz.allowed_attempts { mc_changed.push("allowed_attempts"); }
+    if new_hide_results != quiz.hide_results { mc_changed.push("hide_results"); }
+    if new_one_time != quiz.one_time_results { mc_changed.push("one_time_results"); }
+    if new_show_correct != quiz.show_correct_answers { mc_changed.push("show_correct_answers"); }
+    if new_show_last != quiz.show_correct_answers_last_attempt { mc_changed.push("show_correct_answers_last_attempt"); }
+    if (if new_show_correct { new_show_at } else { None }) != quiz.show_correct_answers_at { mc_changed.push("show_correct_answers_at"); }
+    if (if new_show_correct { new_hide_at } else { None }) != quiz.hide_correct_answers_at { mc_changed.push("hide_correct_answers_at"); }
+    if new_one_q != quiz.one_question_at_a_time { mc_changed.push("one_question_at_a_time"); }
+    if new_cant_go_back != quiz.cant_go_back { mc_changed.push("cant_go_back"); }
+    if new_access_code != quiz.access_code { mc_changed.push("access_code"); }
+    if new_ip_filter != quiz.ip_filter { mc_changed.push("ip_filter"); }
+    if new_ldb != quiz.require_lockdown_browser { mc_changed.push("require_lockdown_browser"); }
+    if new_ldb_res != quiz.require_lockdown_browser_for_results { mc_changed.push("require_lockdown_browser_for_results"); }
+    if new_due_at != quiz.due_at { mc_changed.push("due_at"); }
+    if new_lock_at != quiz.lock_at { mc_changed.push("lock_at"); }
+    if new_unlock_at != quiz.unlock_at { mc_changed.push("unlock_at"); }
+    if new_points != quiz.points_possible { mc_changed.push("points_possible"); }
+    if new_ws != quiz.workflow_state { mc_changed.push("workflow_state"); }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        ));
+    }
+
     // `with_versioning(enabled: auto_publish) { @quiz.save! }`
     let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     qdb::update_quiz_full_fields(
@@ -1830,6 +1909,17 @@ async fn classic_quizzes_update_action(
     } else {
         canvas_db::quiz_versions::set_last_assignment_id(pool, &before).await?;
     }
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "Quizzes::Quiz",
+        quiz.id,
+        quiz.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await?;
 
     if let Some(aid) = quiz.assignment_id {
         let asg_ws = if new_ws == "available" {
