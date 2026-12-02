@@ -2173,3 +2173,114 @@ pub async fn ra_active_bookmark_exists(pool: &PgPool, rubric_id: i64) -> Result<
     .fetch_one(pool)
     .await
 }
+
+/// Insert an `AnonymousOrModerationEvent` row for rubric association changes on
+/// auditable (anonymous or moderated grading) assignments.
+pub async fn insert_rubric_audit_event(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    event_type: &str,
+    payload_json: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.anonymous_or_moderation_events
+            (assignment_id, user_id, event_type, payload, created_at, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $5)",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .bind(event_type)
+    .bind(payload_json)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `assignment.active_rubric_association? ? assignment.rubric_association.rubric_id : nil`
+pub async fn assignment_active_grading_rubric_id(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT rubric_id FROM public.rubric_associations
+         WHERE association_type = 'Assignment' AND association_id = $1
+           AND purpose = 'grading' AND workflow_state = 'active'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active auditable assignment IDs associated with `rubric_id` in `(context_type, context_id)`.
+pub async fn rubric_auditable_assignment_ids_in_context(
+    pool: &PgPool,
+    rubric_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ra.association_id FROM public.rubric_associations ra
+         INNER JOIN public.assignments a ON a.id = ra.association_id
+         WHERE ra.rubric_id = $1 AND ra.context_type = $2 AND ra.context_id = $3
+           AND ra.workflow_state = 'active' AND ra.association_type = 'Assignment'
+           AND (COALESCE(a.anonymous_grading, FALSE) OR COALESCE(a.moderated_grading, FALSE))
+         ORDER BY ra.id ASC",
+    )
+    .bind(rubric_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Check if a user exists (for `/users/:user_id/rubrics` and `/users/:user_id/rubric_associations`).
+pub async fn user_exists_by_id(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// Basic user info for `/users/:user_id/rubrics` HTML pages.
+#[derive(Debug, sqlx::FromRow)]
+pub struct UserBasicRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+}
+
+pub async fn find_user_basic(pool: &PgPool, user_id: i64) -> Result<Option<UserBasicRow>, sqlx::Error> {
+    sqlx::query_as("SELECT id, name, short_name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Active `RubricAssociation` for `(rubric_id, context_type, context_id)` — used by `RubricsController#destroy`.
+pub async fn find_active_assoc_for_rubric_destroy(
+    pool: &PgPool,
+    rubric_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Option<RubricAssociationFullRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, rubric_id, association_id, association_type, use_for_grading, \
+         created_at, updated_at, title, summary_data, purpose, url, context_id, \
+         context_type, hide_score_total, bookmarked, context_code, hide_points, \
+         hide_outcome_results, root_account_id, workflow_state \
+         FROM public.rubric_associations \
+         WHERE rubric_id = $1 AND context_type = $2 AND context_id = $3 \
+           AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(rubric_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}

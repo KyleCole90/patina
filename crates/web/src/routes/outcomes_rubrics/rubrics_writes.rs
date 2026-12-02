@@ -163,11 +163,131 @@ pub async fn account_method_override(
 }
 
 pub async fn course_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
-    api::serve_json(app, req, move |call| assoc_create(call, cid, false)).await
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, None, false)).await
 }
 
 pub async fn course_api_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
-    api::serve_json(app, req, move |call| assoc_create(call, cid, true)).await
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, None, true)).await
+}
+
+pub async fn course_assoc_update(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, Some(id), false)).await
+}
+
+pub async fn course_api_assoc_update(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, Some(id), true)).await
+}
+
+pub async fn account_assoc_create(State(app): State<AppState>, Path(aid): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Account, aid, None, false)).await
+}
+
+pub async fn account_assoc_update(
+    State(app): State<AppState>,
+    Path((aid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Account, aid, Some(id), false)).await
+}
+
+pub async fn assignment_assoc_create(
+    State(app): State<AppState>,
+    Path((cid, _asgn_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, None, false)).await
+}
+
+pub async fn assignment_assoc_update(
+    State(app): State<AppState>,
+    Path((cid, _asgn_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| {
+        let id = call.params.get("id").filter(|s| !s.is_empty()).map(str::to_string);
+        assoc_upsert(call, ScopeKind::Course, cid, id, false)
+    })
+    .await
+}
+
+pub async fn assignment_assoc_destroy(
+    State(app): State<AppState>,
+    Path((cid, _asgn_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        let Some(id) = call.params.get("id").filter(|s| !s.is_empty()).map(str::to_string) else {
+            return Err(Fallback("404 error page"));
+        };
+        assoc_destroy(call, ScopeKind::Course, cid, id).await
+    })
+    .await
+}
+
+pub async fn user_assoc_create(State(app): State<AppState>, Path(uid): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| user_assoc_upsert(call, uid, None)).await
+}
+
+pub async fn user_assoc_update(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| user_assoc_upsert(call, uid, Some(id))).await
+}
+
+pub async fn user_assoc_destroy(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| user_assoc_destroy_inner(call, uid, id)).await
+}
+
+pub async fn user_create(State(app): State<AppState>, Path(uid): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| user_rubric_write(call, uid, None, false)).await
+}
+
+pub async fn user_update(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| user_rubric_write(call, uid, Some(id), false)).await
+}
+
+pub async fn user_destroy(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| user_rubric_write(call, uid, Some(id), true)).await
+}
+
+pub async fn user_method_override(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Err(Fallback("POST user rubrics/:id logged out"));
+        }
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("put") | Some("patch") => user_rubric_write(call, uid, Some(id), false).await,
+            Some("delete") => user_rubric_write(call, uid, Some(id), true).await,
+            _ => Err(Fallback("POST user rubrics/:id without _method override")),
+        }
+    })
+    .await
 }
 
 // ---- Helpers ----
@@ -1719,10 +1839,16 @@ async fn destroy(
     Ok(web_or_api_json(&call, body, is_api))
 }
 
-// ---- RubricAssociationsController#create ----
+// ---- RubricAssociationsController#create / #update ----
 
-async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcome {
-    let ctx = match load_context(&call, ScopeKind::Course, Some(&raw_course_id)).await? {
+async fn assoc_upsert(
+    call: Call,
+    scope: ScopeKind,
+    raw_ctx_id: String,
+    raw_id: Option<String>,
+    is_api: bool,
+) -> Outcome {
+    let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -1732,6 +1858,23 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
 
     let ra_param = call.params.value("rubric_association");
+    // `@association = @context.rubric_associations.find_by(id: params[:id])`
+    let id_param = raw_id
+        .as_deref()
+        .or_else(|| call.params.get("id"))
+        .filter(|s| !s.trim().is_empty());
+    let existing_assoc = if let Some(raw) = id_param {
+        if let Ok(aid) = parse_id(raw) {
+            writes::find_rubric_association_in_context(pool, ct, cid, aid)
+                .await?
+                .filter(|a| a.workflow_state == "active")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut assoc_target = load_assoc_target(
         pool,
         &ctx,
@@ -1742,13 +1885,43 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
     // Rails: `@association_object = nil unless @association_object && @association_object.try(:context) == @context`
     if let Some(ref target) = assoc_target {
         let same_ctx = match target {
-            AssocTarget::Assignment(a) => a.context_type == "Course" && a.context_id == cid,
+            AssocTarget::Assignment(a) => a.context_type == ct && a.context_id == cid,
             AssocTarget::Course(_, _) | AssocTarget::Account(_, _) => false,
         };
         if !same_ctx {
             assoc_target = None;
         }
     }
+
+    // Load `@rubric = @association ? @association.rubric : Rubric.find(rubric_id)` BEFORE auth
+    // (Rails runs `Rubric.find(rubric_id)` before `can_manage_rubrics_or_association_object?`).
+    let rubric = if let Some(ref ex) = existing_assoc {
+        let Some(r) = writes::find_rubric_full(pool, ex.rubric_id).await? else {
+            return Err(Fallback("rubric association missing rubric"));
+        };
+        r
+    } else {
+        let raw_rubric_id = ra_param
+            .and_then(|p| p.get("rubric_id"))
+            .and_then(Param::text)
+            .filter(|s| !s.trim().is_empty());
+        let Some(rid_str) = raw_rubric_id else {
+            return if is_api {
+                Ok(call.error(ApiError::NotFound))
+            } else {
+                Err(Fallback("404 error page"))
+            };
+        };
+        let rubric_id = parse_id(rid_str)?;
+        let Some(r) = writes::find_rubric_full(pool, rubric_id).await? else {
+            return if is_api {
+                Ok(call.error(ApiError::NotFound))
+            } else {
+                Err(Fallback("404 error page"))
+            };
+        };
+        r
+    };
 
     let mut gscope = scope_for_context(&ctx, me);
     let mut cw_scope = CourseworkScope::default();
@@ -1761,13 +1934,20 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         load_coursework(pool, &mut perm.facts, &cw_scope).await?;
     }
 
-    // Authorize manage_rubrics or association_object#update before reading/writing any rubric.
+    // `can_manage_rubrics_or_association_object?(@association, @association_object)`
+    // + `can_update_association?(@association)`
     let can_manage = perm.context_grants(&ctx, me, "manage_rubrics").await?;
     let can_update_obj = match assoc_target {
         Some(ref t) => assoc_target_grants(&mut perm, t, me, "update").await?,
         None => false,
     };
-    if !can_manage && !can_update_obj {
+    let authorized = if existing_assoc.is_some() {
+        // `authorized_action(@association, @current_user, :update)` == `context.grants_right?(:manage_rubrics)`
+        can_manage
+    } else {
+        can_manage || can_update_obj
+    };
+    if !authorized {
         return if is_api || call.ctx.login.is_some() {
             Ok(unauthorized(&call))
         } else {
@@ -1775,17 +1955,6 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         };
     }
 
-    let raw_rubric_id = ra_param
-        .and_then(|p| p.get("rubric_id"))
-        .and_then(Param::text)
-        .filter(|s| !s.trim().is_empty());
-    let Some(rid_str) = raw_rubric_id else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    let rubric_id = parse_id(rid_str)?;
-    let Some(rubric) = writes::find_rubric_full(pool, rubric_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
     load_or(
         pool,
         &mut perm.facts,
@@ -1797,32 +1966,46 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
     .await?;
 
     // Cross-course rubric clone or inline rubric update -> hand off cleanly
-    if (rubric.context_type == "Course" && rubric.context_id != cid)
+    if (rubric.context_type == "Course" && (ct != "Course" || rubric.context_id != cid))
         || call.params.value("rubric").is_some()
     {
         return Err(Fallback("rubric_associations cross-course clone or rubric update"));
     }
 
-    let Some(ref target) = assoc_target else {
+    // Resolve `association_params[:association_object]`: existing's target first, else request's.
+    let final_target = if let Some(ref ex) = existing_assoc {
+        let ex_id_str = ex.association_id.to_string();
+        load_assoc_target(pool, &ctx, Some(ex.association_type.as_str()), Some(&ex_id_str))
+            .await?
+            .or(assoc_target)
+    } else {
+        assoc_target
+    };
+    let Some(ref target) = final_target else {
         return Err(Fallback("rubric_associations missing association_object"));
     };
-    if let Some(asgn) = target.assignment() {
-        if asgn.anonymous_grading || asgn.moderated_grading {
-            return Err(Fallback("auditable assignment rubric_association create"));
-        }
-    }
 
-    let enhanced_assign = perm
-        .site_admin_feature_enabled("enhanced_rubrics_assignments")
-        .await?
-        && perm.course_feature_enabled(cid, "enhanced_rubrics").await?;
+    let enhanced_assign = if ct == "Course" {
+        perm.site_admin_feature_enabled("enhanced_rubrics_assignments")
+            .await?
+            && perm.course_feature_enabled(cid, "enhanced_rubrics").await?
+    } else {
+        perm.site_admin_feature_enabled("enhanced_rubrics_assignments")
+            .await?
+            && perm.account_feature_enabled(cid, "enhanced_rubrics").await?
+    };
 
     let (atype, aid) = target.pair();
-    let purpose = ra_param
+    let param_purpose = ra_param
         .and_then(|p| p.get("purpose"))
         .and_then(Param::text)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
+        .filter(|s| !s.is_empty());
+    let purpose: &str = match (&existing_assoc, param_purpose) {
+        (_, Some(p)) => p,
+        (Some(ex), None) => ex.purpose.as_str(),
+        (None, None) => "unknown",
+    };
+
     let mut use_for_grading = opt_param_bool(ra_param.and_then(|p| p.get("use_for_grading")));
     let mut hide_score_total = opt_param_bool(ra_param.and_then(|p| p.get("hide_score_total")));
     let mut hide_points = if enhanced_assign {
@@ -1846,17 +2029,34 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         hide_score_total = Some(false);
     }
     let bookmarked_param = opt_param_bool(ra_param.and_then(|p| p.get("bookmarked")));
-    let bookmarked = if purpose == "bookmark" {
-        Some(true)
-    } else {
-        bookmarked_param.or(Some(true))
-    };
 
-    let matched = if purpose == "grading" {
+    let matched = if let Some(ref ex) = existing_assoc {
+        Some(ex.clone())
+    } else if purpose == "grading" {
         writes::find_existing_rubric_association(pool, rubric.id, atype, aid, true).await?
     } else {
         None
     };
+
+    let final_use_for_grading = use_for_grading
+        .or_else(|| matched.as_ref().and_then(|m| m.use_for_grading))
+        .unwrap_or(false);
+    let final_hide_score_total =
+        hide_score_total.or_else(|| matched.as_ref().and_then(|m| m.hide_score_total));
+    let final_hide_points = hide_points
+        .or_else(|| matched.as_ref().and_then(|m| m.hide_points))
+        .unwrap_or(false);
+    let final_hide_outcome_results = hide_outcome_results
+        .or_else(|| matched.as_ref().and_then(|m| m.hide_outcome_results))
+        .unwrap_or(false);
+    let bookmarked = if purpose == "bookmark" {
+        Some(true)
+    } else {
+        bookmarked_param
+            .or_else(|| matched.as_ref().and_then(|m| m.bookmarked))
+            .or(Some(true))
+    };
+
     let replaced = if purpose == "grading" {
         grading_associations_to_replace(pool, atype, aid, matched.as_ref().map(|m| m.id)).await?
     } else {
@@ -1864,20 +2064,37 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
     };
 
     let now = call.ctx.clock.now_naive();
-    let context_code = format!("course_{cid}");
+    let context_code = format!("{}_{cid}", ct.to_ascii_lowercase());
     let assoc_title = ra_param
         .and_then(|p| p.get("title"))
         .and_then(Param::text)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| matched.as_ref().and_then(|m| m.title.clone()))
         .or_else(|| target.title().map(str::to_string));
     let assoc_url = ra_param
         .and_then(|p| p.get("url"))
         .and_then(Param::text)
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| matched.as_ref().and_then(|m| m.url.clone()));
 
+    // Auditable assignment save audit event (`record_save_audit_event`) fires when creating a
+    // new association via `RubricAssociation.generate` -> `associate_with(..., current_user:)`.
     let is_new_assoc = matched.is_none();
-    let final_use_for_grading = use_for_grading.unwrap_or(false);
+    let prior_auditable_rubric_id = if is_new_assoc {
+        if let Some(asgn) = target.assignment() {
+            if asgn.anonymous_grading || asgn.moderated_grading {
+                Some(writes::assignment_active_grading_rubric_id(pool, asgn.id).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let saved_assoc = writes::upsert_rubric_association(
         pool,
         &UpsertRubricAssociation {
@@ -1893,14 +2110,24 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
             title: assoc_title.as_deref(),
             url: assoc_url.as_deref(),
             use_for_grading: Some(final_use_for_grading),
-            hide_score_total,
-            hide_points: Some(hide_points.unwrap_or(false)),
-            hide_outcome_results: Some(hide_outcome_results.unwrap_or(false)),
+            hide_score_total: final_hide_score_total,
+            hide_points: Some(final_hide_points),
+            hide_outcome_results: Some(final_hide_outcome_results),
             bookmarked,
             now,
         },
     )
     .await?;
+
+    if let (Some(prior_opt), Some(asgn), Some(UserId(me_id))) =
+        (prior_auditable_rubric_id, target.assignment(), me)
+    {
+        let (event_type, payload) = match prior_opt {
+            Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric.id] })),
+            None => ("rubric_created", json!({ "id": rubric.id })),
+        };
+        writes::insert_rubric_audit_event(pool, asgn.id, me_id, event_type, &payload.to_string(), now).await?;
+    }
 
     replace_other_grading_associations(pool, &replaced, rubric.id, now).await?;
 
@@ -1913,7 +2140,9 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         } else {
             None
         };
-        writes::update_assignment_points_and_touch(pool, asgn.id, new_pts, now).await?;
+        if is_new_assoc || new_pts.is_some() {
+            writes::update_assignment_points_and_touch(pool, asgn.id, new_pts, now).await?;
+        }
         let outcome_ids = writes::rubric_aligned_outcome_ids(pool, final_rubric.id).await?;
         writes::sync_content_outcome_alignments(
             pool,
@@ -1931,9 +2160,11 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         }
     }
 
-    let (acnt, ro) = writes::update_rubric_association_count(pool, final_rubric.id, now).await?;
-    final_rubric.association_count = Some(acnt);
-    final_rubric.read_only = Some(ro);
+    if is_new_assoc {
+        let (acnt, ro) = writes::update_rubric_association_count(pool, final_rubric.id, now).await?;
+        final_rubric.association_count = Some(acnt);
+        final_rubric.read_only = Some(ro);
+    }
     let total_assoc_count = writes::rubric_active_association_count(pool, final_rubric.id).await?;
 
     // Reload policy facts for permissions
@@ -1997,6 +2228,7 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     let (ct, cid) = ctx.context_pair().unwrap();
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
     // `@context.rubric_associations.find(params[:id])`
     // (`rubric_associations` is the context's active ones)
     let not_found = |call: &Call| {
@@ -2023,9 +2255,6 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
         None
     };
     if let Some(a) = &asgn {
-        if a.anonymous_grading == Some(true) || a.moderated_grading == Some(true) {
-            return Err(Fallback("auditable assignment rubric_association destroy"));
-        }
         // `update_assignment_points` saves the assignment
         if assoc.use_for_grading == Some(true)
             && rubric.points_possible.is_some()
@@ -2041,11 +2270,29 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     {
         return Err(Fallback("rubric_association destroy assert_uniqueness"));
     }
-    // `destroy_for` may follow and audit another assignment; decide before any write
-    if writes::rubric_has_auditable_assignment_in_context(pool, rubric.id, ct, cid).await? {
-        return Err(Fallback("auditable assignment rubric_association destroy"));
-    }
     let now = call.ctx.clock.now_naive();
+    // Auditable assignment deletion audit event (`before_destroy :record_deletion_audit_event`)
+    // plus `before_save :record_save_audit_event` inside `SoftDeletable#destroy`'s `save!`.
+    let is_auditable = asgn
+        .as_ref()
+        .is_some_and(|a| a.anonymous_grading == Some(true) || a.moderated_grading == Some(true));
+    if let (true, Some(a), Some(uid)) = (is_auditable, &asgn, me_id) {
+        let existing_rid = writes::assignment_active_grading_rubric_id(pool, a.id).await?;
+        writes::insert_rubric_audit_event(
+            pool,
+            a.id,
+            uid,
+            "rubric_deleted",
+            &json!({ "id": rubric.id }).to_string(),
+            now,
+        )
+        .await?;
+        let (save_ev, save_payload) = match existing_rid {
+            Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric.id] })),
+            None => ("rubric_created", json!({ "id": rubric.id })),
+        };
+        writes::insert_rubric_audit_event(pool, a.id, uid, save_ev, &save_payload.to_string(), now).await?;
+    }
     writes::ra_soft_delete(pool, assoc.id, now).await?;
     if let Some(a) = &asgn {
         // `update_alignments` (deleted: no outcomes) and `touch_association`
@@ -2056,6 +2303,28 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     writes::update_rubric_association_count(pool, rubric.id, now).await?;
     let count = writes::ra_active_grading_count_in_context(pool, rubric.id, ct, cid).await?;
     if !writes::ra_active_bookmark_exists(pool, rubric.id).await? && count == 0 {
+        if let Some(uid) = me_id {
+            let extra_auditable =
+                writes::rubric_auditable_assignment_ids_in_context(pool, rubric.id, ct, cid).await?;
+            for extra_aid in extra_auditable {
+                let existing_rid = writes::assignment_active_grading_rubric_id(pool, extra_aid).await?;
+                writes::insert_rubric_audit_event(
+                    pool,
+                    extra_aid,
+                    uid,
+                    "rubric_deleted",
+                    &json!({ "id": rubric.id }).to_string(),
+                    now,
+                )
+                .await?;
+                let (save_ev, save_payload) = match existing_rid {
+                    Some(old_rid) => ("rubric_updated", json!({ "id": [old_rid, rubric.id] })),
+                    None => ("rubric_created", json!({ "id": rubric.id })),
+                };
+                writes::insert_rubric_audit_event(pool, extra_aid, uid, save_ev, &save_payload.to_string(), now)
+                    .await?;
+            }
+        }
         writes::destroy_rubric_for_context(pool, rubric.id, ct, cid, now).await?;
     }
     let row = writes::find_rubric_association_in_context(pool, ct, cid, assoc.id)
@@ -2080,4 +2349,111 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     }
     attrs.extend(all);
     Ok(call.json(json!({ "rubric_association": attrs })))
+}
+
+// ---- User-context `RubricAssociationsController` & `RubricsController` writes ----
+// `User` policy never grants `:manage_rubrics`, so authenticated writes against a
+// valid User context return 403 Unauthorized after resolving the target record.
+
+async fn resolve_user_ctx_id(call: &Call, raw_uid: &str) -> Result<Option<i64>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let uid = if raw_uid == "self" {
+        match call.ctx.login.as_ref() {
+            Some(l) => l.user.id,
+            None => return Ok(None),
+        }
+    } else {
+        match parse_id(raw_uid) {
+            Ok(id) => id,
+            Err(_) => return Ok(None),
+        }
+    };
+    if writes::user_exists_by_id(pool, uid).await? {
+        Ok(Some(uid))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn user_assoc_upsert(call: Call, raw_uid: String, raw_id: Option<String>) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Ok(unauthorized(&call));
+    }
+    let Some(uid) = resolve_user_ctx_id(&call, &raw_uid).await? else {
+        return Err(Fallback("404 error page"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let existing = if let Some(raw) = raw_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(aid) = parse_id(raw) {
+            writes::find_rubric_association_in_context(pool, "User", uid, aid)
+                .await?
+                .filter(|a| a.workflow_state == "active")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if existing.is_none() {
+        let ra_param = call.params.value("rubric_association");
+        let rid = ra_param
+            .and_then(|p| p.get("rubric_id"))
+            .and_then(Param::text)
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| parse_id(s).ok());
+        let Some(rid) = rid else {
+            return Err(Fallback("404 error page"));
+        };
+        if writes::find_rubric_full(pool, rid).await?.is_none() {
+            return Err(Fallback("404 error page"));
+        }
+    }
+    Ok(unauthorized(&call))
+}
+
+async fn user_assoc_destroy_inner(call: Call, raw_uid: String, raw_id: String) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Ok(unauthorized(&call));
+    }
+    let Some(uid) = resolve_user_ctx_id(&call, &raw_uid).await? else {
+        return Err(Fallback("404 error page"));
+    };
+    let Ok(aid) = parse_id(&raw_id) else {
+        return Err(Fallback("404 error page"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let exists = writes::find_rubric_association_in_context(pool, "User", uid, aid)
+        .await?
+        .is_some_and(|a| a.workflow_state == "active");
+    if !exists {
+        return Err(Fallback("404 error page"));
+    }
+    Ok(unauthorized(&call))
+}
+
+async fn user_rubric_write(
+    call: Call,
+    raw_uid: String,
+    raw_id: Option<String>,
+    is_destroy: bool,
+) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Ok(unauthorized(&call));
+    }
+    let Some(uid) = resolve_user_ctx_id(&call, &raw_uid).await? else {
+        return Err(Fallback("404 error page"));
+    };
+    if is_destroy {
+        let Some(rid) = raw_id.as_deref().and_then(|s| parse_id(s).ok()) else {
+            return Err(Fallback("user rubrics#destroy missing id"));
+        };
+        let pool = call.ctx.app.db.default_pool();
+        if writes::find_active_assoc_for_rubric_destroy(pool, rid, "User", uid)
+            .await?
+            .is_none()
+        {
+            return Err(Fallback("user rubrics#destroy missing assoc"));
+        }
+    }
+    Ok(unauthorized(&call))
 }

@@ -125,6 +125,28 @@ pub async fn account_rubrics_show(
     page::serve(app, req, move |req| account_rubrics_page(req, account_id, Some(id))).await
 }
 
+pub async fn user_rubrics_index(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| user_rubrics_page(req, user_id, None, None)).await
+}
+
+pub async fn user_rubrics_show(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let req = Request::from_parts(parts, body);
+    page::serve(app, req, move |req| {
+        user_rubrics_page(req, user_id, Some(id), Some(facts))
+    })
+    .await
+}
+
 fn flag_env<'a>(req: &'a Req, shell: &'a Shell) -> FlagEnv<'a> {
     FlagEnv {
         pool: req.ctx.app.db.default_pool(),
@@ -816,6 +838,234 @@ async fn account_rubrics_page(
         context_in_env: true,
         ..Page::default()
     });
+    page::render(&req, &shell, page_spec).await
+}
+
+async fn user_rubrics_page(
+    req: Req,
+    raw_user: String,
+    rubric_id_opt: Option<String>,
+    facts_opt: Option<crate::rescue::RequestFacts>,
+) -> Result<Response, Fallback> {
+    let is_show = rubric_id_opt.is_some();
+    let shell = Shell::load(&req).await?;
+    let target_uid: i64 = if raw_user == "self" {
+        shell.user.id
+    } else {
+        raw_user.parse().map_err(|_| Fallback("non-numeric user id"))?
+    };
+    let pool = req.ctx.app.db.default_pool();
+    let Some(_target_user) = canvas_db::outcomes_rubrics_writes::find_user_basic(pool, target_uid).await? else {
+        return Err(Fallback("user rubrics 404"));
+    };
+    // `User` `:manage` permission: self only (account admins fall back if ever needed)
+    if target_uid != shell.user.id {
+        return Err(Fallback("user rubrics HTML unauthorized"));
+    }
+
+    let fenv = flag_env(&req, &shell);
+    let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
+    let enhanced = flag_on_target(&fenv, &domain_root_t, "enhanced_rubrics").await?;
+    let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
+        (Some(raw), false) => Some(raw.parse().map_err(|_| Fallback("user rubrics#show non-numeric id"))?),
+        _ => None,
+    };
+
+    let non_scoring = flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?;
+    let range_rating = flag_on_target(&fenv, &domain_root_t, "rubric_criterion_range").await?;
+    let mastery_scales = flag_on_target(&fenv, &domain_root_t, "account_level_mastery_scales").await?;
+
+    let mut env = Map::new();
+    env.insert("ROOT_OUTCOME_GROUP".into(), Value::Null);
+    if is_show {
+        env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": false }));
+    } else {
+        env.insert(
+            "PERMISSIONS".into(),
+            json!({ "manage_outcomes": false, "manage_rubrics": false }),
+        );
+        env.insert("NON_SCORING_RUBRICS".into(), json!(non_scoring));
+    }
+    env.insert(
+        "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
+        json!(flag_on_target(&fenv, &domain_root_t, "outcomes_new_decaying_average_calculation").await?),
+    );
+    if mastery_scales {
+        insert_mastery_scales_js_env(&mut env, &req, true, "Account", shell.root.id, shell.root.id).await?;
+    }
+
+    let ctx_prefix = format!("/users/{target_uid}");
+    if enhanced {
+        env.insert(
+            "breadcrumbs".into(),
+            json!([{ "name": "Rubrics", "url": format!("{ctx_prefix}/rubrics") }]),
+        );
+        env.insert("enhanced_rubrics_enabled".into(), json!(true));
+        env.insert(
+            "enhanced_rubric_assignments_enabled".into(),
+            json!(false),
+        );
+        let page_spec = Page {
+            title: Some("Rubrics".into()),
+            css_bundles: vec!["enhanced_rubrics"],
+            env,
+            active_tab: Some("rubrics"),
+            crumbs: vec![Crumb::text("Rubrics")],
+            ..Page::default()
+        };
+        return page::render(&req, &shell, page_spec).await;
+    }
+
+    let assets = page::assets::get().map_err(Fallback)?;
+    let find_img = assets
+        .url_for("images/find.png")
+        .ok_or(Fallback("find.png asset"))?;
+    let comment_img = assets
+        .url_for("images/rubric_comment.png")
+        .ok_or(Fallback("rubric_comment.png asset"))?;
+    let me = shell.user.id;
+
+    if let Some(rid) = rubric_id_num {
+        let Some(_rubric) = db::find_bookmarked_rubric(pool, "User", target_uid, rid).await? else {
+            return Err(Fallback("user rubrics#show not found"));
+        };
+        // `app/views/rubrics/show.html.erb:39` calls `@context.root_account.feature_enabled?(:instui_nav)`,
+        // which raises `ActionView::Template::Error` (`NoMethodError: undefined method 'root_account' for an instance of User`).
+        let facts = facts_opt.ok_or(Fallback("user rubrics#show missing facts"))?;
+        let rid_str = rubric_id_opt.as_deref().unwrap_or("");
+        let act = crate::rescue::Action {
+            controller: "rubrics",
+            action: "show",
+            path_params: &[("user_id", &raw_user), ("id", rid_str)],
+            format_json: false,
+            context: Some(("User", target_uid)),
+        };
+        let raised = crate::rescue::Raised {
+            class: "ActionView::Template::Error",
+            message: "undefined method 'root_account' for an instance of User caused by undefined method 'root_account' for an instance of User",
+        };
+        return crate::rescue::server_error(&req, &shell, &facts, &act, &raised, Page::default()).await;
+    }
+
+    // `app/views/rubrics/user_index.html.erb`
+    let raw_rubrics = db::list_bookmarked_rubrics(pool, "User", target_uid).await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rubrics: Vec<db::RubricRow> = Vec::with_capacity(raw_rubrics.len());
+    for r in raw_rubrics {
+        if seen.insert(r.id) {
+            if r.title.as_deref().is_some_and(|t| !t.is_ascii()) {
+                return Err(Fallback("user rubrics#index non-ASCII ICU sort"));
+            }
+            rubrics.push(r);
+        }
+    }
+    rubrics.sort_by(|a, b| {
+        let ta = a.title.as_deref().unwrap_or("");
+        let tb = b.title.as_deref().unwrap_or("");
+        ta.to_ascii_lowercase()
+            .cmp(&tb.to_ascii_lowercase())
+            .then_with(|| ta.cmp(tb))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let right_side = Some(format!(
+        "<a href=\"{ctx_prefix}/rubrics\" class=\"btn button-sidebar-wide add_rubric_link\">\n\
+           <i class=\"icon-add\"></i>\n\
+           Add Rubric\n\
+         </a>\n"
+    ));
+    let mut content = String::with_capacity(4096);
+    let _ = write!(
+        content,
+        "<h1>User Rubrics</h1>\n\
+         <a href=\"{ctx_prefix}/rubrics\" id=\"add_rubric_url\" style=\"display: none;\">&nbsp;</a>\n\
+         <div id=\"rubrics\" class=\"raw_listing\">\n\
+           <ul>\n"
+    );
+    for r in &rubrics {
+        let r_title = r.title.as_deref().unwrap_or("");
+        let r_title_esc = escape_html(r_title);
+        let r_ctx_prefix = match (r.context_type.as_deref(), r.context_id) {
+            (Some("Course"), Some(cid)) => format!("/courses/{cid}"),
+            (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
+            (Some("User"), Some(uid)) => format!("/users/{uid}"),
+            _ => ctx_prefix.clone(),
+        };
+        let crit_len = match super::rubrics_api::decode_rubric_data(r.data.as_deref())? {
+            Value::Array(arr) => arr.len(),
+            _ => 0,
+        };
+        let crit_label = if crit_len == 1 {
+            "1 criterion".to_string()
+        } else {
+            format!("{crit_len} criteria")
+        };
+        let pts = r.points_possible.unwrap_or(0.0);
+        let pts_str = if (pts - pts.round()).abs() < f64::EPSILON {
+            format!("{}", pts.round() as i64)
+        } else {
+            format!("{pts}")
+        };
+        let pts_label = if pts_str == "1" {
+            "1 point possible".to_string()
+        } else {
+            format!("{pts_str} points possible")
+        };
+        let _ = write!(
+            content,
+            "    <li>\n\
+                   <a href=\"{r_ctx_prefix}/rubrics/{}\" class=\"title\">{r_title_esc}</a>\n\
+                   <span class=\"links\"></span>\n\
+                   <span class=\"details\">\n\
+                     {crit_label}<br/>\n\
+                     {pts_label}\n\
+                   </span>\n\
+                 </li>\n",
+            r.id
+        );
+    }
+    let _ = write!(
+        content,
+        "  </ul>\n\
+           <div style=\"display: none;\" id=\"rubric_parameters\">\n\
+             <input type=\"hidden\" name=\"rubric_association[association_type]\" value=\"User\"/>\n\
+             <input type=\"hidden\" name=\"rubric_association[association_id]\" value=\"{target_uid}\"/>\n\
+             <input type=\"hidden\" name=\"rubric_association[purpose]\" value=\"bookmark\"/>\n\
+           </div>\n\
+           <span class=\"current_user_id\" style=\"display: none;\">{me}</span>\n\
+           <a href=\"{ctx_prefix}/rubrics\" class=\"add_rubric_association_url\" style=\"display: none;\">&nbsp;</a>\n\
+         </div>\n"
+    );
+    render_find_outcome_partial(&mut content, &format!("/accounts/{}", shell.root.id));
+    render_legacy_rubric_partial(
+        &mut content,
+        &ctx_prefix,
+        &shell.base_url,
+        None,
+        &[],
+        false,
+        false,
+        false,
+        false,
+        non_scoring,
+        range_rating,
+        &[],
+        &find_img,
+        &comment_img,
+    )?;
+    content.push_str(RUBRIC_CRITERION_DIALOG_HTML);
+
+    let page_spec = Page {
+        title: Some("Rubrics".into()),
+        js_bundles: vec!["edit_rubric"],
+        css_bundles: vec!["learning_outcomes"],
+        env,
+        crumbs: vec![Crumb::text("Rubrics")],
+        active_tab: Some("rubrics"),
+        content,
+        right_side,
+        ..Page::default()
+    };
     page::render(&req, &shell, page_spec).await
 }
 

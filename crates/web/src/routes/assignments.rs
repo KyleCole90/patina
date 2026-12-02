@@ -167,7 +167,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/rubric",
-            ported(get(pages::rubric)),
+            ported(
+                get(pages::rubric)
+                    .post(super::outcomes_rubrics::rubrics_writes::assignment_assoc_create)
+                    .put(super::outcomes_rubrics::rubrics_writes::assignment_assoc_update)
+                    .patch(super::outcomes_rubrics::rubrics_writes::assignment_assoc_update)
+                    .delete(super::outcomes_rubrics::rubrics_writes::assignment_assoc_destroy),
+            ),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/rubric_data",

@@ -23,10 +23,10 @@ mod outcome_proficiency;
 mod outcome_results;
 mod outcomes_api;
 mod rubrics_api;
-mod rubrics_writes;
+pub(crate) mod rubrics_writes;
 
 use axum::Router;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 
 use super::ported;
 use crate::AppState;
@@ -159,9 +159,36 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/rubrics/download_rubrics", ported(post(ra::account_download_rubrics)))
         .route("/api/v1/courses/{course_id}/rubric_associations", ported(post(rw::course_api_assoc_create)))
         .route("/courses/{course_id}/rubric_associations", ported(post(rw::course_assoc_create)))
-        .route("/courses/{course_id}/rubric_associations/{id}", ported(delete(rw::course_assoc_destroy)))
-        .route("/api/v1/courses/{course_id}/rubric_associations/{id}", ported(delete(rw::course_assoc_destroy)))
-        .route("/accounts/{account_id}/rubric_associations/{id}", ported(delete(rw::account_assoc_destroy)))
+        .route("/accounts/{account_id}/rubric_associations", ported(post(rw::account_assoc_create)))
+        .route("/users/{user_id}/rubric_associations", ported(post(rw::user_assoc_create)))
+        .route(
+            "/courses/{course_id}/rubric_associations/{id}",
+            ported(
+                put(rw::course_assoc_update)
+                    .patch(rw::course_assoc_update)
+                    .delete(rw::course_assoc_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/rubric_associations/{id}",
+            ported(put(rw::course_api_assoc_update).delete(rw::course_assoc_destroy)),
+        )
+        .route(
+            "/accounts/{account_id}/rubric_associations/{id}",
+            ported(
+                put(rw::account_assoc_update)
+                    .patch(rw::account_assoc_update)
+                    .delete(rw::account_assoc_destroy),
+            ),
+        )
+        .route(
+            "/users/{user_id}/rubric_associations/{id}",
+            ported(
+                put(rw::user_assoc_update)
+                    .patch(rw::user_assoc_update)
+                    .delete(rw::user_assoc_destroy),
+            ),
+        )
         // `/rubrics/...`: no context, so `require_context` 404s
         .route("/rubrics", ported(no_context::every_method()))
         .route("/rubrics/{id}", ported(no_context::every_method()))
@@ -221,6 +248,24 @@ pub fn routes() -> Router<AppState> {
                     .put(rw::account_update)
                     .patch(rw::account_update)
                     .delete(rw::account_destroy),
+            ),
+        )
+        .route(
+            "/users/{user_id}/rubrics",
+            ported(get(html::user_rubrics_index).post(rw::user_create)),
+        )
+        .route(
+            "/users/{user_id}/rubrics/",
+            ported(get(html::user_rubrics_index).post(rw::user_create)),
+        )
+        .route(
+            "/users/{user_id}/rubrics/{id}",
+            ported(
+                get(html::user_rubrics_show)
+                    .post(rw::user_method_override)
+                    .put(rw::user_update)
+                    .patch(rw::user_update)
+                    .delete(rw::user_destroy),
             ),
         )
 }
