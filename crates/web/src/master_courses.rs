@@ -62,6 +62,56 @@ pub fn master_course_api_restriction_data(
     hash
 }
 
+/// Async DB-backed helper for `MasterCourses::Restrictor#master_course_api_restriction_data`.
+pub async fn load_api_restriction_data(
+    pool: &PgPool,
+    course_id: i64,
+    status: BlueprintStatus,
+    content_type: &str,
+    content_id: i64,
+    migration_id: Option<&str>,
+    model: RestrictedModel,
+) -> Result<Map<String, Value>, canvas_db::Error> {
+    match status {
+        BlueprintStatus::None => Ok(Map::new()),
+        BlueprintStatus::Child => {
+            if !mdb::is_child_content(migration_id) {
+                return Ok(Map::new());
+            }
+            let child_r = mdb::child_content_restrictions(pool, migration_id).await?;
+            Ok(master_course_api_restriction_data(
+                status,
+                true,
+                &child_r,
+                None,
+                model,
+            ))
+        }
+        BlueprintStatus::Master => {
+            let Some(tpl) = mdb::full_template_for(pool, course_id).await? else {
+                return Ok(Map::new());
+            };
+            let empty = Restrictions::empty();
+            let master_r = mdb::master_content_tag_restrictions_by_content(
+                pool,
+                tpl.id,
+                content_type,
+                &[content_id],
+            )
+            .await?
+            .remove(&content_id)
+            .unwrap_or_default();
+            Ok(master_course_api_restriction_data(
+                status,
+                false,
+                &empty,
+                Some(&master_r),
+                model,
+            ))
+        }
+    }
+}
+
 /// `MasterCourses::MasterTemplate#migration_id_for`
 pub fn migration_id_for(shard_label: &str, template_id: i64, global_asset_string: &str) -> String {
     format!(
