@@ -149,6 +149,18 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/discussion_topics/{id}/insights",
             ported(get(pages::course_topic_insights)),
         )
+        .route(
+            "/groups/{group_id}/discussion_topics/{id}/insights",
+            ported(get(pages::group_topic_insights)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics/{id}/{*extras}",
+            ported(get(pages::course_topic_show_extras)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_topics/{id}/{*extras}",
+            ported(get(pages::group_topic_show_extras)),
+        )
         // --- Discussion topics collection & static sub-routes (Course) ---
         .route(
             "/api/v1/courses/{course_id}/discussion_topics",
@@ -173,6 +185,22 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/read_all.json",
             ported(put(course_mark_all_topics_read)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/migrate_disallow",
+            ported(put(course_migrate_disallow)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/migrate_disallow.json",
+            ported(put(course_migrate_disallow)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/update_discussion_types",
+            ported(put(course_update_discussion_types)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/update_discussion_types.json",
+            ported(put(course_update_discussion_types)),
         )
         // --- Discussion topics collection & static sub-routes (Group) ---
         .route(
@@ -295,11 +323,15 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/insights",
-            ported(get(course_topic_insight)),
+            ported(get(course_topic_insight).post(course_topic_insight_generation)),
         )
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/insights/entries",
             ported(get(course_topic_insight_entries)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/insights/entries/{entry_id}",
+            ported(put(course_topic_insight_entry_update)),
         )
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/summaries",
@@ -308,6 +340,22 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/summaries.json",
             ported(get(course_topic_find_summary).post(course_topic_find_or_create_summary)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/summaries/disable",
+            ported(put(course_topic_disable_summary)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/summaries/{summary_id}/feedback",
+            ported(post(course_topic_summary_feedback)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/accessibility/scan",
+            ported(post(course_topic_a11y_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/accessibility/queue_scan",
+            ported(post(course_topic_a11y_queue_scan)),
         )
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/messageable_users",
@@ -417,6 +465,38 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/messageable_users.json",
             ported(get(group_messageable_users)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/insights",
+            ported(get(group_topic_insight).post(group_topic_insight_generation)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/insights/entries",
+            ported(get(group_topic_insight_entries)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/insights/entries/{entry_id}",
+            ported(put(group_topic_insight_entry_update)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/summaries",
+            ported(get(group_topic_find_summary).post(group_topic_find_or_create_summary)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/summaries/disable",
+            ported(put(group_topic_disable_summary)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/summaries/{summary_id}/feedback",
+            ported(post(group_topic_summary_feedback)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/accessibility/scan",
+            ported(post(group_topic_a11y_scan)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/accessibility/queue_scan",
+            ported(post(group_topic_a11y_queue_scan)),
         )
         // --- External Feeds (Course & Group) ---
         .route(
@@ -1173,7 +1253,43 @@ async fn course_topic_insight(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        state::insight(call, course_id, topic_id, lang)
+        state::insight(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_insight(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::insight(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_insight_generation(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::insight_generation(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_insight_generation(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::insight_generation(call, ContextParam::Group(group_id), topic_id, lang)
     })
     .await
 }
@@ -1185,7 +1301,43 @@ async fn course_topic_insight_entries(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        state::insight_entries(call, course_id, topic_id, lang)
+        state::insight_entries(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_insight_entries(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::insight_entries(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_insight_entry_update(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::insight_entry_update(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_insight_entry_update(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::insight_entry_update(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
     })
     .await
 }
@@ -1197,7 +1349,19 @@ async fn course_topic_find_summary(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        state::find_summary(call, course_id, topic_id, lang)
+        state::find_summary(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_find_summary(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::find_summary(call, ContextParam::Group(group_id), topic_id, lang)
     })
     .await
 }
@@ -1209,9 +1373,135 @@ async fn course_topic_find_or_create_summary(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        state::find_or_create_summary(call, course_id, topic_id, lang)
+        state::find_or_create_summary(call, ContextParam::Course(course_id), topic_id, lang)
     })
     .await
+}
+
+async fn group_topic_find_or_create_summary(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::find_or_create_summary(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_disable_summary(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::disable_summary(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_disable_summary(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::disable_summary(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_summary_feedback(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, summary_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::summary_feedback(call, ContextParam::Course(course_id), topic_id, summary_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_summary_feedback(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, summary_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::summary_feedback(call, ContextParam::Group(group_id), topic_id, summary_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_a11y_scan(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        announcements::topic_accessibility_scan(call, ContextParam::Course(course_id), topic_id, false, lang)
+    })
+    .await
+}
+
+async fn course_topic_a11y_queue_scan(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        announcements::topic_accessibility_scan(call, ContextParam::Course(course_id), topic_id, true, lang)
+    })
+    .await
+}
+
+async fn group_topic_a11y_scan(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        announcements::topic_accessibility_scan(call, ContextParam::Group(group_id), topic_id, false, lang)
+    })
+    .await
+}
+
+async fn group_topic_a11y_queue_scan(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        announcements::topic_accessibility_scan(call, ContextParam::Group(group_id), topic_id, true, lang)
+    })
+    .await
+}
+
+async fn course_migrate_disallow(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| state::migrate_disallow(call, course_id, lang)).await
+}
+
+async fn course_update_discussion_types(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| state::update_discussion_types(call, course_id, lang)).await
 }
 
 async fn course_messageable_users(

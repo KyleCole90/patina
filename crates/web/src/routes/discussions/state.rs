@@ -550,6 +550,16 @@ pub(crate) async fn set_subscribed(
     Ok(no_content())
 }
 
+fn topic_course_ids(ctx: &super::ResolvedContext) -> Option<(i64, i64)> {
+    match ctx {
+        super::ResolvedContext::Course(c) => Some((c.id, c.root_account_id)),
+        super::ResolvedContext::Group(g) if g.context_type == "Course" => {
+            Some((g.context_id, g.root_account_id))
+        }
+        _ => None,
+    }
+}
+
 async fn user_can_access_insights(
     call: &Call,
     ctx: &super::ResolvedContext,
@@ -559,10 +569,14 @@ async fn user_can_access_insights(
     if topic.is_announcement() {
         return Ok(false);
     }
-    let super::ResolvedContext::Course(course) = ctx else {
+    let Some((course_id, _)) = topic_course_ids(ctx) else {
         return Ok(false);
     };
-    let gscope = context_base_scope(ctx, Some(me));
+    let gscope = canvas_policy::enrollment_facts::GroupScope {
+        courses: vec![canvas_policy::ids::CourseId(course_id)],
+        users: vec![UserId(me)],
+        ..canvas_policy::enrollment_facts::GroupScope::default()
+    };
     let mut perm = DiscPerm::load(
         call,
         &gscope,
@@ -572,7 +586,7 @@ async fn user_can_access_insights(
     .await?;
     let course_target = canvas_flags::Target::load(
         &perm.env,
-        canvas_db::feature_flags::ContextRef::Course(course.id),
+        canvas_db::feature_flags::ContextRef::Course(course_id),
     )
     .await?
     .ok_or(Fallback("insights course target missing"))?;
@@ -584,19 +598,19 @@ async fn user_can_access_insights(
         return Ok(false);
     }
     let read_as_admin = perm
-        .ask(|p| context_can(p, ctx, Some(UserId(me)), "read_as_admin"))
+        .ask(|p| p.grants(&p.facts.courses[&canvas_policy::ids::CourseId(course_id)], Some(UserId(me)), "read_as_admin"))
         .await?;
     if read_as_admin {
         return Ok(true);
     }
     let pool = call.ctx.app.db.default_pool();
-    Ok(ddb::user_is_course_instructor(pool, course.id, me).await?)
+    Ok(ddb::user_is_course_instructor(pool, course_id, me).await?)
 }
 
 /// `DiscussionTopicsApiController#insight` (`GET .../insights`).
 pub(crate) async fn insight(
     call: Call,
-    course_raw: String,
+    ctx_param: ContextParam,
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
@@ -605,7 +619,7 @@ pub(crate) async fn insight(
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let (ctx, topic) =
-        match load_readable_topic(&call, &ContextParam::Course(course_raw), &topic_raw, me).await? {
+        match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
             Ok(pair) => pair,
             Err(res) => return Ok(res),
         };
@@ -621,10 +635,10 @@ pub(crate) async fn insight(
         return Ok(call.json(json!({ "workflow_state": Value::Null })));
     };
     if matches!(ins.workflow_state.as_str(), "completed" | "failed") {
-        let super::ResolvedContext::Course(course) = &ctx else {
+        let Some((course_id, _)) = topic_course_ids(&ctx) else {
             return Err(Fallback("discussion_topic#insight PromptPresenter"));
         };
-        let (needs, ids) = super::llm_summary::insight_processing(pool, topic.id, course.id, ins.id).await?;
+        let (needs, ids) = super::llm_summary::insight_processing(pool, topic.id, course_id, ins.id).await?;
         return Ok(call.json(json!({
             "workflow_state": ins.workflow_state,
             "needs_processing": needs,
@@ -637,7 +651,7 @@ pub(crate) async fn insight(
 /// `DiscussionTopicsApiController#insight_entries` (`GET .../insights/entries`).
 pub(crate) async fn insight_entries(
     call: Call,
-    course_raw: String,
+    ctx_param: ContextParam,
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
@@ -646,7 +660,7 @@ pub(crate) async fn insight_entries(
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let (ctx, topic) =
-        match load_readable_topic(&call, &ContextParam::Course(course_raw), &topic_raw, me).await? {
+        match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
             Ok(pair) => pair,
             Err(res) => return Ok(res),
         };
@@ -811,10 +825,14 @@ async fn user_can_summarize(
     if topic.is_announcement() {
         return Ok(false);
     }
-    let super::ResolvedContext::Course(course) = ctx else {
+    let Some((course_id, _)) = topic_course_ids(ctx) else {
         return Ok(false);
     };
-    let gscope = context_base_scope(ctx, Some(me));
+    let gscope = canvas_policy::enrollment_facts::GroupScope {
+        courses: vec![canvas_policy::ids::CourseId(course_id)],
+        users: vec![UserId(me)],
+        ..canvas_policy::enrollment_facts::GroupScope::default()
+    };
     let mut perm = DiscPerm::load(
         call,
         &gscope,
@@ -824,7 +842,7 @@ async fn user_can_summarize(
     .await?;
     let course_target = canvas_flags::Target::load(
         &perm.env,
-        canvas_db::feature_flags::ContextRef::Course(course.id),
+        canvas_db::feature_flags::ContextRef::Course(course_id),
     )
     .await?
     .ok_or(Fallback("summary course target missing"))?;
@@ -836,19 +854,19 @@ async fn user_can_summarize(
         return Ok(false);
     }
     let read_as_admin = perm
-        .ask(|p| context_can(p, ctx, Some(UserId(me)), "read_as_admin"))
+        .ask(|p| p.grants(&p.facts.courses[&canvas_policy::ids::CourseId(course_id)], Some(UserId(me)), "read_as_admin"))
         .await?;
     if read_as_admin {
         return Ok(true);
     }
     let pool = call.ctx.app.db.default_pool();
-    Ok(ddb::user_is_course_instructor(pool, course.id, me).await?)
+    Ok(ddb::user_is_course_instructor(pool, course_id, me).await?)
 }
 
 /// `DiscussionTopicsApiController#find_summary` (`GET .../summaries`).
 pub(crate) async fn find_summary(
     call: Call,
-    course_raw: String,
+    ctx_param: ContextParam,
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
@@ -857,7 +875,7 @@ pub(crate) async fn find_summary(
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let (ctx, topic) =
-        match load_readable_topic(&call, &ContextParam::Course(course_raw), &topic_raw, me).await? {
+        match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
             Ok(pair) => pair,
             Err(res) => return Ok(res),
         };
@@ -881,7 +899,7 @@ pub(crate) async fn find_summary(
 /// `DiscussionTopicsApiController#find_or_create_summary` (`POST .../summaries`).
 pub(crate) async fn find_or_create_summary(
     call: Call,
-    course_raw: String,
+    ctx_param: ContextParam,
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
@@ -890,7 +908,7 @@ pub(crate) async fn find_or_create_summary(
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let (ctx, topic) =
-        match load_readable_topic(&call, &ContextParam::Course(course_raw), &topic_raw, me).await? {
+        match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
             Ok(pair) => pair,
             Err(res) => return Ok(res),
         };
@@ -900,8 +918,438 @@ pub(crate) async fn find_or_create_summary(
     if !user_can_summarize(&call, &ctx, &topic, me).await? {
         return Ok(unauthorized(&call));
     }
-    let super::ResolvedContext::Course(course) = &ctx else {
+    let Some((_, root_account_id)) = topic_course_ids(&ctx) else {
         return Err(Fallback("discussion_topic#find_or_create_summary LLM call"));
     };
-    super::llm_summary::generate(&call, topic.id, course.root_account_id, me).await
+    super::llm_summary::generate(&call, topic.id, root_account_id, me).await
+}
+
+/// `DiscussionTopicsApiController#disable_summary` (`PUT .../summaries/disable`).
+pub(crate) async fn disable_summary(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if !user_can_summarize(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if topic.summary_enabled {
+        ddb::set_topic_summary_enabled(pool, topic.id, false, call.ctx.clock.now_naive()).await?;
+    }
+    Ok(call.json(json!({ "success": true })))
+}
+
+/// `DiscussionTopicsApiController#summary_feedback` (`POST .../summaries/:summary_id/feedback`).
+pub(crate) async fn summary_feedback(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    summary_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if !user_can_summarize(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let summary_id = match summary_raw.parse::<i64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return Ok(call.enc.render(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "Summary not found." }),
+            ));
+        }
+    };
+    let Some((_, root_account_id)) = ddb::find_summary_for_topic(pool, topic.id, summary_id).await? else {
+        return Ok(call.enc.render(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "Summary not found." }),
+        ));
+    };
+    let Some(action) = call.params.get("_action") else {
+        return Err(Fallback("discussion_topic#summary_feedback missing _action"));
+    };
+    let existing = ddb::find_summary_feedback(pool, summary_id, me).await?;
+    let (mut liked, mut disliked, mut summary_disabled, mut comment) = match &existing {
+        Some(f) => (f.liked, f.disliked, f.summary_disabled, f.comment.clone()),
+        None => (false, false, false, None),
+    };
+    let now = call.ctx.clock.now_naive();
+    let saved = match action {
+        "seen" => match existing {
+            Some(f) => f,
+            None => {
+                ddb::upsert_summary_feedback(
+                    pool, summary_id, me, root_account_id, liked, disliked, summary_disabled, comment.as_deref(), now,
+                )
+                .await?
+            }
+        },
+        "like" => {
+            liked = true;
+            disliked = false;
+            ddb::upsert_summary_feedback(
+                pool, summary_id, me, root_account_id, liked, disliked, summary_disabled, None, now,
+            )
+            .await?
+        }
+        "dislike" => {
+            liked = false;
+            disliked = true;
+            ddb::upsert_summary_feedback(
+                pool, summary_id, me, root_account_id, liked, disliked, summary_disabled, comment.as_deref(), now,
+            )
+            .await?
+        }
+        "add_comment" => {
+            let text = call.params.get("comment").unwrap_or("");
+            if text.trim().is_empty() {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Comment is required." }),
+                ));
+            }
+            if !disliked {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Validation failed: " }),
+                ));
+            }
+            if text.chars().count() > 1024 {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Validation failed: Comment is too long (maximum is 1024 characters)" }),
+                ));
+            }
+            comment = Some(text.to_string());
+            ddb::upsert_summary_feedback(
+                pool, summary_id, me, root_account_id, liked, disliked, summary_disabled, comment.as_deref(), now,
+            )
+            .await?
+        }
+        "reset_like" => {
+            liked = false;
+            disliked = false;
+            ddb::upsert_summary_feedback(
+                pool, summary_id, me, root_account_id, liked, disliked, summary_disabled, None, now,
+            )
+            .await?
+        }
+        "disable_summary" => {
+            summary_disabled = true;
+            ddb::upsert_summary_feedback(
+                pool, summary_id, me, root_account_id, liked, disliked, summary_disabled, comment.as_deref(), now,
+            )
+            .await?
+        }
+        _ => {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "Invalid action." }),
+            ));
+        }
+    };
+    Ok(call.json(json!({
+        "liked": saved.liked,
+        "disliked": saved.disliked,
+        "comment": saved.comment,
+    })))
+}
+
+/// `DiscussionTopicsApiController#insight_generation` (`POST .../insights`).
+pub(crate) async fn insight_generation(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if !user_can_access_insights(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let insight_id = ddb::create_insight(&mut tx, topic.id, me, topic.root_account_id, now).await?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record("DiscussionTopicInsight", insight_id, "generate"),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        priority: canvas_jobs::queue::priority::HIGH,
+        singleton: Some(format!("discussion_topic:insight_generation_for_topic:{}", topic.id)),
+        strand: canvas_jobs::queue::Strand::N(
+            "discussion_topic:insight_generation:".into(),
+            Some("1".into()),
+        ),
+        shard_id: shard_opt,
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("insight_generation enqueue"))?;
+    tx.commit().await?;
+    Ok(call.json(json!({})))
+}
+
+/// `DiscussionTopicsApiController#insight_entry_update` (`PUT .../insights/entries/:entry_id`).
+pub(crate) async fn insight_entry_update(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    entry_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if !user_can_access_insights(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    let entry_id = parse_local_id(&entry_raw, "non-numeric insight entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    if ddb::find_insight_entry_for_topic(pool, topic.id, entry_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let action = call.params.get("relevance_human_feedback_action").unwrap_or("");
+    if !matches!(action, "like" | "dislike" | "reset_like") {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid action." }),
+        ));
+    }
+    let Some(notes) = call.params.get("relevance_human_feedback_notes") else {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing notes." }),
+        ));
+    };
+    if notes.chars().count() > 1024 {
+        return Err(Fallback("insight_entry_update notes > 1024"));
+    }
+    ddb::update_insight_entry_feedback(
+        pool,
+        entry_id,
+        me,
+        action == "like",
+        action == "dislike",
+        notes,
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(call.json(json!({})))
+}
+
+/// `DiscussionTopicsApiController#migrate_disallow` (`PUT /api/v1/courses/:course_id/discussion_topics/migrate_disallow`).
+pub(crate) async fn migrate_disallow(
+    call: Call,
+    course_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let ctx = match resolve_context(&call, &ContextParam::Course(course_raw)).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let gscope = context_base_scope(&ctx, Some(me));
+    let mut perm = DiscPerm::load(
+        &call,
+        &gscope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    let can_read = perm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    let site_admin_id = perm
+        .env
+        .site_admin_id
+        .ok_or(Fallback("migrate_disallow site_admin missing"))?;
+    let sa_target = canvas_flags::Target::load(
+        &perm.env,
+        canvas_db::feature_flags::ContextRef::Account(site_admin_id),
+    )
+    .await?
+    .ok_or(Fallback("migrate_disallow site_admin target"))?;
+    if !perm
+        .env
+        .feature_enabled(&sa_target, "disallow_threaded_replies_fix_alert")
+        .await?
+    {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let can_moderate = perm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "moderate_forum"))
+        .await?;
+    if !can_moderate {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let count = ddb::migrate_disallow_side_comment_topics(pool, ctx.id(), call.ctx.clock.now_naive()).await?;
+    Ok(call.json(json!({ "update_count": count })))
+}
+
+/// `DiscussionTopicsApiController#update_discussion_types` (`PUT /api/v1/courses/:course_id/discussion_topics/update_discussion_types`).
+pub(crate) async fn update_discussion_types(
+    call: Call,
+    course_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let ctx = match resolve_context(&call, &ContextParam::Course(course_raw)).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let gscope = context_base_scope(&ctx, Some(me));
+    let mut perm = DiscPerm::load(
+        &call,
+        &gscope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    let can_read = perm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    let site_admin_id = perm
+        .env
+        .site_admin_id
+        .ok_or(Fallback("update_discussion_types site_admin missing"))?;
+    let sa_target = canvas_flags::Target::load(
+        &perm.env,
+        canvas_db::feature_flags::ContextRef::Account(site_admin_id),
+    )
+    .await?
+    .ok_or(Fallback("update_discussion_types site_admin target"))?;
+    if !perm
+        .env
+        .feature_enabled(&sa_target, "disallow_threaded_replies_manage")
+        .await?
+    {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let can_moderate = perm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "moderate_forum"))
+        .await?;
+    if !can_moderate {
+        return Ok(unauthorized(&call));
+    }
+
+    let parse_id_list = |key: &str| -> Result<Option<Vec<i64>>, Fallback> {
+        let Some(p) = call.params.value(key) else {
+            return Ok(None);
+        };
+        let crate::api::Param::List(items) = p else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let s = item.text().ok_or(Fallback("update_discussion_types non-scalar id"))?;
+            let id = s.parse::<i64>().map_err(|_| Fallback("update_discussion_types non-numeric id"))?;
+            out.push(id);
+        }
+        Ok(Some(out))
+    };
+    let threaded = parse_id_list("threaded")?;
+    let not_threaded = parse_id_list("not_threaded")?;
+    let has_threaded = threaded.as_ref().is_some_and(|v| !v.is_empty());
+    let has_not_threaded = not_threaded.as_ref().is_some_and(|v| !v.is_empty());
+    if !has_threaded && !has_not_threaded {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing data" }),
+        ));
+    }
+    // Rails calls `threaded.size` and `not_threaded.size` directly without safe navigation.
+    let (Some(threaded_ids), Some(not_threaded_ids)) = (threaded, not_threaded) else {
+        return Err(Fallback("update_discussion_types missing one array"));
+    };
+
+    let pool = call.ctx.app.db.default_pool();
+    let existing: std::collections::HashSet<i64> = ddb::list_side_comment_topic_ids(pool, ctx.id())
+        .await?
+        .into_iter()
+        .collect();
+    let mut t_matched = std::collections::HashSet::new();
+    for &id in &threaded_ids {
+        if existing.contains(&id) {
+            t_matched.insert(id);
+        }
+    }
+    let mut nt_matched = std::collections::HashSet::new();
+    for &id in &not_threaded_ids {
+        if existing.contains(&id) {
+            nt_matched.insert(id);
+        }
+    }
+    if t_matched.len() != threaded_ids.len()
+        || nt_matched.len() != not_threaded_ids.len()
+        || t_matched.len() + nt_matched.len() != existing.len()
+    {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid data", "count": existing.len() }),
+        ));
+    }
+    let now = call.ctx.clock.now_naive();
+    ddb::update_topics_discussion_type(pool, ctx.id(), &threaded_ids, "threaded", now).await?;
+    ddb::update_topics_discussion_type(pool, ctx.id(), &not_threaded_ids, "not_threaded", now).await?;
+    Ok(call.json(json!({ "success": "true" })))
 }

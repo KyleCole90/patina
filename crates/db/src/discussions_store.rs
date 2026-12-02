@@ -5285,3 +5285,391 @@ pub async fn group_category_change_blocked(pool: &PgPool, topic_id: i64, assignm
     .fetch_one(pool)
     .await
 }
+
+pub async fn set_topic_summary_enabled(
+    pool: &PgPool,
+    topic_id: i64,
+    enabled: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topics SET summary_enabled = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(topic_id)
+    .bind(enabled)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+pub async fn find_summary_for_topic(
+    pool: &PgPool,
+    topic_id: i64,
+    summary_id: i64,
+) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, root_account_id FROM public.discussion_topic_summaries \
+         WHERE discussion_topic_id = $1 AND id = $2 LIMIT 1",
+    )
+    .bind(topic_id)
+    .bind(summary_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SummaryFeedbackRow {
+    pub id: i64,
+    pub liked: bool,
+    pub disliked: bool,
+    pub summary_disabled: bool,
+    pub comment: Option<String>,
+}
+
+pub async fn find_summary_feedback(
+    pool: &PgPool,
+    summary_id: i64,
+    user_id: i64,
+) -> Result<Option<SummaryFeedbackRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, liked, disliked, summary_disabled, comment \
+         FROM public.discussion_topic_summary_feedback \
+         WHERE discussion_topic_summary_id = $1 AND user_id = $2 LIMIT 1",
+    )
+    .bind(summary_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_summary_feedback(
+    pool: &PgPool,
+    summary_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    liked: bool,
+    disliked: bool,
+    summary_disabled: bool,
+    comment: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<SummaryFeedbackRow, sqlx::Error> {
+    if let Some(existing) = find_summary_feedback(pool, summary_id, user_id).await? {
+        sqlx::query_as(
+            "UPDATE public.discussion_topic_summary_feedback \
+             SET liked = $2, disliked = $3, summary_disabled = $4, comment = $5, updated_at = $6 \
+             WHERE id = $1 \
+             RETURNING id, liked, disliked, summary_disabled, comment",
+        )
+        .bind(existing.id)
+        .bind(liked)
+        .bind(disliked)
+        .bind(summary_disabled)
+        .bind(comment)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.discussion_topic_summary_feedback \
+             (root_account_id, discussion_topic_summary_id, user_id, liked, disliked, summary_disabled, comment, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+             RETURNING id, liked, disliked, summary_disabled, comment",
+        )
+        .bind(root_account_id)
+        .bind(summary_id)
+        .bind(user_id)
+        .bind(liked)
+        .bind(disliked)
+        .bind(summary_disabled)
+        .bind(comment)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+pub async fn create_insight(
+    conn: &mut sqlx::PgConnection,
+    topic_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.discussion_topic_insights \
+         (discussion_topic_id, user_id, root_account_id, workflow_state, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'created', $4, $4) RETURNING id",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn find_insight_entry_for_topic(
+    pool: &PgPool,
+    topic_id: i64,
+    entry_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topic_insight_entries \
+         WHERE discussion_topic_id = $1 AND id = $2 LIMIT 1",
+    )
+    .bind(topic_id)
+    .bind(entry_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn update_insight_entry_feedback(
+    pool: &PgPool,
+    entry_id: i64,
+    reviewer_id: i64,
+    liked: bool,
+    disliked: bool,
+    notes: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topic_insight_entries \
+         SET ai_evaluation_human_reviewer_id = $2, \
+             ai_evaluation_human_feedback_liked = $3, \
+             ai_evaluation_human_feedback_disliked = $4, \
+             ai_evaluation_human_feedback_notes = $5, \
+             updated_at = $6 \
+         WHERE id = $1",
+    )
+    .bind(entry_id)
+    .bind(reviewer_id)
+    .bind(liked)
+    .bind(disliked)
+    .bind(notes)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+pub async fn migrate_disallow_side_comment_topics(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE public.discussion_topics \
+         SET discussion_type = 'threaded', updated_at = $2 \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND workflow_state <> 'deleted' \
+           AND (type IS NULL OR type = 'DiscussionTopic') \
+           AND discussion_type = 'side_comment'",
+    )
+    .bind(course_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() as i64)
+}
+
+pub async fn list_side_comment_topic_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND workflow_state <> 'deleted' \
+           AND (type IS NULL OR type = 'DiscussionTopic') \
+           AND discussion_type = 'side_comment'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn update_topics_discussion_type(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+    discussion_type: &str,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        "UPDATE public.discussion_topics \
+         SET discussion_type = $3, updated_at = $4 \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND id = ANY($2) \
+           AND workflow_state <> 'deleted' \
+           AND (type IS NULL OR type = 'DiscussionTopic') \
+           AND discussion_type = 'side_comment'",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .bind(discussion_type)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn find_pending_topic_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    topic_id: i64,
+    is_announcement: bool,
+) -> Result<Option<A11yScanRow>, sqlx::Error> {
+    if is_announcement {
+        return find_pending_announcement_a11y_scan(conn, topic_id).await;
+    }
+    sqlx::query_as(
+        "SELECT id, course_id, discussion_topic_id AS announcement_id, resource_name, resource_workflow_state, \
+                resource_updated_at, workflow_state, error_message, issue_count \
+         FROM public.accessibility_resource_scans \
+         WHERE discussion_topic_id = $1 AND workflow_state IN ('queued', 'in_progress') \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(topic_id)
+    .fetch_optional(conn)
+    .await
+}
+
+pub async fn upsert_topic_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    topic: &TopicRow,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<A11yScanRow, sqlx::Error> {
+    if topic.is_announcement() {
+        return upsert_announcement_a11y_scan(conn, course_id, root_account_id, topic, workflow_state, now).await;
+    }
+    let res_state = if topic.workflow_state == "active" {
+        "published"
+    } else {
+        "unpublished"
+    };
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.accessibility_resource_scans \
+         WHERE discussion_topic_id = $1 ORDER BY id ASC LIMIT 1",
+    )
+    .bind(topic.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = existing {
+        sqlx::query_as(
+            "UPDATE public.accessibility_resource_scans SET \
+                course_id = $2, workflow_state = $3, resource_name = $4, \
+                resource_workflow_state = $5, resource_updated_at = $6, \
+                issue_count = 0, error_message = NULL, updated_at = $7 \
+             WHERE id = $1 \
+             RETURNING id, course_id, discussion_topic_id AS announcement_id, resource_name, resource_workflow_state, \
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(id)
+        .bind(course_id)
+        .bind(workflow_state)
+        .bind(&topic.title)
+        .bind(res_state)
+        .bind(topic.updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.accessibility_resource_scans \
+                (course_id, root_account_id, discussion_topic_id, workflow_state, resource_name, \
+                 resource_workflow_state, resource_updated_at, issue_count, is_syllabus, \
+                 created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, false, $8, $8) \
+             RETURNING id, course_id, discussion_topic_id AS announcement_id, resource_name, resource_workflow_state, \
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(topic.id)
+        .bind(workflow_state)
+        .bind(&topic.title)
+        .bind(res_state)
+        .bind(topic.updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    }
+}
+
+pub async fn finish_topic_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+    workflow_state: &str,
+    issue_count: i32,
+    error_message: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<A11yScanRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.accessibility_resource_scans \
+         SET workflow_state = $2, issue_count = $3, error_message = $4, updated_at = $5 \
+         WHERE id = $1 \
+         RETURNING id, course_id, COALESCE(announcement_id, discussion_topic_id) AS announcement_id, \
+                   resource_name, resource_workflow_state, resource_updated_at, \
+                   workflow_state, error_message, issue_count",
+    )
+    .bind(scan_id)
+    .bind(workflow_state)
+    .bind(issue_count)
+    .bind(error_message)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_topic_a11y_issue(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    topic_id: i64,
+    is_announcement: bool,
+    rule_type: &str,
+    node_path: &str,
+    metadata_json: &str,
+    now: NaiveDateTime,
+) -> Result<A11yIssueRow, sqlx::Error> {
+    if is_announcement {
+        return insert_announcement_a11y_issue(
+            conn,
+            scan_id,
+            course_id,
+            root_account_id,
+            topic_id,
+            rule_type,
+            node_path,
+            metadata_json,
+            now,
+        )
+        .await;
+    }
+    sqlx::query_as(
+        "INSERT INTO public.accessibility_issues \
+            (accessibility_resource_scan_id, course_id, root_account_id, discussion_topic_id, \
+             rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8) \
+         RETURNING id, rule_type, node_path, workflow_state, metadata::text AS metadata",
+    )
+    .bind(scan_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(topic_id)
+    .bind(rule_type)
+    .bind(node_path)
+    .bind(metadata_json)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}

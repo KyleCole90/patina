@@ -382,6 +382,7 @@ pub(crate) async fn render_group_unauthorized(
     let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
     let wrap = Box::new(move |mut p: Page| {
         p.env = env;
+        p.js_env_from_view = halted;
         ctx.page(p)
     });
     let mut res = crate::routes::groups_collab::pages::render_unauthorized_page(
@@ -1183,6 +1184,7 @@ async fn course_topics_index_inner(
             &headers,
             CourseUnauthOpts {
                 halted_before_action: true,
+                js_env_from_view: true,
                 ..Default::default()
             },
         )
@@ -1539,6 +1541,21 @@ pub(crate) async fn course_topic_show(
     page::serve(app, req, move |req| course_topic_show_inner(req, course, id, headers)).await
 }
 
+pub(crate) async fn course_topic_show_extras(
+    State(app): State<AppState>,
+    Path((course, id, extras)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    if wants_non_html(&req) || extras.contains('.') {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#show extras non-html"))
+        })
+        .await;
+    }
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_topic_show_inner(req, course, id, headers)).await
+}
+
 pub(crate) async fn group_topic_show(
     State(app): State<AppState>,
     Path((group, id)): Path<(String, String)>,
@@ -1547,6 +1564,24 @@ pub(crate) async fn group_topic_show(
     if wants_non_html(&req) {
         return page::serve(app, req, |_| async {
             Err(Fallback("discussion_topics#show non-html"))
+        })
+        .await;
+    }
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        super::group_show::group_topic_show_inner(req, group, id, headers)
+    })
+    .await
+}
+
+pub(crate) async fn group_topic_show_extras(
+    State(app): State<AppState>,
+    Path((group, id, extras)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    if wants_non_html(&req) || extras.contains('.') {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#show extras non-html"))
         })
         .await;
     }
@@ -1651,6 +1686,7 @@ async fn course_topic_show_inner(
             &headers,
             CourseUnauthOpts {
                 halted_before_action: true,
+                js_env_from_view: true,
                 ..Default::default()
             },
         )
@@ -2010,6 +2046,7 @@ async fn course_topic_show_inner(
         }
     }
 
+    env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
     env.insert("per_page".into(), json!(20));
     env.insert("split_screen_view_initial_page_size".into(), json!(5));
     env.insert("current_page".into(), json!(current_page));
@@ -2019,7 +2056,6 @@ async fn course_topic_show_inner(
     );
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
-    env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
     if let Some(dl) = deep_link_val {
         env.insert("discussions_deep_link".into(), dl);
     }
@@ -2340,6 +2376,7 @@ async fn course_topic_insights_inner(
             &headers,
             CourseUnauthOpts {
                 halted_before_action: true,
+                js_env_from_view: true,
                 ..Default::default()
             },
         )
@@ -2463,6 +2500,159 @@ async fn course_topic_insights_inner(
             ..Page::default()
         },
     );
+    page::render(&req, &shell, page).await
+}
+
+pub(crate) async fn group_topic_insights(
+    State(app): State<AppState>,
+    Path((group, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        group_topic_insights_inner(req, group, id, headers)
+    })
+    .await
+}
+
+async fn group_topic_insights_inner(
+    req: Req,
+    raw_group: String,
+    raw_id: String,
+    headers: header::HeaderMap,
+) -> Result<Response, Fallback> {
+    let group_id = parse_local_id(&raw_group, "group_id")?;
+    let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    let shell = Shell::load(&req).await?;
+    let ctx = crate::page::GroupShell::load(&req, &shell, group_id, &["read", "manage_files_add", "manage_files_edit"]).await?;
+    if !ctx.can("read") {
+        return render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            Map::new(),
+            None,
+            false,
+            true,
+        )
+        .await;
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, true).await? else {
+        return Err(Fallback("discussion_topics#insights topic not found"));
+    };
+    let parent_course_id = ctx.parent_course.as_ref().map(|c| c.id);
+    let allowed = if topic.is_announcement() {
+        false
+    } else if let Some(cid) = parent_course_id {
+        let fenv = flag_env(&req, &shell);
+        let course_target = Target::load(&fenv, ContextRef::Course(cid))
+            .await?
+            .ok_or(Fallback("insights course target"))?;
+        if !fenv.feature_enabled(&course_target, "discussion_insights").await? {
+            false
+        } else {
+            let course_shell = CourseShell::load(&req, &shell, cid, &["read_as_admin", "manage_grades", "view_all_grades"]).await?;
+            course_shell.can("read_as_admin") || ddb::user_is_course_instructor(pool, cid, me).await?
+        }
+    } else {
+        false
+    };
+    let mut env = Map::new();
+    let domain = shell
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: RceContext::Group {
+                account_id: Some(ctx.group.account_id),
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+            },
+            account_chain: None,
+        },
+    )
+    .await?;
+    if !allowed {
+        return render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            env,
+            None,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    let cid = parent_course_id.unwrap();
+    let course_shell = CourseShell::load(&req, &shell, cid, &["manage_grades", "view_all_grades"]).await?;
+    let survey_link = canvas_db::settings::get(pool, "discussion_ai_survey_link")
+        .await?
+        .unwrap_or_else(|| {
+            "https://docs.google.com/forms/d/e/1FAIpQLSf6YbHitSwTemk5v1qf8lCFdgVdQvIHXQ16zhzo05qbrqctfA/viewform"
+                .into()
+        });
+    let asg_meta = match topic.assignment_id {
+        Some(aid) => ddb::topic_assignment_meta(pool, aid).await?,
+        None => None,
+    };
+    let speedgrader_url = match (topic.assignment_id, &asg_meta) {
+        (Some(aid), Some((asg_ctx_id, _, _, _)))
+            if ddb::course_allows_speed_grader(pool, cid).await?
+                && (course_shell.can("manage_grades") || course_shell.can("view_all_grades")) =>
+        {
+            json!(format!(
+                "{}/courses/{asg_ctx_id}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id",
+                shell.base_url
+            ))
+        }
+        _ => Value::Null,
+    };
+    env.insert("course_id".into(), json!(cid.to_string()));
+    env.insert("context_type".into(), json!(topic.context_type));
+    env.insert("context_id".into(), json!(group_id.to_string()));
+    env.insert("discussion_topic_id".into(), json!(topic.id.to_string()));
+    env.insert(
+        "INSIGHTS_URL".into(),
+        json!(format!("/groups/{group_id}/discussion_topics/{}/insights", topic.id)),
+    );
+    env.insert("discussion_ai_survey_link".into(), json!(survey_link));
+    env.insert("SPEEDGRADER_URL_TEMPLATE".into(), speedgrader_url);
+
+    let topic_title = topic.title.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Discussion Insights: {topic_title}")),
+        js_bundles: vec!["discussion_topic_insights"],
+        css_bundles: vec![],
+        env,
+        crumbs: vec![
+            Crumb::link(
+                "Discussions",
+                format!("/groups/{group_id}/discussion_topics"),
+            ),
+            Crumb::link(
+                topic_title,
+                format!("/groups/{group_id}/discussion_topics/{}", topic.id),
+            ),
+            Crumb::text("Discussion Insights"),
+        ],
+        active_tab: Some("discussions"),
+        context_in_env: true,
+        content: "<div id='discussion-insights-container'/>".into(),
+        ..Page::default()
+    });
     page::render(&req, &shell, page).await
 }
 

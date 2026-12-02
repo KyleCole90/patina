@@ -548,6 +548,15 @@ fn a11y_scan_json(
     announcement_id: i64,
     issues: &[ddb::A11yIssueRow],
 ) -> Result<Value, Fallback> {
+    a11y_scan_json_for(scan, announcement_id, true, issues)
+}
+
+fn a11y_scan_json_for(
+    scan: &ddb::A11yScanRow,
+    resource_id: i64,
+    is_announcement: bool,
+    issues: &[ddb::A11yIssueRow],
+) -> Result<Value, Fallback> {
     let completed = scan.workflow_state == "completed";
     let mut issue_vals = Vec::new();
     if completed {
@@ -573,10 +582,15 @@ fn a11y_scan_json(
             }));
         }
     }
+    let (res_type, res_path) = if is_announcement {
+        ("Announcement", "announcements")
+    } else {
+        ("DiscussionTopic", "discussion_topics")
+    };
     let mut h = Map::new();
     h.insert("id".into(), json!(scan.id));
-    h.insert("resource_id".into(), json!(announcement_id));
-    h.insert("resource_type".into(), json!("Announcement"));
+    h.insert("resource_id".into(), json!(resource_id));
+    h.insert("resource_type".into(), json!(res_type));
     h.insert("resource_name".into(), json!(scan.resource_name));
     h.insert(
         "resource_workflow_state".into(),
@@ -588,7 +602,7 @@ fn a11y_scan_json(
     );
     h.insert(
         "resource_url".into(),
-        json!(format!("/courses/{}/announcements/{announcement_id}", scan.course_id)),
+        json!(format!("/courses/{}/{res_path}/{resource_id}", scan.course_id)),
     );
     h.insert("resource_scan_path".into(), Value::Null);
     h.insert("workflow_state".into(), json!(scan.workflow_state));
@@ -602,6 +616,241 @@ fn a11y_scan_json(
     );
     h.insert("issues".into(), Value::Array(issue_vals));
     Ok(Value::Object(h))
+}
+
+/// `DiscussionTopicsApiController#accessibility_scan` & `#accessibility_queue_scan`.
+pub(crate) async fn topic_accessibility_scan(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    queued: bool,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match super::entries::load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    let mut gscope = super::context_base_scope(&ctx, Some(me));
+    gscope.users.push(UserId(me));
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
+    let can_update = perm
+        .ask(|p| {
+            let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            p.grants(dt, Some(UserId(me)), "update")
+        })
+        .await?;
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    let (course_id, account_id, root_account_id) = match &ctx {
+        super::ResolvedContext::Course(c) => (c.id, c.account_id, c.root_account_id),
+        // `Group` does not define `a11y_checker_enabled?` in Rails.
+        super::ResolvedContext::Group(_) => {
+            return Err(Fallback("discussion_topic#accessibility_scan group context"));
+        }
+    };
+
+    let env = &perm.env;
+    let course_target = Target::load(env, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("a11y course target missing"))?;
+    let account_target = Target::load(env, ContextRef::Account(account_id))
+        .await?
+        .ok_or(Fallback("a11y account target missing"))?;
+    let acct_a11y = env.feature_enabled(&account_target, "a11y_checker").await?;
+    let enabled = (acct_a11y
+        && env
+            .lookup(&course_target, "a11y_checker_eap", Lookup::default())
+            .await?
+            .is_some()
+        && env
+            .feature_enabled(&course_target, "a11y_checker_eap")
+            .await?)
+        || env
+            .feature_enabled(&account_target, "a11y_checker_ga1")
+            .await?;
+    if !enabled {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+    let is_ann = topic.is_announcement();
+    let class_name = if is_ann { "Announcement" } else { "DiscussionTopic" };
+    let slug = if is_ann { "announcement" } else { "discussion_topic" };
+
+    if queued {
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        if let Some(existing) = ddb::find_pending_topic_a11y_scan(&mut tx, topic.id, is_ann).await? {
+            tx.commit().await?;
+            return Ok(call.json(a11y_scan_json_for(&existing, topic.id, is_ann, &[])?));
+        }
+        let scan = ddb::upsert_topic_a11y_scan(&mut tx, course_id, root_account_id, &topic, "queued", now).await?;
+        let ivars = vec![(
+            canvas_jobs::ruby::RubyValue::Str("resource".into()),
+            canvas_jobs::ruby::RubyValue::ActiveRecord {
+                class: class_name.into(),
+                id: topic.id,
+            },
+        )];
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_object(
+                "Accessibility::ResourceScannerService",
+                ivars,
+                "scan_resource",
+            )
+            .kwarg(
+                "scan",
+                canvas_jobs::ruby::RubyValue::ActiveRecord {
+                    class: "AccessibilityResourceScan".into(),
+                    id: scan.id,
+                },
+            ),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            priority: canvas_jobs::queue::priority::LOW,
+            strand: canvas_jobs::queue::Strand::N(
+                "resource_accessibility_scan".into(),
+                Some(to_gid(account_id).to_string()),
+            ),
+            singleton: Some(format!("resource_accessibility_scan_{}_{slug}", to_gid(topic.id))),
+            shard_id: shard_opt,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("a11y queue_scan enqueue"))?;
+        tx.commit().await?;
+        return Ok(call.json(a11y_scan_json_for(&scan, topic.id, is_ann, &[])?));
+    }
+
+    let site_admin_id = env
+        .site_admin_id
+        .ok_or(Fallback("a11y site_admin missing"))?;
+    let site_admin_target = Target::load(env, ContextRef::Account(site_admin_id))
+        .await?
+        .ok_or(Fallback("a11y site_admin target missing"))?;
+    let ga2 = env
+        .feature_enabled(&site_admin_target, "a11y_checker_ga2_features")
+        .await?;
+    let acct_stats = env
+        .feature_enabled(&site_admin_target, "a11y_checker_account_statistics")
+        .await?
+        && (acct_a11y || ga2);
+
+    let body_html = topic.message.as_deref().unwrap_or("");
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let scan = ddb::upsert_topic_a11y_scan(&mut tx, course_id, root_account_id, &topic, "in_progress", now).await?;
+
+    let (final_scan, issues) = if body_html.len() > MAX_A11Y_HTML_SIZE {
+        let msg = "This content is too large to check. HTML body must not be greater than 125 KB.";
+        let s = ddb::finish_topic_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
+        (s, vec![])
+    } else {
+        let checked = canvas_a11y::check_content(body_html)
+            .map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?;
+        ddb::delete_rescannable_a11y_issues(&mut tx, scan.id).await?;
+        if ga2 && !checked.is_empty() {
+            let limit: i64 = canvas_db::settings::get(pool, "a11y_checker_course_issue_limit")
+                .await?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2500);
+            let active = ddb::count_active_course_a11y_issues(&mut tx, course_id).await?;
+            if active + (checked.len() as i64) > limit {
+                let s = ddb::finish_topic_a11y_scan(
+                    &mut tx,
+                    scan.id,
+                    "failed",
+                    0,
+                    Some("issue_limit_reached"),
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(call.json(a11y_scan_json_for(&s, topic.id, is_ann, &[])?));
+            }
+        }
+        for iss in &checked {
+            let meta = json!({ "element": iss.element, "form": iss.form }).to_string();
+            ddb::insert_topic_a11y_issue(
+                &mut tx,
+                scan.id,
+                course_id,
+                root_account_id,
+                topic.id,
+                is_ann,
+                iss.rule_id,
+                &iss.path,
+                &meta,
+                now,
+            )
+            .await?;
+        }
+        let s = ddb::finish_topic_a11y_scan(
+            &mut tx,
+            scan.id,
+            "completed",
+            checked.len() as i32,
+            None,
+            now,
+        )
+        .await?;
+        if acct_stats {
+            if let Some(stat_id) = ddb::upsert_and_queue_a11y_course_statistic(
+                &mut tx,
+                course_id,
+                root_account_id,
+                now,
+            )
+            .await?
+            {
+                let delay_secs: i64 = canvas_db::settings::get(
+                    pool,
+                    "accessibility_course_statistics_calculation_delay",
+                )
+                .await?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(300);
+                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                    canvas_jobs::ruby::PerformableMethod::on_class(
+                        "Accessibility::CourseStatisticCalculatorService",
+                        "perform_calculation",
+                    )
+                    .arg(canvas_jobs::ruby::RubyValue::Int(stat_id)),
+                );
+                let opts = canvas_jobs::ruby::RubyOptions {
+                    strand: canvas_jobs::queue::Strand::N(
+                        "accessibility_course_statistics".into(),
+                        Some(to_gid(account_id).to_string()),
+                    ),
+                    singleton: Some(format!("accessibility_course_statistics_{}", to_gid(course_id))),
+                    run_at: Some(now + Duration::seconds(delay_secs)),
+                    shard_id: shard_opt,
+                    ..canvas_jobs::ruby::RubyOptions::default()
+                };
+                canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+                    .await
+                    .map_err(|_| Fallback("a11y course statistics enqueue"))?;
+            }
+        }
+        let active_issues = ddb::list_active_a11y_scan_issues(&mut tx, scan.id).await?;
+        (s, active_issues)
+    };
+
+    tx.commit().await?;
+    Ok(call.json(a11y_scan_json_for(&final_scan, topic.id, is_ann, &issues)?))
 }
 
 /// `AnnouncementsController#show` (`GET /courses/:course_id/announcements/:id`):
