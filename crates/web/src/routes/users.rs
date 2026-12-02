@@ -28,6 +28,7 @@ mod show_page;
 pub(crate) mod user_list_v1;
 pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
 mod w16_routes;
+mod w16_b2;
 
 use axum::Router;
 use axum::response::Response;
@@ -289,6 +290,12 @@ pub fn routes() -> Router<AppState> {
             ported(post(extra_actions::web_account_users_create)),
         )
         .route("/accounts/{account_id}/users/new", ported(get(w16_routes::account_users_new)))
+        .route("/api/v1/users/{id}/graded_submissions", ported(get(w16_b2::user_graded_submissions)))
+        .route("/dashboard/account_notifications/{id}", ported(delete(w16_b2::close_notification)))
+        .route("/profile/user_services", ported(post(w16_b2::create_user_service)))
+        .route("/profile/user_services/{id}", ported(delete(w16_b2::delete_user_service)))
+        .route("/profile/communication_update", ported(put(w16_b2::communication_update)))
+        .route("/users/{user_id}/admin_split", ported(get(w16_b2::admin_split)))
         .route(
             "/users/{id}",
             ported(
@@ -297,7 +304,7 @@ pub fn routes() -> Router<AppState> {
                     .patch(profile_api::api_update),
             ),
         )
-        .route("/accounts/{account_id}/users/{id}", ported(get(show_page::show_in_account)))
+        .route("/accounts/{account_id}/users/{id}", ported(get(show_page::show_in_account).put(account_update_user_web).patch(account_update_user_web)))
         .route(
             "/users/{user_id}/masquerade",
             ported(
@@ -704,4 +711,12 @@ async fn profile_no_route(
         return crate::proxy::forward(axum::extract::State(app), req).await;
     }
     super::chrome::routing_not_found_route(axum::extract::State(app), req).await
+}
+
+async fn account_update_user_web(
+    axum::extract::State(app): axum::extract::State<AppState>,
+    axum::extract::Path((_account_id, id)): axum::extract::Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Response {
+    profile_api::api_update(axum::extract::State(app), axum::extract::Path(id), req).await
 }

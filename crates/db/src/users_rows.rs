@@ -5094,3 +5094,90 @@ pub async fn user_active_email_channel_id(pool: &PgPool, user_id: i64) -> Result
     .fetch_optional(pool)
     .await
 }
+
+// --- Wave 16 Batch 2 (users_rows.rs) ---
+// Note: account_notification_exists already exists in users_rows.rs!
+
+pub async fn delete_user_service_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    service_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "DELETE FROM public.user_services WHERE id = $1 AND user_id = $2 RETURNING service",
+    )
+    .bind(service_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserCommChannelIdRow {
+    pub id: i64,
+}
+
+pub async fn find_communication_channel_by_id(
+    pool: &PgPool,
+    user_id: i64,
+    channel_id: i64,
+) -> Result<Option<UserCommChannelIdRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id FROM public.communication_channels
+         WHERE id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_splitable_merge_from_user_ids(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT from_user_id FROM public.user_merge_data
+         WHERE user_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+
+pub async fn user_graded_submission_ids(
+    pool: &PgPool,
+    user_id: i64,
+    only_current_enrollments: bool,
+    only_published_assignments: bool,
+) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    let mut sql = String::from(
+        "SELECT DISTINCT s.id, s.assignment_id, a.context_id, s.graded_at
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.user_id = $1
+           AND ((s.score IS NOT NULL AND s.workflow_state = 'graded') OR s.excused = true)",
+    );
+    if only_published_assignments {
+        sql.push_str(" AND a.workflow_state = 'published'");
+    }
+    if only_current_enrollments {
+        sql.push_str(
+            " AND EXISTS(
+                SELECT 1 FROM public.enrollments e
+                WHERE e.course_id = a.context_id AND e.user_id = $1
+                  AND e.type = 'StudentEnrollment'
+                  AND e.workflow_state IN ('active', 'invited', 'creation_pending')
+              )",
+        );
+    }
+    sql.push_str(" ORDER BY s.graded_at DESC NULLS LAST, s.id DESC");
+    let rows: Vec<(i64, i64, i64, Option<NaiveDateTime>)> = sqlx::query_as(&sql)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|(s, a, c, _)| (s, a, c)).collect())
+}
+
