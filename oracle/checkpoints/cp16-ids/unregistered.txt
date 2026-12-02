@@ -1,0 +1,1 @@
+      3 POST path="/assignments/:id/files/:id/inline_view"

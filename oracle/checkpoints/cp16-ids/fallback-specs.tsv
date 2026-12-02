@@ -1,0 +1,8 @@
+4	page in a locale	spec/selenium/assignments/assignments_spec.rb
+3	SNS push notification endpoint creation	spec/apis/v1/communication_channels_api_spec.rb
+2	404 error page	spec/selenium/discussions/discussions_reply_attachment_spec.rb
+2	accept_update ToolProxyService and acknowledgement call	spec/apis/lti/tool_proxy_api_spec.rb
+1	graphql: UpdateDiscussionTopic topic state: unpublished	spec/selenium/discussions/discussions_edit_page_spec.rb
+1	account users include_deleted_users	spec/apis/v1/users_api_spec.rb
+1	confirm while logged in	spec/selenium/browser_operations/communication_channels_spec.rb
+1	submissions#show plagiarism	spec/selenium/assignments/assignments_peer_reviews_spec.rb
