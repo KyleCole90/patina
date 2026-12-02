@@ -36,14 +36,14 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Ok(None);
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("non-api route bearer token"));
     }
-    Ok(login.user.id)
+    Ok(Some(login.user.id))
 }
 
 /// `DELETE /dashboard/account_notifications/:id` (`users#close_notification`).
@@ -53,8 +53,11 @@ pub async fn close_notification(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let Ok(nid) = id.parse::<i64>() else {
             return Err(Fallback("users#close_notification non-numeric id"));
         };
@@ -121,8 +124,11 @@ pub async fn delete_user_service(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
             return Err(Fallback("users#delete_user_service unregistered"));
@@ -155,8 +161,11 @@ pub async fn delete_user_service(
 /// `POST /profile/user_services` (`users#create_user_service`).
 pub async fn create_user_service(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
             return Err(Fallback("users#create_user_service unregistered"));
@@ -194,8 +203,11 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
 /// `PUT /profile/communication_update` (`profile#communication_update`).
 pub async fn communication_update(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         let root_id = call.ctx.domain_root_account.id;
         let scope = GroupScope {

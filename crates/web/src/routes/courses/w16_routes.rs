@@ -217,7 +217,7 @@ async fn re_send_invitations_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("courses#re_send_invitations unauthenticated"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#re_send_invitations unauthenticated");
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("courses#re_send_invitations non-session"));
@@ -242,7 +242,7 @@ async fn re_send_invitations_action(
         })
         .await?;
     if !allowed {
-        return Err(Fallback("courses#re_send_invitations unauthorized HTML"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#re_send_invitations unauthorized HTML");
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();

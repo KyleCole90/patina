@@ -23,14 +23,14 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Ok(None);
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("non-api route bearer token"));
     }
-    Ok(login.user.id)
+    Ok(Some(login.user.id))
 }
 
 fn fix_pg_timestamps(v: &mut serde_json::Value) {
@@ -78,7 +78,9 @@ async fn observer_pairing_codes_csv_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return Err(Fallback("non-api route unauthenticated"));
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#observer_pairing_codes_csv course not found")),
@@ -155,10 +157,11 @@ pub async fn unconclude(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     let headers = req.headers().clone();
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        unconclude_action(call, course_id, headers, xhr, lang)
+        unconclude_action(call, course_id, headers, xhr, lang, wants_json)
     })
     .await
 }
@@ -169,9 +172,12 @@ async fn unconclude_action(
     headers: HeaderMap,
     xhr: bool,
     lang: Option<String>,
+    wants_json: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#unconclude course not found")),
@@ -193,7 +199,7 @@ async fn unconclude_action(
         })
         .await?;
     if !allowed {
-        return Err(Fallback("courses#unconclude unauthorized HTML"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#unconclude unauthorized HTML");
     }
     if course.workflow_state != "completed" {
         return Err(Fallback("courses#unconclude non-completed state"));
@@ -250,14 +256,17 @@ pub async fn link_enrollment(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| {
-        link_enrollment_action(call, course_id, xhr)
+        link_enrollment_action(call, course_id, xhr, wants_json)
     })
     .await
 }
 
-async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool) -> Outcome {
-    let me = require_session_user(&call)?;
+async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants_json: bool) -> Outcome {
+    let Some(me) = require_session_user(&call)? else {
+        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#link_enrollment course not found")),
@@ -273,7 +282,7 @@ async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool) -> Ou
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "allow_course_admin_actions"))
         .await?;
     if !allowed {
-        return Err(Fallback("courses#link_enrollment unauthorized"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#link_enrollment unauthorized");
     }
     let Some(eid) = call.params.get("enrollment_id").and_then(|s| s.parse::<i64>().ok()) else {
         return Err(Fallback("courses#link_enrollment missing enrollment_id"));
@@ -326,8 +335,9 @@ pub async fn move_enrollment(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| {
-        move_enrollment_action(call, course_id, enrollment_id, xhr)
+        move_enrollment_action(call, course_id, enrollment_id, xhr, wants_json)
     })
     .await
 }
@@ -337,8 +347,11 @@ async fn move_enrollment_action(
     raw_course: String,
     raw_eid: String,
     xhr: bool,
+    wants_json: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#move_enrollment course not found")),
@@ -373,7 +386,7 @@ async fn move_enrollment_action(
         })
         .await?;
     if !can_move {
-        return Err(Fallback("courses#move_enrollment unauthorized"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#move_enrollment unauthorized");
     }
     let Some(sec_id) = call.params.get("course_section_id").and_then(|s| s.parse::<i64>().ok()) else {
         return Err(Fallback("courses#move_enrollment missing section_id"));

@@ -22,7 +22,7 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn fix_pg_timestamps(v: &mut Value) {
+pub(super) fn fix_pg_timestamps(v: &mut Value) {
     if let Some(obj) = v.as_object_mut() {
         for k in ["uuid", "namespace"] {
             obj.shift_remove(k);
@@ -188,7 +188,8 @@ pub(super) async fn web_file_destroy(
 ) -> Result<Response, Fallback> {
     let me = match &call.ctx.login {
         Some(l) if matches!(l.source, crate::Source::Session) => l.user.id,
-        _ => return Err(Fallback("files#destroy unauthenticated")),
+        Some(_) => return Err(Fallback("files#destroy bearer token")),
+        None => return super::web_refuse(&call, wants_json, "files#destroy unauthenticated HTML"),
     };
     if call.params.boolean("replace") {
         return Err(Fallback("files#destroy replace=true"));
@@ -287,7 +288,8 @@ pub(super) async fn web_file_update(
 ) -> Result<Response, Fallback> {
     let me = match &call.ctx.login {
         Some(l) if matches!(l.source, crate::Source::Session) => l.user.id,
-        _ => return Err(Fallback("files#update unauthenticated")),
+        Some(_) => return Err(Fallback("files#update bearer token")),
+        None => return super::web_refuse(&call, wants_json, "files#update unauthenticated HTML"),
     };
     let id = parse_numeric_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
@@ -328,7 +330,7 @@ pub(super) async fn web_file_update(
     }
     let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     if !perm.ask(|p| p.grants(&p.facts.files.attachments[&att.id], Some(UserId(me)), "update")).await? {
-        return Err(Fallback("files#update unauthorized"));
+        return super::web_refuse(&call, wants_json, "files#update unauthorized HTML");
     }
     let new_dn = ptext("display_name")
         .map(str::to_string)

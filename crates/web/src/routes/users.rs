@@ -30,6 +30,7 @@ pub(crate) mod user_list_v1;
 pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
 mod w16_routes;
 mod w16_b2;
+mod fuc_tail;
 
 use axum::Router;
 use axum::response::Response;
@@ -118,7 +119,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(profile_api::api_show)
                     .put(profile_api::api_update)
-                    .post(profile_api::post_api_update),
+                    .post(profile_api::post_api_update)
+                    .delete(fuc_tail::destroy),
             ),
         )
         .route("/api/v1/users/{id}/sessions", ported(delete(profile_api::terminate_sessions)))
@@ -291,6 +293,8 @@ pub fn routes() -> Router<AppState> {
             ported(post(extra_actions::web_account_users_create)),
         )
         .route("/accounts/{account_id}/users/new", ported(get(w16_routes::account_users_new)))
+        .route("/api/v1/users/{id}/clear_cache", ported(post(fuc_tail::clear_cache)))
+        .route("/oauth", ported(get(fuc_tail::oauth)))
         .route("/api/v1/users/{id}/graded_submissions", ported(get(w16_b2::user_graded_submissions)))
         .route("/dashboard/account_notifications/{id}", ported(delete(w16_b2::close_notification)))
         .route("/profile/user_services", ported(post(w16_b2::create_user_service)))

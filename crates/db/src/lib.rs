@@ -142,3 +142,5 @@ pub mod notify_store;
 pub mod media_services_rows;
 pub mod conference_extra_rows;
 pub mod media_objects_rows;
+pub mod users_destroy_rows;
+pub mod files_reorder_rows;

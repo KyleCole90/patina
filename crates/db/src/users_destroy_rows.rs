@@ -1,0 +1,104 @@
+//! Rows for `users#destroy` (`User#destroy`, `remove_from_root_account(:all)`).
+
+use chrono::NaiveDateTime;
+use sqlx::{PgConnection, PgPool};
+
+pub struct DestroyScope {
+    /// `(id, account_id)` of active pseudonyms, by `[position, id]`
+    pub pseudonyms: Vec<(i64, i64)>,
+    /// `(id, root_account_id)` of active account users
+    pub account_users: Vec<(i64, i64)>,
+    /// enrollments, group memberships, observer links or eportfolios
+    pub cascades: bool,
+}
+
+pub async fn destroy_scope(pool: &PgPool, user_id: i64) -> Result<DestroyScope, sqlx::Error> {
+    let pseudonyms = sqlx::query_as(
+        "SELECT id, account_id FROM public.pseudonyms
+         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position NULLS LAST, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let account_users = sqlx::query_as(
+        "SELECT id, root_account_id FROM public.account_users
+         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let cascades = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $1)
+             OR EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')
+             OR EXISTS (SELECT 1 FROM public.user_observers WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted')
+             OR EXISTS (SELECT 1 FROM public.eportfolios WHERE user_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(DestroyScope { pseudonyms, account_users, cascades })
+}
+
+/// `update_account_associations` once no login, enrollment or admin row is left.
+pub async fn delete_all_user_associations(conn: &mut PgConnection, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.user_account_associations WHERE user_id = $1")
+        .bind(user_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `workflow_state = "deleted"; deleted_at = Time.now.utc; save`.
+pub async fn mark_user_deleted(conn: &mut PgConnection, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `gradebook_filters.in_batches.destroy_all`.
+pub async fn delete_gradebook_filters(conn: &mut PgConnection, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.gradebook_filters WHERE user_id = $1")
+        .bind(user_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `AccountUser#destroy` with no `current_user` (`remove_from_root_account(:all)`
+/// passes `updating_user: nil`): deleted, the user touched, and an audit
+/// record with no performing user.
+pub async fn soft_delete_account_user_unattributed(
+    pool: &PgPool,
+    id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    audit_uuid: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.account_users SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.auditor_account_user_records
+             (performing_user_id, root_account_id, account_user_id, action, hostname, uuid, event_type, created_at)
+         VALUES (NULL, $1, $2, 'deleted', 'canvas-rust', $3, 'account_user', $4)",
+    )
+    .bind(root_account_id)
+    .bind(id)
+    .bind(audit_uuid)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}

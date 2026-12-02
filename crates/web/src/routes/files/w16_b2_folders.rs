@@ -23,14 +23,15 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+/// The session's user; `None` with nobody logged in.
+fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Ok(None);
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("non-api route bearer token"));
     }
-    Ok(login.user.id)
+    Ok(Some(login.user.id))
 }
 
 fn ts_opt(t: Option<chrono::NaiveDateTime>) -> Value {
@@ -90,6 +91,7 @@ pub(super) async fn web_folders_index(
     ctx_type: &'static str,
     raw_cid: String,
     xhr: bool,
+    wants_json: bool,
 ) -> Result<Response, Fallback> {
     let cid = parse_numeric_id(&raw_cid)?;
     let viewer = call.ctx.login.as_ref().and_then(|l| match l.source {
@@ -129,7 +131,7 @@ pub(super) async fn web_folders_index(
         .ask(|p| p.file_context_grants(fctx, viewer.map(UserId), "read_files"))
         .await?;
     if !can_read {
-        return Err(Fallback("folders#index unauthorized HTML"));
+        return super::web_refuse_no_store(&call, wants_json, "folders#index unauthorized HTML");
     }
     let now = call.ctx.clock.now_naive();
     let mut roots = fdb::root_folders_in_context(pool, ctx_type, cid).await?;
@@ -167,7 +169,9 @@ pub(super) async fn web_folder_destroy(
     wants_json: bool,
     xhr: bool,
 ) -> Result<Response, Fallback> {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return super::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let cid = parse_numeric_id(&raw_cid)?;
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
@@ -186,7 +190,7 @@ pub(super) async fn web_folder_destroy(
         .ask(|p| p.grants(&p.facts.files.folders[&folder.id], Some(UserId(me)), "delete"))
         .await?
     {
-        return Err(Fallback("folders#destroy unauthorized"));
+        return super::web_refuse(&call, wants_json, "folders#destroy unauthorized");
     }
     if folder.parent_folder_id.is_none() {
         return Err(Fallback("folders#destroy root folder"));
@@ -237,7 +241,9 @@ pub(super) async fn web_folder_create(
     wants_json: bool,
     xhr: bool,
 ) -> Result<Response, Fallback> {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return super::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let cid = parse_numeric_id(&raw_cid)?;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -276,7 +282,7 @@ pub(super) async fn web_folder_create(
     };
     let mut perm = FilePerm::load(&call, scope).await?;
     if !perm.ask(|p| p.file_context_grants(fctx, Some(UserId(me)), "manage_files_add")).await? {
-        return Err(Fallback("folders#create unauthorized"));
+        return super::web_refuse(&call, wants_json, "folders#create unauthorized");
     }
     let parent = if let Some(pid_raw) = ptext("parent_folder_id") {
         let pid = parse_numeric_id(pid_raw)?;
@@ -327,7 +333,9 @@ pub(super) async fn web_folder_update(
     wants_json: bool,
     xhr: bool,
 ) -> Result<Response, Fallback> {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return super::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let cid = parse_numeric_id(&raw_cid)?;
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
@@ -336,7 +344,7 @@ pub(super) async fn web_folder_update(
     };
     let mut perm = FilePerm::load(&call, FilesScope { folders: vec![folder.id], ..FilesScope::default() }).await?;
     if !perm.ask(|p| p.grants(&p.facts.files.folders[&folder.id], Some(UserId(me)), "update")).await? {
-        return Err(Fallback("folders#update unauthorized"));
+        return super::web_refuse(&call, wants_json, "folders#update unauthorized");
     }
     let fparams = match call.params.value("folder") {
         Some(crate::api::Param::Hash(h)) => h,

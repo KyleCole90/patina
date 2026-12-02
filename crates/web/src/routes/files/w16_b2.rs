@@ -227,6 +227,7 @@ pub(super) async fn context_inline_view(
     raw_fid: String,
     xhr: bool,
     origin: Option<HeaderValue>,
+    wants_json: bool,
 ) -> Result<Response, Fallback> {
     let cid = parse_numeric_id(&raw_cid)?;
     let fid = parse_numeric_id(&raw_fid)?;
@@ -254,7 +255,9 @@ pub(super) async fn context_inline_view(
     .await?;
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty());
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier, None, "read", domain_root, now).await? {
-        return Err(Fallback("files#inline_view unauthorized"));
+        let mut res = super::web_refuse_no_store(&call, wants_json, "files#inline_view unauthorized")?;
+        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
+        return Ok(res);
     }
     if fdb::attachment_has_module_tags(pool, att.id).await? {
         return Err(Fallback("files#inline_view module tag action"));

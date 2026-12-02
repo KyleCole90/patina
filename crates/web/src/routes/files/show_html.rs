@@ -450,3 +450,54 @@ fn urlencode(s: &str) -> String {
         })
         .collect()
 }
+
+/// `GET /files/:id` as HTML: `get_context` makes the viewer the context, and
+/// a file the viewer owns renders as it does under `/users/:id/files/:id`.
+/// A file nobody here may read gets `render_unauthorized_action` (the login
+/// page, or the unauthorized page with no context); any other file renders
+/// with no context, which goes to Rails.
+pub(super) async fn bare_file_show_html(
+    req: Req,
+    raw_id: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    for p in ["sf_verifier", "module_item_id", "inline", "verifier", "access_token", "location", "instfs_id", "replacement_chain_context_type"] {
+        if req.params.has(p) {
+            return Err(Fallback("files#show bare HTML special param"));
+        }
+    }
+    let id = parse_numeric_id(&raw_id)?;
+    let att = fdb::attachment_by_id(req.ctx.app.db.default_pool(), id)
+        .await?
+        .ok_or(Fallback("files#show bare HTML not found"))?;
+    if att.file_state.as_deref() == Some("deleted") {
+        return Err(Fallback("files#show bare HTML deleted file"));
+    }
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    if let Some(me) = me
+        && att.context_type.as_deref() == Some("User")
+        && att.context_id == Some(me)
+    {
+        return show_page_in(req, Owner::User, me.to_string(), raw_id).await;
+    }
+    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
+    let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let now = call.ctx.clock.now_naive();
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
+    let can_read = check_attachment_access(pool, &mut perm, &att, me, None, None, "read", domain_root, now).await?;
+    if can_read {
+        return Err(Fallback("files#show bare HTML outside the viewer's files"));
+    }
+    let Call { ctx, params, .. } = call;
+    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    if me.is_none() {
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::no_cache);
+    }
+    let shell = Shell::load(&req).await?;
+    // `get_context` makes the viewer the implicit context of `/files/:id`
+    crate::routes::groups_collab::pages::render_unauthorized_user_context(&req, &shell, &headers, me.unwrap_or_default()).await
+}

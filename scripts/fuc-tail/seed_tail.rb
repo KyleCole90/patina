@@ -1,0 +1,184 @@
+# frozen_string_literal: true
+
+# Seeds canvas_test_<SLOT> for routes-files-users-courses Gate 1.
+# Prints one JSON line with IDs, UUIDs, codes, and JWTs.
+require "json"
+require "stringio"
+
+conn = ActiveRecord::Base.connection
+tables = conn.tables - %w[schema_migrations ar_internal_metadata switchman_shards]
+non_empty = tables.select { |t| conn.select_value("SELECT 1 FROM #{conn.quote_table_name(t)} LIMIT 1") }
+conn.execute("TRUNCATE #{non_empty.map { |t| conn.quote_table_name(t) }.join(", ")} RESTART IDENTITY CASCADE") unless non_empty.empty?
+Rails.cache.clear
+Account.clear_special_account_cache!(force: true)
+Setting.reset_cache!
+RequestStore.clear!
+
+root = Account.default(force_create: true)
+site_admin = Account.site_admin(force_create: true)
+root.update!(default_time_zone: "UTC")
+root.enable_feature!(:discussion_summary)
+root.enable_feature!(:discussion_insights)
+root.enable_feature!(:a11y_checker_ga1)
+site_admin.enable_feature!(:disallow_threaded_replies_fix_alert)
+site_admin.enable_feature!(:disallow_threaded_replies_manage)
+Account.clear_special_account_cache!(force: true)
+DeveloperKey.instance_variable_set(:@special_keys, {})
+
+def make_user(root, name, state: "registered")
+  u = User.create!(name:, workflow_state: state)
+  p = u.pseudonyms.create!(account: root, unique_id: "#{name.downcase.tr(" ", ".")}@example.com", password: "password123", password_confirmation: "password123")
+  u.communication_channels.create!(path: p.unique_id, path_type: "email", workflow_state: "active") unless state == "creation_pending"
+  [u, p]
+end
+
+admin, admin_p = make_user(root, "Admin One")
+root.account_users.create!(user: admin)
+teacher, teacher_p = make_user(root, "Teacher One")
+s1, s1_p = make_user(root, "Student One")
+s2, s2_p = make_user(root, "Student Two")
+outsider, outsider_p = make_user(root, "Out Sider")
+unreg, unreg_p = make_user(root, "Unreg User", state: "creation_pending")
+
+# Mobile access token for s1
+mob_dev_key = DeveloperKey.create!(name: "Mobile App", account: root, workflow_state: "active", is_lti_key: false)
+mob_token = s1.access_tokens.create!(developer_key: mob_dev_key, purpose: "candroid")
+
+course = root.courses.create!(name: "Course One", workflow_state: "available", self_enrollment: true, self_enrollment_code: "SELF42")
+course.enroll_teacher(teacher, enrollment_state: "active")
+e_s1 = course.enroll_student(s1, enrollment_state: "active")
+e_s1.update!(self_enrolled: true)
+e_s2 = course.enroll_student(s2, enrollment_state: "active")
+
+# Quiz migration alert for teacher
+qma = QuizMigrationAlert.create!(course:, user: teacher, migration_type: "ContentMigration", migration_id: 1)
+
+# Groups
+cat = course.group_categories.create!(name: "Projects")
+group = course.groups.create!(name: "Team A", group_category: cat)
+group.add_user(s1, "accepted")
+acct_group = root.groups.create!(name: "Account Club")
+acct_group.add_user(s1, "accepted")
+
+# Discussion topics + summary + insight + insight entry
+topic = course.discussion_topics.create!(
+  title: "Side Topic One",
+  message: "<p>Hello <img src='x.png'></p>",
+  user: teacher,
+  discussion_type: "side_comment",
+  summary_enabled: true
+)
+topic2 = course.discussion_topics.create!(
+  title: "Side Topic Two",
+  message: "<p>Plain text</p>",
+  user: teacher,
+  discussion_type: "side_comment"
+)
+topic_ann = course.announcements.create!(title: "Course Ann", message: "<p>Hi</p>", user: teacher)
+
+grp_topic = group.discussion_topics.create!(
+  title: "Group Topic",
+  message: "<p>Group msg</p>",
+  user: s1,
+  summary_enabled: true
+)
+acct_grp_topic = acct_group.discussion_topics.create!(
+  title: "Account Group Topic",
+  message: "<p>Acct group msg</p>",
+  user: s1
+)
+
+entry = topic.discussion_entries.create!(user: s1, message: "Student reply")
+entry_ver = DiscussionEntryVersion.where(discussion_entry_id: entry.id).last ||
+            DiscussionEntryVersion.create!(discussion_entry: entry, root_account: root, message: entry.message, user: s1)
+summary = DiscussionTopicSummary.create!(
+  discussion_topic: topic,
+  user: teacher,
+  root_account: root,
+  llm_config_version: "refined-V2_A",
+  dynamic_content_hash: "a" * 64,
+  summary: "A short summary."
+)
+grp_summary = DiscussionTopicSummary.create!(
+  discussion_topic: grp_topic,
+  user: teacher,
+  root_account: root,
+  llm_config_version: "refined-V2_A",
+  dynamic_content_hash: "b" * 64,
+  summary: "Group summary."
+)
+insight = DiscussionTopicInsight.create!(discussion_topic: topic, user: teacher, root_account: root, workflow_state: "completed")
+insight_entry = topic.insight_entries.create!(
+  discussion_topic_insight: insight,
+  discussion_entry: entry,
+  discussion_entry_version: entry_ver,
+  root_account: root,
+  locale: "en",
+  dynamic_content_hash: "short",
+  ai_evaluation: { "final_label" => "relevant", "feedback" => "good" }
+)
+
+# Files in Course, Group, Account, User (with locked & hidden files for security checks)
+def make_att(context, folder, filename, body, locked: false, hidden: false)
+  att = context.attachments.new(
+    filename:,
+    display_name: filename,
+    content_type: "text/plain",
+    folder:,
+    uploaded_data: StringIO.new(body)
+  )
+  att.locked = locked
+  att.hidden = hidden
+  att.save!
+  att
+end
+
+c_root = Folder.root_folders(course).first
+c_sub = c_root.sub_folders.create!(name: "sub", context: course)
+c_file = make_att(course, c_root, "hello.txt", "hello course file")
+c_sub_file = make_att(course, c_sub, "nested.txt", "nested course file")
+c_locked = make_att(course, c_root, "locked.txt", "secret locked", locked: true)
+c_hidden = make_att(course, c_root, "hidden.txt", "secret hidden", hidden: true)
+
+g_root = Folder.root_folders(group).first
+g_file = make_att(group, g_root, "grp.txt", "hello group file")
+g_locked = make_att(group, g_root, "glocked.txt", "secret group", locked: true)
+
+a_root = Folder.root_folders(root).first
+a_file = make_att(root, a_root, "acct.txt", "hello account file")
+
+u_root = Folder.root_folders(s1).first
+u_file = make_att(s1, u_root, "mine.txt", "s1 private file")
+
+att_jwt = CanvasSecurity.create_jwt(id: c_file.id)
+
+
+# fuc-tail: a site admin, users#destroy targets, youtube flag
+sa_user, sa_p = make_user(root, "Site Admin")
+site_admin.account_users.create!(user: sa_user)
+lonely, lonely_p = make_user(root, "Lonely User")
+lonely_admin, lonely_admin_p = make_user(root, "Lonely Admin")
+root.account_users.create!(user: lonely_admin)
+course.enable_feature!(:youtube_migration)
+c_sub_file2 = make_att(course, c_sub, "another.txt", "second nested")
+grp_entry = grp_topic.discussion_entries.create!(user: s1, message: "Group reply")
+
+puts({
+  c_root: c_root.id, c_sub: c_sub.id, c_sub_file2: c_sub_file2.id, g_root: g_root.id, u_root: u_root.id,
+  entry: entry.id, grp_entry: grp_entry.id, sa_p: sa_p.id, sa_id: sa_user.id, lonely_id: lonely.id, lonely_admin_id: lonely_admin.id, lonely_p: lonely_p.id,
+
+  root: root.id,
+  admin_p: admin_p.id, teacher_p: teacher_p.id, s1_p: s1_p.id, s2_p: s2_p.id,
+  outsider_p: outsider_p.id, unreg_p: unreg_p.id,
+  admin_id: admin.id, teacher_id: teacher.id, s1_id: s1.id, s2_id: s2.id, outsider_id: outsider.id,
+  course: course.id, course_long_code: course.long_self_enrollment_code,
+  e_s1_uuid: e_s1.uuid, e_s2_uuid: e_s2.uuid, qma_id: qma.id,
+  group: group.id, acct_group: acct_group.id,
+  topic: topic.id, topic2: topic2.id, topic_ann: topic_ann.id,
+  grp_topic: grp_topic.id, acct_grp_topic: acct_grp_topic.id,
+  summary: summary.id, grp_summary: grp_summary.id,
+  insight: insight.id, insight_entry: insight_entry.id,
+  c_file: c_file.id, c_sub_file: c_sub_file.id, c_locked: c_locked.id, c_hidden: c_hidden.id,
+  g_file: g_file.id, g_locked: g_locked.id, a_file: a_file.id, u_file: u_file.id,
+  att_jwt: att_jwt, mob_token: mob_token.id,
+}.to_json)

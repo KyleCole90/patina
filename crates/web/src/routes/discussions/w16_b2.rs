@@ -31,14 +31,18 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api discussion route unauthenticated"));
+        return Ok(None);
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("non-api discussion route bearer token"));
     }
-    Ok(login.user.id)
+    Ok(Some(login.user.id))
+}
+
+fn refuse(call: &Call, wants_json: bool) -> Outcome {
+    crate::routes::files::web_refuse(call, wants_json, "discussion web route unauthorized HTML")
 }
 
 fn topic_url(call: &Call, ctx: &super::ResolvedContext, topic_id: i64) -> String {
@@ -60,7 +64,9 @@ pub(crate) async fn web_entry_show(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return refuse(&call, wants_json);
+    };
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("discussion_entries#show context not found")),
@@ -79,7 +85,7 @@ pub(crate) async fn web_entry_show(
         .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
         .await?
     {
-        return Err(Fallback("discussion_entries#show context unauthorized"));
+        return refuse(&call, wants_json);
     }
     let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
         return Err(Fallback("discussion_entries#show entry not found"));
@@ -108,7 +114,7 @@ pub(crate) async fn web_entry_show(
         })
         .await?;
     if !can_read {
-        return Err(Fallback("discussion_entries#show entry unauthorized"));
+        return refuse(&call, wants_json);
     }
     if !wants_json {
         let mut res = crate::redirect::found(&topic_url(&call, &ctx, tid));
@@ -150,7 +156,9 @@ pub(crate) async fn web_entry_destroy(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return refuse(&call, wants_json);
+    };
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("discussion_entries#destroy context not found")),
@@ -170,7 +178,7 @@ pub(crate) async fn web_entry_destroy(
         .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
         .await?
     {
-        return Err(Fallback("discussion_entries#destroy context unauthorized"));
+        return refuse(&call, wants_json);
     }
     let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
         return Err(Fallback("discussion_entries#destroy entry not found"));
@@ -195,7 +203,7 @@ pub(crate) async fn web_entry_destroy(
         })
         .await?;
     if !can_delete {
-        return Err(Fallback("discussion_entries#destroy unauthorized"));
+        return refuse(&call, wants_json);
     }
     if topic.assignment_id.is_some()
         || topic.require_initial_post
@@ -226,7 +234,9 @@ pub(crate) async fn web_topic_destroy(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return refuse(&call, wants_json);
+    };
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("discussion_topics#destroy context not found")),
@@ -256,7 +266,7 @@ pub(crate) async fn web_topic_destroy(
         })
         .await?;
     if !ctx_read || !can_delete {
-        return Err(Fallback("discussion_topics#destroy unauthorized"));
+        return refuse(&call, wants_json);
     }
     if topic.assignment_id.is_some()
         || topic.group_category_id.is_some()
@@ -315,6 +325,67 @@ pub(crate) async fn web_topic_destroy(
         let notice = format!("{} deleted successfully", topic.title.as_deref().unwrap_or(""));
         let mut r = crate::redirect::found(&base_path);
         crate::routes::accounts::reports_misc::add_flash_cookie(&call, &headers, &mut r, "notice", &notice);
+        r
+    };
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}
+
+/// `PUT/PATCH /{courses,groups}/:id/discussion_entries/:id` (`discussion_entries#update`).
+pub(crate) async fn web_entry_update(
+    call: Call,
+    ctx_param: ContextParam,
+    entry_raw: String,
+    headers: axum::http::HeaderMap,
+    wants_json: bool,
+    xhr: bool,
+) -> Outcome {
+    let Some(me) = require_session_user(&call)? else {
+        return refuse(&call, wants_json);
+    };
+    if call.params.has("topic_id") || call.params.has("attachment") {
+        return Err(Fallback("discussion_entries#update topic_id or attachment"));
+    }
+    let ctx = match resolve_context(&call, &ctx_param).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("discussion_entries#update context not found")),
+    };
+    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let base_scope = context_base_scope(&ctx, Some(me));
+    let mut bperm = DiscPerm::load(&call, &base_scope, &CourseworkScope::default(), &FilesScope::default()).await?;
+    if !bperm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "read")).await? {
+        return refuse(&call, wants_json);
+    }
+    let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
+        return Err(Fallback("discussion_entries#update entry not found"));
+    };
+    if entry.deleted() {
+        return Err(Fallback("discussion_entries#update deleted entry"));
+    }
+    let Some(tid) = entry.discussion_topic_id else {
+        return Err(Fallback("discussion_entries#update missing topic_id"));
+    };
+    // `@topic ||= @entry.discussion_topic`, in any state
+    let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), tid, false).await? else {
+        return Err(Fallback("discussion_entries#update topic missing"));
+    };
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        discussion_entries: vec![entry.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &base_scope, &cw, &FilesScope::default()).await?;
+    if !perm.ask(|p| p.grants(&p.facts.coursework.discussion_entries[&entry.id], Some(UserId(me)), "update")).await? {
+        return refuse(&call, wants_json);
+    }
+    let out = super::entries::apply_entry_update(&call, &ctx, &topic, &entry, me).await?;
+    let mut res = if wants_json {
+        call.json(out)
+    } else {
+        let mut r = crate::redirect::found(&topic_url(&call, &ctx, topic.id));
+        crate::routes::accounts::reports_misc::add_flash_cookie(&call, &headers, &mut r, "notice", "Entry was successfully updated.");
         r
     };
     apply_cache_buster(&mut res, xhr);

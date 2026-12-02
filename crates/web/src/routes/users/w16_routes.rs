@@ -32,14 +32,14 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Ok(None);
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("non-api route bearer token"));
     }
-    Ok(login.user.id)
+    Ok(Some(login.user.id))
 }
 
 /// `GET /profile/observees` (`profile#observees`).
@@ -79,8 +79,11 @@ async fn profile_observees_page(mut req: Req) -> Result<Response, Fallback> {
 /// `GET /profile/qr_mobile_login` (`profile#qr_mobile_login`).
 pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
             return Err(Fallback("profile#qr_mobile_login unregistered"));
@@ -107,8 +110,11 @@ pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) 
 /// `POST /profile/toggle_disable_inbox` (`profile#toggle_disable_inbox`).
 pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         let Some(user) = db::find_user(pool, me).await? else {
             return Err(Fallback("profile#toggle_disable_inbox missing user"));
@@ -149,8 +155,11 @@ pub async fn toggle_hide_dashcard_color_overlays(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         let Some(user) = db::find_user(pool, me).await? else {
             return Err(Fallback("toggle_hide_dashcard_color_overlays missing user"));
@@ -170,8 +179,11 @@ pub async fn toggle_hide_dashcard_color_overlays(
 /// `GET /search/bookmarks` (`users#bookmark_search`).
 pub async fn bookmark_search(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
-        let me = require_session_user(&call)?;
+        let Some(me) = require_session_user(&call)? else {
+            return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        };
         let pool = call.ctx.app.db.default_pool();
         let service_type = call.params.get("service_type").unwrap_or("");
         if db::user_has_bookmark_service(pool, me, service_type).await? {

@@ -19,6 +19,7 @@ pub(crate) mod tabs;
 mod w16_routes;
 mod w16_b2;
 mod w16_b2_more;
+mod fuc_tail;
 mod writes;
 pub(crate) use writes::recalculate_course_enrollment_states_of;
 
@@ -337,7 +338,7 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/limit_user_grading/{id}", ported(post(w16_b2::limit_user)))
         .route("/courses/{course_id}/offline_web_exports", ported(get(w16_b2::offline_web_exports)))
         .route("/courses/{course_id}/youtube_migration", ported(get(w16_b2::youtube_migration_page_handler)))
-        .route("/api/v1/courses/{course_id}/youtube_migration/scan", ported(get(w16_b2::youtube_migration_scan)))
+        .route("/api/v1/courses/{course_id}/youtube_migration/scan", ported(get(w16_b2::youtube_migration_scan).post(fuc_tail::start_youtube_migration_scan)))
         .route("/api/v1/courses/{course_id}/youtube_migration/conversion_status", ported(get(w16_b2::youtube_migration_conversion_status)))
         .route("/courses/{course_id}/observer_pairing_codes.csv", ported(get(w16_b2_more::observer_pairing_codes_csv)))
         .route("/courses/{course_id}/unconclude", ported(post(w16_b2_more::unconclude)))

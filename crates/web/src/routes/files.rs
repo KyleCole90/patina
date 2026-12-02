@@ -42,6 +42,7 @@ mod w16_routes;
 mod w16_b2;
 mod w16_b2_folders;
 mod w16_b2_more;
+mod fuc_tail;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -450,7 +451,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/files/{file_id}/download", ported(get(file_download)))
         .route("/files/{id}/public_url", ported(get(web_files_public_url)))
-        .route("/files/{file_id}", ported(put(web_bare_file_update).patch(web_bare_file_update).delete(web_bare_file_destroy)))
+        .route("/courses/{course_id}/files/reorder", ported(post(course_files_reorder)))
+        .route("/groups/{group_id}/files/reorder", ported(post(group_files_reorder)))
+        .route("/users/{user_id}/files/reorder", ported(post(user_files_reorder)))
+        .route("/accounts/{account_id}/files/reorder", ported(post(account_files_reorder)))
+        .route("/files/{file_id}", ported(get(bare_file_show).put(web_bare_file_update).patch(web_bare_file_update).delete(web_bare_file_destroy)))
         .route("/groups/{group_id}/files/{file_id}", ported(put(web_group_file_update).patch(web_group_file_update).delete(web_group_file_destroy)))
         .route("/accounts/{account_id}/files/{file_id}", ported(put(web_account_file_update).patch(web_account_file_update).delete(web_account_file_destroy)))
         .route("/images/thumbnails/{id}", ported(get(w16_b2::image_thumbnail)))
@@ -687,6 +692,35 @@ fn unauthorized(call: &Call) -> Response {
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+
+/// `render_unauthorized_action` (or `require_user`) for a non-API JSON
+/// request: 401 with nobody logged in, 403 otherwise. HTML goes to Rails.
+pub(crate) fn web_refuse(call: &Call, wants_json: bool, html_reason: &'static str) -> Outcome {
+    if !wants_json {
+        return Err(Fallback(html_reason));
+    }
+    if call.ctx.login.is_none() {
+        let mut res = call.error(ApiError::Unauthenticated);
+        let h = res.headers_mut();
+        h.remove(header::WWW_AUTHENTICATE);
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Ok(res);
+    }
+    crate::routes::modules::web_unauthorized(call, true)
+}
+
+/// `web_refuse`, but a logged-out refusal keeps `no-store` and `pragma`,
+/// as Rails answers on `folders#index`, `files#inline_view` and
+/// `files#public_url` (unlike its `no-cache` on most other routes).
+pub(crate) fn web_refuse_no_store(call: &Call, wants_json: bool, html_reason: &'static str) -> Outcome {
+    let mut res = web_refuse(call, wants_json, html_reason)?;
+    if call.ctx.login.is_none() {
+        let h = res.headers_mut();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    Ok(res)
 }
 
 fn viewer_id(call: &Call) -> Option<i64> {
@@ -3127,7 +3161,8 @@ async fn web_course_files_quota(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| files_web_quota(call, "Course", cid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "Course", cid, xhr, wants_json)).await
 }
 
 async fn web_group_files_quota(
@@ -3136,7 +3171,8 @@ async fn web_group_files_quota(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| files_web_quota(call, "Group", gid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "Group", gid, xhr, wants_json)).await
 }
 
 async fn web_user_files_quota(
@@ -3145,7 +3181,8 @@ async fn web_user_files_quota(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| files_web_quota(call, "User", uid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "User", uid, xhr, wants_json)).await
 }
 
 async fn web_account_files_quota(
@@ -3154,7 +3191,8 @@ async fn web_account_files_quota(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| files_web_quota(call, "Account", aid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "Account", aid, xhr, wants_json)).await
 }
 
 async fn files_web_quota(
@@ -3162,9 +3200,10 @@ async fn files_web_quota(
     kind: &'static str,
     raw_cid: String,
     xhr: bool,
+    wants_json: bool,
 ) -> Outcome {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("files#quota unauthenticated"));
+        return web_refuse(&call, wants_json, "files#quota unauthenticated");
     };
     if !matches!(login.source, Source::Session) {
         return Err(Fallback("files#quota non-session"));
@@ -3186,7 +3225,7 @@ async fn files_web_quota(
         })
         .await?;
     if !permitted {
-        return Err(Fallback("files#quota unauthorized HTML"));
+        return web_refuse(&call, wants_json, "files#quota unauthorized HTML");
     }
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -4669,7 +4708,7 @@ async fn files_public_url(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| files_public_url_inner(call, raw_id, true, false)).await
+    api::serve(app, req, move |call| files_public_url_inner(call, raw_id, true, false, true)).await
 }
 
 async fn web_files_public_url(
@@ -4678,10 +4717,11 @@ async fn web_files_public_url(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| files_public_url_inner(call, raw_id, false, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| files_public_url_inner(call, raw_id, false, xhr, wants_json)).await
 }
 
-async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: bool) -> Outcome {
+async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: bool, wants_json: bool) -> Outcome {
     if !is_api
         && call
             .ctx
@@ -4730,7 +4770,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(unauthorized(&call))
             } else {
-                Err(Fallback("files#public_url unauthorized HTML"))
+                web_refuse(&call, wants_json, "files#public_url unauthorized HTML")
             };
         }
         let mut perm = FilePerm::load(
@@ -4751,7 +4791,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(unauthorized(&call))
             } else {
-                Err(Fallback("files#public_url unauthorized HTML"))
+                web_refuse(&call, wants_json, "files#public_url unauthorized HTML")
             };
         }
         perm
@@ -4780,7 +4820,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(unauthorized(&call))
             } else {
-                Err(Fallback("files#public_url unauthorized HTML"))
+                web_refuse_no_store(&call, wants_json, "files#public_url unauthorized HTML")
             };
         }
         perm
@@ -5021,6 +5061,72 @@ fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Option<&Heade
     );
 }
 
+/// A [`Call`] handler's `render_unauthorized_action` for an HTML request:
+/// the response carries this, and [`serve_file`] serves the request again as
+/// a page (the login redirect, or the unauthorized page in its context).
+#[derive(Clone, Copy)]
+struct UnauthorizedPage(Option<(&'static str, i64)>);
+
+fn unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
+    let mut res = Response::new(axum::body::Body::empty());
+    res.extensions_mut().insert(UnauthorizedPage(ctx));
+    res
+}
+
+/// `api::serve` for a files action that can end in [`UnauthorizedPage`].
+async fn serve_file<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Call) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Outcome> + Send,
+{
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    let res = api::serve(app.clone(), Request::from_parts(parts, body), handler).await;
+    let Some(UnauthorizedPage(ctx)) = res.extensions().get::<UnauthorizedPage>().copied() else {
+        return res;
+    };
+    let mut page = unauthorized_html(app, again, ctx).await;
+    // headers a before_action set (`open_limited_cors`) stay
+    for (k, v) in res.headers() {
+        if k.as_str().starts_with("access-control-") {
+            page.headers_mut().insert(k.clone(), v.clone());
+        }
+    }
+    page
+}
+
+/// `render_unauthorized_action` as HTML: nobody logged in goes to the login
+/// page; anyone else gets `shared/unauthorized` in the course or group (or
+/// with no context). Account and user contexts go to Rails.
+async fn unauthorized_html(app: AppState, parts: axum::http::request::Parts, ctx: Option<(&'static str, i64)>) -> Response {
+    use crate::page::{CourseShell, Shell};
+    use crate::routes::auth::login_redirect;
+    let headers = parts.headers.clone();
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let req = Request::from_parts(parts, axum::body::Body::empty());
+    crate::page::serve(app, req, move |mut req| async move {
+        if req.ctx.login.is_none() {
+            return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
+        }
+        req.ctx.localized = true;
+        let shell = Shell::load(&req).await?;
+        match ctx {
+            // bare `/files/:id/...`: `get_context` makes the viewer the context
+            None => {
+                let me = req.ctx.login.as_ref().map_or(0, |l| l.user.id);
+                crate::routes::groups_collab::pages::render_unauthorized_user_context(&req, &shell, &headers, me).await
+            }
+            Some(("Course", id)) => {
+                let course = CourseShell::load(&req, &shell, id, &[]).await?;
+                let opts = crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("files"), ..Default::default() };
+                crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, course, &headers, opts).await
+            }
+            Some(_) => Err(Fallback("files unauthorized page outside a course")),
+        }
+    })
+    .await
+}
+
 async fn file_download_with_cors(
     call: Call,
     ctx_spec: Option<(&'static str, String)>,
@@ -5040,7 +5146,46 @@ async fn file_download(
 ) -> Response {
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve(app, req, |call| file_download_with_cors(call, None, Some(raw_id), fullpath, origin)).await
+    serve_file(app, req, move |call| file_download_with_cors(call, None, Some(raw_id), fullpath, origin)).await
+}
+
+/// `GET /files/:id` (`files#show`): `download` or `preview` sends the file
+/// as `/files/:id/download` does; otherwise the HTML page.
+async fn bare_file_show(State(app): State<AppState>, Path(raw_id): Path<String>, req: Request) -> Response {
+    let q = req.uri().query().unwrap_or("");
+    let download = q.split('&').any(|kv| {
+        let k = kv.split('=').next().unwrap_or("");
+        k == "download" || k == "preview"
+    });
+    if download {
+        return file_download(State(app), Path(raw_id), req).await;
+    }
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let headers = req.headers().clone();
+    let mut res = crate::page::serve(app, req, move |r| show_html::bare_file_show_html(r, raw_id, headers)).await;
+    // `open_limited_cors` runs before the action
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        apply_limited_cors(res.headers_mut(), origin.as_ref());
+    }
+    res
+}
+
+async fn files_reorder(app: AppState, ctx_type: &'static str, cid: String, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| fuc_tail::reorder(call, ctx_type, cid, wants_json, xhr)).await
+}
+async fn course_files_reorder(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    files_reorder(app, "Course", cid, req).await
+}
+async fn group_files_reorder(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    files_reorder(app, "Group", cid, req).await
+}
+async fn user_files_reorder(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    files_reorder(app, "User", cid, req).await
+}
+async fn account_files_reorder(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    files_reorder(app, "Account", cid, req).await
 }
 
 async fn course_file_download(
@@ -5050,7 +5195,7 @@ async fn course_file_download(
 ) -> Response {
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve(app, req, |call| file_download_with_cors(call, Some(("Course", cid)), Some(fid), fullpath, origin)).await
+    serve_file(app, req, move |call| file_download_with_cors(call, Some(("Course", cid)), Some(fid), fullpath, origin)).await
 }
 
 async fn group_file_download(
@@ -5060,7 +5205,7 @@ async fn group_file_download(
 ) -> Response {
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve(app, req, |call| file_download_with_cors(call, Some(("Group", gid)), Some(fid), fullpath, origin)).await
+    serve_file(app, req, move |call| file_download_with_cors(call, Some(("Group", gid)), Some(fid), fullpath, origin)).await
 }
 
 async fn account_file_download(
@@ -5070,7 +5215,7 @@ async fn account_file_download(
 ) -> Response {
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve(app, req, |call| file_download_with_cors(call, Some(("Account", aid)), Some(fid), fullpath, origin)).await
+    serve_file(app, req, move |call| file_download_with_cors(call, Some(("Account", aid)), Some(fid), fullpath, origin)).await
 }
 
 async fn user_file_download(
@@ -5080,7 +5225,7 @@ async fn user_file_download(
 ) -> Response {
     let fullpath = full_path_of(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve(app, req, |call| file_download_with_cors(call, Some(("User", uid)), Some(fid), fullpath, origin)).await
+    serve_file(app, req, move |call| file_download_with_cors(call, Some(("User", uid)), Some(fid), fullpath, origin)).await
 }
 
 /// `request.fullpath`.
@@ -5095,7 +5240,7 @@ async fn course_file_show_relative(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), Some(fid), fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("Course", cid)), Some(fid), fullpath, Some(file_path))).await
 }
 
 /// `GET /courses/:course_id/file_contents/*file_path` (`files#show_relative`).
@@ -5105,7 +5250,7 @@ async fn course_file_contents(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), None, fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("Course", cid)), None, fullpath, Some(file_path))).await
 }
 
 /// `GET /groups/:group_id/files/:file_id/*file_path` (`files#show_relative`).
@@ -5115,7 +5260,7 @@ async fn group_file_show_relative(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Group", gid)), Some(fid), fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("Group", gid)), Some(fid), fullpath, Some(file_path))).await
 }
 
 /// `GET /groups/:group_id/file_contents/*file_path` (`files#show_relative`).
@@ -5125,7 +5270,7 @@ async fn group_file_contents(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Group", gid)), None, fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("Group", gid)), None, fullpath, Some(file_path))).await
 }
 
 /// `GET /accounts/:account_id/files/:file_id/*file_path` (`files#show_relative`).
@@ -5135,7 +5280,7 @@ async fn account_file_show_relative(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Account", aid)), Some(fid), fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("Account", aid)), Some(fid), fullpath, Some(file_path))).await
 }
 
 /// `GET /accounts/:account_id/file_contents/*file_path` (`files#show_relative`).
@@ -5145,7 +5290,7 @@ async fn account_file_contents(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Account", aid)), None, fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("Account", aid)), None, fullpath, Some(file_path))).await
 }
 
 /// `GET /users/:user_id/files/:file_id/*file_path` (`files#show_relative`).
@@ -5155,7 +5300,7 @@ async fn user_file_show_relative(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), Some(fid), fullpath, Some(file_path))).await
+    serve_file(app, req, move |call| file_download_action(call, Some(("User", uid)), Some(fid), fullpath, Some(file_path))).await
 }
 
 async fn file_download_action(
@@ -5170,12 +5315,14 @@ async fn file_download_action(
     let pool = call.ctx.app.db.default_pool();
 
     let ctx_kind = ctx_spec.as_ref().map(|(k, _)| *k);
+    let mut ctx_spec_parsed: Option<(&'static str, i64)> = None;
     let att = match ctx_spec {
         Some((kind, cid)) => {
             let rctx = match resolve_context(&call, kind, &cid).await? {
                 Ok(c) => c,
                 Err(_) => return Err(Fallback("download context not found HTML")),
             };
+            ctx_spec_parsed = Some((kind, rctx.context_id));
             if let Some(path) = &file_path {
                 // `show_relative`: try file_id first when it matches the path, else path lookup
                 let mut found: Option<AttachmentRow> = None;
@@ -5261,7 +5408,11 @@ async fn file_download_action(
     )
     .await?;
     if !can_read {
-        return Err(Fallback("download unauthorized HTML"));
+        let page_ctx = match ctx_spec_parsed {
+            Some(("Course", _)) | None => ctx_spec_parsed,
+            Some(_) => return Err(Fallback("download unauthorized HTML")),
+        };
+        return Ok(unauthorized_page_marker(page_ctx));
     }
     let can_download = check_attachment_access(
         pool,
@@ -6196,22 +6347,26 @@ fn browser_like_accept(accept: &str) -> bool {
 async fn web_course_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Course", cid, fid, xhr, origin)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Course", cid, fid, xhr, origin, wants_json)).await
 }
 async fn web_group_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Group", cid, fid, xhr, origin)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Group", cid, fid, xhr, origin, wants_json)).await
 }
 async fn web_user_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "User", cid, fid, xhr, origin)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "User", cid, fid, xhr, origin, wants_json)).await
 }
 async fn web_account_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let origin = req.headers().get(header::ORIGIN).cloned();
-    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Account", cid, fid, xhr, origin)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Account", cid, fid, xhr, origin, wants_json)).await
 }
 async fn web_course_images(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
@@ -6281,19 +6436,23 @@ async fn web_account_file_destroy(State(app): State<AppState>, Path((cid, fid)):
 }
 async fn web_course_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Course", cid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Course", cid, xhr, wants_json)).await
 }
 async fn web_group_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Group", cid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Group", cid, xhr, wants_json)).await
 }
 async fn web_user_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "User", cid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "User", cid, xhr, wants_json)).await
 }
 async fn web_account_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Account", cid, xhr)).await
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Account", cid, xhr, wants_json)).await
 }
 async fn web_course_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);

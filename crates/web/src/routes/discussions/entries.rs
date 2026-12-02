@@ -885,7 +885,6 @@ pub(crate) async fn update_entry(
     let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
     let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
     let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
 
     let base_scope = context_base_scope(&ctx, Some(me));
     let mut bperm = DiscPerm::load(
@@ -929,6 +928,21 @@ pub(crate) async fn update_entry(
         return Ok(unauthorized(&call));
     }
 
+    let out = apply_entry_update(&call, &ctx, &topic, &entry, me).await?;
+    Ok(call.json(out))
+}
+
+/// The write half of `DiscussionEntriesController#update` once the topic and
+/// entry are found and `:update` is granted; returns `discussion_entry_api_json`.
+pub(crate) async fn apply_entry_update(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic: &ddb::TopicRow,
+    entry: &ddb::EntryRow,
+    me: i64,
+) -> Result<serde_json::Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     // Extract message from `discussion_entry[message]` or top-level `message`
     let html_msg: Option<&str> = call
         .params
@@ -990,7 +1004,7 @@ pub(crate) async fn update_entry(
         == Some("1")
         || !call.params.has("attachment");
 
-    let ucreq = crate::user_content::Req::from(&call);
+    let ucreq = crate::user_content::Req::from(call);
     let associations = match clean_msg.as_deref() {
         Some(m) if entry.message.as_deref() != Some(m) => Some(
             crate::user_content::plan_associations(
@@ -1038,8 +1052,7 @@ pub(crate) async fn update_entry(
         placeholder_host: false,
         no_avatar_fallback: false,
     };
-    let out = serialize_single_entry(&call, &ctx, updated.id, eargs, rewritten_msg).await?;
-    Ok(call.json(out))
+    serialize_single_entry(call, ctx, updated.id, eargs, rewritten_msg).await
 }
 
 /// `DiscussionEntriesController#destroy` (`DELETE .../entries/:entry_id`)

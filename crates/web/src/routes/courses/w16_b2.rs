@@ -37,14 +37,14 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Ok(None);
     };
     if !matches!(login.source, crate::Source::Session) {
         return Err(Fallback("non-api route bearer token"));
     }
-    Ok(login.user.id)
+    Ok(Some(login.user.id))
 }
 
 /// `GET /courses/:course_id/details/sis_publish` (`courses#sis_publish_status`).
@@ -55,8 +55,9 @@ pub async fn sis_publish_status(
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let lang = accept_language(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| {
-        sis_publish_action(call, course_id, xhr, lang)
+        sis_publish_action(call, course_id, xhr, lang, wants_json)
     })
     .await
 }
@@ -90,9 +91,12 @@ async fn sis_publish_action(
     raw_course: String,
     xhr: bool,
     lang: Option<String>,
+    wants_json: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#sis_publish course not found")),
@@ -108,7 +112,7 @@ async fn sis_publish_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "manage_grades"))
         .await?;
     if !allowed {
-        return Err(Fallback("courses#sis_publish unauthorized HTML"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#sis_publish unauthorized HTML");
     }
     let pool = call.ctx.app.db.default_pool();
     let rows = cdb::course_student_grade_publishing_rows(pool, course.id).await?;
@@ -155,8 +159,9 @@ pub async fn limit_user(
     req: Request,
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| {
-        limit_user_action(call, course_id, user_id, xhr)
+        limit_user_action(call, course_id, user_id, xhr, wants_json)
     })
     .await
 }
@@ -166,8 +171,11 @@ async fn limit_user_action(
     raw_course: String,
     raw_user: String,
     xhr: bool,
+    wants_json: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let Some(me) = require_session_user(&call)? else {
+        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#limit_user course not found")),
@@ -196,7 +204,7 @@ async fn limit_user_action(
         })
         .await?;
     if !allowed {
-        return Err(Fallback("courses#limit_user unauthorized"));
+        return crate::routes::files::web_refuse(&call, wants_json, "courses#limit_user unauthorized");
     }
     let limited = call.params.get("limit") == Some("1");
     cdb::set_user_enrollments_section_limit(pool, course.id, uid, limited, call.ctx.clock.now_naive()).await?;
@@ -357,7 +365,7 @@ pub async fn youtube_migration_scan(
     .await
 }
 
-async fn check_youtube_migration_api(
+pub(super) async fn check_youtube_migration_api(
     call: &Call,
     raw_course: &str,
     lang: Option<&str>,

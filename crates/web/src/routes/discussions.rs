@@ -140,11 +140,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/discussion_entries/{id}",
-            ported(get(course_web_entry_show).delete(course_web_entry_destroy)),
+            ported(get(course_web_entry_show).delete(course_web_entry_destroy).put(course_web_entry_update).patch(course_web_entry_update)),
         )
         .route(
             "/groups/{group_id}/discussion_entries/{id}",
-            ported(get(group_web_entry_show).delete(group_web_entry_destroy)),
+            ported(get(group_web_entry_show).delete(group_web_entry_destroy).put(group_web_entry_update).patch(group_web_entry_update)),
         )
         .route(
             "/courses/{course_id}/discussion_topics/{id}/edit",
@@ -2017,6 +2017,18 @@ async fn group_web_entry_destroy(State(app): State<AppState>, Path((gid, id)): P
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve_json(app, req, move |call| w16_b2::web_entry_destroy(call, ContextParam::Group(gid), id, wants_json, xhr)).await
+}
+async fn course_web_entry_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| w16_b2::web_entry_update(call, ContextParam::Course(cid), id, headers, wants_json, xhr)).await
+}
+async fn group_web_entry_update(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| w16_b2::web_entry_update(call, ContextParam::Group(gid), id, headers, wants_json, xhr)).await
 }
 async fn course_web_topic_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
