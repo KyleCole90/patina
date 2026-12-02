@@ -725,7 +725,7 @@ pub(super) fn yaml_hash_to_json(raw: Option<&str>) -> Result<Value, Fallback> {
 }
 
 /// Generate a random UUIDv4 string without extra crate dependencies.
-pub(super) fn random_uuid_v4() -> Result<String, Fallback> {
+pub(crate) fn random_uuid_v4() -> Result<String, Fallback> {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).map_err(|_| Fallback("getrandom failed"))?;
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -883,7 +883,7 @@ pub(super) async fn refresh_participation_counts(
     Ok(())
 }
 
-pub(super) async fn enqueue_slm_recompute(
+pub(crate) async fn enqueue_slm_recompute(
     pool: &canvas_db::PgPool,
     course_id: i64,
     assignment_ids: Vec<i64>,
