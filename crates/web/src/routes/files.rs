@@ -44,6 +44,7 @@ mod w16_b2;
 mod w16_b2_folders;
 mod w16_b2_more;
 mod fuc_tail;
+mod account_files;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -456,6 +457,7 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/files/reorder", ported(post(course_files_reorder)))
         .route("/groups/{group_id}/files/reorder", ported(post(group_files_reorder)))
         .route("/users/{user_id}/files/reorder", ported(post(user_files_reorder)))
+        .route("/accounts/{account_id}/files", ported(get(account_files::account_files_html)))
         .route("/accounts/{account_id}/files/reorder", ported(post(account_files_reorder)))
         .route("/files/{file_id}", ported(get(bare_file_show).put(web_bare_file_update).patch(web_bare_file_update).delete(web_bare_file_destroy)))
         .route("/groups/{group_id}/files/{file_id}", ported(put(web_group_file_update).patch(web_group_file_update).delete(web_group_file_destroy)))

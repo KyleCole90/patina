@@ -178,3 +178,18 @@ def ws_change_password(s):
 
 
 SETS["ws_change_password"] = ws_change_password
+
+
+def ws_files_pages(s):
+    """files#index for an account, and for a user with groups."""
+    root = s["root"]
+    out = []
+    for who in ["admin", "teacher", "s1", "outsider", None]:
+        out += [
+            Case(f"account files {who}", f"/accounts/{root}/files", who, accept="text/html"),
+            Case(f"user files {who}", "/files", who, accept="text/html"),
+        ]
+    return out
+
+
+SETS["ws_files_pages"] = ws_files_pages
