@@ -11,14 +11,14 @@ use canvas_db::feature_flags::ContextRef;
 use canvas_db::nav_tabs as ndb;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
+use canvas_policy::Model;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
-use crate::page::nav::{
-    self, AccountFacts, CourseFacts, TAB_HOME, TAB_SETTINGS, Tab, TabId, ToolTab,
-};
+use crate::page::context::{ToolGate, ToolScope, scope_tool_rights, scope_tool_tabs, tool_permissions, tool_tabs};
+use crate::page::nav::{self, AccountFacts, CourseFacts, TAB_HOME, TAB_SETTINGS, Tab, TabId, ToolTab};
 use crate::routes::courses::settings::{
     bool_setting, english_context_full, flag_enabled, param_to_bool, resolve_inherited_bool,
 };
@@ -142,11 +142,7 @@ async fn user_tabs_action(
     }
 
     let root_chain = cdb::account_chain(pool, root_id).await?;
-    let chain_ids: Vec<i64> = root_chain.iter().map(|a| a.id).collect();
-    let user_tools = load_tool_tabs(pool, "user_navigation", "Account", &chain_ids).await?;
-    if user_tools.iter().any(|t| t.visibility.as_deref() == Some("admins")) {
-        return Err(Fallback("user tabs admin LTI tool"));
-    }
+    let user_tools = user_tool_tabs(&call, root_id, me).await?;
 
     let root_settings = Settings::parse(root_chain.first().and_then(|a| a.settings.as_deref()));
 
@@ -451,15 +447,16 @@ async fn account_tabs_action(
     if account.workflow_state != "active" {
         return Ok(call.error(ApiError::NotFound));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = site_admin_id(pool).await?;
     let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
     if root != call.ctx.domain_root_account.id || account.id == site_admin {
         return Err(Fallback("account outside domain root"));
     }
-    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
+    let chain = cdb::account_chain(pool, account.id).await?;
+    let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let conference_lti =
+        flag_enabled(&call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
+    if ndb::unported_tab_sources_for(pool, "Account", account.id, &chain_ids, conference_lti).await? {
         return Err(Fallback("LTI 2 apps or plugin settings"));
     }
     if cdb::has_nav_menu_links_for_context(pool, "Account", account.id).await? {
@@ -476,8 +473,11 @@ async fn account_tabs_action(
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
+    let all_tools = ndb::active_tools(pool).await?;
+    let tool_scope = ToolScope { course: None, chain: &chain_ids };
     let mut right_names: Vec<&'static str> = nav::rights::ACCOUNT.to_vec();
     right_names.extend_from_slice(&["read", "read_as_admin"]);
+    right_names.extend(scope_tool_rights::<canvas_policy::facts::Account>(&all_tools, "account_navigation", &tool_scope));
     let rights: std::collections::HashMap<&'static str, bool> = perm
         .ask(|p| {
             let a = &p.facts.accounts[&AccountId(account.id)];
@@ -492,11 +492,26 @@ async fn account_tabs_action(
     }
 
     let is_root = root == account.id;
-    let chain = cdb::account_chain(pool, account.id).await?;
-    let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let tools = load_tool_tabs(pool, "account_navigation", "Account", &chain_ids).await?;
-    if !is_root && !tools.is_empty() {
-        return Err(Fallback("tools on a sub-account"));
+    let granted = |p: &str| {
+        canvas_policy::facts::Account::right(p).is_some_and(|r| rights.get(r).copied().unwrap_or(false))
+    };
+    let (mut tools, quiz_tools) = scope_tool_tabs(
+        pool,
+        &all_tools,
+        "account_navigation",
+        &tool_scope,
+        flag_enabled(&call, ContextRef::Account(root), "lti_registrations_next").await?,
+        flag_enabled(&call, ContextRef::Account(account.id), "admin_analytics").await?,
+        !is_root,
+        "en",
+        granted,
+    )
+    .await?;
+    if !quiz_tools.is_empty()
+        && !(flag_enabled(&call, ContextRef::Account(site_admin), "new_quizzes_account_course_level_item_banks").await?
+            && flag_enabled(&call, ContextRef::Account(account.id), "quizzes_next").await?)
+    {
+        tools.retain(|t| t.lti2 || !quiz_tools.contains(&t.tool_id));
     }
 
     let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
@@ -559,9 +574,6 @@ async fn group_tabs_action(
     let Some(group) = cdb::group_by_id(pool, gid.0).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
-        return Err(Fallback("LTI 2 apps or plugin settings"));
-    }
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let mut scope = GroupScope {
@@ -602,7 +614,7 @@ pub(crate) async fn group_tabs_values(
     host: Option<&str>,
 ) -> Result<Vec<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
+    if ndb::unported_tab_sources_for(pool, "Group", group_id, &[], false).await? {
         return Err(Fallback("LTI 2 apps or plugin settings"));
     }
     let new_collab = if context_type == "Course" {
@@ -646,9 +658,6 @@ pub(crate) async fn compute_course_tabs(
     if course.horizon_course || course.homeroom_course {
         return Err(Fallback("horizon or homeroom course tabs"));
     }
-    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
-        return Err(Fallback("LTI 2 apps or plugin settings"));
-    }
     let ctx = ContextRef::Course(course.id);
     let account = ContextRef::Account(course.account_id);
     let root = ContextRef::Account(course.root_account_id);
@@ -679,6 +688,14 @@ pub(crate) async fn compute_course_tabs(
     if k5_subject && !allow_k5 {
         return Err(Fallback("canvas for elementary tabs"));
     }
+    let site_admin = site_admin_id(pool).await?;
+    let conference_lti =
+        flag_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
+    if ndb::unported_tab_sources_for(pool, "Course", course.id, &chain_ids, conference_lti).await? {
+        return Err(Fallback("LTI 2 apps or plugin settings"));
+    }
+    let all_tools = ndb::active_tools(pool).await?;
+    let tool_scope = ToolScope { course: Some(course.id), chain: &chain_ids };
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -688,7 +705,8 @@ pub(crate) async fn compute_course_tabs(
         ..Default::default()
     };
     let mut perm = Perm::load(call, &scope).await?;
-    let names = nav::rights::course();
+    let mut names = nav::rights::course();
+    names.extend(scope_tool_rights::<canvas_policy::facts::Course>(&all_tools, "course_navigation", &tool_scope));
     let rights: std::collections::HashMap<&'static str, bool> = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
@@ -704,10 +722,29 @@ pub(crate) async fn compute_course_tabs(
         return Ok(Some((false, vec![])));
     }
 
-    // Load course_navigation LTI 1.1 tools (both on course and account chain)
-    let mut tools = load_tool_tabs(pool, "course_navigation", "Course", &[course.id]).await?;
-    let acct_tools = load_tool_tabs(pool, "course_navigation", "Account", &chain_ids).await?;
-    tools.extend(acct_tools);
+    let granted = |p: &str| {
+        canvas_policy::facts::Course::right(p).is_some_and(|r| rights.get(r).copied().unwrap_or(false))
+    };
+    let (mut tools, quiz_tools) = scope_tool_tabs(
+        pool,
+        &all_tools,
+        "course_navigation",
+        &tool_scope,
+        flag_enabled(call, root, "lti_registrations_next").await?,
+        flag_enabled(call, ctx, "analytics_2").await?,
+        false,
+        "en",
+        granted,
+    )
+    .await?;
+    // `context_tabs` drops quiz LTI tabs unless
+    // `new_quizzes_navigation_placements_enabled?`
+    if !quiz_tools.is_empty()
+        && !(flag_enabled(call, ContextRef::Account(site_admin), "new_quizzes_account_course_level_item_banks").await?
+            && flag_enabled(call, ctx, "quizzes_next").await?)
+    {
+        tools.retain(|t| t.lti2 || !quiz_tools.contains(&t.tool_id));
+    }
 
     // `tabs_available(api: true)` keeps hidden external tools for admins
     let hidden_tools = tools.iter().any(|t| t.hidden);
@@ -761,59 +798,56 @@ pub(crate) async fn compute_course_tabs(
     Ok(Some((true, tabs)))
 }
 
-async fn load_tool_tabs(
-    pool: &canvas_db::PgPool,
-    placement: &str,
-    context_type: &str,
-    context_ids: &[i64],
-) -> Result<Vec<ToolTab>, Fallback> {
-    let rows = cdb::context_external_tools_for_tabs(pool, context_type, context_ids).await?;
+async fn site_admin_id(pool: &canvas_db::PgPool) -> Result<i64, Fallback> {
+    Ok(canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id)
+}
 
-    let mut out = Vec::new();
-    for (id, name, settings, tool_id, dev_key_id) in rows {
-        if tool_id.is_some() || dev_key_id.is_some() {
-            return Err(Fallback("LTI 1.3 or tool_id external tool tab"));
-        }
-        let Some(raw) = settings.as_deref() else {
-            continue;
-        };
-        if !raw.contains(placement) {
-            continue;
-        }
-        let doc = yaml::decode(raw).map_err(|_| Fallback("external tool settings YAML"))?;
-        let Some(pl) = doc.get(placement) else {
-            continue;
-        };
-        if pl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-            || pl.get("enabled").and_then(|v| v.as_str()) == Some("false")
-        {
-            continue;
-        }
-        if pl.get("labels").is_some()
-            || pl.get("required_permissions").is_some()
-            || pl.get("root_account_only").is_some()
-        {
-            return Err(Fallback("external tool advanced placement options"));
-        }
-        let label = pl
-            .get("text")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(name);
-        let visibility = pl.get("visibility").and_then(|v| v.as_str()).map(str::to_string);
-        let hidden = pl.get("default").and_then(|v| v.as_str()) == Some("disabled");
-        let blank = pl.get("windowTarget").and_then(|v| v.as_str()) == Some("_blank");
-        out.push(ToolTab {
-            tool_id: id,
-            label,
-            visibility,
-            hidden,
-            blank,
-            lti2: false,
-        });
+/// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation` tools
+/// whose `required_permissions` the user has on the root, and
+/// `visibility: admins` ones only for an LTI administrator.
+async fn user_tool_tabs(call: &Call, root: i64, me: i64) -> Result<Vec<ToolTab>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let all = ndb::active_tools(pool).await?;
+    let in_root = |t: &ndb::NavTool| t.context_type == "Account" && t.context_id == root;
+    if !all.iter().any(|t| in_root(t) && t.placements.iter().any(|p| p == "user_navigation")) {
+        return Ok(vec![]);
     }
-    Ok(out)
+    let site_admin = site_admin_id(pool).await?;
+    let gate = ToolGate {
+        deployments: if flag_enabled(call, ContextRef::Account(root), "lti_registrations_next").await? {
+            Some(ndb::available_deployment_ids(pool, &[format!("a{root}.")]).await?)
+        } else {
+            None
+        },
+        // not read for `user_navigation`
+        analytics: true,
+    };
+    let names = tool_permissions::<canvas_policy::facts::Account>(&all, "user_navigation", in_root);
+    let granted: std::collections::HashMap<&'static str, bool> = if names.is_empty() {
+        Default::default()
+    } else {
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(root), AccountId(site_admin)],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(call, &scope).await?;
+        perm.ask(|p| {
+            let a = &p.facts.accounts[&AccountId(root)];
+            names.iter().map(|&r| (r, p.grants(a, Some(UserId(me)), r))).collect()
+        })
+        .await?
+    };
+    let can = |p: &str| {
+        canvas_policy::facts::Account::right(p).is_some_and(|r| granted.get(r).copied().unwrap_or(false))
+    };
+    let mut tabs = tool_tabs(&all, "user_navigation", gate, "en", false, can, in_root)?;
+    if tabs.iter().any(|t| t.visibility.as_deref() == Some("admins"))
+        && !ndb::admin_role(pool, me, root, site_admin).await?
+    {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    Ok(tabs)
 }
 
 #[derive(Clone, Debug)]
