@@ -2695,6 +2695,20 @@ fn parse_grading_standard_data(raw: Option<&str>) -> Option<Vec<(String, f64)>> 
 /// `Lti::ExternalToolTab#tabs`' hash for a tool, as `tabs_available` returns it
 /// for reordering, plus the settings page's `disabled_message`.
 fn tool_tab_json(t: &crate::page::Tab, course_id: i64, disabled_msg: &str) -> Value {
+    if let TabId::MessageHandler(mh) = t.id {
+        // `Lti::MessageHandler.lti_apps_tabs`
+        return json!({
+            "id": format!("lti/message_handler_{mh}"),
+            "label": t.label,
+            "css_class": format!("lti/message_handler_{mh}"),
+            "href": "course_basic_lti_launch_request_path",
+            "visibility": null,
+            "external": true,
+            "hidden": t.hidden,
+            "args": { "message_handler_id": mh.to_string(), "resource_link_fragment": "nav", "course_id": course_id.to_string() },
+            "disabled_message": disabled_msg,
+        });
+    }
     let TabId::Tool(tool_id) = t.id else { unreachable!("tool tab") };
     let mut args = vec![json!(course_id), json!(tool_id)];
     let mut obj = Map::new();

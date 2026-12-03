@@ -91,6 +91,9 @@ pub struct Shell {
     /// `external_tools/_global_nav_menu_items`: the root account's
     /// `global_navigation` tools this user sees.
     pub global_nav_tools: Vec<GlobalNavTool>,
+    /// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation`
+    /// tools this user sees on the profile's tabs.
+    pub user_nav_tools: Vec<super::nav::ToolTab>,
     /// `User#get_preference(:visited_tabs)` (`ENV.current_user_visited_tabs`).
     pub visited_tabs: Option<Vec<String>>,
 }
@@ -335,10 +338,9 @@ impl Shell {
         Self::load_inner(req, false, None, None, false, false, Allow { csp: true, ..Allow::default() }).await
     }
 
-    /// Like [`Shell::load`] for a `borderless_lti` page: LTI tools on any
-    /// placement are fine, since that layout renders none of them.
+    /// Like [`Shell::load`] for a `borderless_lti` page.
     pub async fn load_borderless(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, false, false, Allow { any_tool_placements: true, ..Allow::default() }).await?;
+        let shell = Self::load_inner(req, false, None, None, false, false, Allow::default()).await?;
         if shell.k5_user {
             return Err(Fallback("k5 user"));
         }
@@ -472,11 +474,9 @@ impl Shell {
             return Err(Fallback("user_preference_values"));
         }
         let has_groups = unported::has_current_active_groups(pool, me, ctx.clock.now_naive()).await?;
-        // LTI tools: only course and account tabs read the ones allowed here
+        // every active tool; each place that renders a placement reads the
+        // ones its context chain sees
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
-        if !allow.any_tool_placements && !super::context::tools_supported(&tools) {
-            return Err(Fallback("LTI tools"));
-        }
         let site_admin = site_admin_id(req).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
 
@@ -669,9 +669,11 @@ impl Shell {
             masquerade,
             anonymous: false,
             global_nav_tools: vec![],
+            user_nav_tools: vec![],
             visited_tabs,
         };
         shell.global_nav_tools = global_nav_tools(req, &shell).await?;
+        shell.user_nav_tools = user_nav_tools(req, &shell).await?;
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
             shell
@@ -750,9 +752,6 @@ impl Shell {
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
-        if !super::context::tools_supported(&tools) {
-            return Err(Fallback("LTI tools"));
-        }
         let site_admin = site_admin_id(req).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
         let facts = load(
@@ -846,6 +845,7 @@ impl Shell {
             masquerade: None,
             anonymous: true,
             global_nav_tools: vec![],
+            user_nav_tools: vec![],
             visited_tabs: None,
         })
     }
@@ -952,6 +952,13 @@ impl Shell {
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|id| uids.contains(id))
             .or_else(|| uids.first().copied()))
+    }
+
+    /// Whether a page with a course or account context lists
+    /// `ENV.top_navigation_tools`: the root's flag and any such tool.
+    pub fn lists_top_navigation_tools(&self) -> bool {
+        self.flag(Owner::Root, "top_navigation_placement")
+            && self.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation"))
     }
 
     pub fn flag(&self, owner: Owner, name: &str) -> bool {
@@ -1129,51 +1136,95 @@ impl Shell {
 
 /// `Account.site_admin`, which outside production creates the account the
 /// first time anything asks for it.
+/// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation` tools
+/// that pass `permission_given?` on the root, as user tabs, keeping
+/// `visibility: admins` ones only for an LTI Administrator (`:view_lti_tool`,
+/// the `"admin"` role in `User#roles(root, true)`).
+async fn user_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<super::nav::ToolTab>, Fallback> {
+    use canvas_policy::Model;
+    let root = shell.root.id;
+    let in_root = |t: &canvas_db::nav_tabs::NavTool| t.context_type == "Account" && t.context_id == root;
+    if !shell.tools.iter().any(|t| in_root(t) && t.placements.iter().any(|p| p == "user_navigation")) {
+        return Ok(vec![]);
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let gate = super::context::ToolGate {
+        deployments: if shell.flag(super::Owner::Root, "lti_registrations_next") {
+            Some(canvas_db::nav_tabs::available_deployment_ids(pool, &[format!("a{root}.")]).await?)
+        } else {
+            None
+        },
+        // not read for `user_navigation`
+        analytics: true,
+    };
+    let names = super::context::tool_permissions::<canvas_policy::facts::Account>(&shell.tools, "user_navigation", in_root);
+    let granted: HashMap<&'static str, bool> = if names.is_empty() {
+        HashMap::new()
+    } else {
+        let env = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(root),
+            local: req.ctx.app.test_mode,
+        };
+        let now = req.ctx.clock.now_naive();
+        let me = shell.me();
+        let facts = &shell.facts;
+        crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&env, |flags| {
+                let pol = canvas_policy::Policy::new(facts, flags, now);
+                let a = facts.accounts.get(&AccountId(root));
+                names.iter().map(|&r| (r, a.is_some_and(|a| pol.grants(a, Some(me), r)))).collect()
+            })
+            .await?
+    };
+    let can = |p: &str| canvas_policy::facts::Account::right(p).is_some_and(|r| granted.get(r).copied().unwrap_or(false));
+    let mut tabs = super::context::tool_tabs(&shell.tools, "user_navigation", gate, &shell.locale, false, can, in_root)?;
+    if tabs.iter().any(|t| t.visibility.as_deref() == Some("admins"))
+        && !canvas_db::nav_tabs::admin_role(pool, shell.user.id, root, shell.site_admin).await?
+    {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    Ok(tabs)
+}
+
 /// `ContextExternalTool.filtered_global_navigation_tools` for the domain root
 /// account, rendered as `external_tools/_global_nav_menu_items` renders them.
 async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>, Fallback> {
     use super::nav::esc;
     use yaml_rust2::Yaml;
     let root = shell.root.id;
-    // `Lti::ContextToolFinder.new(root_account, type: :global_navigation)`: the
-    // root's own tools, as an unsorted array
-    let tools: Vec<_> = shell
-        .tools
-        .iter()
-        .filter(|t| {
-            t.context_type == "Account" && t.context_id == root && t.placements.iter().any(|p| p == "global_navigation")
-        })
-        .collect();
-    if tools.is_empty() {
+    if !shell.tools.iter().any(|t| t.context_type == "Account" && t.context_id == root && t.placements.iter().any(|p| p == "global_navigation")) {
         return Ok(vec![]);
     }
-    if tools.len() > 1 {
-        return Err(Fallback("global_navigation tools without ORDER BY"));
-    }
+    let pool = req.ctx.app.db.default_pool();
+    let deployments = if shell.flag(super::Owner::Root, "lti_registrations_next") {
+        Some(canvas_db::nav_tabs::available_deployment_ids(pool, &[format!("a{root}.")]).await?)
+    } else {
+        None
+    };
+    // `all_global_navigation_tools`: the root's own tools, as an unsorted array
+    let tools = canvas_db::nav_tabs::global_navigation_tools(pool, root, deployments.as_deref()).await?;
     let mut parsed = vec![];
     for t in &tools {
-        if t.lti_version != "1.1" || t.developer_key_id.is_some() || t.tool_id.is_some() {
-            return Err(Fallback("global_navigation LTI 1.3 tool"));
+        let ts = super::context::ToolSettings::new(t, "global_navigation");
+        // `global_navigation_permissions_to_check` asks the page's context
+        if ts.get("required_permissions").is_some() {
+            return Err(Fallback("global_navigation tool required_permissions"));
         }
-        let s = Settings::parse(t.settings.as_deref());
-        let Some(Yaml::Hash(p)) = s.get("global_navigation") else {
-            return Err(Fallback("tool placement settings"));
-        };
-        let p = p.clone();
+        // `url_with_environment_overrides` on a test cluster
+        if t.lti_version == "1.1" && ts.s.get("environments").is_some() {
+            return Err(Fallback("global_navigation tool environments"));
+        }
+        let p = ts.placement_hash().cloned().unwrap_or_default();
         let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null()).cloned();
-        if get("labels").is_some()
-            || s.get("labels").is_some()
-            || get("required_permissions").is_some()
-            || s.get("required_permissions").is_some()
-            || s.get("environments").is_some()
-        {
-            return Err(Fallback("global_navigation tool labels, permissions or environments"));
-        }
-        parsed.push((t, s.clone(), get("visibility"), get("text"), get("windowTarget"), get("icon_svg_path_64"), get("icon_url")));
+        let label = ts.label(&shell.locale)?;
+        parsed.push((t, get("visibility"), label, ts.get("windowTarget").cloned(), ts.get("icon_svg_path_64").cloned(), ts.get("icon_url").cloned()));
     }
     // `global_navigation_granted_permissions`: admin-only tools need a granular
     // manage-course-content right on the root or a course the user manages
-    let needs_admin = parsed.iter().any(|x| x.2.as_ref().and_then(Yaml::as_str) == Some("admins"));
+    let needs_admin = parsed.iter().any(|x| x.1.as_ref().and_then(Yaml::as_str) == Some("admins"));
     let admin = if needs_admin {
         let pool = req.ctx.app.db.default_pool();
         let env = Env {
@@ -1201,23 +1252,17 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>
         false
     };
     let mut out = vec![];
-    for (t, s, visibility, text, window_target, svg, icon) in parsed {
+    for (t, visibility, label, window_target, svg, icon) in parsed {
         if !admin && visibility.as_ref().and_then(Yaml::as_str) == Some("admins") {
             continue;
         }
         let str_of = |v: Option<&Yaml>| v.and_then(Yaml::as_str).map(str::to_string);
-        // `label_for(:global_navigation)`: placement text, then the tool's text, then its name
-        let label = str_of(text.as_ref())
-            .filter(|x| !x.is_empty())
-            .or_else(|| str_of(s.get("text")).filter(|x| !x.is_empty()))
-            .unwrap_or_else(|| if t.name.is_empty() { "External Tool".into() } else { t.name.clone() });
-        // `extension_setting` falls back to the tool's top-level setting
-        let new_tab = str_of(window_target.as_ref()).or_else(|| str_of(s.get("windowTarget"))).as_deref() == Some("_blank");
-        let svg_path = match svg.or_else(|| s.get("icon_svg_path_64").cloned()) {
+        let new_tab = str_of(window_target.as_ref()).as_deref() == Some("_blank");
+        let svg_path = match svg {
             None => None,
             Some(v) => Some(v.as_str().ok_or(Fallback("global_navigation icon"))?.to_string()),
         };
-        let icon_url = match icon.or_else(|| s.get("icon_url").cloned()) {
+        let icon_url = match icon {
             None => String::new(),
             Some(v) => v.as_str().ok_or(Fallback("global_navigation icon"))?.to_string(),
         };
@@ -1375,9 +1420,6 @@ struct Allow {
     /// `Time.zone` (the user's zone, else the root's). The page must format
     /// its own times in `time_zone`.
     root_time_zone: bool,
-    /// Tools on any placement: the page renders the `borderless_lti`
-    /// layout (`_head`, the content, `_foot`), which reads none of them.
-    any_tool_placements: bool,
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.

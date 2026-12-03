@@ -390,6 +390,137 @@ pub async fn unported_tab_sources(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .await
 }
 
+/// `Lti::ContextToolFinder.new(root_account, type: :global_navigation)
+/// .all_tools_scope_union.to_unsorted_array`, with the SQL Rails issues and no
+/// `ORDER BY`, so Postgres returns the rows in the order Rails reads them.
+/// `deployments`: under `lti_registrations_next`, the 1.3 tools an available
+/// context control keeps (`filter_by_unavailable_context_controls`).
+pub async fn global_navigation_tools(
+    pool: &PgPool,
+    root: i64,
+    deployments: Option<&[i64]>,
+) -> Result<Vec<NavTool>, sqlx::Error> {
+    let filter = match deployments {
+        None => String::new(),
+        Some([]) => r#" AND (1=0 OR "context_external_tools"."lti_version" = '1.1')"#.to_string(),
+        Some(ids) => {
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            format!(
+                r#" AND ("context_external_tools"."id" IN ({}) OR "context_external_tools"."lti_version" = '1.1')"#,
+                ids.join(", ")
+            )
+        }
+    };
+    let sql = format!(
+        r#"SELECT "context_external_tools".id, "context_external_tools".context_type, "context_external_tools".context_id,
+                  "context_external_tools".name, "context_external_tools".settings, "context_external_tools".lti_version,
+                  "context_external_tools".developer_key_id, "context_external_tools".tool_id,
+                  ARRAY['global_navigation']::text[] AS placements
+           FROM "public"."context_external_tools"
+           WHERE "context_external_tools"."context_type" = 'Account' AND "context_external_tools"."context_id" = {root}
+             AND "context_external_tools"."workflow_state" NOT IN ('deleted', 'disabled')
+             AND EXISTS (SELECT "context_external_tool_placements".* FROM "public"."context_external_tool_placements"
+                         WHERE "context_external_tool_placements"."placement_type" = 'global_navigation'
+                           AND (context_external_tools.id = context_external_tool_placements.context_external_tool_id)){filter}"#
+    );
+    sqlx::query_as(&sql).fetch_all(pool).await
+}
+
+/// `"admin"` in `User#roles(root_account, true)`: an active `AccountUser` on
+/// an active account under the root or site admin
+/// (`Account#all_account_users_for`).
+pub async fn admin_role(pool: &PgPool, user: i64, root: i64, site_admin: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.account_users au JOIN public.accounts a ON a.id = au.account_id
+           WHERE au.user_id = $1 AND au.workflow_state <> 'deleted' AND a.workflow_state = 'active'
+             AND (a.root_account_id IN ($2, $3) OR au.account_id IN ($2, $3))
+         )",
+    )
+    .bind(user)
+    .bind(root)
+    .bind(site_admin)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Lti::MessageHandler.lti_apps_tabs(context, [placement])`: basic launch
+/// handlers with the placement, of the context's active tool proxies, as
+/// `(message handler id, resource handler name)`, sorted by id.
+pub async fn lti2_nav_apps(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    account_chain: &[i64],
+    placement: &str,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    // `ToolProxy.find_active_proxies_for_context`: the closest binding (the
+    // context, then its account chain) decides
+    sqlx::query_as(
+        "WITH ctx(context_type, context_id, ordering) AS (
+           SELECT $1::text, $2::bigint, 0
+           UNION ALL SELECT 'Account', a, i::int - 1 FROM unnest($3::bigint[]) WITH ORDINALITY AS u(a, i)
+         ), bindings AS (
+           SELECT DISTINCT ON (b.tool_proxy_id) b.tool_proxy_id, b.enabled
+           FROM public.lti_tool_proxy_bindings b
+           JOIN ctx ON ctx.context_type = b.context_type AND ctx.context_id = b.context_id
+           ORDER BY b.tool_proxy_id, ctx.ordering
+         )
+         SELECT mh.id, rh.name FROM public.lti_message_handlers mh
+         JOIN public.lti_resource_handlers rh ON rh.id = mh.resource_handler_id
+         JOIN public.lti_tool_proxies tp ON tp.id = rh.tool_proxy_id AND tp.workflow_state = 'active'
+         JOIN bindings ON bindings.tool_proxy_id = tp.id AND bindings.enabled
+         WHERE mh.message_type = 'basic-lti-launch-request'
+           AND EXISTS (SELECT 1 FROM public.lti_resource_placements rp
+                       WHERE rp.message_handler_id = mh.id AND rp.placement = $4)
+         ORDER BY mh.id",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(account_chain)
+    .bind(placement)
+    .fetch_all(pool)
+    .await
+}
+
+/// What the page shell still can't list for one context: `conference_selection`
+/// tools in the chain when `conference_lti` (the site admin's
+/// `conference_selection_lti_placement` adds them to the Conferences tab), and
+/// plugin settings this port doesn't read.
+pub async fn unported_tab_sources_for(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    account_chain: &[i64],
+    conference_lti: bool,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH ctx(context_type, context_id) AS (
+           SELECT $1::text, $2::bigint
+           UNION ALL SELECT 'Account', a FROM unnest($3::bigint[]) AS u(a)
+         )
+         SELECT ($4 AND EXISTS (
+                  SELECT 1 FROM public.context_external_tools t
+                  JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+                  JOIN ctx ON ctx.context_type = t.context_type AND ctx.context_id = t.context_id
+                  WHERE p.placement_type = 'conference_selection'
+                    AND t.workflow_state NOT IN ('deleted', 'disabled')
+                ))
+             OR EXISTS (SELECT 1 FROM public.plugin_settings
+                        WHERE disabled IS NOT TRUE
+                          AND name NOT IN (
+                            'etherpad', 'google_drive', 'wimba', 'big_blue_button',
+                            'grade_export', 'canvadocs'
+                          ))",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(account_chain)
+    .bind(conference_lti)
+    .fetch_one(pool)
+    .await
+}
+
 /// `Course#exceeds_accessibility_scan_limit?`'s total: pages, scannable
 /// assignments, discussions and announcements.
 pub async fn accessibility_resource_count(pool: &PgPool, course: i64) -> Result<i64, sqlx::Error> {
@@ -607,9 +738,9 @@ pub async fn csp_domains(pool: &PgPool, account_id: i64) -> Result<Vec<String>, 
 
 /// Active tools in a context, as `(lti_version, domain, url)`, for
 /// `Csp::Domain.domains_for_tool`.
-pub async fn csp_tools(pool: &PgPool, context_type: &str, context_ids: &[i64]) -> Result<Vec<(String, Option<String>, Option<String>)>, sqlx::Error> {
+pub async fn csp_tools(pool: &PgPool, context_type: &str, context_ids: &[i64]) -> Result<Vec<(i64, String, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT lti_version, domain, url FROM public.context_external_tools
+        "SELECT id, lti_version, domain, url FROM public.context_external_tools
          WHERE context_type = $1 AND context_id = ANY($2) AND workflow_state NOT IN ('deleted', 'disabled')",
     )
     .bind(context_type)

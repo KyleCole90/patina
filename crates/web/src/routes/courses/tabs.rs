@@ -403,6 +403,7 @@ async fn update_course_tab_action(
                 TabId::Builtin(n) => YamlVal::Int(*n),
                 TabId::Tool(n) => YamlVal::Str(format!("context_external_tool_{n}")),
                 TabId::NavMenuLink(n) => YamlVal::Str(format!("nav_menu_link_{n}")),
+                TabId::MessageHandler(n) => YamlVal::Str(format!("lti/message_handler_{n}")),
             };
             pairs.push((YamlVal::Str("id".into()), id_val));
             if let Some(h) = e.hidden {
@@ -809,6 +810,7 @@ async fn load_tool_tabs(
             visibility,
             hidden,
             blank,
+            lti2: false,
         });
     }
     Ok(out)

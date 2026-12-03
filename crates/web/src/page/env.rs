@@ -96,6 +96,8 @@ pub struct Inputs<'a> {
     /// `Setting.get("rce_auto_save_max_age_ms", 1.day in ms)`.
     pub rce_auto_save_max_age_ms: i64,
     pub context: Option<&'a ContextEnv>,
+    /// `@context` is the user (the page sets `ENV.current_context` to them).
+    pub user_context: bool,
     /// `page_view_path(@page_view.id, page_view_token: @page_view.token)`.
     pub page_view_update_url: Option<&'a str>,
 }
@@ -270,6 +272,11 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     mac.update(uuid.as_bytes());
     put("user_cache_key", json!(hex(&mac.finalize().into_bytes())));
     if s.flag(Owner::Root, "top_navigation_placement") {
+        // a course or account page puts its own list over this one; a user
+        // `@context` lists the tools of the user's account (`User#account`)
+        if i.user_context && s.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation")) {
+            return Err("top_navigation tools without a course or account");
+        }
         put("top_navigation_tools", json!([]));
     }
     put("horizon_course", json!(course.is_some_and(|c| c.horizon)));

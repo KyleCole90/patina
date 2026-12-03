@@ -74,13 +74,27 @@ pub async fn course_policy_with_flag(
         base.extend(list.split(',').map(|d| d.trim().to_string()).filter(|d| !d.is_empty()));
     }
     let mut tools = vec![shell.default_host.clone()];
-    let mut rows = canvas_db::nav_tabs::csp_tools(pool, "Account", chain).await?;
-    rows.extend(canvas_db::nav_tabs::csp_tools(pool, "Course", &[course_id]).await?);
-    for (version, domain, url) in rows {
-        // 1.3 tools also pass `filter_by_unavailable_context_controls`
-        if version != "1.1" {
-            return Err(Fallback("CSP with LTI 1.3 tools"));
+    // the account's (`Lti::ContextToolFinder.all_tools_for(course.account)`,
+    // whose 1.3 tools also pass `filter_by_unavailable_context_controls` under
+    // the root's `lti_registrations_next`), then the course's own
+    let accounts = canvas_db::nav_tabs::csp_tools(pool, "Account", chain).await?;
+    let available = if accounts.iter().any(|t| t.1 != "1.1") && root_flag_registrations_next(shell, chain)? {
+        let mut paths = vec![];
+        let mut path = String::new();
+        for a in chain {
+            path.push_str(&format!("a{a}."));
+            paths.push(path.clone());
         }
+        Some(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?)
+    } else {
+        None
+    };
+    let mut rows: Vec<_> = accounts
+        .into_iter()
+        .filter(|t| t.1 == "1.1" || available.as_ref().is_none_or(|d| d.contains(&t.0)))
+        .collect();
+    rows.extend(canvas_db::nav_tabs::csp_tools(pool, "Course", &[course_id]).await?);
+    for (_, _, domain, url) in rows {
         tools.extend(tool_domains(domain.as_deref(), url.as_deref()));
     }
     // `csp_files_domains`: canvadocs and inst-fs are off in test
@@ -167,4 +181,13 @@ fn tool_domains(domain: Option<&str>, url: Option<&str>) -> Vec<String> {
         }
         None => vec![],
     }
+}
+
+/// `lti_registrations_next` on the course's root (`chain[0]`); only the
+/// domain root's is loaded, so another root's falls back.
+fn root_flag_registrations_next(shell: &Shell, chain: &[i64]) -> Result<bool, Fallback> {
+    if chain.first() != Some(&shell.root.id) {
+        return Err(Fallback("CSP with LTI 1.3 tools under another root"));
+    }
+    Ok(shell.flag(Owner::Root, "lti_registrations_next"))
 }

@@ -31,6 +31,8 @@ pub enum TabId {
     Tool(i64),
     /// A `NavMenuLink` (`nav_menu_link_<id>`).
     NavMenuLink(i64),
+    /// An LTI 2 app's `Lti::MessageHandler#asset_string` (`lti/message_handler_<id>`).
+    MessageHandler(i64),
 }
 
 /// A tab hash from `tabs_available`, with its href already resolved.
@@ -95,6 +97,7 @@ impl Tab {
         };
         let id = match &self.id {
             TabId::Tool(id) if self.external => format!("context_external_tool_{id}-link"),
+            TabId::MessageHandler(id) => format!("lti/message_handler_{id}-link"),
             _ => format!("{}-link", self.label.to_lowercase().replace(' ', "-")),
         };
         let mut class = self.css_class.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
@@ -271,6 +274,7 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
     if shell.non_student_enrollment() || shell.account_membership() {
         tabs.push(Tab::link(0, "Shared Content", "content_shares", "/profile/content_shares"));
     }
+    tabs.extend(shell.user_nav_tools.iter().map(|t| t.tab("users", shell.user.id)));
     if shell.fake_student() {
         tabs.truncate(2);
     }
@@ -288,11 +292,27 @@ pub struct ToolTab {
     /// `default: disabled`.
     pub hidden: bool,
     pub blank: bool,
+    /// An LTI 2 app (`Lti::MessageHandler.lti_apps_tabs`): `tool_id` is the
+    /// message handler's id.
+    pub lti2: bool,
 }
 
 impl ToolTab {
     fn tab(&self, context: &str, context_id: i64) -> Tab {
         let id = self.tool_id;
+        if self.lti2 {
+            return Tab {
+                id: TabId::MessageHandler(id),
+                label: self.label.clone(),
+                css_class: format!("lti/message_handler_{id}"),
+                href: format!("/{context}/{context_id}/lti/basic_lti_launch_request/{id}?resource_link_fragment=nav"),
+                target: None,
+                visibility: None,
+                external: true,
+                hidden: false,
+                unused: false,
+            };
+        }
         Tab {
             id: TabId::Tool(id),
             label: self.label.clone(),
@@ -1254,6 +1274,7 @@ pub fn course_subject_tabs_json(
                 TabId::Builtin(i) => json!(i),
                 TabId::Tool(i) => json!(format!("context_external_tool_{i}")),
                 TabId::NavMenuLink(i) => json!(format!("nav_menu_link_{i}")),
+                TabId::MessageHandler(i) => json!(format!("lti/message_handler_{i}")),
             };
             if t.from_config {
                 m.insert("id".into(), id_val);
@@ -1344,7 +1365,7 @@ mod tests {
             template: false,
             allow_student_discussion_topics: true,
             content: canvas_db::nav_tabs::CourseContent { assignments: true, ..Default::default() },
-            tools: vec![ToolTab { tool_id: 9, label: "Tool".into(), visibility: None, hidden: false, blank: false }],
+            tools: vec![ToolTab { tool_id: 9, label: "Tool".into(), visibility: None, hidden: false, blank: false, lti2: false }],
         }
     }
 
@@ -1372,7 +1393,7 @@ mod tests {
             t.html(None),
             r#"<li class="section section-hidden"><a id="pages-link" href="/courses/7/wiki" aria-label="Pages. Disabled. Not visible to students" class="pages" data-tooltip="" data-html-tooltip-title="Disabled. Not visible to students">Pages<i class="nav-icon icon-off" aria-hidden="true" role="presentation"></i></a></li>"#
         );
-        let tool = ToolTab { tool_id: 5, label: "T".into(), visibility: None, hidden: false, blank: true }.tab("courses", 7);
+        let tool = ToolTab { tool_id: 5, label: "T".into(), visibility: None, hidden: false, blank: true, lti2: false }.tab("courses", 7);
         assert_eq!(
             tool.html(Some("x")),
             r#"<li class="section"><a id="context_external_tool_5-link" href="/courses/7/external_tools/5?display=borderless" class="context_external_tool_5" rel="opener" target="_blank">T</a></li>"#

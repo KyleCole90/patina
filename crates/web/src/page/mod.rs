@@ -29,7 +29,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
-pub use context::{AccountShell, CourseShell, GroupShell, LoadOpts};
+pub use context::{AccountShell, CourseShell, GroupShell, LoadOpts, sis_grade_export_enabled};
 pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};

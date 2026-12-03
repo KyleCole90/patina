@@ -276,6 +276,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,
         context: page.context.as_ref(),
+        user_context: page.context.is_none()
+            && (page.user_current_context.is_some() || page.env.contains_key("current_context")),
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
     })
     .map_err(Fallback)?;
@@ -942,6 +944,7 @@ pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::Con
         rails_env: "test",
         rce_auto_save_max_age_ms: rce_age,
         context,
+        user_context: false,
         page_view_update_url: None,
     })
     .map_err(Fallback)?;

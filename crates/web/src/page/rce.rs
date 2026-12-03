@@ -663,9 +663,10 @@ pub async fn editor_buttons(
     context: ToolContext,
     account_chain: &[AccountSettingRow],
     can_right: impl Fn(&str) -> Option<bool>,
+    deployments: Option<&[i64]>,
 ) -> Result<Vec<Value>, Fallback> {
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    let tools = db::active_tools_with_placement(
+    let mut tools = db::active_tools_with_placement(
         pool,
         context.db_type(),
         context.id(),
@@ -673,6 +674,10 @@ pub async fn editor_buttons(
         "editor_button",
     )
     .await?;
+    // `filter_by_unavailable_context_controls` under `lti_registrations_next`
+    if let Some(d) = deployments {
+        tools.retain(|t| t.lti_version == "1.1" || d.contains(&t.id));
+    }
     if tools.is_empty() {
         return Ok(vec![]);
     }
@@ -686,9 +691,6 @@ pub async fn editor_buttons(
     let favorite_ids = account_inherited_i64_list(account_chain, "rce_favorite_tool_ids");
     let mut out = Vec::with_capacity(tools.len());
     for tool in &tools {
-        if tool.lti_version != "1.1" || tool.developer_key_id.is_some() {
-            return Err(Fallback("LTI 1.3 editor_button tool"));
-        }
         let s = Settings::parse(tool.settings.as_deref());
         let vis = ext_setting_str(&s, "editor_button", "visibility");
         if !tool_visible(vis.as_deref(), &can_right)? {
