@@ -180,9 +180,6 @@ pub(crate) async fn save_entry(
         if asgn.has_sub_assignments {
             return Err(Fallback("discussion_entry#add_entry graded checkpoints"));
         }
-        if gw7::has_context_module_tags_for_assignment(pool, aid).await? {
-            return Err(Fallback("discussion_entry#add_entry graded module tag"));
-        }
         // Overrides only shape a student's submission due dates, which
         // `SubmissionLifecycleManager` already wrote on the row a first entry submits;
         // an instructor's entry submits nothing
@@ -370,9 +367,10 @@ pub(crate) async fn save_entry(
             None
         };
         let mut fresh = gdisc::find_topic(pool, topic.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        // Rails' stream item has the reloaded last_reply_at but the topic's
-        // updated_at from before the entry touched it.
+        // Rails builds the stream item from the topic it loaded before the entry's
+        // `update_topic` (`update_all`): last_reply_at and updated_at from before the write
         fresh.updated_at = topic.updated_at;
+        fresh.last_reply_at = topic.last_reply_at;
         if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await? {
             let (total, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3).await?;
             let att = match fresh.attachment_id {
@@ -620,7 +618,9 @@ async fn submit_first_entry(
         submission_type: Some("discussion_topic"),
         body: None,
         url: None,
-        attachment_ids: None,
+        // `ensure_submission` then sets the entries' attachment ids (none on a first
+        // entry: the caller falls back otherwise), `""`
+        attachment_ids: Some(Vec::new()),
         media_comment_id: None,
         media_comment_type: None,
         submitted_at,
@@ -648,13 +648,22 @@ async fn enqueue_create_materialized_view(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
+    // `ActiveRecord::Base.current_xlog_location`: the primary's WAL position
+    let xlog = canvas_db::discussions_store::current_xlog_location(pool).await?;
+    let xlog = canvas_jobs::ruby::RubyValue::Str(xlog);
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
         canvas_jobs::ruby::PerformableMethod::on_record(
             "DiscussionTopic::MaterializedView",
             topic_id,
             "update_materialized_view",
         )
-        .kwargs(vec![("xlog_location".into(), canvas_jobs::ruby::RubyValue::Nil)]),
+        // `handle_asynchronously`: `delay(sender:).update_materialized_view(synchronous: true,
+        // xlog_location: current_xlog_location)`, called from `DiscussionTopic`
+        .kwargs(vec![
+            ("synchronous".into(), canvas_jobs::ruby::RubyValue::Bool(true)),
+            ("xlog_location".into(), xlog),
+        ])
+        .sender(canvas_jobs::ruby::Sender::Other),
     );
     let opts = canvas_jobs::ruby::RubyOptions {
         singleton: Some(format!("materialized_discussion:{topic_id}")),

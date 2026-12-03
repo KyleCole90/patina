@@ -2885,7 +2885,9 @@ async fn submit_first_discussion_entry(
         submission_type: Some("discussion_topic"),
         body: None,
         url: None,
-        attachment_ids: None,
+        // `ensure_submission` then sets the entries' attachment ids (none on a first
+        // entry: the caller falls back otherwise), `""`
+        attachment_ids: Some(Vec::new()),
         media_comment_id: None,
         media_comment_type: None,
         submitted_at,

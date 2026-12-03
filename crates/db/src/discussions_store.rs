@@ -5730,3 +5730,8 @@ pub async fn topic_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sq
         .fetch_optional(pool)
         .await
 }
+
+/// `ActiveRecord::Base.current_xlog_location`: the primary's WAL position (`pg_lsn` text).
+pub async fn current_xlog_location(pool: &PgPool) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_current_wal_lsn()::text").fetch_one(pool).await
+}
