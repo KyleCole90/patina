@@ -122,9 +122,8 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     None
 }
 
-fn db_err<E: std::fmt::Debug>(e: E) -> Fallback {
-    tracing::info!(error = ?e, "graphql db error");
-    Fallback("graphql: db error")
+fn db_err<E: std::fmt::Debug + 'static>(e: E) -> Fallback {
+    Fallback::raised(e)
 }
 
 fn is_utc_tz(tz: Option<&str>) -> bool {
@@ -175,7 +174,7 @@ async fn course_rights(req: &GqlRequest, course_id: i64) -> Result<(bool, bool),
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(Fallback::raised)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -198,17 +197,17 @@ async fn course_rights(req: &GqlRequest, course_id: i64) -> Result<(bool, bool),
             (p.grants(c, Some(me), "read"), admin)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))
+        .map_err(Fallback::flags)
 }
 
 async fn flag_on(req: &GqlRequest, account_id: i64, flag: &str) -> Result<bool, Fallback> {
     let env = flag_env(&req.call).await?;
     let t = Target::account(&env, account_id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(Fallback::flags)?;
     env.feature_enabled(&t, flag)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))
+        .map_err(Fallback::flags)
 }
 
 fn f64_val(v: Option<f64>) -> Value {
@@ -1048,7 +1047,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(Fallback::raised)?
     else {
         return Err(Fallback("graphql: StudentContextCard missing course"));
     };
@@ -1061,7 +1060,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(Fallback::raised)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1111,7 +1110,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
             )
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(Fallback::flags)?;
 
     if !can_read_course {
         return Err(Fallback("graphql: StudentContextCard unreadable course"));
@@ -1120,7 +1119,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     let section_limited = (can_manage_grades || can_view_all_grades || can_read_roster)
         && gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(Fallback::raised)?;
     if section_limited {
         return Err(Fallback("graphql: StudentContextCard section limited"));
     }
@@ -1142,7 +1141,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     };
     let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?
+        .map_err(Fallback::flags)?
         .ok_or(Fallback("graphql: StudentContextCard missing course target"))?;
     let fgo_enabled = env
         .feature_enabled(&course_target, "final_grades_override")
@@ -1155,7 +1154,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     let can_list_subs = if can_manage_grades || can_view_all_grades {
         ggdb::user_is_current_course_user(pool, course.id, student_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(Fallback::raised)?
     } else if can_read_grades {
         student_id == req.user_id
     } else {
@@ -1165,7 +1164,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     let subs = if can_list_subs {
         gw6::student_context_card_submissions(pool, course.id, student_id, 10)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(Fallback::raised)?
     } else {
         Vec::new()
     };
@@ -1252,7 +1251,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     // User legacyNode
     let enrollments = gw6::student_context_card_enrollments(pool, course.id, student_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(Fallback::raised)?;
     let can_read_user =
         student_id == req.user_id || (can_read_roster && !enrollments.is_empty());
     if !can_read_user {
@@ -1261,17 +1260,17 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
 
     let user_val = if let Some(u) = gw6::find_context_card_user(pool, student_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(Fallback::raised)?
     {
         if gw6::course_has_grading_standard(pool, course.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(Fallback::raised)?
         {
             return Err(Fallback("graphql: StudentContextCard grading standard"));
         }
         if ggdb::course_has_active_grading_periods(pool, course.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(Fallback::raised)?
         {
             return Err(Fallback("graphql: StudentContextCard grading periods"));
         }
@@ -1341,7 +1340,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
 
         let acct_target = Target::account(&env, course.account_id)
             .await
-            .map_err(|_| Fallback("graphql: flag eval error"))?;
+            .map_err(Fallback::flags)?;
         let diff_tags_enabled = env
             .feature_enabled(&acct_target, "differentiation_tags")
             .await
@@ -1353,7 +1352,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
         let diff_tags_val = if can_manage_tags && diff_tags_enabled {
             let tags = gw6::student_differentiation_tags(pool, course.id, student_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(Fallback::raised)?;
             let edges: Vec<Value> = tags
                 .into_iter()
                 .map(|t| {
@@ -1388,7 +1387,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
 
         let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(Fallback::raised)?;
         let can_add_pronouns = root_layout
             .as_ref()
             .and_then(|a| a.settings.as_deref())
@@ -1717,7 +1716,7 @@ async fn module_locked(req: &GqlRequest, a: &rdb::StudentAsgRow, me: i64) -> Res
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(Fallback::raised)?;
     facts.wiki.module_locks = load_module_locks(pool, &[("Assignment", a.id)], &[UserId(me)])
         .await
         .map_err(|_| Fallback("graphql: module lock load error"))?;
@@ -1730,7 +1729,7 @@ async fn module_locked(req: &GqlRequest, a: &rdb::StudentAsgRow, me: i64) -> Res
             p.item_locked_by_module(&facts.wiki.module_locks, "Assignment", a.id, Some(UserId(me)), false)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(Fallback::flags)?;
     match outcome {
         ModuleLockOutcome::Unlocked => Ok(false),
         ModuleLockOutcome::Locked(_) => Ok(true),
@@ -1980,13 +1979,13 @@ pub(super) async fn flag_on_course(req: &GqlRequest, course_id: i64, flag: &str)
     let env = flag_env(&req.call).await?;
     let Some(t) = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course_id))
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?
+        .map_err(Fallback::flags)?
     else {
         return Ok(false);
     };
     env.feature_enabled(&t, flag)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))
+        .map_err(Fallback::flags)
 }
 
 /// `submission.grants_right?(current_user, :read / :read_grade)`.
@@ -2006,11 +2005,11 @@ async fn submission_rights(
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(Fallback::raised)?;
     let cw = CourseworkScope { submissions: vec![s.id], assignments: vec![assignment_id], ..Default::default() };
     coursework_facts::load(pool, &mut facts, &cw)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(Fallback::raised)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2023,7 +2022,7 @@ async fn submission_rights(
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))
+        .map_err(Fallback::flags)
 }
 
 /// `assignment.rubric` / `rubric_association` (`{_id hidePoints}`) as in `GetRubric`.
@@ -2155,7 +2154,7 @@ pub(super) async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &st
     let scope = GroupScope { users: vec![me], courses: vec![CourseId(course_id)], ..Default::default() };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(Fallback::raised)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2168,7 +2167,7 @@ pub(super) async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &st
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))
+        .map_err(Fallback::flags)
 }
 
 /// `SearchOutcomeAlignmentsQuery` (outcomes management alignment summary) for a
