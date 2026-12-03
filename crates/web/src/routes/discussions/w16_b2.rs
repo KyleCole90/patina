@@ -311,12 +311,12 @@ pub(crate) async fn web_topic_destroy(
     let mut res = if wants_json {
         let raw = ddb::topic_row_json(pool, topic.id)
             .await?
-            .ok_or(Fallback("discussion_topics#destroy row"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let mut m = match serde_json::from_str::<Value>(&raw)
-            .map_err(|_| Fallback("discussion_topics#destroy json"))?
+            .map_err(crate::api::Fallback::after_write)?
         {
             Value::Object(m) => m,
-            _ => return Err(Fallback("discussion_topics#destroy non-object")),
+            _ => return Err(crate::api::Fallback::AFTER_WRITE),
         };
         m.shift_remove("type");
         for v in m.values_mut() {
@@ -454,6 +454,7 @@ pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_
     // before any write
     let entry_id = match super::entry_create::save_entry(&call, &ctx, topic_id, None, me, None, message).await? {
         Ok(id) => id,
+        // write-safety: save_entry refuses before any write
         Err(_) => return Err(Fallback("discussion_entries#create refused or invalid")),
     };
     let (seg, cid) = match &ctx {
@@ -523,14 +524,6 @@ async fn web_entry_json(call: &Call, ctx: &super::ResolvedContext, topic_id: i64
             RIGHTS.map(|r| p.grants(&e, Some(UserId(me)), r))
         })
         .await?;
-    // `DiscussionTopic#threaded?`: threaded type, or a live reply with a
-    // parent (the shared policy still treats every topic as threaded)
-    let threaded = topic.discussion_type.as_deref() == Some("threaded")
-        || canvas_db::fuc_tail3_rows::topic_has_threaded_replies(pool, topic.id).await?;
-    let mut granted = granted;
-    if !threaded {
-        granted[1] = false;
-    }
     let mut perms = serde_json::Map::new();
     for (r, g) in RIGHTS.iter().zip(granted) {
         perms.insert((*r).into(), json!(g));

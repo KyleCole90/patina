@@ -344,7 +344,10 @@ pub(crate) async fn save_entry(
         } else {
             None
         };
-        let fresh = gdisc::find_topic(pool, topic.id).await?.ok_or(Fallback("discussion_entry#add_entry topic row"))?;
+        let mut fresh = gdisc::find_topic(pool, topic.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+        // Rails' stream item has the reloaded last_reply_at but the topic's
+        // updated_at from before the entry touched it.
+        fresh.updated_at = topic.updated_at;
         if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await? {
             let (total, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3).await?;
             let att = match fresh.attachment_id {
@@ -359,6 +362,7 @@ pub(crate) async fn save_entry(
                 short_name,
                 can_see.as_deref(),
                 att.as_ref().map(|(id, name)| (*id, name.as_deref())),
+                crate::routes::graphql::StreamTimes::Loaded,
             );
             let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips).await?;
             gw7::upsert_discussion_topic_stream_item(
@@ -523,7 +527,7 @@ async fn attach_upload(
         None => {
             plan.store
                 .write(att.id, &plan.filename, &plan.file.bytes)
-                .map_err(|_| Fallback("discussion_entry#add_entry attachment store write"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             // `run_after_attachment_saved`
             if plan.content_type.contains("text") {
                 let default_shard_id = canvas_db::default_shard_id(pool).await?;
@@ -541,7 +545,7 @@ async fn attach_upload(
                 let mut conn = pool.acquire().await?;
                 canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("infer_encoding job enqueue"))?;
+                    .map_err(Fallback::after_write)?;
             }
         }
     }
@@ -631,6 +635,6 @@ async fn enqueue_create_materialized_view(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("materialized_view job enqueue"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }

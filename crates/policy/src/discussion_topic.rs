@@ -797,6 +797,29 @@ impl<'a> Policy<'a> {
     }
 
     /// `DiscussionTopic#comments_disabled?`
+    /// `DiscussionTopic#threaded?`: threaded, checkpointed where the
+    /// context's account enables `discussion_checkpoints`, or replied to in
+    /// threads (`has_threaded_replies?`).
+    pub(crate) fn topic_threaded(&self, dt: &DiscussionTopic) -> bool {
+        if dt.threaded_or_has_replies {
+            return true;
+        }
+        if !dt.has_checkpoints {
+            return false;
+        }
+        let course = match dt.context {
+            TopicContext::Course(cid) => Some(cid),
+            TopicContext::Group(gid) => match self.cw_group(gid).context {
+                GroupContext::Course(cid) => Some(cid),
+                // `Account#discussion_checkpoints_enabled?`
+                GroupContext::Account(aid) => return self.feature_enabled(aid, "discussion_checkpoints"),
+                GroupContext::Other => None,
+            },
+            TopicContext::Other => None,
+        };
+        course.is_some_and(|cid| self.feature_enabled(self.course(cid).account, "discussion_checkpoints"))
+    }
+
     pub(crate) fn topic_comments_disabled(&self, dt: &DiscussionTopic) -> bool {
         if !dt.is_announcement {
             return false;

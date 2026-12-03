@@ -881,7 +881,7 @@ async fn enqueue_delayed_post_job(
     let mut conn = pool.acquire().await.map_err(db_err)?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("graphql: CreateDiscussionTopic delayed_post job"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -1115,6 +1115,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 only_graders_can_rate,
                 is_section_specific: false,
                 only_visible_to_overrides,
+                // only `reply` reads these, and nothing asks it of a draft
+                threaded_or_has_replies: false,
+                has_checkpoints: false,
             };
             let (cm, cmca, asa, laa, hrr, hra) = match topic_ctx {
                 TopicContext::Course(cid) => {
@@ -1664,6 +1667,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     ctx_short_name,
                     None,
                     att_row.as_ref().map(|a| (a.id, a.display_name.as_deref())),
+                    crate::routes::graphql::StreamTimes::Plain,
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic_id, &stream_recips)
                     .await
@@ -1980,7 +1984,7 @@ async fn enqueue_mv_update(
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map(|_| ())
-        .map_err(|_| Fallback("graphql: discussion mv job enqueue"))
+        .map_err(Fallback::after_write)
 }
 
 fn clean_entry_message_for_update(raw: &str) -> Result<String, Fallback> {
@@ -2251,11 +2255,11 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     }
 
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: UpdateDiscussionEntry vanished"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
     else {
-        return Err(Fallback("graphql: UpdateDiscussionEntry lost read"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));
@@ -2385,11 +2389,11 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     enqueue_mv_update(pool, topic.id, now).await?;
 
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: DeleteDiscussionEntry vanished"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
     else {
-        return Err(Fallback("graphql: DeleteDiscussionEntry lost read"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));
@@ -2779,6 +2783,9 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         only_graders_can_rate: topic.only_graders_can_rate,
         is_section_specific: false,
         only_visible_to_overrides: topic.only_visible_to_overrides,
+        // only `reply` reads these, and nothing asks it here
+        threaded_or_has_replies: false,
+        has_checkpoints: false,
     };
     let (can_update, can_attach) = flags
         .settle(&env, |f| {
@@ -3220,7 +3227,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let fresh = gdisc::find_topic(pool, topic.id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: UpdateDiscussionTopic topic vanished"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     // a post_delayed or unpublished topic isn't sent to streams
     if content_changed && !post_delayed && !unpublished {
         let recips = if admins_only {
@@ -3248,6 +3255,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     short_name.as_deref().unwrap_or(""),
                     None,
                     new_file.as_ref().or(kept_file.as_ref()).map(|a| (a.id, a.display_name.as_deref())),
+                    crate::routes::graphql::StreamTimes::Plain,
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await
@@ -3294,7 +3302,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some(att) => {
             let root = Target::account(&env, req.call.ctx.domain_root_account.id)
                 .await
-                .map_err(|_| Fallback("graphql: flag eval error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let no_verifier = env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api").await.unwrap_or(false);
             edit_v2_attachment_json(req, att, true, post_delayed || admins_only, no_verifier, true, now).await?
         }
@@ -3302,7 +3310,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             Some(att) => {
                 let root = Target::account(&env, req.call.ctx.domain_root_account.id)
                     .await
-                    .map_err(|_| Fallback("graphql: flag eval error"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
                 let no_verifier = env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api").await.unwrap_or(false);
                 edit_v2_attachment_json(req, att, true, false, no_verifier, true, now).await?
             }
@@ -3429,7 +3437,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         (None, Some(plan)) => {
             let acct = Target::account(&env, course.account_id)
                 .await
-                .map_err(|_| Fallback("graphql: flag eval error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
             super::ops_w12_writes::removed_assignment_json(req, plan, checkpoints).await?
         }

@@ -1124,7 +1124,7 @@ async fn update_splitscreen(req: &GqlRequest, apollo: bool) -> Outcome {
         let now = req.call.ctx.clock.now_naive();
         ddb::update_user_preferences(pool, req.user_id, &dumped, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let mut user = Map::new();
@@ -1490,7 +1490,7 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let Some(nodes) = view_entries(req, &topic, &entry_refs, "read", true, false, apollo).await?
     else {
-        return Err(Fallback("graphql: entries read state lost read"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let mut payload = Map::new();
     payload.insert("discussionEntries".into(), Value::Array(nodes));
@@ -1611,15 +1611,15 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
             let mut conn = pool.acquire().await.map_err(db_err)?;
             canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("graphql: entry participant report enqueue"))?;
+                .map_err(Fallback::after_write)?;
         }
     }
 
     let Some(entry) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: entry participant entry vanished"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let Some(mut nodes) = view_entries(req, &topic, &[&entry], "read", true, true, apollo).await? else {
-        return Err(Fallback("graphql: entry participant lost read"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));
@@ -1915,7 +1915,7 @@ fn yaml_quote_str(s: &str) -> String {
 fn push_yaml_opt_str(out: &mut String, indent: &str, key: &str, val: Option<&str>) {
     match val {
         None => {
-            let _ = writeln!(out, "{indent}{key}:");
+            let _ = writeln!(out, "{indent}{key}: ");
         }
         Some(s) => {
             let _ = writeln!(out, "{indent}{key}: {}", yaml_quote_str(s));
@@ -1926,7 +1926,7 @@ fn push_yaml_opt_str(out: &mut String, indent: &str, key: &str, val: Option<&str
 fn push_yaml_opt_i64(out: &mut String, indent: &str, key: &str, val: Option<i64>) {
     match val {
         None => {
-            let _ = writeln!(out, "{indent}{key}:");
+            let _ = writeln!(out, "{indent}{key}: ");
         }
         Some(n) => {
             let _ = writeln!(out, "{indent}{key}: {n}");
@@ -1937,7 +1937,7 @@ fn push_yaml_opt_i64(out: &mut String, indent: &str, key: &str, val: Option<i64>
 fn push_yaml_opt_i32(out: &mut String, indent: &str, key: &str, val: Option<i32>) {
     match val {
         None => {
-            let _ = writeln!(out, "{indent}{key}:");
+            let _ = writeln!(out, "{indent}{key}: ");
         }
         Some(n) => {
             let _ = writeln!(out, "{indent}{key}: {n}");
@@ -1945,10 +1945,49 @@ fn push_yaml_opt_i32(out: &mut String, indent: &str, key: &str, val: Option<i32>
     }
 }
 
+/// How a stream item's times are written: plain (`2026-01-01 00:00:00.000000 Z`),
+/// or as Psych dumps a record Rails reloaded: each an
+/// `ActiveSupport::TimeWithZone` whose `utc` and `time` are separate objects,
+/// all sharing one anchored `Etc/UTC` zone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamTimes {
+    Plain,
+    Loaded,
+}
+
+struct TimeWriter {
+    style: StreamTimes,
+    zone_written: bool,
+}
+
+impl TimeWriter {
+    fn push(&mut self, out: &mut String, indent: &str, key: &str, val: Option<NaiveDateTime>) {
+        let Some(dt) = val else {
+            let _ = writeln!(out, "{indent}{key}: ");
+            return;
+        };
+        if self.style == StreamTimes::Plain {
+            let _ = writeln!(out, "{indent}{key}: {} Z", dt.format("%Y-%m-%d %H:%M:%S%.6f"));
+            return;
+        }
+        let t = dt.format("%Y-%m-%d %H:%M:%S%.9f Z");
+        let _ = writeln!(out, "{indent}{key}: !ruby/object:ActiveSupport::TimeWithZone");
+        let _ = writeln!(out, "{indent}  utc: {t}");
+        if self.zone_written {
+            let _ = writeln!(out, "{indent}  zone: *1");
+        } else {
+            self.zone_written = true;
+            let _ = writeln!(out, "{indent}  zone: &1 !ruby/object:ActiveSupport::TimeZone");
+            let _ = writeln!(out, "{indent}    name: Etc/UTC");
+        }
+        let _ = writeln!(out, "{indent}  time: {t}");
+    }
+}
+
 fn push_yaml_opt_dt(out: &mut String, indent: &str, key: &str, val: Option<NaiveDateTime>) {
     match val {
         None => {
-            let _ = writeln!(out, "{indent}{key}:");
+            let _ = writeln!(out, "{indent}{key}: ");
         }
         Some(dt) => {
             let _ = writeln!(out, "{indent}{key}: {} Z", dt.format("%Y-%m-%d %H:%M:%S%.6f"));
@@ -1982,6 +2021,7 @@ pub(super) fn build_topic_stream_item_yaml(
         context_short_name,
         None,
         None,
+        StreamTimes::Plain,
     )
 }
 
@@ -1993,7 +2033,9 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     context_short_name: &str,
     user_ids_can_see: Option<&[i64]>,
     attachment: Option<(i64, Option<&str>)>,
+    times: StreamTimes,
 ) -> String {
+    let mut tw = TimeWriter { style: times, zone_written: false };
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");
     let _ = writeln!(out, "id: {}", topic.id);
@@ -2009,14 +2051,14 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     let _ = writeln!(out, "type: {}", yaml_quote_str(kind_str));
     push_yaml_opt_i64(&mut out, "", "user_id", topic.user_id);
     let _ = writeln!(out, "workflow_state: {}", yaml_quote_str(&topic.workflow_state));
-    push_yaml_opt_dt(&mut out, "", "last_reply_at", topic.last_reply_at);
-    push_yaml_opt_dt(&mut out, "", "created_at", Some(topic.created_at));
-    push_yaml_opt_dt(&mut out, "", "updated_at", Some(topic.updated_at));
-    push_yaml_opt_dt(&mut out, "", "delayed_post_at", topic.delayed_post_at);
-    push_yaml_opt_dt(&mut out, "", "posted_at", topic.posted_at);
+    tw.push(&mut out, "", "last_reply_at", topic.last_reply_at);
+    tw.push(&mut out, "", "created_at", Some(topic.created_at));
+    tw.push(&mut out, "", "updated_at", Some(topic.updated_at));
+    tw.push(&mut out, "", "delayed_post_at", topic.delayed_post_at);
+    tw.push(&mut out, "", "posted_at", topic.posted_at);
     push_yaml_opt_i64(&mut out, "", "assignment_id", topic.assignment_id);
     push_yaml_opt_i64(&mut out, "", "attachment_id", topic.attachment_id);
-    push_yaml_opt_dt(&mut out, "", "deleted_at", topic.deleted_at);
+    tw.push(&mut out, "", "deleted_at", topic.deleted_at);
     push_yaml_opt_i64(&mut out, "", "root_topic_id", topic.root_topic_id);
     let _ = writeln!(out, "could_be_locked: {}", topic.could_be_locked);
     push_yaml_opt_i64(&mut out, "", "cloned_item_id", topic.cloned_item_id);
@@ -2024,7 +2066,7 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     push_yaml_opt_i32(&mut out, "", "position", extra.position);
     push_yaml_opt_str(&mut out, "", "migration_id", extra.migration_id.as_deref());
     push_yaml_opt_i64(&mut out, "", "old_assignment_id", extra.old_assignment_id);
-    push_yaml_opt_dt(&mut out, "", "subtopics_refreshed_at", extra.subtopics_refreshed_at);
+    tw.push(&mut out, "", "subtopics_refreshed_at", extra.subtopics_refreshed_at);
     push_yaml_opt_i64(&mut out, "", "last_assignment_id", extra.last_assignment_id);
     push_yaml_opt_i64(&mut out, "", "external_feed_id", extra.external_feed_id);
     push_yaml_opt_i64(&mut out, "", "editor_id", topic.editor_id);
@@ -2032,14 +2074,14 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     let _ = writeln!(out, "podcast_has_student_posts: {}", topic.podcast_has_student_posts);
     let _ = writeln!(out, "require_initial_post: {}", topic.require_initial_post);
     push_yaml_opt_str(&mut out, "", "discussion_type", topic.discussion_type.as_deref());
-    push_yaml_opt_dt(&mut out, "", "lock_at", topic.lock_at);
+    tw.push(&mut out, "", "lock_at", topic.lock_at);
     let _ = writeln!(out, "pinned: {}", topic.pinned);
     let _ = writeln!(out, "locked: {}", topic.locked);
     push_yaml_opt_i64(&mut out, "", "group_category_id", topic.group_category_id);
     let _ = writeln!(out, "allow_rating: {}", topic.allow_rating);
     let _ = writeln!(out, "only_graders_can_rate: {}", topic.only_graders_can_rate);
     let _ = writeln!(out, "sort_by_rating: {}", topic.sort_by_rating);
-    push_yaml_opt_dt(&mut out, "", "todo_date", topic.todo_date);
+    tw.push(&mut out, "", "todo_date", topic.todo_date);
     let _ = writeln!(out, "is_section_specific: {}", topic.is_section_specific);
     let _ = writeln!(out, "root_account_id: {}", topic.root_account_id);
     push_yaml_opt_str(&mut out, "", "anonymous_state", topic.anonymous_state.as_deref());
@@ -2049,10 +2091,10 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
         "reply_to_entry_required_count: {}",
         topic.reply_to_entry_required_count
     );
-    push_yaml_opt_dt(&mut out, "", "unlock_at", topic.unlock_at);
+    tw.push(&mut out, "", "unlock_at", topic.unlock_at);
     let _ = writeln!(out, "only_visible_to_overrides: {}", topic.only_visible_to_overrides);
     let _ = writeln!(out, "summary_enabled: {}", topic.summary_enabled);
-    push_yaml_opt_dt(&mut out, "", "edited_at", topic.edited_at);
+    tw.push(&mut out, "", "edited_at", topic.edited_at);
     let _ = writeln!(out, "sort_order: {}", yaml_quote_str(&topic.sort_order));
     let _ = writeln!(out, "sort_order_locked: {}", topic.sort_order_locked);
     let _ = writeln!(out, "expanded: {}", topic.expanded);
@@ -2090,11 +2132,11 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
             push_yaml_opt_i64(&mut out, "  ", "discussion_topic_id", e.discussion_topic_id);
             push_yaml_opt_i64(&mut out, "  ", "user_id", e.user_id);
             push_yaml_opt_i64(&mut out, "  ", "parent_id", e.parent_id);
-            push_yaml_opt_dt(&mut out, "  ", "created_at", Some(e.created_at));
-            push_yaml_opt_dt(&mut out, "  ", "updated_at", Some(e.updated_at));
+            tw.push(&mut out, "  ", "created_at", Some(e.created_at));
+            tw.push(&mut out, "  ", "updated_at", Some(e.updated_at));
             push_yaml_opt_i64(&mut out, "  ", "attachment_id", e.attachment_id);
             push_yaml_opt_str(&mut out, "  ", "workflow_state", e.workflow_state.as_deref());
-            push_yaml_opt_dt(&mut out, "  ", "deleted_at", e.deleted_at);
+            tw.push(&mut out, "  ", "deleted_at", e.deleted_at);
             push_yaml_opt_str(&mut out, "  ", "migration_id", e.migration_id.as_deref());
             push_yaml_opt_i64(&mut out, "  ", "editor_id", e.editor_id);
             push_yaml_opt_i64(&mut out, "  ", "root_entry_id", e.root_entry_id);
@@ -2106,7 +2148,7 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
             let _ = writeln!(out, "  include_reply_preview: {}", e.include_reply_preview);
             let _ = writeln!(out, "  is_anonymous_author: {}", e.is_anonymous_author);
             push_yaml_opt_i64(&mut out, "  ", "quoted_entry_id", e.quoted_entry_id);
-            push_yaml_opt_dt(&mut out, "  ", "edited_at", e.edited_at);
+            tw.push(&mut out, "  ", "edited_at", e.edited_at);
             push_yaml_opt_str(&mut out, "  ", "pin_type", e.pin_type.as_deref());
             push_yaml_opt_i64(&mut out, "  ", "pinned_by_id", e.pinned_by_id);
             push_yaml_opt_str(&mut out, "  ", "lti_id", e.lti_id.as_deref());
@@ -2610,7 +2652,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         let mut conn = pool.acquire().await.map_err(db_err)?;
         canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("graphql: CreateDiscussionEntry mv job enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     let sub_hold = topic.is_announcement()
@@ -2632,7 +2674,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
 
     if let Some(aid) = first_submission_assignment {
         // a group topic's course; checked before the entry was written
-        let course = ctx.course.as_ref().ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+        let course = ctx.course.as_ref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
         submit_first_discussion_entry(req, &topic, course, aid, None, now).await?;
         // `ensure_submission` then sets the new submission's `attachment_ids`
         if !graded_attachment_ids.is_empty() {
@@ -2640,7 +2682,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 .await
                 .map_err(db_err)?
             else {
-                return Err(Fallback("graphql: CreateDiscussionEntry graded topic submission"));
+                return Err(crate::api::Fallback::AFTER_WRITE);
             };
             existing_graded_sub = Some((sub_id, att_ids));
         }
@@ -2648,12 +2690,12 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // `ensure_submission` with checkpoints: each due checkpoint submits, then
     // every one of them takes the entries' attachments
     for (sub_aid, at) in &checkpoint_submits {
-        let course = ctx.course.as_ref().ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+        let course = ctx.course.as_ref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
         submit_first_discussion_entry(req, &topic, course, *sub_aid, Some(*at), now).await?;
         let Some((sub_id, _, _, att_ids)) =
             gw7::find_active_submission_for_user(pool, *sub_aid, req.user_id).await.map_err(db_err)?
         else {
-            return Err(Fallback("graphql: CreateDiscussionEntry checkpoint submission"));
+            return Err(crate::api::Fallback::AFTER_WRITE);
         };
         checkpoint_existing.push((sub_id, att_ids));
     }
@@ -2740,7 +2782,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             let fresh_topic = gdisc::find_topic(pool, topic.id)
                 .await
                 .map_err(db_err)?
-                .ok_or(Fallback("graphql: CreateDiscussionEntry topic vanished"))?;
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await.map_err(db_err)? {
                 let (total_root, latest_entries) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
                     .await
@@ -2759,6 +2801,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                     ctx_short_name,
                     user_ids_can_see.as_deref(),
                     topic_att.as_ref().map(|(id, name)| (*id, name.as_deref())),
+                    crate::routes::graphql::StreamTimes::Plain,
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await
@@ -2791,11 +2834,11 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     }
 
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: CreateDiscussionEntry entry vanished"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let Some(mut nodes) = view_entries(req, &topic, &[&entry], "read", true, true, apollo).await?
     else {
-        return Err(Fallback("graphql: CreateDiscussionEntry lost read"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));

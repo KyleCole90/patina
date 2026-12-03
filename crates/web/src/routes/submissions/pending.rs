@@ -218,6 +218,9 @@ pub(crate) async fn create_pending_intent(
                 only_graders_can_rate: false,
                 is_section_specific: false,
                 only_visible_to_overrides: false,
+                // only `reply` reads these, and nothing asks it here
+                threaded_or_has_replies: false,
+                has_checkpoints: false,
             };
             if !perm.ask(|p| p.grants(&topic, Some(UserId(viewer)), "attach")).await? {
                 return Ok(Pending::Done(unauthorized(call)));

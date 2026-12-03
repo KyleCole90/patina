@@ -107,6 +107,7 @@ pub(crate) async fn upsert_topic_stream_item(
         short_name.as_deref().unwrap_or(""),
         can_see.as_deref(),
         att.as_ref().map(|(id, name)| (*id, name.as_deref())),
+        crate::routes::graphql::StreamTimes::Plain,
     );
     let read_states = gw7::topic_participant_read_states(pool, topic_id, recips).await?;
     gw7::upsert_discussion_topic_stream_item(

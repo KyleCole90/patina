@@ -511,7 +511,7 @@ pub async fn latest_root_entries_for_stream(
                 de.rating_count, de.rating_sum, de.root_account_id, de.legacy, \
                 de.include_reply_preview, de.is_anonymous_author, de.quoted_entry_id, \
                 de.edited_at, de.pin_type, de.pinned_by_id, de.lti_id, \
-                u.short_name AS user_short_name \
+                COALESCE(u.short_name, u.name) AS user_short_name \
          FROM public.discussion_entries de \
          LEFT JOIN public.users u ON u.id = de.user_id \
          WHERE de.discussion_topic_id = $1 AND de.parent_id IS NULL AND de.workflow_state <> 'deleted' \
@@ -545,7 +545,7 @@ pub async fn stream_topic_extra(
     sqlx::query_as(
         "SELECT dt.context_code, dt.position, dt.migration_id, dt.old_assignment_id, \
                 dt.subtopics_refreshed_at, dt.last_assignment_id, dt.external_feed_id, \
-                dt.ordered_pinned_posts, u.short_name AS user_short_name \
+                dt.ordered_pinned_posts, COALESCE(u.short_name, u.name) AS user_short_name \
          FROM public.discussion_topics dt \
          LEFT JOIN public.users u ON u.id = dt.user_id \
          WHERE dt.id = $1",
@@ -748,7 +748,7 @@ pub async fn stream_entry_by_id(
                 de.rating_count, de.rating_sum, de.root_account_id, de.legacy, \
                 de.include_reply_preview, de.is_anonymous_author, de.quoted_entry_id, \
                 de.edited_at, de.pin_type, de.pinned_by_id, de.lti_id, \
-                u.short_name AS user_short_name \
+                COALESCE(u.short_name, u.name) AS user_short_name \
          FROM public.discussion_entries de \
          LEFT JOIN public.users u ON u.id = de.user_id \
          WHERE de.id = $1",

@@ -13,8 +13,6 @@ impl Model for DiscussionEntry {
     crate::model_rights!();
 }
 
-// Note: `DiscussionTopic#threaded?` always returns true in Rails because
-// `DiscussionTopic#has_threaded_replies?` unconditionally returns `true`.
 static RULES: &[Rule<DiscussionEntry>] = &[
     Rule::Given {
         when: |_, e, u| e.user_id.is_some() && e.user_id == u,
@@ -28,6 +26,7 @@ static RULES: &[Rule<DiscussionEntry>] = &[
                 && p.topic_available_for(dt, u)
                 && p.topic_can_participate_in_course(dt, u)
                 && !p.topic_comments_disabled(dt)
+                && p.topic_threaded(dt)
         },
         can: &["reply"],
     },
@@ -87,6 +86,7 @@ static RULES: &[Rule<DiscussionEntry>] = &[
                 && !p.topic_locked_for(dt, u, false)
                 && p.topic_visible_for(dt, u)
                 && !p.topic_comments_disabled(dt)
+                && p.topic_threaded(dt)
         },
         can: &["reply"],
     },
@@ -132,6 +132,7 @@ static RULES: &[Rule<DiscussionEntry>] = &[
                 && p.topic_context_grants(dt, u, "moderate_forum")
                 && !p.topic_locked_for(dt, u, true)
                 && !p.topic_comments_disabled(dt)
+                && p.topic_threaded(dt)
         },
         can: &["reply"],
     },
@@ -170,6 +171,7 @@ static RULES: &[Rule<DiscussionEntry>] = &[
                     && !p.topic_locked_for(dt, u, true)
                     && !p.topic_comments_disabled(dt)
             })
+                && p.topic_threaded(dt)
         },
         can: &["reply"],
     },

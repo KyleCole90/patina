@@ -200,6 +200,11 @@ pub struct DiscussionTopic {
     pub only_graders_can_rate: bool,
     pub is_section_specific: bool,
     pub only_visible_to_overrides: bool,
+    /// `discussion_type == "threaded"` or `has_threaded_replies?`, the
+    /// parts of `threaded?` that need no context.
+    pub threaded_or_has_replies: bool,
+    /// `checkpoints?`: the topic's assignment has sub assignments.
+    pub has_checkpoints: bool,
 }
 
 impl DiscussionTopic {
@@ -407,6 +412,8 @@ struct DiscussionTopicRow {
     only_graders_can_rate: Option<bool>,
     is_section_specific: Option<bool>,
     only_visible_to_overrides: bool,
+    threaded_or_has_replies: bool,
+    has_checkpoints: bool,
 }
 
 #[derive(FromRow)]
@@ -538,8 +545,19 @@ pub async fn load(
             "SELECT id, context_id, context_type, type, user_id, workflow_state,
                     delayed_post_at, unlock_at, lock_at, locked, could_be_locked,
                     assignment_id, root_topic_id, group_category_id, allow_rating,
-                    only_graders_can_rate, is_section_specific, only_visible_to_overrides
-             FROM public.discussion_topics WHERE id = ANY($1)",
+                    only_graders_can_rate, is_section_specific, only_visible_to_overrides,
+                    (COALESCE(discussion_type, 'not_threaded') = 'threaded' OR EXISTS (
+                       SELECT 1 FROM public.discussion_entries de
+                       WHERE de.parent_id IS NOT NULL AND de.workflow_state <> 'deleted'
+                         AND (de.discussion_topic_id = t.id OR de.discussion_topic_id IN (
+                           SELECT c.id FROM public.discussion_topics c WHERE c.root_topic_id = t.id))
+                    )) AS threaded_or_has_replies,
+                    (t.assignment_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM public.assignments sa
+                       WHERE sa.parent_assignment_id = t.assignment_id AND sa.workflow_state <> 'deleted'
+                         AND sa.type = 'SubAssignment'
+                    )) AS has_checkpoints
+             FROM public.discussion_topics t WHERE id = ANY($1)",
         )
         .bind(&pending_topics)
         .fetch_all(pool)
@@ -583,6 +601,8 @@ pub async fn load(
                     only_graders_can_rate: r.only_graders_can_rate.unwrap_or(false),
                     is_section_specific: r.is_section_specific.unwrap_or(false),
                     only_visible_to_overrides: r.only_visible_to_overrides,
+                    threaded_or_has_replies: r.threaded_or_has_replies,
+                    has_checkpoints: r.has_checkpoints,
                 },
             );
         }
