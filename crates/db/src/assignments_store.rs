@@ -6800,3 +6800,12 @@ pub async fn finish_assignment_a11y_scan(
     .fetch_one(conn)
     .await
 }
+
+/// `assignment.assignment_overrides.exists?`: any override row, deleted ones too
+/// (the association has no state scope).
+pub async fn any_override_row(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assignment_overrides WHERE assignment_id = $1)")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await
+}

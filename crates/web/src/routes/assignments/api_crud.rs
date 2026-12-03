@@ -1279,21 +1279,12 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let due_at = raw_due.map(zoned_midnight);
     let lock_at = raw_lock.map(zoned_midnight);
 
-    // Date ordering validations (hand errors to Rails for exact i18n error body).
-    if let (Some(u), Some(d)) = (unlock_at, due_at) {
-        if u > d {
+    // `due_date_ok?` (skipped once the assignment has overrides)
+    if due_outside_availability(due_at, unlock_at, lock_at) {
+        if ap.contains_key("assignment_overrides") || !matches!(caller, CreateCaller::Rest) {
             return Err(Fallback("assignment create date ordering validation"));
         }
-    }
-    if let (Some(d), Some(l)) = (due_at, lock_at) {
-        if d > l {
-            return Err(Fallback("assignment create date ordering validation"));
-        }
-    }
-    if let (Some(u), Some(l)) = (unlock_at, lock_at) {
-        if u > l {
-            return Err(Fallback("assignment create date ordering validation"));
-        }
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, due_at_range_errors(false)));
     }
 
     // Points possible: defaults to 0 on create when blank (a bare topic sync save
@@ -2223,20 +2214,13 @@ async fn update_action_as(
     let raw_lock = parse_opt_date_update("lock_at", existing.lock_at)?;
     let new_lock = if raw_lock != existing.lock_at { raw_lock.map(fancy_midnight) } else { existing.lock_at };
 
-    if let (Some(u), Some(d)) = (new_unlock, new_due) {
-        if u > d {
+    // `due_date_ok?` (skipped once the assignment has overrides); `save!` raises,
+    // and the API adds `invalid_record`
+    if due_outside_availability(new_due, new_unlock, new_lock) {
+        if !api_update || ap.contains_key("assignment_overrides") || store::any_override_row(pool, asg_id).await? {
             return Err(Fallback("assignment update date ordering validation"));
         }
-    }
-    if let (Some(d), Some(l)) = (new_due, new_lock) {
-        if d > l {
-            return Err(Fallback("assignment update date ordering validation"));
-        }
-    }
-    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
-        if u > l {
-            return Err(Fallback("assignment update date ordering validation"));
-        }
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, due_at_range_errors(true)));
     }
 
     // Validate & plan `assignment_overrides` BEFORE mutating anything.
@@ -3584,6 +3568,30 @@ async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fallback
     }
     let html = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
     canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("assignment description HTML sanitization"))
+}
+
+/// `AssignmentUtil.in_date_range?` failing for `due_date_ok?`: dates compare
+/// to the minute (`due_date_compare_value`), and only a set due date is checked.
+fn due_outside_availability(
+    due: Option<chrono::NaiveDateTime>,
+    unlock: Option<chrono::NaiveDateTime>,
+    lock: Option<chrono::NaiveDateTime>,
+) -> bool {
+    let minute = |t: chrono::NaiveDateTime| t.and_utc().timestamp().div_euclid(60);
+    let Some(d) = due.map(minute) else { return false };
+    unlock.map(minute).is_some_and(|u| d < u) || lock.map(minute).is_some_and(|l| d > l)
+}
+
+/// The 400 body for `due_date_ok?`'s error; an update's `save!` also adds
+/// `invalid_record`.
+fn due_at_range_errors(update: bool) -> Value {
+    let msg = "must be between availability dates";
+    let mut errors = json!({ "due_at": [{ "attribute": "due_at", "message": msg, "type": msg }] });
+    if update {
+        let inv = format!("Validation failed: Due at {msg}");
+        errors["invalid_record"] = json!([{ "attribute": "invalid_record", "message": inv, "type": inv }]);
+    }
+    json!({ "errors": errors })
 }
 
 /// `LinkedAttachmentHandler` for an assignment's `description`.
