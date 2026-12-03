@@ -51,8 +51,9 @@ pub async fn grade_summary_index(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        handle_grade_summary(req, course_id, None)
+        handle_grade_summary(req, headers, course_id, None)
     })
     .await
 }
@@ -62,8 +63,9 @@ pub async fn grade_summary_show(
     Path((course_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        handle_grade_summary(req, course_id, Some(user_id))
+        handle_grade_summary(req, headers, course_id, Some(user_id))
     })
     .await
 }
@@ -441,14 +443,14 @@ async fn read_grades_permissions(
     .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
 }
 
-/// Checks `course.grants_right?(author, :view_all_grades)` via `canvas_policy`
-/// for comment authors on potentially anonymous comments (`SubmissionComment#can_read_author?`).
-async fn authors_with_view_all_grades(
+/// The users `course.grants_any_right?(user, *rights)` holds for, via `canvas_policy`.
+async fn users_granted_any(
     pool: &canvas_db::PgPool,
     fenv: &FlagEnv<'_>,
     shell: &Shell,
     course: &CourseRow,
     author_ids: &[i64],
+    rights: &[&str],
     now: NaiveDateTime,
 ) -> Result<HashSet<i64>, Fallback> {
     if author_ids.is_empty() {
@@ -474,7 +476,7 @@ async fn authors_with_view_all_grades(
         let mut allowed = HashSet::new();
         if let Some(c) = facts.courses.get(&CourseId(course.id)) {
             for uid in &users {
-                if pol.grants(c, Some(*uid), "view_all_grades") {
+                if rights.iter().any(|r| pol.grants(c, Some(*uid), r)) {
                     allowed.insert(uid.0);
                 }
             }
@@ -482,7 +484,7 @@ async fn authors_with_view_all_grades(
         allowed
     })
     .await
-    .map_err(|_| Fallback("gradebooks#grade_summary comment author policy eval"))
+    .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
 }
 
 /// Checks `student_enrollment.grants_right?(me, :read_grades)` via `canvas_policy`.
@@ -513,8 +515,29 @@ struct EffectiveAssignment<'a> {
     due_at: Option<NaiveDateTime>,
 }
 
+/// `render_unauthorized_action` in the course, on the grades tab.
+async fn refuse(req: &Req, shell: &Shell, headers: &axum::http::HeaderMap, ctx: CourseShell) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let env = canvas_db::page_env_store::course_env(pool, ctx.course.id)
+        .await?
+        .ok_or(Fallback("gradebooks#grade_summary course env"))?;
+    let public = env.is_public.unwrap_or(false).then(|| env.name.clone().unwrap_or_default());
+    crate::routes::groups_collab::pages::render_unauthorized_page(
+        req,
+        shell,
+        headers,
+        // nothing calls `js_env` before the refusal: the view's call is the first
+        Box::new(move |p| Page { js_env_from_view: true, ..ctx.page(p) }),
+        public.as_deref(),
+        Some("grades"),
+        false,
+    )
+    .await
+}
+
 async fn handle_grade_summary(
     req: Req,
+    headers: axum::http::HeaderMap,
     raw_course_id: String,
     raw_user_id: Option<String>,
 ) -> Result<Response, Fallback> {
@@ -523,14 +546,6 @@ async fn handle_grade_summary(
     }
     let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, GRADE_SUMMARY_RIGHTS).await?;
-    let elevated = ctx.can("manage_grades") || ctx.can("view_all_grades");
-
-    if raw_user_id.is_none() && elevated {
-        // `GradeSummaryPresenter#user_needs_redirection?`
-        return Ok(found(&format!("{}/courses/{course_id}/gradebook", shell.base_url)));
-    }
-
     let pool = req.ctx.app.db.default_pool();
     let course = db::find_course_by_id(pool, course_id)
         .await?
@@ -544,6 +559,20 @@ async fn handle_grade_summary(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
+    // `GradeSummaryPresenter#user_needs_redirection?`, before the layout's
+    // course shell (Rails renders no page, so writes no badge count row)
+    if raw_user_id.is_none()
+        && !shell.anonymous
+        && course.workflow_state != "deleted"
+        && course.root_account_id == shell.root.id
+        && !users_granted_any(pool, &fenv, &shell, &course, &[me], &["manage_grades", "view_all_grades"], now)
+            .await?
+            .is_empty()
+    {
+        return Ok(found(&format!("{}/courses/{course_id}/gradebook", shell.base_url)));
+    }
+    let ctx = CourseShell::load(&req, &shell, course_id, GRADE_SUMMARY_RIGHTS).await?;
+    let elevated = ctx.can("manage_grades") || ctx.can("view_all_grades");
 
     // Resolve target student enrollment (matching `GradeSummaryPresenter#student_enrollment`)
     let observed_raw = db::grade_summary_observed_students(pool, course_id, me).await?;
@@ -566,7 +595,7 @@ async fn handle_grade_summary(
         let Some(st) =
             db::find_grade_summary_student(pool, course_id, target_uid, elevated).await?
         else {
-            return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
+            return refuse(&req, &shell, &headers, ctx).await;
         };
         st
     } else if !observed_by_user.is_empty() {
@@ -581,7 +610,7 @@ async fn handle_grade_summary(
         sorted[0].clone()
     } else {
         let Some(st) = db::find_grade_summary_student(pool, course_id, me, false).await? else {
-            return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
+            return refuse(&req, &shell, &headers, ctx).await;
         };
         st
     };
@@ -589,7 +618,7 @@ async fn handle_grade_summary(
     // Authorization: `authorized_action(@context, @current_user, :read)` AND
     // `authorized_action(student_enrollment, @current_user, :read_grades)`
     if !ctx.can("read") {
-        return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
+        return refuse(&req, &shell, &headers, ctx).await;
     }
     if !can_read_enrollment_grades(
         pool,
@@ -602,7 +631,7 @@ async fn handle_grade_summary(
     )
     .await?
     {
-        return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
+        return refuse(&req, &shell, &headers, ctx).await;
     }
 
     // Grading periods (`set_current_grading_period`)
@@ -884,12 +913,13 @@ async fn handle_grade_summary(
             }
         }
     }
-    let author_view_all_grades = authors_with_view_all_grades(
+    let author_view_all_grades = users_granted_any(
         pool,
         &fenv,
         &shell,
         &course,
         &maybe_anon_author_ids,
+        &["view_all_grades"],
         now,
     )
     .await?;
