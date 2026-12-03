@@ -225,6 +225,8 @@ async fn record_not_found_page(
     shell: &Shell,
     ctx: CourseShell,
     headers: &axum::http::HeaderMap,
+    // `show_student_view_button?`: the action is in `STUDENT_VIEW_PAGES`
+    student_view_button: Option<String>,
 ) -> Result<Response, Fallback> {
     use axum::http::header;
     let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
@@ -258,6 +260,7 @@ async fn record_not_found_page(
         css_bundles: vec!["not_found_index"],
         env,
         active_tab: Some("assignments"),
+        student_view_button,
         content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
         ..Page::default()
     });
@@ -472,12 +475,13 @@ async fn show_moderate_inner(
     let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
+    // `@context.assignments.find` raises `RecordNotFound`
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Err(Fallback("assignments HTML 404 error page"));
+        return record_not_found_page(&req, &shell, ctx, &headers, None).await;
     };
     if !asg.moderated_grading || asg.workflow_state != "published" {
         // `raise ActiveRecord::RecordNotFound`
-        return record_not_found_page(&req, &shell, ctx, &headers).await;
+        return record_not_found_page(&req, &shell, ctx, &headers, None).await;
     }
 
     let me = shell.user.id;
@@ -650,12 +654,11 @@ async fn peer_reviews_inner(
     let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
-    let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Err(Fallback("assignments HTML 404 error page"));
+    // `@context.assignments.active.find` raises `RecordNotFound`
+    let asg = match store::find_assignment_for_page(pool, course_id, asg_id).await? {
+        Some(a) if a.workflow_state != "deleted" => a,
+        _ => return record_not_found_page(&req, &shell, ctx, &headers, None).await,
     };
-    if asg.workflow_state == "deleted" {
-        return Err(Fallback("assignments HTML 404 error page"));
-    }
 
     if !asg.peer_reviews {
         let loc = format!("{}/courses/{course_id}/assignments/{}", shell.base_url, asg.id);
@@ -1946,8 +1949,13 @@ async fn show_assignment_inner(
         }
     }
 
+    // `@context.assignments.find` raises `RecordNotFound`
     let Some(asg_page) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Err(Fallback("assignments HTML 404 error page"));
+        if borderless {
+            return Err(Fallback("assignments HTML 404 error page borderless"));
+        }
+        let student_view = ctx.can("use_student_view").then(|| format!("/courses/{course_id}/student_view/1"));
+        return record_not_found_page(&req, &shell, ctx, &headers, student_view).await;
     };
     if asg_page.workflow_state == "deleted" {
         return Err(Fallback("assignments#show deleted flash redirect"));
