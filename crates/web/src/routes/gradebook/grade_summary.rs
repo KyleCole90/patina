@@ -1646,7 +1646,12 @@ async fn handle_grade_summary(
         right_side: Some(right_side),
         ..Default::default()
     });
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    // `log_asset_access(["grades", @context], "grades", "other")`
+    canvas_db::courses_rows::log_course_context_access(pool, me, course.id, course.root_account_id, "grades", "other", now)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(res)
 }
 
 fn user_as_json(u: &db::GradeSummaryUserJsonRow) -> Value {
@@ -2437,41 +2442,42 @@ fn render_grade_summary_body(
                 "<tr id=\"grade_info_{}\" class=\"comments grade_details {graded_cls}\" style=\"display: none;\">",
                 a.id
             ));
-            // `should_display_details?`, then `has_grade_distribution? && show_distribution_graph?`
-            if has_comments || has_scoring_details {
+            // `should_display_details?` wraps both the details cell and the
+            // whole comments_thread row; without it the row is `</td></tr>`
+            let should_display_details = has_comments || has_scoring_details;
+            if should_display_details {
                 let dist = a.points_possible.is_some_and(|p| p > 0.0) && !hide;
                 if dist && show_graph {
                     out.push_str(&render_score_details_td(a, sub, stat, fake_student, enhanced_stats));
                 } else {
                     out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\">");
                 }
-            }
-            out.push_str("</tr>\n");
-
-            // `comments_thread_X`
-            out.push_str(&format!(
-                "<tr id=\"comments_thread_{}\" class=\"comments comments_thread {graded_cls}\" style=\"display: none;\"><td colspan=\"6\">",
-                a.id
-            ));
-            if has_comments {
+                out.push_str("</tr>\n");
+                // `comments_thread_X`
                 out.push_str(&format!(
-                    "<table class=\"score_details_table ic-Table ic-Table--condensed\">\
-                     <thead><tr><th>Comments</th><th><a href=\"#\" data-aria=\"comments_thread_{}\" aria-label=\"Close comments\" class=\"screenreader-toggle pull-right\">Close</a></th></tr></thead><tbody>",
+                    "<tr id=\"comments_thread_{}\" class=\"comments comments_thread {graded_cls}\" style=\"display: none;\"><td colspan=\"6\">",
                     a.id
                 ));
-                for c in sub_comments {
-                    let body = html_escape(c.comment.as_deref().unwrap_or(""));
-                    let author_label = comment_author_display
-                        .get(&c.id)
-                        .map(String::as_str)
-                        .unwrap_or("Unknown User");
-                    let author = html_escape(author_label);
-                    let created = format_datetime_string(c.created_at, now, false);
+                if has_comments {
                     out.push_str(&format!(
-                        "<tr><td><span style=\"white-space: pre-wrap;\">{body}</span></td><td>{author}, {created}</td></tr>"
+                        "<table class=\"score_details_table ic-Table ic-Table--condensed\">\
+                         <thead><tr><th>Comments</th><th><a href=\"#\" data-aria=\"comments_thread_{}\" aria-label=\"Close comments\" class=\"screenreader-toggle pull-right\">Close</a></th></tr></thead><tbody>",
+                        a.id
                     ));
+                    for c in sub_comments {
+                        let body = html_escape(c.comment.as_deref().unwrap_or(""));
+                        let author_label = comment_author_display
+                            .get(&c.id)
+                            .map(String::as_str)
+                            .unwrap_or("Unknown User");
+                        let author = html_escape(author_label);
+                        let created = format_datetime_string(c.created_at, now, false);
+                        out.push_str(&format!(
+                            "<tr><td><span style=\"white-space: pre-wrap;\">{body}</span></td><td>{author}, {created}</td></tr>"
+                        ));
+                    }
+                    out.push_str("</tbody></table>");
                 }
-                out.push_str("</tbody></table>");
             }
             out.push_str("</td></tr>\n");
 

@@ -245,24 +245,28 @@ fn grading_period_group_json(
     })
 }
 
-fn section_json(s: &VisibleSectionRow, include_sis: bool) -> Value {
+/// `section_json(section, user, session, [], allow_sis_ids: true)`: the
+/// `as_json(only:)` columns in table order, the SIS ids, and `sis_import_id`
+/// for a user who can manage SIS.
+fn section_json(s: &VisibleSectionRow, course_sis_id: Option<&str>, manage_sis: bool) -> Value {
     let opt_t = |d: Option<chrono::NaiveDateTime>| d.map(|dt| crate::api::json::time(dt.and_utc()));
     let mut m = Map::new();
     m.insert("id".into(), json!(s.id));
-    m.insert("course_id".into(), json!(s.course_id));
     m.insert("name".into(), json!(s.name));
+    m.insert("course_id".into(), json!(s.course_id));
+    m.insert("nonxlist_course_id".into(), json!(s.nonxlist_course_id));
     m.insert("start_at".into(), json!(opt_t(s.start_at)));
     m.insert("end_at".into(), json!(opt_t(s.end_at)));
-    m.insert("created_at".into(), json!(crate::api::json::time(s.created_at.and_utc())));
     m.insert(
         "restrict_enrollments_to_section_dates".into(),
         json!(s.restrict_enrollments_to_section_dates),
     );
-    m.insert("nonxlist_course_id".into(), json!(s.nonxlist_course_id));
-    if include_sis {
-        m.insert("sis_section_id".into(), json!(s.sis_source_id));
-        m.insert("sis_course_id".into(), Value::Null);
-        m.insert("integration_id".into(), json!(s.integration_id));
+    m.insert("created_at".into(), json!(crate::api::json::time(s.created_at.and_utc())));
+    m.insert("sis_section_id".into(), json!(s.sis_source_id));
+    m.insert("sis_course_id".into(), json!(course_sis_id));
+    m.insert("integration_id".into(), json!(s.integration_id));
+    if manage_sis {
+        m.insert("sis_import_id".into(), json!(s.sis_batch_id));
     }
     Value::Object(m)
 }
@@ -573,10 +577,10 @@ async fn handle_gradebook_show(
     };
     let visible_sections =
         db::course_visible_sections(pool, course.id, vis_sec_ids.as_deref()).await?;
-    let include_sis = ctx.can("read_sis") || ctx.can("manage_sis");
+    let manage_sis = ctx.can("manage_sis");
     let sections_val: Vec<Value> = visible_sections
         .iter()
-        .map(|s| section_json(s, include_sis))
+        .map(|s| section_json(s, course.sis_source_id.as_deref(), manage_sis))
         .collect();
 
     // Student groups (`gradebook_group_categories_json`)
@@ -922,7 +926,30 @@ async fn handle_gradebook_show(
         ..Default::default()
     };
     page = ctx.page(page);
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    // `gradebook_column_size_preferences`: `@current_user.save if
+    // @current_user.changed?` (a nil `preferences` loads as {})
+    db::save_unset_user_preferences(pool, me, now).await.map_err(Fallback::after_write)?;
+    log_grades_access(&req, &shell, &course).await?;
+    Ok(res)
+}
+
+/// `log_asset_access(["grades", @context], "grades")` in `gradebooks#show`,
+/// once the page rendered.
+async fn log_grades_access(req: &Req, shell: &Shell, course: &db::CourseRow) -> Result<(), Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    canvas_db::courses_rows::log_course_context_access(
+        pool,
+        shell.user.id,
+        course.id,
+        course.root_account_id,
+        "grades",
+        "unknown",
+        req.ctx.clock.now_naive(),
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 pub(crate) async fn build_grading_periods_json(
@@ -1195,10 +1222,10 @@ async fn render_learning_mastery(
         None
     };
     let visible_sections = db::course_visible_sections(pool, cid, vis_sec_ids.as_deref()).await?;
-    let include_sis = ctx.can("read_sis") || ctx.can("manage_sis");
+    let manage_sis = ctx.can("manage_sis");
     let sections_val: Vec<Value> = visible_sections
         .iter()
-        .map(|s| section_json(s, include_sis))
+        .map(|s| section_json(s, course.sis_source_id.as_deref(), manage_sis))
         .collect();
 
     let conv_folder_id = db::find_or_create_conversation_attachments_folder(pool, me, now).await?;
@@ -1314,7 +1341,9 @@ async fn render_learning_mastery(
         collapse_course_menu: true,
         ..Default::default()
     });
-    page::render(req, shell, page).await
+    let res = page::render(req, shell, page).await?;
+    log_grades_access(req, shell, course).await?;
+    Ok(res)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1526,7 +1555,9 @@ async fn render_enhanced_individual_gradebook(
         raw_env_keys: vec!["GRADEBOOK_OPTIONS.gradebook_csv_progress"],
         ..Default::default()
     });
-    page::render(req, shell, page).await
+    let res = page::render(req, shell, page).await?;
+    log_grades_access(req, shell, course).await?;
+    Ok(res)
 }
 
 fn render_bold_md(raw: &str) -> String {
