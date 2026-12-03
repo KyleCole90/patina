@@ -40,3 +40,29 @@ fn raised_in_rails_too(e: &canvas_db::Error) -> bool {
             | canvas_db::Error::PoolClosed
     )
 }
+
+/// `YAML.load` of a stored column, as Canvas's `SafeYAML` loads it.
+///
+/// Where Psych raises too (a class Canvas doesn't permit), the request gets
+/// Rails' 500 and `ErrorReport`. YAML this decoder doesn't model goes to
+/// Rails; `canvas-core`'s `psych_diff` corpus shows every row Rails wrote in
+/// the slot DBs decodes, so that only happens to hand-made YAML.
+pub fn yaml(raw: &str) -> Result<canvas_core::yaml::Value, Fallback> {
+    canvas_core::yaml::decode(raw).map_err(yaml_err)
+}
+
+/// `.map_err(raised::yaml_err)` on [`canvas_core::yaml::decode`].
+pub fn yaml_err(e: canvas_core::yaml::Error) -> Fallback {
+    if e.raised_in_rails_too() {
+        Fallback::after_write(e)
+    } else {
+        Fallback(YAML_UNMODELED)
+    }
+}
+
+/// `value.as_json` of a value [`yaml`] loaded (`canvas_core::yaml_json`).
+pub fn yaml_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
+    v.as_json().map_err(|_| Fallback(YAML_UNMODELED))
+}
+
+const YAML_UNMODELED: &str = "yaml the Rust decoder doesn't model";

@@ -71,6 +71,41 @@ pub enum Error {
     Unsupported(String),
     InvalidScalar(String),
     TrailingContent,
+    /// A tag naming a class Canvas's `SafeYAML` doesn't permit:
+    /// `Psych::DisallowedClass`, "Tried to load unspecified class: <name>".
+    Disallowed(String),
+}
+
+impl Error {
+    /// The exception class Canvas's `YAML.load` raises on the same input, or
+    /// `"unmodeled"` where Psych would load it but this codec can't.
+    pub fn ruby_class(&self) -> &'static str {
+        match self {
+            Error::Disallowed(_) => "Psych::DisallowedClass",
+            // libyaml accepts some layouts this parser rejects (deeper `- `
+            // lines folded into a plain scalar), so a syntax error here
+            // doesn't prove Psych raises too.
+            Error::Syntax(_)
+            | Error::TrailingContent
+            | Error::InvalidScalar(_)
+            | Error::Empty
+            | Error::Unsupported(_) => "unmodeled",
+        }
+    }
+
+    /// Whether Canvas's Psych raises on this input too, so a request that
+    /// loads it answers Rails' 500 rather than going to Rails.
+    pub fn raised_in_rails_too(&self) -> bool {
+        self.ruby_class() != "unmodeled"
+    }
+
+    /// The `ErrorReport` message Rails records.
+    pub fn ruby_message(&self) -> String {
+        match self {
+            Error::Disallowed(class) => format!("Tried to load unspecified class: {class}"),
+            e => e.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -81,6 +116,7 @@ impl std::fmt::Display for Error {
             Error::Unsupported(s) => write!(f, "unsupported YAML construct: {s}"),
             Error::InvalidScalar(s) => write!(f, "invalid YAML scalar: {s}"),
             Error::TrailingContent => write!(f, "trailing content after YAML document"),
+            Error::Disallowed(c) => write!(f, "Tried to load unspecified class: {c}"),
         }
     }
 }
@@ -422,8 +458,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_document(&mut self) -> Result<Value, Error> {
-        if self.src.trim().is_empty() {
+        if self.src.is_empty() {
             return Err(Error::Empty);
+        }
+        if self.src.trim().is_empty() {
+            return Ok(Value::Nil);
         }
         self.skip_blank_and_comments();
         // Optional %YAML directive
@@ -436,10 +475,16 @@ impl<'a> Parser<'a> {
             }
             self.skip_blank_and_comments();
         }
+        if self.rest().starts_with('\u{feff}') {
+            return Err(Error::Unsupported("byte order mark".into()));
+        }
         if self.is_doc_start() {
             self.pos += 3;
-            if self.peek() == Some(b' ') {
-                self.pos += 1;
+            self.skip_spaces();
+            if self.peek() == Some(b'#') {
+                while !matches!(self.peek(), None | Some(b'\n')) {
+                    self.pos += 1;
+                }
             }
         }
 
@@ -461,10 +506,10 @@ impl<'a> Parser<'a> {
         };
 
         self.skip_blank_and_comments();
-        if self.is_doc_end() {
-            self.pos += 3;
-            self.consume_line_end()?;
-            self.skip_blank_and_comments();
+        // Psych.load returns the first document; what follows its end marker
+        // or the next `---` is never revived.
+        if self.is_doc_end() || self.is_doc_start() {
+            return Ok(val);
         }
         if !self.eof() {
             return Err(Error::TrailingContent);
@@ -564,7 +609,11 @@ impl<'a> Parser<'a> {
                 return Ok(v);
             }
             let next_indent = self.line_indent();
-            if (next_indent as isize) <= parent_indent {
+            // `key: &1` with its block sequence at the key's own indent
+            let seq_at_parent = next_indent as isize == parent_indent
+                && self.peek_at(next_indent) == Some(b'-')
+                && matches!(self.peek_at(next_indent + 1), None | Some(b' ' | b'\n' | b'\r'));
+            if (next_indent as isize) <= parent_indent && !seq_at_parent {
                 let v = self.apply_tag_scalar(props.tag.as_deref(), "", false)?;
                 self.register_anchor(&props.anchor, &v);
                 return Ok(v);
@@ -831,16 +880,22 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(), None | Some(b'\n' | b'\r' | b'#')) {
                     self.consume_line_end()?;
                     let val = self.parse_mapping_value_next_line(indent)?;
-                    entries.push((key, val));
+                    insert_entry(&mut entries, key, val);
                 } else {
                     self.pos = save;
+                    // libyaml: "mapping values are not allowed in this context"
+                    if self.peek() != Some(b'*') && self.looks_like_mapping_key() {
+                        return Err(Error::Syntax(
+                            "mapping values are not allowed in this context".into(),
+                        ));
+                    }
                     let val = self.parse_node(indent as isize, true)?;
-                    entries.push((key, val));
+                    insert_entry(&mut entries, key, val);
                 }
             } else if matches!(self.peek(), None | Some(b'\n' | b'\r')) {
                 self.consume_line_end()?;
                 let val = self.parse_mapping_value_next_line(indent)?;
-                entries.push((key, val));
+                insert_entry(&mut entries, key, val);
             } else {
                 return Err(Error::Syntax(format!(
                     "expected space or newline after ':' at offset {}",
@@ -977,7 +1032,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_flow_node()?
             };
-            entries.push((key, val));
+            insert_entry(&mut entries, key, val);
             self.skip_flow_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -1468,9 +1523,10 @@ impl<'a> Parser<'a> {
                     tokenize_scalar(raw)
                 }
             }
-            Some("!str") | Some("!!str") | Some("tag:yaml.org,2002:str") => Ok(Value::Str(raw.to_string())),
+            Some("!") if raw.is_empty() => Ok(Value::Nil),
+            Some("!") | Some("!ruby/string") | Some("!str") | Some("!!str") | Some("tag:yaml.org,2002:str") => Ok(Value::Str(raw.to_string())),
             Some("!!null") | Some("tag:yaml.org,2002:null") => Ok(Value::Nil),
-            Some("!ruby/symbol") => Ok(Value::Symbol(raw.to_string())),
+            Some("!ruby/symbol") | Some("!ruby/sym") => Ok(Value::Symbol(raw.to_string())),
             Some("!ruby/object:BigDecimal") => {
                 parse_bigdecimal(raw)?;
                 Ok(Value::BigDecimal(raw.to_string()))
@@ -1488,13 +1544,14 @@ impl<'a> Parser<'a> {
                     .map_err(|_| Error::InvalidScalar(format!("invalid base64 in !binary")))?;
                 Ok(Value::Binary(decoded))
             }
+            Some("!ruby/regexp") => Err(Error::Disallowed("Regexp".into())),
             Some(t) => Err(Error::Unsupported(format!("scalar tag {t}"))),
         }
     }
 
     fn apply_tag_seq(&self, tag: Option<&str>, items: Vec<Value>) -> Result<Value, Error> {
         match tag {
-            None => Ok(Value::Array(items)),
+            None | Some("!!seq") | Some("!ruby/array") => Ok(Value::Array(items)),
             Some(t) => Err(Error::Unsupported(format!("sequence tag {t}"))),
         }
     }
@@ -1505,14 +1562,25 @@ impl<'a> Parser<'a> {
         entries: Vec<(Value, Value)>,
     ) -> Result<Value, Error> {
         match tag {
-            None => Ok(Value::Hash(entries)),
-            Some("!ruby/hash:ActiveSupport::HashWithIndifferentAccess") => {
+            None | Some("!!map") | Some("!ruby/hash:Hash") => Ok(Value::Hash(entries)),
+            // `WeakParametersOverride` in ~safe_yaml.rb
+            Some("!ruby/hash:ActiveSupport::HashWithIndifferentAccess")
+            | Some("!ruby/hash:WeakParameters") => {
                 Ok(Value::HashWithIndifferentAccess(entries))
+            }
+            Some("!ruby/range") => Err(Error::Disallowed("Range".into())),
+            Some(t) if t == "!ruby/struct" || t.starts_with("!ruby/struct:") => {
+                Err(Error::Disallowed(
+                    t.strip_prefix("!ruby/struct:").unwrap_or("Struct").into(),
+                ))
             }
             Some(t) if t.starts_with("!ruby/object:") => {
                 let class = t["!ruby/object:".len()..].to_string();
                 if class.is_empty() {
                     return Err(Error::Unsupported("empty !ruby/object class".into()));
+                }
+                if !PERMITTED_OBJECTS.contains(&class.as_str()) {
+                    return Err(Error::Disallowed(class));
                 }
                 Ok(Value::Object {
                     class,
@@ -1521,6 +1589,53 @@ impl<'a> Parser<'a> {
             }
             Some(t) => Err(Error::Unsupported(format!("mapping tag {t}"))),
         }
+    }
+}
+
+/// `!ruby/object:` classes in Canvas's `ADDITIONAL_ALLOWED_CLASSES`
+/// (`config/initializers/~safe_yaml.rb`), the classes an ActiveRecord YAML
+/// column loads. Any other class raises `Psych::DisallowedClass`.
+const PERMITTED_OBJECTS: &[&str] = &[
+    "Set",
+    "ActiveSupport::TimeWithZone",
+    "ActiveSupport::TimeZone",
+    "Mime::Type",
+    "Mime::NullType",
+    "OpenObject",
+    "OpenStruct",
+    "URI::HTTP",
+    "URI::HTTPS",
+];
+
+/// `hash[key] = val` as Psych's `revive_hash` does it: a repeated key keeps
+/// its first position and takes the last value, and a `<<` key whose value is
+/// a hash (or a list of hashes) merges them in.
+fn insert_entry(entries: &mut Vec<(Value, Value)>, key: Value, val: Value) {
+    if key == Value::Str("<<".into()) {
+        let merged = match &val {
+            Value::Hash(e) | Value::HashWithIndifferentAccess(e) => Some(e.clone()),
+            // `val.reverse_each { |v| h.merge!(v) }`: earlier hashes win
+            Value::Array(items) if items.iter().all(|i| i.as_hash().is_some()) => {
+                let mut h = Vec::new();
+                for i in items.iter().rev() {
+                    for (k, v) in i.as_hash().unwrap() {
+                        insert_entry(&mut h, k.clone(), v.clone());
+                    }
+                }
+                Some(h)
+            }
+            _ => None,
+        };
+        if let Some(merged) = merged {
+            for (k, v) in merged {
+                insert_entry(entries, k, v);
+            }
+            return;
+        }
+    }
+    match entries.iter_mut().find(|(k, _)| *k == key) {
+        Some(slot) => slot.1 = val,
+        None => entries.push((key, val)),
     }
 }
 
@@ -1872,28 +1987,29 @@ fn parse_sexagesimal(s: &str) -> Option<Value> {
             return None;
         }
     }
+    // Psych sums `n.to_i * 60 ** (e - 2).abs` over the `:` parts (sign on
+    // the first part only), so "1:30" is 5400, not 90.
+    let _ = neg;
+    let parts: Vec<&str> = s.split(':').collect();
+    let weight = |e: usize| 60i64.pow((e as i64 - 2).unsigned_abs() as u32);
+    let clean = |p: &str| p.chars().filter(|&c| c != '_').collect::<String>();
     if let Some(frac) = frac_part {
         if !frac.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
             return None;
         }
         let mut total = 0.0f64;
-        for seg in &segs {
-            let clean: String = seg.chars().filter(|&c| c != '_').collect();
-            total = total * 60.0 + clean.parse::<f64>().ok()?;
+        for (e, p) in parts.iter().enumerate() {
+            let p = clean(p);
+            let p = if p.ends_with('.') { format!("{p}0") } else { p };
+            total += p.parse::<f64>().ok()? * weight(e) as f64;
         }
-        if !frac.is_empty() {
-            let clean: String = frac.chars().filter(|&c| c != '_').collect();
-            let f: f64 = format!("0.{clean}").parse().ok()?;
-            total += f;
-        }
-        return Some(Value::Float(if neg { -total } else { total }));
+        return Some(Value::Float(total));
     }
     let mut total = 0i64;
-    for seg in &segs {
-        let clean: String = seg.chars().filter(|&c| c != '_').collect();
-        total = total.checked_mul(60)?.checked_add(clean.parse::<i64>().ok()?)?;
+    for (e, p) in parts.iter().enumerate() {
+        total = total.checked_add(clean(p).parse::<i64>().ok()?.checked_mul(weight(e))?)?;
     }
-    Some(Value::Int(if neg { -total } else { total }))
+    Some(Value::Int(total))
 }
 
 fn parse_psych_float(s: &str) -> Option<f64> {
@@ -2094,6 +2210,7 @@ impl Emitter {
 
     fn emit_inline_value(&mut self, value: &Value, indent: usize, is_key: bool) {
         match value {
+            Value::Nil if is_key => self.push_str("! ''"),
             Value::Nil => {}
             Value::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
             Value::Int(n) => {
@@ -2658,11 +2775,29 @@ fn is_ruby_block_value(v: &RubyValue) -> bool {
     }
 }
 
+/// `s.match?(/^[^[:word:]][^"]*$/)` with Ruby's multiline `^` and `$`.
+fn matches_nonword_line(s: &str) -> bool {
+    let starts = std::iter::once(0).chain(s.match_indices('\n').map(|(i, _)| i + 1));
+    starts.into_iter().any(|p| {
+        let Some(c) = s[p..].chars().next() else {
+            return false;
+        };
+        if is_ruby_word(c) {
+            return false;
+        }
+        let rest = &s[p + c.len_utf8()..];
+        let upto = rest.find('"').unwrap_or(rest.len());
+        upto == rest.len() || rest[..upto].contains('\n')
+    })
+}
+
 /// Psych's `YAMLTree#visit_String` tag + style selection.
 fn psych_string_style(s: &str) -> (Option<&'static str>, ScalarStyle) {
     // 1. Contains '\n' before the last character (`/\n(?!\Z)/`)
-    if let Some(nl) = s.find('\n')
-        && nl + 1 < s.len()
+    // (`\Z` also matches before a final newline, so "a\n\n" doesn't match)
+    if s
+        .match_indices('\n')
+        .any(|(i, _)| !matches!(&s[i + 1..], "" | "\n"))
     {
         return (None, ScalarStyle::Literal);
     }
@@ -2675,10 +2810,8 @@ fn psych_string_style(s: &str) -> (Option<&'static str>, ScalarStyle) {
         return (None, ScalarStyle::DoubleQuoted);
     }
     // 4. `/^[^[:word:]][^"]*$/`
-    if let Some(first) = s.chars().next()
-        && !is_ruby_word(first)
-        && !s.contains('"')
-    {
+    //    (`^` and `$` are line anchors, and `[^[:word:]]` matches `\n` too)
+    if matches_nonword_line(s) {
         return (None, ScalarStyle::DoubleQuoted);
     }
     // 5. `!(String === @ss.tokenize(o)) || /\A0[0-7]*[89]/.match?(o)`

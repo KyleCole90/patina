@@ -13,6 +13,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib"] }
 hmac = "0.12"
 # ICU sort keys for `Canvas::ICU.collation_key` (see icu_collation.rs).
 icu_collator = "2.4"
+serde_json = "1"
 sha1 = "0.10"
 
 [dev-dependencies]

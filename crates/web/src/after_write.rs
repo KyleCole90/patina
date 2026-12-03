@@ -74,6 +74,9 @@ fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
         let (ar, pg_class) = classes(&p.code);
         return (ar.to_string(), format!("{pg_class}: {pg} caused by {pg}"));
     }
+    if let Some(e) = e.downcast_ref::<canvas_core::yaml::Error>() {
+        return (e.ruby_class().to_string(), e.ruby_message());
+    }
     if let Some(canvas_jobs::queue::EnqueueError::Invalid(m)) =
         e.downcast_ref::<canvas_jobs::queue::EnqueueError>()
     {

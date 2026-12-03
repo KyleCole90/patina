@@ -132,38 +132,14 @@ fn ruby_yaml_decodes_to_described_value_and_reencodes_identically() {
 }
 
 #[test]
-fn yaml_outside_the_subset_is_an_error() {
-    let fixtures = fixture("yaml_unsupported.json");
-    let list = fixtures.as_array().unwrap();
-    for f in list {
-        let name = f["name"].as_str().unwrap();
-        let src = f["yaml"].as_str().unwrap();
-        let res = yaml::decode(src);
-        assert!(res.is_err(), "{name}: unexpectedly decoded to {res:?}");
-    }
-    assert!(list.len() >= 15);
-}
-
-#[test]
-fn unsupported_yaml_errors_are_typed() {
+fn errors_say_whether_rails_raises_too() {
     assert_eq!(yaml::decode(""), Err(Error::Empty));
-    assert_eq!(yaml::decode("   \n"), Err(Error::Empty));
-    assert!(matches!(
-        yaml::decode("--- !ruby/regexp /abc/\n"),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(
-        yaml::decode("--- !ruby/object:BigDecimal bad\n"),
-        Err(Error::InvalidScalar(_))
-    ));
-    assert_eq!(
-        yaml::decode("--- 1\n...\nextra\n"),
-        Err(Error::TrailingContent)
-    );
-    assert!(matches!(
-        yaml::decode("--- \"unterminated\n"),
-        Err(Error::Syntax(_))
-    ));
+    assert_eq!(yaml::decode("   \n"), Ok(Value::Nil));
+    let e = yaml::decode("--- !ruby/regexp /abc/\n").unwrap_err();
+    assert!(e.raised_in_rails_too());
+    assert_eq!(e.ruby_message(), "Tried to load unspecified class: Regexp");
+    assert_eq!(yaml::decode("--- 1\n...\nextra\n"), Ok(Value::Int(1)));
+    assert!(!yaml::decode("--- \"unterminated\n").unwrap_err().raised_in_rails_too());
 }
 
 #[test]
@@ -357,4 +333,78 @@ fn rust_made() -> Json {
         .collect();
 
     json!(out)
+}
+
+/// `fixtures/psych_diff.json` (`fixtures/psych_diff.rb`): real rows from the
+/// slot DBs plus edge cases, as Canvas's Psych loads them. Rust must decode
+/// what Psych decodes to the same value, re-dump it the way Psych does, and
+/// fail with the same Ruby exception class where Psych raises.
+#[test]
+fn decodes_and_fails_like_canvas_psych() {
+    let fixtures = fixture("psych_diff.json");
+    let list = fixtures.as_array().unwrap();
+    let mut failures = Vec::new();
+    let mut unmodeled = Vec::new();
+    for f in list {
+        let name = f["source"].as_str().unwrap();
+        let src = f["yaml"].as_str().unwrap();
+        let got = yaml::decode(src);
+        match (&f["error"], got) {
+            (Json::String(class), Ok(v)) => failures.push(format!(
+                "{name}: Rails raised {class}, Rust decoded {}\n  {src:?}",
+                describe(&v)
+            )),
+            // Rust hands it to Rails, which raises: the same outcome.
+            (Json::String(_), Err(e)) if !e.raised_in_rails_too() => {}
+            (Json::String(class), Err(e)) => {
+                if e.ruby_class() != class {
+                    failures.push(format!(
+                        "{name}: Rails raised {class}, Rust {} ({e})\n  {src:?}",
+                        e.ruby_class()
+                    ));
+                }
+            }
+            // Psych loads it and Rust can't: the caller keeps falling back.
+            (_, Err(e)) if !e.raised_in_rails_too() => unmodeled.push(format!("{name}: {e:?}")),
+            (_, Err(e)) => failures.push(format!(
+                "{name}: Rails loaded it, Rust raised {} ({e:?})\n  {src:?}",
+                e.ruby_class()
+            )),
+            (_, Ok(v)) => {
+                if describe(&v) != f["value"] {
+                    failures.push(format!(
+                        "{name}: value\n  rails: {}\n  rust:  {}\n  {src:?}",
+                        f["value"],
+                        describe(&v)
+                    ));
+                    continue;
+                }
+                // Psych re-dumps shared objects with anchors; Rust's `Value`
+                // has no identity, so only alias-free documents compare.
+                let dump = f["dump"].as_str().unwrap();
+                if !dump.contains(" &1") && yaml::encode(&v) != dump {
+                    failures.push(format!(
+                        "{name}: dump\n  rails: {:?}\n  rust:  {:?}",
+                        f["dump"],
+                        yaml::encode(&v)
+                    ));
+                }
+                match (&f["json"], v.as_json()) {
+                    (Json::Null, _) if !f["json_error"].is_null() => {}
+                    (want, Ok(got)) if *want == got => {}
+                    (want, got) => failures.push(format!(
+                        "{name}: as_json\n  rails: {want}\n  rust:  {got:?}"
+                    )),
+                }
+            }
+        }
+    }
+    eprintln!("{} cases Psych loads that Rust leaves to Rails:\n{}", unmodeled.len(), unmodeled.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ from Psych:\n{}",
+        failures.len(),
+        list.len(),
+        failures.join("\n")
+    );
 }
