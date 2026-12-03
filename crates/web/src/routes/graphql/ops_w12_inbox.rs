@@ -13,6 +13,7 @@
 //!   sections, or recipients outside the course,
 //! - context recipients outside course contexts, attachments and media.
 
+use super::raised::db_err;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -242,9 +243,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: inbox mutation db error")
-}
 
 fn str_list(v: Option<&Value>) -> Result<Vec<String>, Fallback> {
     match v {

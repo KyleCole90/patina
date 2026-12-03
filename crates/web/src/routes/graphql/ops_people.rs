@@ -1,5 +1,6 @@
 //! `getCoursePeopleQuery` GraphQL resolver (`ui/features/course_people_new/graphql/Queries.tsx`).
 
+use super::raised::db_err;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -173,9 +174,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: db error")
-}
 
 fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
     if include {
@@ -336,7 +334,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -399,7 +397,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !perms.can_read_course {
         let mut data = Map::new();

@@ -20,6 +20,8 @@
 //! 18. `RejectEnrollmentInvitation`
 //! 20. `SetOverrideStatusMutation`
 
+use super::variables::required_variable;
+use super::raised::db_err;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -1525,13 +1527,13 @@ async fn ensure_utc_tz(req: &GqlRequest, reason: &'static str) -> Result<(), Fal
     let pool = req.call.ctx.app.db.default_pool();
     let user_tz = gdb::user_time_zone(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if !is_utc_tz(user_tz.as_deref()) {
         return Err(Fallback(reason));
     }
     let root_tz = gio::account_default_time_zone(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if !is_utc_tz(root_tz.as_deref()) {
         return Err(Fallback(reason));
     }
@@ -1578,14 +1580,14 @@ async fn current_course_ids_for_dashboard(
     let pool = req.call.ctx.app.db.default_pool();
     let rows = gdb_dash::dashboard_enrollments_for_user(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let root_id = req.call.ctx.domain_root_account.id;
     let student_only = !gdb_dash::user_has_non_student_role_in_root(pool, user_id, root_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut course_ids = Vec::new();
     let mut seen = HashSet::new();
@@ -1659,7 +1661,7 @@ async fn load_readable_course(
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Ok(None);
     };
@@ -1670,7 +1672,7 @@ async fn load_readable_course(
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1683,7 +1685,7 @@ async fn load_readable_course(
                 .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_read {
         return Ok(None);
     }
@@ -1708,7 +1710,7 @@ async fn course_has_any_right(
                 .is_some_and(|c| rights.iter().any(|r| p.grants(c, Some(UserId(req.user_id)), r)))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))
+        .map_err(db_err)
 }
 
 fn parse_allowed_services(raw: Option<&str>) -> HashSet<String> {
@@ -1750,7 +1752,7 @@ pub(super) async fn avatar_url_for_user(
     let pool = req.call.ctx.app.db.default_pool();
     let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let allowed = parse_allowed_services(
         root_layout
             .as_ref()
@@ -1809,7 +1811,7 @@ fn graphql_exec_error(req: &GqlRequest, field: &str, message: &str) -> Outcome {
 
 async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: GetRecentGrades missing userId"));
+        return required_variable(req, "userId");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetRecentGrades non-numeric userId"));
@@ -1838,14 +1840,14 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     let (user_for_submissions, mut active_course_ids) = if let Some(obs_id) = observed_uid {
         if !gdb_dash::user_exists(pool, obs_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return ok_empty_recent_grades(req, target_uid, include_typename);
         }
         let obs_courses: HashSet<i64> =
             gdb_dash::observer_course_ids_for_student(pool, req.user_id, obs_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
                 .into_iter()
                 .collect();
         let student_courses = current_course_ids_for_dashboard(req, obs_id, now).await?;
@@ -1873,10 +1875,10 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     let start_at = now - TimeDelta::weeks(4);
     let mut rows = gw6::recent_graded_submissions(pool, user_for_submissions, &active_course_ids, start_at, 20)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let commented = gw6::recent_commented_submissions(pool, user_for_submissions, &active_course_ids, start_at, 20)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     rows.extend(commented);
 
     // Match Rails: `sort_by { |t| t.last_comment_at || t.created_at }.reverse.uniq`
@@ -1897,7 +1899,7 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
             if !acct_checkpoints.contains_key(&r.course_account_id) {
                 let target = Target::account(&env, r.course_account_id)
                     .await
-                    .map_err(|_| Fallback("graphql: flag eval error"))?;
+                    .map_err(db_err)?;
                 let enabled = env
                     .feature_enabled(&target, "discussion_checkpoints")
                     .await
@@ -2049,7 +2051,7 @@ fn ok_empty_recent_grades(req: &GqlRequest, target_uid: i64, include_typename: b
 
 async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userID") else {
-        return Err(Fallback("graphql: GetUserGroups missing userID"));
+        return required_variable(req, "userID");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetUserGroups non-numeric userID"));
@@ -2061,7 +2063,7 @@ async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Out
     let pool = req.call.ctx.app.db.default_pool();
     let groups = gw6::user_current_groups(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let course_ids: Vec<i64> = groups
         .iter()
@@ -2075,7 +2077,7 @@ async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Out
         let now = req.call.ctx.clock.now_naive();
         let rows = gdb_dash::dashboard_enrollments_for_user(pool, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let mut ok = HashSet::new();
         for r in &rows {
             if !course_ids.contains(&r.course_id) {
@@ -2141,7 +2143,7 @@ async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Out
 
 async fn handle_external_tools(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseID") else {
-        return Err(Fallback("graphql: ExternalTools missing courseID"));
+        return required_variable(req, "courseID");
     };
     let course_id = parse_relay_or_legacy_id(&raw_cid, "Course")
         .map_err(|_| Fallback("graphql: ExternalTools invalid courseID"))?;
@@ -2155,7 +2157,7 @@ async fn handle_external_tools(req: &GqlRequest, include_typename: bool) -> Outc
     let pool = req.call.ctx.app.db.default_pool();
     let chain: Vec<i64> = adb::account_chain(pool, course.account_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .into_iter()
         .map(|a| a.id)
         .collect();
@@ -2166,7 +2168,7 @@ async fn handle_external_tools(req: &GqlRequest, include_typename: bool) -> Outc
         "homework_submission",
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(db_err)?;
 
     if !tools.is_empty() {
         // Context controls & LTI environment overrides can affect non-empty tool lists;
@@ -2229,7 +2231,7 @@ fn extract_tool_icon_url(settings: Option<&str>) -> Option<String> {
 
 async fn handle_get_user_enrollments(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: GetUserEnrollments missing userId"));
+        return required_variable(req, "userId");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetUserEnrollments non-numeric userId"));
@@ -2241,7 +2243,7 @@ async fn handle_get_user_enrollments(req: &GqlRequest, include_typename: bool) -
     let pool = req.call.ctx.app.db.default_pool();
     let rows = gw6::user_current_enrollments_ordered(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut enrs = Vec::with_capacity(rows.len());
     for r in rows {
@@ -2284,7 +2286,7 @@ async fn handle_get_user_enrollments(req: &GqlRequest, include_typename: bool) -
 
 async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: GetUserConversations missing userId"));
+        return required_variable(req, "userId");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetUserConversations non-numeric userId"));
@@ -2316,12 +2318,12 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
         None,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(db_err)?;
 
     if !cps.is_empty() {
         let horizon_courses = gio::horizon_student_course_ids(pool, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if !horizon_courses.is_empty() {
             let horizon_tags: HashSet<String> = horizon_courses
                 .into_iter()
@@ -2340,12 +2342,12 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
 
     let convs = inbox_store::find_conversations(pool, &page_conv_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let conv_map: HashMap<i64, ConversationRow> = convs.into_iter().map(|c| (c.id, c)).collect();
 
     let all_parts = gio::conversation_participants_by_conversation_ids(pool, &page_conv_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut parts_by_conv: HashMap<i64, Vec<gio::ConversationParticipantBriefRow>> = HashMap::new();
     for p in all_parts {
         parts_by_conv.entry(p.conversation_id).or_default().push(p);
@@ -2353,7 +2355,7 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
 
     let latest_msgs = gio::latest_visible_message_per_conversation(pool, req.user_id, &page_conv_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let latest_msg_map: HashMap<i64, gio::VisibleConversationMessageRow> = latest_msgs
         .into_iter()
         .map(|m| (m.conversation_id, m))
@@ -2374,7 +2376,7 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
     needed_user_ids.dedup();
     let users = inbox_store::users_by_ids(pool, &needed_user_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let user_map: HashMap<i64, UserBrief> = users.into_iter().map(|u| (u.id, u)).collect();
 
     let mut avatar_cache: HashMap<i64, Option<String>> = HashMap::new();
@@ -2488,7 +2490,7 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
 
 async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: ObserversForStudents missing courseId"));
+        return required_variable(req, "courseId");
     };
     let course_id = parse_relay_or_legacy_id(&raw_cid, "Course")
         .map_err(|_| Fallback("graphql: ObserversForStudents invalid courseId"))?;
@@ -2520,7 +2522,7 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
     let pool = req.call.ctx.app.db.default_pool();
     if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     {
         return Err(Fallback("graphql: ObserversForStudents section-limited"));
     }
@@ -2548,7 +2550,7 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
 
     let rows = gw6::active_observers_for_students(pool, course.id, &student_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -2626,7 +2628,7 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
     let flag_on = if let Some(sa_id) = env.site_admin_id {
         let site_admin_target = Target::account(&env, sa_id)
             .await
-            .map_err(|_| Fallback("graphql: flag eval error"))?;
+            .map_err(db_err)?;
         env.feature_enabled(&site_admin_target, "custom_gradebook_statuses")
             .await
             .unwrap_or(false)
@@ -2649,7 +2651,7 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
     let can_manage = flags
@@ -2661,7 +2663,7 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
                 .is_some_and(|a| p.grants(a, Some(UserId(req.user_id)), "manage"))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_manage {
         return graphql_exec_error(req, "upsertCustomGradeStatus", "Insufficient permissions");
     }
@@ -2673,7 +2675,7 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
 
     let active_statuses = gw6::active_custom_grade_statuses_for_root(pool, root_account_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let row = if let Some(id) = existing_id {
         let Some(existing) = active_statuses.iter().find(|s| s.id == id) else {
@@ -2728,7 +2730,7 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
 
 async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: DeleteCustomGradingStatus missing id"));
+        return required_variable(req, "id");
     };
     let id = parse_legacy_id(&raw_id)
         .ok_or(Fallback("graphql: DeleteCustomGradingStatus invalid id"))?;
@@ -2738,7 +2740,7 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
     let flag_on = if let Some(sa_id) = env.site_admin_id {
         let site_admin_target = Target::account(&env, sa_id)
             .await
-            .map_err(|_| Fallback("graphql: flag eval error"))?;
+            .map_err(db_err)?;
         env.feature_enabled(&site_admin_target, "custom_gradebook_statuses")
             .await
             .unwrap_or(false)
@@ -2755,7 +2757,7 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
 
     let Some(status) = gw6::find_active_custom_grade_status(pool, id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "deleteCustomGradeStatus", "custom grade status not found");
     };
@@ -2767,7 +2769,7 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
     let can_manage = flags
@@ -2779,7 +2781,7 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
                 .is_some_and(|a| p.grants(a, Some(UserId(req.user_id)), "manage"))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_manage {
         return graphql_exec_error(req, "deleteCustomGradeStatus", "Insufficient permissions");
     }
@@ -2804,7 +2806,7 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
 
 async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: CreateCommentBankItem missing courseId"));
+        return required_variable(req, "courseId");
     };
     let Some(comment) = req.variables.get("comment").and_then(Value::as_str) else {
         return Err(Fallback("graphql: CreateCommentBankItem missing comment"));
@@ -2818,7 +2820,7 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "createCommentBankItem", "Course not found");
     };
@@ -2833,7 +2835,7 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     if !course_has_any_right(req, &facts, course.id, &["manage_grades"]).await? {
         return graphql_exec_error(req, "createCommentBankItem", "Insufficient permissions");
     }
@@ -2867,7 +2869,7 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
 
 async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: UpdateCommentBankItem missing id"));
+        return required_variable(req, "id");
     };
     let Some(comment) = req.variables.get("comment").and_then(Value::as_str) else {
         return Err(Fallback("graphql: UpdateCommentBankItem missing comment"));
@@ -2881,7 +2883,7 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
     let pool = req.call.ctx.app.db.default_pool();
     let Some(existing) = gw6::find_active_comment_bank_item(pool, id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "updateCommentBankItem", "Record not found");
     };
@@ -2911,7 +2913,7 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
 
 async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: DeleteCommentBankItem missing id"));
+        return required_variable(req, "id");
     };
     let id = parse_relay_or_legacy_id(&raw_id, "CommentBankItem")
         .map_err(|_| Fallback("graphql: DeleteCommentBankItem invalid id"))?;
@@ -2919,7 +2921,7 @@ async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: boo
     let pool = req.call.ctx.app.db.default_pool();
     let Some(existing) = gw6::find_active_comment_bank_item(pool, id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "deleteCommentBankItem", "Unable to find CommentBankItem");
     };
@@ -2948,10 +2950,10 @@ async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: boo
 
 async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: SetAssignmentPostPolicy missing assignmentId"));
+        return required_variable(req, "assignmentId");
     };
     let Some(post_manually) = var_bool(&req.variables, "postManually") else {
-        return Err(Fallback("graphql: SetAssignmentPostPolicy missing postManually"));
+        return required_variable(req, "postManually");
     };
     // `String#blank?`
     let post_comments_at = var_str(&req.variables, "postCommentsAt").filter(|s| !s.trim().is_empty());
@@ -2964,7 +2966,7 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = gw6::find_assignment_for_post_policy(pool, assignment_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(
             req,
@@ -2980,7 +2982,7 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     if !course_has_any_right(req, &facts, asgn.context_id, &["manage_grades"]).await? {
         return graphql_exec_error(req, "setAssignmentPostPolicy", "Insufficient permissions");
     }
@@ -3008,7 +3010,7 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
         if let Some(sa_id) = env.site_admin_id {
             let site_admin_target = Target::account(&env, sa_id)
                 .await
-                .map_err(|_| Fallback("graphql: flag eval error"))?;
+                .map_err(db_err)?;
             env.feature_enabled(&site_admin_target, "scheduled_feedback_releases")
                 .await
                 .unwrap_or(false)
@@ -3044,7 +3046,7 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
 
     let prior_manual = gw6::assignment_post_policy_manual(pool, asgn.context_id, asgn.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let (pp_id, saved_pm) = gw6::upsert_assignment_post_policy(
         pool,
         asgn.context_id,
@@ -3110,10 +3112,10 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
 
 async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: UpdateRubricArchivedState missing id"));
+        return required_variable(req, "id");
     };
     let Some(archived) = var_bool(&req.variables, "archived") else {
-        return Err(Fallback("graphql: UpdateRubricArchivedState missing archived"));
+        return required_variable(req, "archived");
     };
     let rubric_id = parse_legacy_id(&raw_id)
         .ok_or(Fallback("graphql: UpdateRubricArchivedState invalid id"))?;
@@ -3121,7 +3123,7 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
     let pool = req.call.ctx.app.db.default_pool();
     let Some(rubric) = gw6::find_rubric_for_archive(pool, rubric_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "updateRubricArchivedState", "Rubric not found");
     };
@@ -3139,7 +3141,7 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
             };
             let facts = load_groups(pool, &scope)
                 .await
-                .map_err(|_| Fallback("graphql: policy load error"))?;
+                .map_err(db_err)?;
             let can = flags
                 .settle(&env, |f| {
                     let p = Policy::new(&facts, f, now);
@@ -3149,11 +3151,11 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
                         .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "manage_rubrics"))
                 })
                 .await
-                .map_err(|_| Fallback("graphql: policy eval error"))?;
+                .map_err(db_err)?;
             let Some(course_target) =
                 Target::load(&env, canvas_db::feature_flags::ContextRef::Course(rubric.context_id))
                     .await
-                    .map_err(|_| Fallback("graphql: flag eval error"))?
+                    .map_err(db_err)?
             else {
                 return Err(Fallback("graphql: flag target missing"));
             };
@@ -3171,7 +3173,7 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
             };
             let facts = load_groups(pool, &scope)
                 .await
-                .map_err(|_| Fallback("graphql: policy load error"))?;
+                .map_err(db_err)?;
             let can = flags
                 .settle(&env, |f| {
                     let p = Policy::new(&facts, f, now);
@@ -3181,10 +3183,10 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
                         .is_some_and(|a| p.grants(a, Some(UserId(req.user_id)), "manage_rubrics"))
                 })
                 .await
-                .map_err(|_| Fallback("graphql: policy eval error"))?;
+                .map_err(db_err)?;
             let acct_target = Target::account(&env, rubric.context_id)
                 .await
-                .map_err(|_| Fallback("graphql: flag eval error"))?;
+                .map_err(db_err)?;
             let enh = env
                 .feature_enabled(&acct_target, "enhanced_rubrics")
                 .await
@@ -3252,7 +3254,7 @@ async fn handle_update_learner_dashboard_tab_selection(
     let pool = req.call.ctx.app.db.default_pool();
     let user_row = ddb::user_prefs(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
 
     let mut prefs_pairs: Vec<(YVal, YVal)> = match user_row.preferences.as_deref() {
@@ -3391,14 +3393,14 @@ async fn handle_update_widget_dashboard_layout(
     let env = flag_env(&req.call).await?;
     let root_target = Target::account(&env, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     let is_educator = env
         .feature_enabled(&root_target, "educator_dashboard")
         .await
         .unwrap_or(false)
         && gdb_dash::is_educator_dashboard_user(pool, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
     let pref_key = if is_educator {
         "educator_dashboard_config"
     } else {
@@ -3407,7 +3409,7 @@ async fn handle_update_widget_dashboard_layout(
 
     let user_row = ddb::user_prefs(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
 
     let mut prefs_pairs: Vec<(YVal, YVal)> = match user_row.preferences.as_deref() {
@@ -3475,10 +3477,10 @@ async fn handle_update_announcement_read_state(
     include_typename: bool,
 ) -> Outcome {
     let Some(raw_tid) = var_id(&req.variables, "discussionTopicId") else {
-        return Err(Fallback("graphql: UpdateAnnouncementReadState missing discussionTopicId"));
+        return required_variable(req, "discussionTopicId");
     };
     let Some(read) = var_bool(&req.variables, "read") else {
-        return Err(Fallback("graphql: UpdateAnnouncementReadState missing read"));
+        return required_variable(req, "read");
     };
     let topic_id = parse_relay_or_legacy_id(&raw_tid, "DiscussionTopic")
         .map_err(|_| Fallback("graphql: UpdateAnnouncementReadState invalid discussionTopicId"))?;
@@ -3486,7 +3488,7 @@ async fn handle_update_announcement_read_state(
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gw6::find_discussion_topic_for_read_state(pool, topic_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "updateDiscussionReadState", "not found");
     };
@@ -3500,7 +3502,7 @@ async fn handle_update_announcement_read_state(
         "Group" => {
             let group = gdb::find_group(pool, topic.context_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(db_err)?;
             let courses = group
                 .as_ref()
                 .filter(|g| g.context_type.as_deref() == Some("Course"))
@@ -3518,14 +3520,14 @@ async fn handle_update_announcement_read_state(
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![topic.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -3539,7 +3541,7 @@ async fn handle_update_announcement_read_state(
                 .is_some_and(|t| p.grants(t, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_read {
         return graphql_exec_error(req, "updateDiscussionReadState", "not found");
     }
@@ -3548,7 +3550,7 @@ async fn handle_update_announcement_read_state(
     if read
         && dstore::has_context_module_tag(pool, topic.id, topic.assignment_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     {
         return Err(Fallback("graphql: UpdateAnnouncementReadState module progression"));
     }
@@ -3618,12 +3620,12 @@ async fn handle_accept_enrollment_invitation(
     include_typename: bool,
 ) -> Outcome {
     let Some(uuid) = var_str(&req.variables, "enrollmentUuid") else {
-        return Err(Fallback("graphql: AcceptEnrollmentInvitation missing enrollmentUuid"));
+        return required_variable(req, "enrollmentUuid");
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(enr) = gw6::find_enrollment_by_uuid(pool, uuid)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(
             req,
@@ -3687,12 +3689,12 @@ async fn handle_reject_enrollment_invitation(
     include_typename: bool,
 ) -> Outcome {
     let Some(uuid) = var_str(&req.variables, "enrollmentUuid") else {
-        return Err(Fallback("graphql: RejectEnrollmentInvitation missing enrollmentUuid"));
+        return required_variable(req, "enrollmentUuid");
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(enr) = gw6::find_enrollment_by_uuid(pool, uuid)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(
             req,
@@ -3743,7 +3745,7 @@ async fn handle_reject_enrollment_invitation(
 
 async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_eid) = var_id(&req.variables, "enrollmentId") else {
-        return Err(Fallback("graphql: SetOverrideStatus missing enrollmentId"));
+        return required_variable(req, "enrollmentId");
     };
     let enrollment_id = parse_legacy_id(&raw_eid)
         .ok_or(Fallback("graphql: SetOverrideStatus invalid enrollmentId"))?;
@@ -3770,7 +3772,7 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
     let flag_on = if let Some(sa_id) = env.site_admin_id {
         let site_admin_target = Target::account(&env, sa_id)
             .await
-            .map_err(|_| Fallback("graphql: flag eval error"))?;
+            .map_err(db_err)?;
         env.feature_enabled(&site_admin_target, "custom_gradebook_statuses")
             .await
             .unwrap_or(false)
@@ -3789,14 +3791,14 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
     let Some(score) =
         gw6::find_score_for_override(pool, enrollment_id, grading_period_id, Some(root_account_id))
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     else {
         return graphql_exec_error(req, "setOverrideStatus", "Score not found");
     };
 
     let Some(enr) = gw6::find_enrollment_any_for_override(pool, enrollment_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "setOverrideStatus", "Enrollment not found");
     };
@@ -3808,7 +3810,7 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     if !course_has_any_right(req, &facts, enr.course_id, &["manage_grades"]).await? {
         return graphql_exec_error(req, "setOverrideStatus", "Insufficient permissions");
     }
@@ -3816,7 +3818,7 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
     if let Some(cgs_id) = custom_status_id {
         if gw6::find_active_custom_grade_status_in_root(pool, cgs_id, root_account_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .is_none()
         {
             return graphql_exec_error(req, "setOverrideStatus", "CustomGradeStatus not found");
@@ -3883,7 +3885,7 @@ async fn handle_create_student_submission_comment(
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = gw6::find_submission_for_create_comment(pool, sub_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return graphql_exec_error(req, "createSubmissionComment", "not found");
     };
@@ -3902,7 +3904,7 @@ async fn handle_create_student_submission_comment(
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![sub.submission_id],
         assignments: vec![sub.assignment_id],
@@ -3910,7 +3912,7 @@ async fn handle_create_student_submission_comment(
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -3935,7 +3937,7 @@ async fn handle_create_student_submission_comment(
             (cc, mg, ra)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_comment {
         return graphql_exec_error(req, "createSubmissionComment", "Insufficient permissions");
@@ -3945,13 +3947,13 @@ async fn handle_create_student_submission_comment(
     let peer_ar = if let Some(rev_id) = reviewer_sub_id {
         if !gw6::submission_exists(pool, rev_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return graphql_exec_error(req, "createSubmissionComment", "not found");
         }
         let Some(ar) = gw6::find_peer_review_assessment_request(pool, rev_id, sub.submission_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         else {
             return graphql_exec_error(req, "createSubmissionComment", "not found");
         };
@@ -3959,7 +3961,7 @@ async fn handle_create_student_submission_comment(
             if let Some(pr_sub_id) = ar.peer_review_sub_assignment_id {
                 let pr_subs = ggdb::assignment_user_submissions_brief(pool, pr_sub_id, req.user_id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?;
+                    .map_err(db_err)?;
                 let already_submitted = pr_subs.iter().any(|s| s.submitted_at.is_some());
                 if !already_submitted {
                     // `PeerReview::SubmissionCreatorService` runs after the comment.
@@ -3970,14 +3972,14 @@ async fn handle_create_student_submission_comment(
                         ar.assessor_id.unwrap_or(req.user_id),
                     )
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?
+                    .map_err(db_err)?
                     .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
                     if facts.parent_has_rubric {
                         return Err(Fallback("graphql: CreateStudentSubmissionComment peer review rubric"));
                     }
                     let meta = canvas_db::submissions_grading::load_assignment_submit_meta(pool, pr_sub_id)
                         .await
-                        .map_err(|_| Fallback("graphql: db error"))?
+                        .map_err(db_err)?
                         .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
                     if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
                         return Err(Fallback("graphql: CreateStudentSubmissionComment peer review plagiarism"));
@@ -4011,7 +4013,7 @@ async fn handle_create_student_submission_comment(
 
     let author = gw6::find_comment_author_brief(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     // `SubmissionComment#infer_details`: `author&.short_name || t(:unknown_author, "Someone")`
     let author_name = author
         .as_ref()
@@ -4035,7 +4037,7 @@ async fn handle_create_student_submission_comment(
         if ar.workflow_state == "assigned" && !ar.has_active_rubric_association {
             gw6::complete_assessment_request(pool, ar.id, ar.assessor_id, now)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(db_err)?;
         }
     }
 
@@ -4123,7 +4125,7 @@ async fn handle_create_student_submission_comment(
 
 async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, "submissionId") else {
-        return Err(Fallback("graphql: GetSubmissionDetails missing submissionId"));
+        return required_variable(req, "submissionId");
     };
     let Some(sub_id) = parse_legacy_id(&raw_sid) else {
         let mut data = Map::new();
@@ -4136,7 +4138,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
@@ -4148,7 +4150,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
 
     let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut scope_users: Vec<UserId> = vec![UserId(req.user_id)];
     for c in &raw_comments {
@@ -4165,7 +4167,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![sub.submission_id],
         assignments: vec![sub.assignment_id],
@@ -4173,7 +4175,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -4202,7 +4204,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
             (sr, vag, mg, amap)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_read_sub {
         let mut data = Map::new();
@@ -4213,7 +4215,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     // Rubric assessments (first: 1)
     let ras = ggdb::rubric_assessments_for_submission(pool, sub.submission_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if !ras.is_empty() {
         // Delegate non-empty rubric assessments to Rails for exact commentsHtml / criterion / version parity
         return Err(Fallback("graphql: GetSubmissionDetails with rubric assessments"));
@@ -4224,7 +4226,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     let post_manually = if !is_teacher_grader && !posted {
         let pps = ggdb::course_post_policies(pool, sub.course_id, &[sub.assignment_id])
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let mut c_pm = false;
         let mut a_pm = None;
         for pp in pps {
@@ -4272,7 +4274,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
     let anonymize_students = sub.anonymous_grading
         && !ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .is_empty();
 
     let mut comment_nodes = Vec::new();
@@ -4366,7 +4368,7 @@ async fn get_pref_from_pairs(
         Some(YVal::Symbol(s)) if s == "external" => {
             let Some(row) = ddb::get_pref_value(pool, user_id, key, None)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             else {
                 return Ok(None);
             };
@@ -4456,7 +4458,7 @@ async fn submit_peer_review(
     let pool = req.call.ctx.app.db.default_pool();
     let (count, times) = gw12::completed_review_comment_times(pool, parent_id, assessor_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let required = i64::from(facts.peer_review_count);
     if count < required {
         return Ok(());
@@ -4464,7 +4466,7 @@ async fn submit_peer_review(
     let submitted_at = times.iter().take(required.max(0) as usize).max().copied();
     let (_, post_manually) = gw12::assignment_due_and_post_manually(pool, pr_sub_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
     let ek = crate::routes::submissions::sub_encryption_key(&req.call)?.to_string();
     let opts = sg::SubmitHomeworkOpts {

@@ -6,6 +6,7 @@
 //! 4. `UpdateDiscussionEntryParticipant` (read state and rating)
 //! 5. `CreateDiscussionEntry`
 
+use super::raised::db_err;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -1091,7 +1092,7 @@ async fn update_splitscreen(req: &GqlRequest, apollo: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let row = ddb::user_prefs(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
     let mut pairs: Vec<(YVal, YVal)> = match row.preferences.as_deref() {
         Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
@@ -1142,9 +1143,6 @@ async fn update_splitscreen(req: &GqlRequest, apollo: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: db error")
-}
 
 /// `Mutations::UpdateDiscussionTopicParticipant`: requires `:read` on the
 /// topic, then `update_or_create_participant` with the given input keys.
@@ -1206,7 +1204,7 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw = CourseworkScope {
         discussion_topics: topic_ids,
         assignments,
@@ -1214,7 +1212,7 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1228,7 +1226,7 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
                 .is_some_and(|t| p.grants(t, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_read {
         // GraphQL::ExecutionError locations depend on the sent text
         return Err(Fallback("graphql: topic participant insufficient permission"));
@@ -2233,7 +2231,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let mut cw_topic_ids = vec![topic.id];
     cw_topic_ids.extend(topic.root_topic_id);
     let root_assignment = match topic.root_topic_id {
@@ -2251,7 +2249,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -2280,7 +2278,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             (cr, cc, ca, stud)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_read {
         return Err(Fallback("graphql: CreateDiscussionEntry not found"));
@@ -2880,7 +2878,7 @@ async fn submit_first_discussion_entry(
     let env = flag_env(&req.call).await?;
     let acct = canvas_flags::Target::account(&env, course.account_id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
     let ek = crate::routes::submissions::sub_encryption_key(&req.call)?.to_string();
     let opts = sg::SubmitHomeworkOpts {
@@ -2927,7 +2925,7 @@ async fn plan_checkpoint_submissions(
     let env = flag_env(&req.call).await?;
     let acct = canvas_flags::Target::account(&env, course_account_id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     if !env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false) {
         // the parent itself submits without the flag
         return Err(Fallback("graphql: CreateDiscussionEntry checkpoints without flag"));

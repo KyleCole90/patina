@@ -7,6 +7,8 @@
 //! 6. `GetUserCourseStatistics` (115 reqs)
 //! 7. `UpdateWidgetDashboardConfig` (63 reqs)
 
+use super::variables::required_variable;
+use super::raised::db_err;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -684,14 +686,14 @@ async fn check_utc_request_tz(req: &GqlRequest, reason: &'static str) -> Result<
     let pool = req.call.ctx.app.db.default_pool();
     let user_tz = gdb::user_time_zone(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if !is_utc_tz(user_tz.as_deref()) {
         return Err(Fallback(reason));
     }
     if user_tz.as_deref().is_none_or(str::is_empty) {
         let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let root_tz = root_layout
             .as_ref()
             .and_then(|a| a.default_time_zone.as_deref());
@@ -780,7 +782,7 @@ async fn current_course_ids_for_dashboard(
     let pool = req.call.ctx.app.db.default_pool();
     let rows = gdb_dash::dashboard_enrollments_for_user(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -788,7 +790,7 @@ async fn current_course_ids_for_dashboard(
     let root_id = req.call.ctx.domain_root_account.id;
     let student_only = !gdb_dash::user_has_non_student_role_in_root(pool, user_id, root_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut course_ids = Vec::new();
     let mut seen = HashSet::new();
@@ -866,7 +868,7 @@ async fn avatar_url_no_fallback(
     let pool = req.call.ctx.app.db.default_pool();
     let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let allowed = parse_allowed_services(
         root_layout
             .as_ref()
@@ -1050,14 +1052,14 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
 
     let Some(root_account) = adb::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: missing domain root account"));
     };
 
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .map(|s| s.id);
 
     let notifications =
@@ -1076,14 +1078,14 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
     let account_names: HashMap<i64, Option<String>> =
         gdb_dash::account_names_by_ids(pool, &notif_account_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .into_iter()
             .map(|r| (r.id, r.name))
             .collect();
 
     if gdb_dash::has_temporary_invitations(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     {
         return Err(Fallback(
             "graphql: GetDashboardNotifications temporary invitations",
@@ -1092,7 +1094,7 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
 
     let invitations = gdb_dash::invited_enrollments_for_user(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut notif_json = Vec::with_capacity(notifications.len());
     for n in &notifications {
@@ -1233,14 +1235,14 @@ async fn load_notifications_for_user_and_account(
 
     let enrollments = edb::user_active_or_pending_enrollment_contexts(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let account_users = edb::user_active_account_roles(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut account_ids: Vec<i64> = adb::account_chain(pool, root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .into_iter()
         .map(|a| a.id)
         .collect();
@@ -1267,7 +1269,7 @@ async fn load_notifications_for_user_and_account(
         for sid in seed_ids {
             for a in adb::account_chain(pool, sid)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             {
                 if !account_ids.contains(&a.id) {
                     account_ids.push(a.id);
@@ -1289,7 +1291,7 @@ async fn load_notifications_for_user_and_account(
         end_at_min,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(db_err)?;
 
     let allowed_services = parse_allowed_services(root_account.allowed_services.as_deref());
     current.retain(|n| match &n.required_account_service {
@@ -1305,7 +1307,7 @@ async fn load_notifications_for_user_and_account(
     let notif_ids: Vec<i64> = current.iter().map(|n| n.id).collect();
     let role_rows = edb::load_notification_roles(pool, &notif_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut roles_by_notif: HashMap<i64, Vec<NotificationRoleRow>> = HashMap::new();
     for r in role_rows {
         roles_by_notif
@@ -1321,7 +1323,7 @@ async fn load_notifications_for_user_and_account(
     let role_map: HashMap<i64, edb::SimpleRoleRow> =
         edb::find_simple_roles_by_ids(pool, &all_role_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
@@ -1352,7 +1354,7 @@ async fn load_notifications_for_user_and_account(
                 } else {
                     let mut subs = adb::all_sub_accounts_recursive_ids(pool, ann.account_id)
                         .await
-                        .map_err(|_| Fallback("graphql: db error"))?;
+                        .map_err(db_err)?;
                     subs.push(ann.account_id);
                     let set: HashSet<i64> = subs.into_iter().collect();
                     sub_account_cache.insert(ann.account_id, set.clone());
@@ -1500,7 +1502,7 @@ async fn load_closed_notification_ids(
 ) -> Result<Vec<i64>, Fallback> {
     let Some(raw) = edb::user_preferences_yaml(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Ok(Vec::new());
     };
@@ -1514,7 +1516,7 @@ async fn load_closed_notification_ids(
     if matches!(val, YVal::Symbol(s) | YVal::Str(s) if s == "external") {
         let Some(ext_raw) = edb::get_user_preference_value(pool, user_id, "closed_notifications")
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         else {
             return Ok(Vec::new());
         };
@@ -1539,7 +1541,7 @@ async fn save_closed_notification_ids(
 ) -> Result<(), Fallback> {
     let raw = edb::user_preferences_yaml(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut pairs: Vec<(YVal, YVal)> = match raw {
         Some(s) if !s.trim().is_empty() => match yaml::decode(&s) {
             Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
@@ -1590,7 +1592,7 @@ const VALID_SUBMISSION_TYPES: &[&str] = &[
 
 async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: GetUserCourseWork missing userId"));
+        return required_variable(req, "userId");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetUserCourseWork non-numeric userId"));
@@ -1646,14 +1648,14 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
     let (user_for_submissions, mut active_course_ids) = if let Some(obs_id) = observed_uid {
         if !gdb_dash::user_exists(pool, obs_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return ok_empty_course_work(req, target_uid, include_typename);
         }
         let obs_courses: HashSet<i64> =
             gdb_dash::observer_course_ids_for_student(pool, req.user_id, obs_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
                 .into_iter()
                 .collect();
         let student_courses = current_course_ids_for_dashboard(req, obs_id, now).await?;
@@ -1681,14 +1683,14 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
     let current_gps: HashMap<i64, Option<i64>> = if include_overdue && !only_submitted {
         ddb::current_grading_period_ids_for_courses(pool, &active_course_ids, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
 
     let all_rows = gdb_dash::course_work_submissions(pool, user_for_submissions, &active_course_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let filtered: Vec<gdb_dash::CourseWorkSubmissionRow> = all_rows
         .into_iter()
@@ -2051,14 +2053,14 @@ async fn resolve_assignment_due_overrides(
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         assignments: asgn_ids.to_vec(),
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2075,7 +2077,7 @@ async fn resolve_assignment_due_overrides(
             map
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     Ok(result)
 }
 
@@ -2085,7 +2087,7 @@ async fn resolve_assignment_due_overrides(
 
 async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userID") else {
-        return Err(Fallback("graphql: GetUserCourses missing userID"));
+        return required_variable(req, "userID");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetUserCourses non-numeric userID"));
@@ -2106,12 +2108,12 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     // 1. User email
     let email = gdb_dash::user_default_email(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     // 2. Course nicknames (`User#course_nickname(course)` -> nil if no nickname set)
     let user_prefs_row = ddb::user_prefs(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let prefs_pairs = dashboard::decode_prefs_hash(
         user_prefs_row.as_ref().and_then(|u| u.preferences.as_deref()),
     )?;
@@ -2120,10 +2122,10 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     // 3. Favorite groups (`UserType#favorite_groups_connection(include_non_collaborative: false)`)
     let all_groups = gdb_dash::user_active_collaborative_groups(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let fav_group_ids: HashSet<i64> = ddb::favorite_context_ids(pool, req.user_id, "Group")
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .into_iter()
         .collect();
     let fav_groups: Vec<&gdb_dash::UserGroupRow> = all_groups
@@ -2162,7 +2164,7 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
         };
         let facts = load_groups(pool, &scope)
             .await
-            .map_err(|_| Fallback("graphql: policy load error"))?;
+            .map_err(db_err)?;
         let env = flag_env(&req.call).await?;
         let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
         group_can_msg = flags
@@ -2180,7 +2182,7 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
                 m
             })
             .await
-            .map_err(|_| Fallback("graphql: policy settle error"))?;
+            .map_err(db_err)?;
     }
 
     let mut group_nodes = Vec::with_capacity(groups_page.edges.len());
@@ -2225,7 +2227,7 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     // 5. Enrollments (`UserType#enrollments(horizonCourses:)`)
     let enrollments = gdb_dash::inbox_user_enrollments(pool, req.user_id, horizon_courses)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut enrollment_nodes = Vec::with_capacity(enrollments.len());
     for e in &enrollments {
         let concluded = if e.section_restrict_to_dates == Some(true) && e.section_end_at.is_some() {
@@ -2340,27 +2342,27 @@ async fn load_menu_courses_for_user(
     let pool = req.call.ctx.app.db.default_pool();
     if gdb_dash::has_temporary_invitations(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     {
         return Err(Fallback("graphql: GetUserCourses temporary invitations"));
     }
     let limit: usize = canvas_db::settings::get(pool, "menu_course_limit")
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(20);
     let fav_ids = ddb::favorite_context_ids(pool, user_id, "Course")
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut courses = ddb::courses_with_primary_enrollment(pool, user_id, None, None)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let favorites = if fav_ids.is_empty() {
         Vec::new()
     } else {
         ddb::courses_with_primary_enrollment(pool, user_id, Some(&fav_ids), None)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     };
 
     if courses.len() > 1
@@ -2407,7 +2409,7 @@ async fn load_menu_courses_for_user(
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let (any_k5, horizon_admin): (bool, HashMap<i64, bool>) = flags
@@ -2432,7 +2434,7 @@ async fn load_menu_courses_for_user(
             (k5, hadmin)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy settle error"))?;
+        .map_err(db_err)?;
 
     if any_k5 {
         return Err(Fallback("graphql: GetUserCourses K5 menu_courses"));
@@ -2508,7 +2510,7 @@ fn safe_announcement_message(raw: Option<&str>) -> Result<Value, Fallback> {
 
 async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: GetUserAnnouncements missing userId"));
+        return required_variable(req, "userId");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback("graphql: GetUserAnnouncements non-numeric userId"));
@@ -2518,7 +2520,7 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     }
 
     let Some(first) = var_i64(&req.variables, "first") else {
-        return Err(Fallback("graphql: GetUserAnnouncements missing first"));
+        return required_variable(req, "first");
     };
     let after = var_str(&req.variables, "after");
     let read_state = var_str(&req.variables, "readState");
@@ -2543,14 +2545,14 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     let (user_for_participants, active_course_ids) = if let Some(obs_id) = observed_uid {
         if !gdb_dash::user_exists(pool, obs_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return ok_empty_announcements(req, target_uid, include_typename);
         }
         let obs_courses: HashSet<i64> =
             gdb_dash::observer_course_ids_for_student(pool, req.user_id, obs_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
                 .into_iter()
                 .collect();
         let student_courses = current_course_ids_for_dashboard(req, obs_id, now).await?;
@@ -2578,7 +2580,7 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(db_err)?;
 
     let total_count = rows.len();
     let slice = paginate_connection(
@@ -2594,7 +2596,7 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     if slice.edges.iter().any(|(_, r)| r.message.as_deref().is_some_and(|m| !m.trim().is_empty())) {
         if canvas_db::accounts::any_brand_config(pool)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return Err(Fallback(
                 "graphql: GetUserAnnouncements brand config present",
@@ -2834,17 +2836,17 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
     let user_course_ids: Vec<i64> = if let Some(obs_id) = observed_uid {
         if !gdb_dash::user_exists(pool, obs_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return ok_empty_instructors(req, include_typename);
         }
         gdb_dash::observer_course_ids_for_student(pool, req.user_id, obs_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         gdb_dash::participating_course_ids(pool, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     };
 
     let course_ids: Vec<i64> = if req_course_ids.is_empty() {
@@ -2867,7 +2869,7 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
 
     let flat_rows = gdb_dash::course_instructors(pool, &course_ids, &types_to_filter, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     // Group rows by instructor user_id preserving `users.sortable_name ASC` order.
     struct InstructorGroup<'a> {
@@ -3084,7 +3086,7 @@ fn ok_empty_instructors(req: &GqlRequest, include_typename: bool) -> Outcome {
 
 async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: GetUserCourseStatistics missing userId"));
+        return required_variable(req, "userId");
     };
     let Some(target_uid) = parse_legacy_id(&raw_uid) else {
         return Err(Fallback(
@@ -3101,7 +3103,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
         ));
     };
     let Some(end_str) = var_str(&req.variables, "endDate") else {
-        return Err(Fallback("graphql: GetUserCourseStatistics missing endDate"));
+        return required_variable(req, "endDate");
     };
     let Some(start_date) = parse_iso8601_utc(start_str) else {
         return Err(Fallback(
@@ -3130,7 +3132,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
 
     let enrollments = gdb_dash::current_course_enrollments(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     if enrollments.is_empty() {
         let mut user_obj = Map::new();
@@ -3159,7 +3161,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let can_read_course: HashMap<i64, bool> = flags
@@ -3176,12 +3178,12 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
             m
         })
         .await
-        .map_err(|_| Fallback("graphql: policy settle error"))?;
+        .map_err(db_err)?;
 
     // Determine observed students per course.
     let obs_pairs = gdb_dash::observed_students_in_courses(pool, req.user_id, &unique_course_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut obs_by_course: HashMap<i64, Vec<i64>> = HashMap::new();
     for (cid, sid) in obs_pairs {
         let list = obs_by_course.entry(cid).or_default();
@@ -3232,14 +3234,14 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     let current_gps: HashMap<i64, Option<i64>> =
         ddb::current_grading_period_ids_for_courses(pool, &unique_course_ids, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
 
     // Load submissions grouped by `(target_user_id, course_id)`.
     let mut subs_by_course: HashMap<i64, Vec<gdb_dash::StatSubmissionRow>> = HashMap::new();
     for (uid, cids) in courses_by_target_user {
         let rows = gdb_dash::stat_submissions_for_user_courses(pool, uid, &cids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         for r in rows {
             subs_by_course.entry(r.course_id).or_default().push(r);
         }
@@ -3408,14 +3410,14 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
     let env = flag_env(&req.call).await?;
     let root_target = Target::account(&env, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     let is_educator = env
         .feature_enabled(&root_target, "educator_dashboard")
         .await
         .unwrap_or(false)
         && gdb_dash::is_educator_dashboard_user(pool, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
     let pref_key = if is_educator {
         "educator_dashboard_config"
     } else {
@@ -3424,7 +3426,7 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
 
     let user_row = ddb::user_prefs(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
 
     let mut prefs_pairs: Vec<(YVal, YVal)> = match user_row.preferences.as_deref() {
@@ -3596,7 +3598,7 @@ async fn get_pref_from_pairs(
         Some(YVal::Symbol(s)) if s == "external" => {
             let Some(row) = ddb::get_pref_value(pool, user_id, key, None)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             else {
                 return Ok(None);
             };

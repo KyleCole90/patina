@@ -4,6 +4,7 @@
 //!
 //! Only the success paths are served; errors fall back to Rails.
 
+use super::raised::db_err;
 use std::sync::OnceLock;
 use chrono::NaiveDateTime;
 
@@ -267,9 +268,6 @@ async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: small mutation db error")
-}
 
 fn parse_id(raw: Option<&Value>, ty: &str) -> Result<Option<i64>, Fallback> {
     let s = match raw {
@@ -528,7 +526,7 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
     let env = super::flag_env(&req.call).await?;
     let acct = canvas_flags::Target::account(&env, t.account_id)
         .await
-        .map_err(|_| fb("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
     let (_, post_manually) = wdb::assignment_due_and_post_manually(pool, t.assignment_id)
         .await

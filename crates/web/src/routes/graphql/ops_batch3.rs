@@ -4,6 +4,8 @@
 //! 28. `SpeedGrader_LtiAssetReportsQuery` (62 reqs, speedgrader)
 //! 29. `GetModulesStudentQuery` (57 reqs, modules)
 
+use super::variables::required_variable;
+use super::raised::db_err;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -349,7 +351,7 @@ fn null_field(req: &GqlRequest, key: &str) -> Outcome {
 
 async fn comment_bank_count(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: missing userId variable"));
+        return required_variable(req, "userId");
     };
     let Some(user_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -362,7 +364,7 @@ async fn comment_bank_count(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let count = gdb::user_comment_bank_items_count(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut pi = Map::new();
     pi.insert("totalCount".into(), json!(count));
@@ -397,13 +399,13 @@ async fn other_user_comment_bank(req: &GqlRequest, user_id: i64, with_typename: 
     let pool = req.call.ctx.app.db.default_pool();
     if !canvas_db::graphql_grading::user_exists(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     {
         return null_field(req, "legacyNode");
     }
     let me = UserId(req.user_id);
     let scope = GroupScope { users: vec![me, UserId(user_id)], ..Default::default() };
-    let facts = load_groups(pool, &scope).await.map_err(|_| Fallback("graphql: policy load error"))?;
+    let facts = load_groups(pool, &scope).await.map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -415,7 +417,7 @@ async fn other_user_comment_bank(req: &GqlRequest, user_id: i64, with_typename: 
             })
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !visible {
         return Err(Fallback("graphql: commentBankItemsCount other user shared courses"));
     }
@@ -435,7 +437,7 @@ async fn other_user_comment_bank(req: &GqlRequest, user_id: i64, with_typename: 
 
 async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return required_variable(req, "assignmentId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_id, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -443,7 +445,7 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = gdb::find_assignment_for_lti(pool, asgn_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return null_field(req, "assignment");
     };
@@ -458,14 +460,14 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -479,14 +481,14 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
                 .is_some_and(|a| p.grants(a, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_read {
         return null_field(req, "assignment");
     }
 
     let root_target = Target::account(&env, asgn.root_account_id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     let enabled = env
         .feature_enabled(&root_target, "lti_asset_processor")
         .await
@@ -523,14 +525,14 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
 
 async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return required_variable(req, "assignmentId");
     };
     let anon_id = var_str(&req.variables, "studentAnonymousId").filter(|s| !s.is_empty());
     if anon_id.is_some() {
         return Err(Fallback("graphql: anonymousId submission lookup"));
     }
     let Some(raw_uid) = var_id(&req.variables, "studentUserId").filter(|s| !s.is_empty()) else {
-        return Err(Fallback("graphql: missing studentUserId variable"));
+        return required_variable(req, "studentUserId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -542,7 +544,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = gdb::find_assignment_for_lti(pool, asgn_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return null_field(req, "submission");
     };
@@ -551,7 +553,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     }
     let Some(sub) = gdb::find_submission_for_lti(pool, asgn.id, student_user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return null_field(req, "submission");
     };
@@ -563,14 +565,14 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -589,7 +591,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
             (a_read, g)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !is_grader && (sub.user_id != req.user_id || !can_read_asgn) {
         return null_field(req, "submission");
@@ -600,7 +602,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let root_target = Target::account(&env, asgn.root_account_id)
         .await
-        .map_err(|_| Fallback("graphql: flag eval error"))?;
+        .map_err(db_err)?;
     let enabled = env
         .feature_enabled(&root_target, "lti_asset_processor")
         .await
@@ -617,17 +619,17 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
         // `SubmissionLtiAssetReportsLoader#raw_asset_reports` (latest: false).
         let rows = if gdb::assignment_has_lti_asset_processors(pool, asgn.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             if canvas_db::graphql_reads::submission_in_group_assignment(pool, sub.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             {
                 return Err(Fallback("graphql: group submission lti asset reports"));
             }
             canvas_db::graphql_reads::submission_asset_reports(pool, sub.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             vec![]
         };
@@ -696,7 +698,7 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn get_modules_student(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return required_variable(req, "courseId");
     };
     let Some(course_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -704,7 +706,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -712,7 +714,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     // UTC timezone check (same as GetModulesQuery)
     let user_tz = gdb::user_time_zone(pool, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let tz = user_tz.as_deref().or(course.time_zone.as_deref()).unwrap_or("UTC");
     if tz != "UTC" && tz != "Etc/UTC" {
         return Err(Fallback("graphql: non-UTC timezone"));
@@ -725,7 +727,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -743,20 +745,20 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
             )
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
     if gdb::has_observer_enrollments(pool, course.id, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     {
         return Err(Fallback("graphql: GetModulesStudentQuery observer path"));
     }
 
     let Some(course_row) = mdb::find_course(pool, course.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -797,7 +799,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     let mut progs: HashMap<i64, mdb::ProgressionRow> =
         mdb::progressions_for_user(pool, req.user_id, &mod_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .into_iter()
             .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
             .collect();
@@ -835,7 +837,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     // Load visible tags for counts and completion requirements
     let tags = gdb::module_content_tags(pool, &mod_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut visible_tag_ids_by_mod: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut visible_count_by_mod: HashMap<i64, usize> = HashMap::new();
     let mut has_graded_items = false;
@@ -862,7 +864,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         // Fall back if any assignment has sub_assignments (discussion checkpoints) or student visibility differs
         let sub_rows = gdb::student_module_submission_stats(pool, req.user_id, &mod_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if sub_rows.iter().any(|r| r.has_sub_assignments || r.only_visible_to_overrides) {
             return Err(Fallback("graphql: module stats checkpoints or overrides"));
         }
@@ -885,7 +887,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     if !is_admin && !tags.is_empty() {
         let has_hidden = gdb::module_tags_have_hidden_content(pool, &mod_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if has_hidden {
             return Err(Fallback("graphql: student module has hidden content items"));
         }
@@ -1185,7 +1187,7 @@ async fn asset_processor_nodes(pool: &canvas_db::PgPool, assignment_id: i64, wit
     use crate::routes::lti::settings as lti_settings;
     let procs = canvas_db::graphql_reads::active_asset_processors(pool, assignment_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if procs.len() > 1 {
         return Err(Fallback("graphql: several lti asset processors"));
     }
@@ -1193,14 +1195,14 @@ async fn asset_processor_nodes(pool: &canvas_db::PgPool, assignment_id: i64, wit
     for (id, title, icon, tool_id) in procs {
         if canvas_db::graphql_reads::assignment_is_discussion(pool, assignment_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return Err(Fallback("graphql: discussion lti asset processor"));
         }
         let tool_id = tool_id.ok_or(Fallback("graphql: asset processor without tool"))?;
         let tool = canvas_db::lti_rows::find_external_tool(pool, tool_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .ok_or(Fallback("graphql: asset processor tool missing"))?;
         if tool.settings.as_deref().is_some_and(|s| s.contains("environments")) {
             return Err(Fallback("graphql: asset processor tool environment overrides"));

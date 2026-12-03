@@ -7,6 +7,7 @@
 //! every notification without one. Rust issues the same reads without ORDER BY
 //! and inserts the missing policies in the same order, so both servers answer
 //! from the same heap order and assign the same ids.
+use super::raised::db_err;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -41,9 +42,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: notification preferences db error")
-}
 
 /// `Notification.valid_configurable_types` (the `NotificationCategoryType` enum).
 const CONFIGURABLE: &[&str] = &[

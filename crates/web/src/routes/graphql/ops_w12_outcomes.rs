@@ -7,6 +7,7 @@
 //! (not found, insufficient permission) and global (site admin) context falls
 //! back to Rails with a named reason.
 
+use super::raised::db_err;
 use std::sync::OnceLock;
 
 use canvas_db::graphql_w12_outcomes as wdb;
@@ -234,9 +235,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 
 // ---- shared helpers ----
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: outcome mutation db error")
-}
 
 fn input(req: &GqlRequest) -> Result<&Map<String, Value>, Fallback> {
     req.variables

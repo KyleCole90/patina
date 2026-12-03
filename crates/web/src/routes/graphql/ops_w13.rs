@@ -4,6 +4,7 @@
 //! The payload is the `Discussion` fragment, which `GetDiscussionQuery`
 //! selects with the same fragment text, so it comes from that query's node
 //! with the query's own extra fields removed.
+use super::raised::db_err;
 use std::sync::OnceLock;
 
 use canvas_db::discussions_store::{self as dstore, TopicParticipantUpsert};
@@ -35,9 +36,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: subscribeToDiscussionTopic db error")
-}
 
 /// The `Discussion` fragment of a `GetDiscussionQuery` node: the query adds
 /// `anonymousAuthor`, its entry fields, and `groupSet.groups`.

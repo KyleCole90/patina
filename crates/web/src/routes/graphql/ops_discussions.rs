@@ -4,6 +4,8 @@
 //! 3. `GetDiscussionSubentriesQuery` (33 cp4 reqs — plain & Apollo)
 //! 4. `GetDiscussionEntryAllRootEntriesQuery` (28 cp4 reqs — plain & Apollo)
 
+use super::variables::required_variable;
+use super::raised::db_err;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -636,7 +638,7 @@ async fn compute_attachment_blocked(
         if let Some(fid) = att.folder_id {
             if ddb::folder_is_locked(pool, fid, now)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             {
                 locked = true;
             }
@@ -651,7 +653,7 @@ async fn compute_attachment_blocked(
     if att.could_be_locked
         && ddb::attachment_has_active_module_tags(pool, att.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     {
         if !known_ctx {
             return Err(Fallback("graphql: discussion locked attachment"));
@@ -729,7 +731,7 @@ pub(super) async fn resolve_topic_context(
         "Course" => {
             let Some(course) = ddb::find_course_meta(pool, topic.context_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             else {
                 return Err(Fallback("graphql: discussion missing course"));
             };
@@ -744,14 +746,14 @@ pub(super) async fn resolve_topic_context(
         "Group" => {
             let Some(group) = ddb::find_group_context(pool, topic.context_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             else {
                 return Err(Fallback("graphql: discussion missing group"));
             };
             if group.context_type == "Course" {
                 let Some(course) = ddb::find_course_meta(pool, group.context_id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?
+                    .map_err(db_err)?
                 else {
                     return Err(Fallback("graphql: discussion group missing course"));
                 };
@@ -791,13 +793,13 @@ async fn check_utc_timezones(
     }
     let user_tz = canvas_db::graphql_rows::user_time_zone(pool, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if !is_utc(user_tz.as_deref()) {
         return Err(Fallback("graphql: non-UTC user time zone"));
     }
     let acct_tz = ddb::root_account_default_time_zone(pool, ctx.root_account_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     if !is_utc(acct_tz.as_deref()) {
         return Err(Fallback("graphql: non-UTC account time zone"));
     }
@@ -863,7 +865,7 @@ async fn compute_topic_lock_info(
     if topic.could_be_locked {
         let tags = ddb::topic_module_tags_for_lock(pool, topic.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if !tags.is_empty() {
             // `locked_by_module_item?` only locks if ALL tags are locked.
             let any_definitely_unlocked = tags.iter().any(|t| {
@@ -1094,18 +1096,18 @@ async fn compute_initial_post_required(
     if let Some(course) = &ctx.course {
         let obs = ddb::observer_associated_user_ids(pool, course.id, user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         check_ids.extend(obs);
         if ddb::course_admin_enrollment_user_ids(pool, course.id, &check_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             return Ok(false);
         }
     }
     let has_posted = ddb::user_has_active_entry_in_topic(pool, topic.id, &check_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     Ok(!has_posted)
 }
 
@@ -1122,7 +1124,7 @@ pub(crate) async fn compute_subscription_hold(
     if topic.is_root_topic() {
         let ct = ddb::child_topic_for_user(pool, topic.id, user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if ct.is_none() {
             return Ok(true);
         }
@@ -1130,7 +1132,7 @@ pub(crate) async fn compute_subscription_hold(
     if topic.context_type == "Group" {
         let member = ddb::user_is_group_member(pool, topic.context_id, user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if !member {
             return Ok(true);
         }
@@ -1399,7 +1401,7 @@ async fn load_entry_serializer_context(
 
     let quoted_entries = ddb::entries_by_ids(pool, &quoted_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     for qe in quoted_entries.values() {
         if let Some(u) = qe.user_id {
             user_id_set.insert(u);
@@ -1419,15 +1421,15 @@ async fn load_entry_serializer_context(
 
     let users = ddb::users_by_ids(pool, &all_user_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let (built_in_roles, all_roles) = if let Some(course) = &ctx.course {
         let br = ddb::course_roles_for_users(pool, course.id, &all_user_ids, true)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let ar = if topic.anonymous() {
             ddb::course_roles_for_users(pool, course.id, &all_user_ids, false)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             HashMap::new()
         };
@@ -1437,7 +1439,7 @@ async fn load_entry_serializer_context(
     };
     let attachments = ddb::attachments_by_ids(pool, &all_att_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut attachment_blocked = HashMap::with_capacity(attachments.len());
     for (aid, att) in &attachments {
         let blocked = compute_attachment_blocked(pool, att, ctx, att_rights, now).await?;
@@ -1445,16 +1447,16 @@ async fn load_entry_serializer_context(
     }
     let entry_participants = ddb::entry_participants_for_user(pool, &entry_ids, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let subentries_counts = ddb::subentries_counts_by_parent(pool, &entry_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let root_counts = ddb::entry_counts_for_roots(pool, &root_ids, user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let last_replies = ddb::last_reply_created_at_by_root(pool, &root_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let version_entry_ids: Vec<i64> = entries
         .iter()
@@ -1463,7 +1465,7 @@ async fn load_entry_serializer_context(
         .collect();
     let versions = ddb::entry_versions_for_entries(pool, &version_entry_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let report_counts = if viewer_is_instructor_or_admin {
         let non_del_ids: Vec<i64> = entries
@@ -1473,7 +1475,7 @@ async fn load_entry_serializer_context(
             .collect();
         ddb::entry_report_type_counts(pool, &non_del_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -1481,7 +1483,7 @@ async fn load_entry_serializer_context(
     let topic_participants_by_user = if topic.anonymous() {
         ddb::find_topic_participants_by_users(pool, topic.id, &all_user_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -1491,13 +1493,13 @@ async fn load_entry_serializer_context(
         true
     } else if ddb::topic_has_non_deleted_threaded_replies(pool, topic.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     {
         true
     } else if let Some(aid) = topic.assignment_id {
         !ddb::sub_assignments_for_parent(pool, aid)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
             .is_empty()
     } else {
         false
@@ -1909,7 +1911,7 @@ async fn serialize_post_assignment_overrides(
     let ov_ids: Vec<i64> = overrides.iter().map(|o| o.id).collect();
     let adhoc_map = ddb::override_student_ids(pool, &ov_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut student_ids: Vec<i64> = Vec::new();
     let mut group_ids: Vec<i64> = Vec::new();
     for o in overrides {
@@ -1925,10 +1927,10 @@ async fn serialize_post_assignment_overrides(
     }
     let users = ddb::users_by_ids(pool, &student_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let groups = ddb::groups_by_ids_with_counts(pool, &group_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut nodes = Vec::with_capacity(overrides.len());
     for o in overrides {
@@ -2025,7 +2027,7 @@ async fn serialize_edit_overrides(
         .collect();
     let adhoc_map = ddb::override_student_ids(pool, &ov_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let mut student_ids: Vec<i64> = Vec::new();
     let mut section_ids: Vec<i64> = Vec::new();
     let mut group_ids: Vec<i64> = Vec::new();
@@ -2055,16 +2057,16 @@ async fn serialize_edit_overrides(
     }
     let users = ddb::users_by_ids(pool, &student_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let sections = ddb::course_sections_by_ids(pool, &section_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let groups = ddb::groups_by_ids_with_counts(pool, &group_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let modules = ddb::context_modules_by_ids(pool, &module_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let mut nodes = Vec::with_capacity(overrides.len());
     for o in overrides {
@@ -2353,7 +2355,7 @@ pub(super) async fn discussion_node(
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = ddb::find_topic(pool, topic_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: discussion not found"));
     };
@@ -2368,7 +2370,7 @@ pub(super) async fn discussion_node(
     let root_topic = if let Some(rt_id) = topic.root_topic_id {
         ddb::find_topic(pool, rt_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         None
     };
@@ -2380,7 +2382,7 @@ pub(super) async fn discussion_node(
     let assignment = if let Some(aid) = effective_assignment_id {
         ddb::find_assignment_for_discussion(pool, aid)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         None
     };
@@ -2388,7 +2390,7 @@ pub(super) async fn discussion_node(
         if asgn.has_sub_assignments {
             ddb::sub_assignments_for_parent(pool, asgn.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             Vec::new()
         }
@@ -2410,7 +2412,7 @@ pub(super) async fn discussion_node(
     // Load initial entries (needed to evaluate entry permissions in the same policy pass!)
     let mut topic_participant_opt = ddb::find_topic_participant(pool, topic.id, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -2421,7 +2423,7 @@ pub(super) async fn discussion_node(
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -2435,7 +2437,7 @@ pub(super) async fn discussion_node(
     };
     coursework_facts::load(pool, &mut facts, &cw_scope_topic)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let (can_read, can_read_as_admin, course_paces_enabled, topic_dates, root_dates) = flags
         .settle(&env, |f| {
@@ -2470,7 +2472,7 @@ pub(super) async fn discussion_node(
             (r, ra, paced, td, rd)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_read {
         return Ok(None);
@@ -2516,7 +2518,7 @@ pub(super) async fn discussion_node(
     // `entryCounts` for this topic
     let topic_counts_map = ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let (topic_replies_count, topic_unread_count) =
         topic_counts_map.get(&topic.id).copied().unwrap_or((0, 0));
 
@@ -2549,7 +2551,7 @@ pub(super) async fn discussion_node(
     } else {
         ddb::all_entries_for_topic(pool, topic.id, sort_asc)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     };
 
     // Preload entry participants & author names if needed for `unread` or `searchTerm` filters
@@ -2557,7 +2559,7 @@ pub(super) async fn discussion_node(
     let filter_eps = if filter == Some("unread") {
         ddb::entry_participants_for_user(pool, &filter_entry_ids, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -2565,7 +2567,7 @@ pub(super) async fn discussion_node(
         let uids: Vec<i64> = all_entries.iter().filter_map(|e| e.user_id).collect();
         ddb::users_by_ids(pool, &uids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -2686,11 +2688,11 @@ pub(super) async fn discussion_node(
                 }
             })
             .await
-            .map_err(|_| Fallback("graphql: flag eval error"))?;
+            .map_err(db_err)?;
         if pin_enabled {
             ddb::pinned_entries_for_topic(pool, topic.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             Vec::new()
         }
@@ -2713,7 +2715,7 @@ pub(super) async fn discussion_node(
         };
         coursework_facts::load(pool, &mut facts, &cw_entries)
             .await
-            .map_err(|_| Fallback("graphql: entry policy load error"))?;
+            .map_err(db_err)?;
     }
 
     // Load extra metadata for topic serialization
@@ -2733,7 +2735,7 @@ pub(super) async fn discussion_node(
     let viewer_roles = if let Some(c) = &ctx.course {
         ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -2841,7 +2843,7 @@ pub(super) async fn discussion_node(
             )
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     let cond_release_enabled =
         cond_release_enabled.ok_or(Fallback("graphql: discussion account conditional_release"))?;
 
@@ -2889,22 +2891,22 @@ pub(super) async fn discussion_node(
     let assignment_val = if let Some(asgn) = &assignment {
         has_rubric = ddb::assignment_has_rubric(pool, asgn.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let mut all_aids = vec![asgn.id];
         for cp in &checkpoints {
             all_aids.push(cp.id);
         }
         let all_ovs = ddb::active_overrides_for_assignments(pool, &all_aids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let (asgn_mod_ids, _, asgn_has_mod_ov) =
             ddb::assignment_module_ids_without_overrides(pool, asgn.id, topic.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(db_err)?;
         let mod_ovs = if asgn_has_mod_ov {
             ddb::active_overrides_for_modules(pool, &asgn_mod_ids)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             Vec::new()
         };
@@ -2933,7 +2935,7 @@ pub(super) async fn discussion_node(
                         .collect()
                 })
                 .await
-                .map_err(|_| Fallback("graphql: policy settle error"))?;
+                .map_err(db_err)?;
             let Some(cp_res) = cp_res else {
                 return Err(Fallback("graphql: GetDiscussionQuery student checkpoint overrides"));
             };
@@ -2953,7 +2955,7 @@ pub(super) async fn discussion_node(
                     }
                 })
                 .await
-                .map_err(|_| Fallback("graphql: policy settle error"))?;
+                .map_err(db_err)?;
             let (Some(ids), Some(dates)) = (ids, dates) else {
                 return Err(Fallback("graphql: GetDiscussionQuery student assignment overrides"));
             };
@@ -3051,7 +3053,7 @@ pub(super) async fn discussion_node(
         let sub_subs = if asgn.has_sub_assignments {
             ddb::sub_assignment_submissions_for_user(pool, asgn.id, req.user_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             Vec::new()
         };
@@ -3088,7 +3090,7 @@ pub(super) async fn discussion_node(
             if let Some(c) = &ctx.course {
                 ddb::assessment_requests_for_assignment_and_user(pool, asgn.id, c.id, req.user_id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?
+                    .map_err(db_err)?
             } else {
                 Vec::new()
             }
@@ -3220,12 +3222,12 @@ pub(super) async fn discussion_node(
     // Evaluate all permissions and serialize entries using settled policy
     let editing_restricted = ddb::topic_has_master_course_restrictions(pool, topic.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let course_large_roster = if let Some(c) = &ctx.course {
         let cs = Settings::parse(c.settings.as_deref());
         let root_settings_raw = ddb::account_settings_by_id(pool, c.root_account_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let rs = Settings::parse(root_settings_raw.as_deref());
         cs.truthy("large_roster") || rs.truthy("large_course_rosters")
     } else {
@@ -3333,7 +3335,7 @@ pub(super) async fn discussion_node(
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if let Some(fb) = entry_err {
         return Err(fb);
@@ -3776,7 +3778,7 @@ pub(super) async fn discussion_node(
 
 async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
-        return Err(Fallback("graphql: missing discussionTopicId variable"));
+        return required_variable(req, "discussionTopicId");
     };
     let Some(topic_id) = parse_legacy_id(&raw_id) else {
         return null_legacy_node(req);
@@ -3784,7 +3786,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = ddb::find_topic(pool, topic_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: discussion not found"));
     };
@@ -3798,7 +3800,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let root_topic = if let Some(rt_id) = topic.root_topic_id {
         ddb::find_topic(pool, rt_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         None
     };
@@ -3806,7 +3808,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let assignment = if let Some(aid) = topic.assignment_id {
         ddb::find_assignment_for_discussion(pool, aid)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         None
     };
@@ -3820,7 +3822,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![topic.id],
         assignments: assignment.iter().map(|a| a.id).collect(),
@@ -3828,7 +3830,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -3953,7 +3955,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             )
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     let cond_release_enabled =
         cond_release_enabled.ok_or(Fallback("graphql: discussion account conditional_release"))?;
 
@@ -3993,7 +3995,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let viewer_roles = if let Some(c) = &ctx.course {
         ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -4008,11 +4010,11 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     };
     let section_rows = ddb::topic_course_sections(pool, topic.id, section_filter_uid)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let sec_ids: Vec<i64> = section_rows.iter().map(|s| s.id).collect();
     let sec_counts = ddb::section_user_counts(pool, &sec_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let course_sections_val = Value::Array(
         section_rows
             .iter()
@@ -4030,12 +4032,12 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let group_set_val = if let Some(gc_id) = topic.group_category_id {
         if let Some(cat) = ddb::find_group_category(pool, gc_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
         {
             let groups_val = if can_manage_groups {
                 let groups = ddb::active_groups_in_category(pool, gc_id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?;
+                    .map_err(db_err)?;
                 Value::Array(
                     groups
                         .iter()
@@ -4083,7 +4085,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let attachment_val = if let Some(aid) = topic.attachment_id {
         let atts = ddb::attachments_by_ids(pool, &[aid])
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         if let Some(att) = atts.get(&aid) {
             let blocked = compute_attachment_blocked(pool, att, &ctx, &att_rights, now).await?;
             let url =
@@ -4091,7 +4093,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             let ur_val = if let Some(ur_id) = att.usage_rights_id {
                 let urs = ddb::usage_rights_by_ids(pool, &[ur_id])
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?;
+                    .map_err(db_err)?;
                 match urs.get(&ur_id) {
                     Some(ur) => {
                         let mut urm = Map::new();
@@ -4153,13 +4155,13 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     } else if let Some(asgn) = &assignment {
         asgn_has_subs = ddb::assignment_has_any_submissions(pool, asgn.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         !asgn_has_subs
     } else {
         let check_topic_ids = if topic.is_root_topic() {
             ddb::child_topics_for_root(pool, topic.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
                 .into_iter()
                 .map(|c| c.id)
                 .collect()
@@ -4173,21 +4175,21 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             ctx.group.as_ref().map(|g| g.id),
         )
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     };
 
     // `visibleToEveryone` and `ungradedDiscussionOverrides` on topic
     let topic_ovs = ddb::active_overrides_for_topic(pool, topic.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let (topic_mod_ids, topic_mods_without_ov, topic_has_mod_ov) =
         ddb::topic_module_ids_without_overrides(pool, topic.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
     let topic_mod_ovs = if topic_has_mod_ov {
         ddb::active_overrides_for_modules(pool, &topic_mod_ids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         Vec::new()
     };
@@ -4251,7 +4253,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         if lti_asset_proc_enabled
             && ddb::assignment_has_lti_asset_processors(pool, asgn.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         {
             return Err(Fallback(
                 "graphql: GetDiscussionTopicForEdit lti asset processors",
@@ -4261,7 +4263,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         let checkpoints = if asgn.has_sub_assignments {
             ddb::sub_assignments_for_parent(pool, asgn.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             Vec::new()
         };
@@ -4271,15 +4273,15 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         }
         let all_ovs = ddb::active_overrides_for_assignments(pool, &all_aids)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         let (asgn_mod_ids, asgn_mods_without_ov, asgn_has_mod_ov) =
             ddb::assignment_module_ids_without_overrides(pool, asgn.id, topic.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(db_err)?;
         let asgn_mod_ovs = if asgn_has_mod_ov {
             ddb::active_overrides_for_modules(pool, &asgn_mod_ids)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
         } else {
             Vec::new()
         };
@@ -4346,7 +4348,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         let ag_val = if let Some(ag_id) = asgn.assignment_group_id {
             match ddb::find_assignment_group_simple(pool, ag_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(db_err)?
             {
                 Some(ag) => {
                     let mut agm = Map::new();
@@ -4491,7 +4493,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
 
     let counts_map = ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(db_err)?;
     let (replies_count, _) = counts_map.get(&topic.id).copied().unwrap_or((0, 0));
     let mut ecm = Map::new();
     ecm.insert("repliesCount".into(), json!(replies_count));
@@ -4597,7 +4599,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
 
 async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionEntryID") else {
-        return Err(Fallback("graphql: missing discussionEntryID variable"));
+        return required_variable(req, "discussionEntryID");
     };
     let Some(entry_id) = parse_legacy_id(&raw_id) else {
         return null_legacy_node(req);
@@ -4619,7 +4621,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = ddb::find_entry(pool, entry_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: discussion entry not found"));
     };
@@ -4628,7 +4630,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     };
     let Some(topic) = ddb::find_topic(pool, topic_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: discussion not found"));
     };
@@ -4643,11 +4645,11 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let mut subentries = if entry.root_entry_id.is_none() {
         ddb::root_discussion_replies(pool, entry.id, true)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         ddb::child_discussion_subentries(pool, entry.id, true)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     };
 
     if let Some(rel_id) = relative_entry_id {
@@ -4686,7 +4688,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![topic.id],
         discussion_entries: all_serialize.iter().map(|e| e.id).collect(),
@@ -4694,7 +4696,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -4753,7 +4755,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
             )
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_read_entry {
         return null_legacy_node(req);
@@ -4762,7 +4764,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let viewer_roles = if let Some(c) = &ctx.course {
         ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -4844,7 +4846,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if let Some(fb) = ser_err {
         return Err(fb);
@@ -4909,7 +4911,7 @@ pub(super) async fn view_entries(
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![topic.id],
         discussion_entries: entries.iter().map(|e| e.id).collect(),
@@ -4917,7 +4919,7 @@ pub(super) async fn view_entries(
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -4966,7 +4968,7 @@ pub(super) async fn view_entries(
                 (can_r, ctx_admin, disable_ver, file_assoc, c_fadmin, g_fadmin)
             })
             .await
-            .map_err(|_| Fallback("graphql: policy eval error"))?;
+            .map_err(db_err)?;
 
     if !can_read_all {
         return Ok(None);
@@ -4978,7 +4980,7 @@ pub(super) async fn view_entries(
     let viewer_roles = if let Some(c) = &ctx.course {
         ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -5036,7 +5038,7 @@ pub(super) async fn view_entries(
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
     if let Some(fb) = ser_err {
         return Err(fb);
     }
@@ -5049,7 +5051,7 @@ pub(super) async fn view_entries(
 
 async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionEntryID") else {
-        return Err(Fallback("graphql: missing discussionEntryID variable"));
+        return required_variable(req, "discussionEntryID");
     };
     let Some(entry_id) = parse_legacy_id(&raw_id) else {
         return null_legacy_node(req);
@@ -5058,7 +5060,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = ddb::find_entry(pool, entry_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: discussion entry not found"));
     };
@@ -5067,7 +5069,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     };
     let Some(topic) = ddb::find_topic(pool, topic_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return Err(Fallback("graphql: discussion not found"));
     };
@@ -5081,7 +5083,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     let flattened = if entry.root_entry_id.is_none() {
         ddb::flattened_subentries_for_root(pool, entry.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         Vec::new()
     };
@@ -5098,7 +5100,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![topic.id],
         discussion_entries: all_serialize.iter().map(|e| e.id).collect(),
@@ -5106,7 +5108,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -5165,7 +5167,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
             )
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_read_entry {
         return null_legacy_node(req);
@@ -5174,7 +5176,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     let viewer_roles = if let Some(c) = &ctx.course {
         ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         HashMap::new()
     };
@@ -5234,7 +5236,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
             }
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if let Some(fb) = ser_err {
         return Err(fb);
@@ -5280,13 +5282,13 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
 
 async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionID") else {
-        return Err(Fallback("graphql: missing discussionID variable"));
+        return required_variable(req, "discussionID");
     };
     let Some(per_page) = var_i64(&req.variables, "perPage") else {
-        return Err(Fallback("graphql: missing perPage variable"));
+        return required_variable(req, "perPage");
     };
     let Some(page_amount) = var_i64(&req.variables, "discussionPageAmount") else {
-        return Err(Fallback("graphql: missing discussionPageAmount variable"));
+        return required_variable(req, "discussionPageAmount");
     };
     if per_page <= 0 || page_amount <= 0 {
         return Err(Fallback("graphql: non-positive pagination size"));
@@ -5306,7 +5308,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = ddb::find_topic(pool, topic_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(db_err)?
     else {
         return null_legacy_node(req);
     };
@@ -5319,7 +5321,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     let root_topic = if let Some(rt_id) = topic.root_topic_id {
         ddb::find_topic(pool, rt_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         None
     };
@@ -5329,7 +5331,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     let assignment = if let Some(aid) = effective_assignment_id {
         ddb::find_assignment_for_discussion(pool, aid)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     } else {
         None
     };
@@ -5343,7 +5345,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: policy load error"))?;
+        .map_err(db_err)?;
     let mut topic_ids_for_policy = vec![topic.id];
     if let Some(rt) = &root_topic {
         topic_ids_for_policy.push(rt.id);
@@ -5355,7 +5357,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        .map_err(db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -5394,7 +5396,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
             (r, ra, paced, ou, ru)
         })
         .await
-        .map_err(|_| Fallback("graphql: policy eval error"))?;
+        .map_err(db_err)?;
 
     if !can_read {
         return null_legacy_node(req);
@@ -5419,7 +5421,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     } else {
         let part = ddb::find_topic_participant(pool, topic.id, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(db_err)?;
         match part.as_ref().map(|p| p.sort_order.as_str()) {
             Some("asc") => true,
             Some("desc") => false,
@@ -5433,7 +5435,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     } else {
         ddb::all_entries_for_topic(pool, topic.id, sort_asc)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(db_err)?
     };
 
     let root_positions: HashMap<i64, usize> = all_entries
@@ -5517,7 +5519,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
 
 async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
-        return Err(Fallback("graphql: missing discussionTopicId variable"));
+        return required_variable(req, "discussionTopicId");
     };
     let pool = req.call.ctx.app.db.default_pool();
 
@@ -5526,7 +5528,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
         Some(topic_id) => {
             let topic_opt = ddb::find_topic(pool, topic_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(db_err)?;
             match topic_opt {
                 None => Value::Null,
                 Some(t) if t.workflow_state == "deleted" => Value::Null,
@@ -5541,14 +5543,14 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                     };
                     let mut facts = load_groups(pool, &scope)
                         .await
-                        .map_err(|_| Fallback("graphql: policy load error"))?;
+                        .map_err(db_err)?;
                     let cw_scope = CourseworkScope {
                         discussion_topics: vec![topic.id],
                         ..Default::default()
                     };
                     coursework_facts::load(pool, &mut facts, &cw_scope)
                         .await
-                        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+                        .map_err(db_err)?;
                     let env = flag_env(&req.call).await?;
                     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
                     let now = req.call.ctx.clock.now_naive();
@@ -5564,13 +5566,13 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                             )
                         })
                         .await
-                        .map_err(|_| Fallback("graphql: policy eval error"))?;
+                        .map_err(db_err)?;
                     if !can_read {
                         Value::Null
                     } else {
                         let part = match ddb::find_topic_participant(pool, topic.id, req.user_id)
                             .await
-                            .map_err(|_| Fallback("graphql: db error"))?
+                            .map_err(db_err)?
                         {
                             Some(p) => p,
                             None => {
@@ -5592,7 +5594,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                                 let counts =
                                     ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
                                         .await
-                                        .map_err(|_| Fallback("graphql: db error"))?;
+                                        .map_err(db_err)?;
                                 let (_, unread_cnt) =
                                     counts.get(&topic.id).copied().unwrap_or((0, 0));
                                 let default_sub = topic.user_id == Some(req.user_id) && !sub_hold;

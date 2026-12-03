@@ -6,6 +6,7 @@
 //! ids, as the REST `messageable_users` port does, and reads the page with
 //! that SQL, the ids inlined as ActiveRecord inlines them, so Postgres
 //! returns the rows in the same order.
+use super::raised::db_err;
 use std::sync::OnceLock;
 
 use canvas_db::discussions_store as dstore;
@@ -33,9 +34,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     Some(mentionable(req).await)
 }
 
-fn db_err<E>(_: E) -> Fallback {
-    Fallback("graphql: GetMentionableUsers db error")
-}
 
 async fn mentionable(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
