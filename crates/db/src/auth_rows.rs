@@ -927,6 +927,8 @@ pub struct NewPseudonym<'a> {
     pub now: NaiveDateTime,
 }
 
+/// A new login: `are_sis_sticky :unique_id, :workflow_state` sticks both,
+/// as a save outside a SIS import sets them.
 pub async fn insert_pseudonym(
     pool: &PgPool,
     new: &NewPseudonym<'_>,
@@ -944,8 +946,9 @@ pub async fn insert_pseudonym(
             crypted_password, password_salt, persistence_token, single_access_token,
             perishable_token, login_count, failed_login_count, reset_password_token,
             position, password_auto_generated, sis_user_id, integration_id,
-            authentication_provider_id, declared_user_type, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, '', $11, $12, $13, $14, $15, $16, $17, $17)
+            authentication_provider_id, declared_user_type, created_at, updated_at, stuck_sis_fields)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, '', $11, $12, $13, $14, $15, $16, $17, $17,
+                 'unique_id,workflow_state')
          RETURNING id",
     )
     .bind(new.user_id)
