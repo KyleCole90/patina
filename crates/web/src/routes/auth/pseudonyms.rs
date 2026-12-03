@@ -195,7 +195,7 @@ async fn index_action(
         }
         let rows = db::list_pseudonyms_for_account(pool, acct.id, target_user_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let Some(page) = Page::from_params(&call.params, rows.len()) else {
             return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
         };
@@ -221,7 +221,7 @@ async fn index_action(
             .clamp(1, 100) as usize;
         let rows = db::list_pseudonyms_for_user(pool, target_user_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if rows.len() > per_page {
             return Err(Fallback("pseudonyms user index multi-page bookmark"));
         }
@@ -304,7 +304,7 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     let pool = call.ctx.app.db.default_pool();
     if db::user_is_fake_student(pool, actor_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     {
         return Err(Fallback("reject_student_view_student"));
     }
@@ -491,21 +491,21 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         None,
     )
     .await
-    .map_err(|_| Fallback("db error"))?
+    .map_err(crate::api::raised::db_err)?
     {
         return Ok(model_errors(&call, vec![("unique_id", TAKEN.into(), Some("taken"))]));
     }
     if let Some(ref sis) = sis_user_id
         && db::exists_pseudonym_sis_user_id(pool, account.id, sis, None)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
     {
         return Ok(model_errors(&call, vec![("sis_user_id", format!("SIS ID \"{sis}\" is already in use"), Some("taken"))]));
     }
     if let Some(ref iid) = integration_id
         && db::exists_pseudonym_integration_id(pool, account.id, iid, None)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
     {
         return Ok(model_errors(&call, vec![("integration_id", format!("Integration ID \"{iid}\" is already in use"), Some("taken"))]));
     }
@@ -588,7 +588,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
     let pool = call.ctx.app.db.default_pool();
     if db::user_is_fake_student(pool, actor_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     {
         return Err(Fallback("reject_student_view_student"));
     }
@@ -598,7 +598,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
     };
     let Some(ps) = db::find_pseudonym_active(pool, ps_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -612,13 +612,13 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
     }
     let Some(_) = db::find_user(pool, ps.user_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(account) = db::find_account(pool, ps.account_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -849,21 +849,21 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
         Some(ps.id),
     )
     .await
-    .map_err(|_| Fallback("db error"))?
+    .map_err(crate::api::raised::db_err)?
     {
         return Ok(model_errors(&call, vec![("unique_id", TAKEN.into(), Some("taken"))]));
     }
     if let Some(ref sis) = cur_sis
         && db::exists_pseudonym_sis_user_id(pool, account.id, sis, Some(ps.id))
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
     {
         return Ok(model_errors(&call, vec![("sis_user_id", format!("SIS ID \"{sis}\" is already in use"), Some("taken"))]));
     }
     if let Some(ref iid) = new_integration
         && db::exists_pseudonym_integration_id(pool, account.id, iid, Some(ps.id))
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
     {
         return Ok(model_errors(&call, vec![("integration_id", format!("Integration ID \"{iid}\" is already in use"), Some("taken"))]));
     }
@@ -969,7 +969,7 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
     };
     let Some(ps) = db::find_pseudonym_active(pool, ps_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -978,7 +978,7 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
     }
     let Some(account) = db::find_account(pool, ps.account_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1000,7 +1000,7 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
 
     let active_count = db::count_active_pseudonyms_for_user(pool, target_user_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     if active_count < 2 {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -1092,7 +1092,7 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
             Some(p) => p.account_id,
             None => match canvas_db::users::first_login_account(pool, actor_id)
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::raised::db_err)?
             {
                 Some(a) => a,
                 None => return Ok(call.error(ApiError::Unauthorized)),
@@ -1122,7 +1122,7 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
     let root_id = call.ctx.domain_root_account.id;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
     let mut trusted_accounts = vec![root_id];
     if let Some(sa) = site_admin_id
@@ -1138,7 +1138,7 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
     {
         for cc in db::find_active_email_channels_by_path(pool, em)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
         {
             if seen_ids.insert(cc.id) {
                 ccs.push(cc);
@@ -1147,16 +1147,16 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
         if let Some(norm) = normalize_unique_id_ascii(em) {
             for ps in db::find_pseudonyms_in_accounts_by_unique_id(pool, &[root_id], &norm)
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::raised::db_err)?
             {
                 let cc = match db::find_comm_channel_by_path_type(pool, ps.user_id, &ps.unique_id, "email", true)
                     .await
-                    .map_err(|_| Fallback("db error"))?
+                    .map_err(crate::api::raised::db_err)?
                 {
                     Some(c) => Some(c),
                     None => db::find_default_comm_channel_for_user(pool, ps.user_id)
                         .await
-                        .map_err(|_| Fallback("db error"))?,
+                        .map_err(crate::api::raised::db_err)?,
                 };
                 if let Some(c) = cc
                     && seen_ids.insert(c.id)
@@ -1172,7 +1172,7 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
     for cc in ccs {
         let user_pseudonyms = db::list_pseudonyms_for_user(pool, cc.user_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if let Some(ps) = user_pseudonyms
             .iter()
             .find(|p| trusted_accounts.contains(&p.account_id))
@@ -1299,7 +1299,7 @@ async fn pseudonym_perms(
         Some(t) => t == "canvas",
         None => db::account_has_canvas_auth(pool, account_id)
             .await
-            .map_err(|_| Fallback("db error"))?,
+            .map_err(crate::api::raised::db_err)?,
     };
 
     let (base_update, has_manage_sis) =
@@ -1367,14 +1367,14 @@ async fn find_auth_provider_by_id_or_type(
     if VALID_TYPES.contains(&raw) {
         return db::find_active_auth_provider_by_type(pool, account_id, raw)
             .await
-            .map_err(|_| Fallback("db error"));
+            .map_err(crate::api::raised::db_err);
     }
     let Some(id) = parse_local_id(raw)? else {
         return Ok(None);
     };
     db::find_active_auth_provider_by_id(pool, account_id, id)
         .await
-        .map_err(|_| Fallback("db error"))
+        .map_err(crate::api::raised::db_err)
 }
 
 fn parse_stuck_sis_fields(raw: Option<&str>) -> HashSet<String> {

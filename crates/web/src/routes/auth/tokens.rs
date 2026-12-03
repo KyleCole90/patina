@@ -27,7 +27,7 @@ async fn ensure_default_developer_key(call: &Call) -> Result<AuthDeveloperKeyRow
     let pool = call.ctx.app.db.default_pool();
     if let Some(key) = db::default_developer_key(pool)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     {
         return Ok(key);
     }
@@ -40,10 +40,10 @@ async fn ensure_default_developer_key(call: &Call) -> Result<AuthDeveloperKeyRow
     let dummy_uuid = crate::ctx::random_alnum(40);
     canvas_db::developer_keys::ensure_default(pool, &api_key, &site_admin_uuid, &dummy_uuid, now)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     db::default_developer_key(pool)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .ok_or(Fallback("DeveloperKey.default creation"))
 }
 
@@ -141,14 +141,14 @@ async fn find_token_for_user(
     if raw_id.len() == 5
         && let Some(t) = db::find_access_token_by_hint_for_user(pool, target_user_id, raw_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
     {
         return Ok(Some(t));
     }
     if let Some(id) = parse_local_id(raw_id)? {
         return db::find_access_token_by_id_for_user(pool, target_user_id, id)
             .await
-            .map_err(|_| Fallback("db error"));
+            .map_err(crate::api::raised::db_err);
     }
     Ok(None)
 }
@@ -191,7 +191,7 @@ async fn user_generated_tokens_action(call: Call, raw_user_id: String) -> Outcom
 
     let tokens = db::list_user_generated_tokens(pool, target_user_id, default_key.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     if tokens.len() > per_page {
         return Err(Fallback("user_generated_tokens multi-page bookmark"));
     }
@@ -231,7 +231,7 @@ async fn show_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome
     };
     let default_key_id = db::default_developer_key(pool)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|k| k.id);
 
     let can_read = token_grants_read(&call.ctx, &token, current_user_id, default_key_id).await?;
@@ -289,7 +289,7 @@ async fn create_action(call: Call, raw_user_id: String) -> Outcome {
         current_user_id,
     )
     .await
-    .map_err(|_| Fallback("db error"))?;
+    .map_err(crate::api::raised::db_err)?;
 
     let mut permanent_expires_at: Option<NaiveDateTime> = None;
     if only_student {
@@ -332,7 +332,7 @@ async fn create_action(call: Call, raw_user_id: String) -> Outcome {
     // Check site_admin_access_token_expiration feature flag -> fallback if enabled for site admin
     if let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     {
         let site_admin_exp = eval_policy(&call.ctx, &[target_user_id], &[site_admin.id], |p| {
             p.feature_enabled(AccountId(site_admin.id), "site_admin_access_token_expiration")
@@ -509,7 +509,7 @@ async fn destroy_action(call: Call, raw_user_id: String, raw_id: String) -> Outc
     };
     let default_key_id = db::default_developer_key(pool)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|k| k.id)
         .unwrap_or(-1);
 
@@ -663,7 +663,7 @@ pub async fn token_grants_create_or_update(
     let root_id = ctx.domain_root_account.id;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
 
     let mut accounts = vec![root_id];
@@ -695,7 +695,7 @@ pub async fn token_grants_create_or_update(
     if actor_id == owner_id {
         let root_row = db::find_account(pool, root_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let settings = root_row.as_ref().and_then(|a| a.settings.as_deref());
         let limit_pat = account_setting_bool(settings, "limit_personal_access_tokens", false);
         let restrict_students =
@@ -707,11 +707,11 @@ pub async fn token_grants_create_or_update(
         } else if restrict_students {
             let is_admin = db::has_account_user(pool, root_id, actor_id)
                 .await
-                .map_err(|_| Fallback("db error"))?;
+                .map_err(crate::api::raised::db_err)?;
             if !is_admin {
                 let types = db::user_enrollment_types_in_root(pool, root_id, actor_id)
                     .await
-                    .map_err(|_| Fallback("db error"))?;
+                    .map_err(crate::api::raised::db_err)?;
                 let only_student_or_observer = types.iter().all(|t| {
                     matches!(
                         t.as_str(),

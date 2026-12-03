@@ -412,7 +412,7 @@ async fn login_new_action(
     let pool = ctx.app.db.default_pool();
     let root_row = db::find_account(pool, ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     // Check discovery page / auth_discovery_url when no explicit provider requested
     if requested_provider.is_none()
@@ -430,11 +430,11 @@ async fn login_new_action(
         let found = if VALID_AUTH_TYPES.contains(&req_prov.as_str()) {
             db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, req_prov)
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::raised::db_err)?
         } else if let Some(id) = parse_local_id(req_prov)? {
             db::find_active_auth_provider_by_id(pool, ctx.domain_root_account.id, id)
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::raised::db_err)?
         } else {
             None
         };
@@ -450,7 +450,7 @@ async fn login_new_action(
     } else {
         let active = db::list_active_auth_providers(pool, ctx.domain_root_account.id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         active
             .first()
             .and_then(|ap| ap.auth_type.clone())
@@ -502,7 +502,7 @@ async fn canvas_create_action(
     let Some(canvas_aac) =
         db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "canvas")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
     else {
         return Err(Fallback("no active canvas authentication provider"));
     };
@@ -512,7 +512,7 @@ async fn canvas_create_action(
     };
     let root_row = db::find_account(pool, ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     let now_dt = ctx.clock.now();
     let now_ts = now_dt.timestamp();
@@ -605,7 +605,7 @@ async fn canvas_create_action(
     // If LDAP providers are active on this root account, defer non-Canvas matches to Rails
     let has_ldap = db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "ldap")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .is_some();
 
     // 4. Locate pseudonym in domain_root_account (`Pseudonym.custom_find_by_unique_id`)
@@ -615,7 +615,7 @@ async fn canvas_create_action(
         &unique_id_norm,
     )
     .await
-    .map_err(|_| Fallback("db error"))?;
+    .map_err(crate::api::raised::db_err)?;
 
     // Track site_admin fallback lookup (`Pseudonym.authenticate`)
     let mut matched_pseudonym: Option<(AuthPseudonymRow, bool)> = None;
@@ -656,17 +656,17 @@ async fn canvas_create_action(
         // Check trusted accounts (site_admin) via `Pseudonym.authenticate`
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if let Some(sa) = site_admin
             && sa.id != ctx.domain_root_account.id
         {
             let sa_row = db::find_account(pool, sa.id)
                 .await
-                .map_err(|_| Fallback("db error"))?;
+                .map_err(crate::api::raised::db_err)?;
             let candidates =
                 db::find_pseudonyms_in_accounts_by_unique_id(pool, &[sa.id], &unique_id_norm)
                     .await
-                    .map_err(|_| Fallback("db error"))?;
+                    .map_err(crate::api::raised::db_err)?;
             for ps in candidates {
                 let (pw_ok, needs_rehash) = verify_pseudonym_password(
                     &ps.crypted_password,
@@ -784,7 +784,7 @@ async fn canvas_create_action(
     // 6. Check user availability (deleted user refused!)
     let user = db::find_user(pool, ps.user_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let Some(user) = user else {
         return unsuccessful_login(
             &ctx,
@@ -1027,7 +1027,7 @@ async fn mfa_required_at_login(
     let provider_settings = if login_aac_id == canvas_aac.id {
         Some(canvas_aac.settings.clone())
     } else {
-        db::find_auth_provider_settings(pool, login_aac_id).await.map_err(|_| Fallback("db error"))?
+        db::find_auth_provider_settings(pool, login_aac_id).await.map_err(crate::api::raised::db_err)?
     };
     let flag = |settings: Option<&str>, key: &str| {
         settings
@@ -1056,7 +1056,7 @@ async fn mfa_required_at_login(
             _ => flag(provider, "mfa_required"),
         })
     };
-    let rows = db::mfa_pseudonyms(pool, user.id).await.map_err(|_| Fallback("db error"))?;
+    let rows = db::mfa_pseudonyms(pool, user.id).await.map_err(crate::api::raised::db_err)?;
     let mut setting: Option<u8> = None;
     for r in &rows {
         if r.provider_settings.is_some()
@@ -1073,7 +1073,7 @@ async fn mfa_required_at_login(
     }
     let login_provider_account = db::find_auth_provider_account_settings(pool, login_aac_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let login_provider_required = provider_mfa_required(provider_settings.as_deref(), login_provider_account.as_deref())?;
     Ok(match setting.unwrap_or(0) {
         2 => true,
@@ -1091,7 +1091,7 @@ pub(crate) async fn check_require_acceptance_of_terms(
 ) -> Result<bool, Fallback> {
     let tos = db::find_terms_of_service(pool, root_account_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let (terms_required, tos_updated_at) = match tos {
         Some(t) => (!(t.terms_type == "no_terms" || t.passive), t.terms_updated_at),
         None => {
@@ -1236,7 +1236,7 @@ async fn logout_destroy_action(
     if let Some(aac_id) = incoming.get_i64("login_aac")
         && let Some(ap) = db::find_auth_provider_by_id_any(pool, aac_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
         && ap.auth_type.as_deref() != Some("canvas")
         && ap.log_out_url.as_deref().is_some_and(|u| !u.is_empty())
     {

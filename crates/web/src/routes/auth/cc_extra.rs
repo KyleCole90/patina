@@ -148,7 +148,7 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
     };
     let Some(cc) = db::find_comm_channel_by_id_for_user(pool, actor_id, cc_id, true)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Err(Fallback("communication_channels web destroy not found"));
     };
@@ -159,13 +159,13 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
     } else if can_edit_own_comm_channels(&call.ctx, actor_id, actor_id).await? {
         let imported = db::comm_channel_is_imported(pool, cc.id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if !imported {
             true
         } else {
             let root = db::find_account(pool, call.ctx.domain_root_account.id)
                 .await
-                .map_err(|_| Fallback("db error"))?;
+                .map_err(crate::api::raised::db_err)?;
             account_setting_bool(
                 root.as_ref().and_then(|a| a.settings.as_deref()),
                 "edit_institution_email",
@@ -185,7 +185,7 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
     if cc.path_type == "sms"
         && let Some(u) = db::find_user(pool, actor_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
         && u.otp_communication_channel_id == Some(cc.id)
     {
         let res = call.error(ApiError::Json(
@@ -226,7 +226,7 @@ async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: Stri
     };
     let Some(cc) = db::find_comm_channel_by_id_for_user(pool, target_user_id, cc_id, true)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -257,7 +257,7 @@ async fn delete_push_token_action(call: Call) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let Some(_cc_id) = cdb::find_unretired_push_channel(pool, actor_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -267,7 +267,7 @@ async fn delete_push_token_action(call: Call) -> Outcome {
     };
     if cdb::user_has_notification_endpoint(pool, actor_id, push_token)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     {
         // `after_destroy :delete_platform_endpoint` calls AWS SNS
         return Err(Fallback("delete_push_token SNS delete_platform_endpoint"));
@@ -363,7 +363,7 @@ async fn resolve_account_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallb
     let pool = call.ctx.app.db.default_pool();
     let acct = db::find_account(pool, id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     Ok(acct.map(|a| a.id))
 }
 

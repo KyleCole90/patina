@@ -655,11 +655,11 @@ async fn load_aac(
     if is_valid_auth_type(id_str) {
         db::find_active_auth_provider_by_type(pool, account_id, id_str)
             .await
-            .map_err(|_| Fallback("db error"))
+            .map_err(crate::api::raised::db_err)
     } else if let Ok(id) = id_str.parse::<i64>() {
         db::find_active_auth_provider_by_id(pool, account_id, id)
             .await
-            .map_err(|_| Fallback("db error"))
+            .map_err(crate::api::raised::db_err)
     } else {
         Ok(None)
     }
@@ -1623,7 +1623,7 @@ async fn index_action(call: Call, account_id_raw: String) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let providers = db::list_active_auth_providers(pool, account.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let body: Vec<Value> = providers
         .iter()
         .map(|ap| aac_json(ap, &account, false, false))
@@ -1689,7 +1689,7 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
     if is_singleton(&auth_type)
         && db::find_active_auth_provider_by_type(pool, account.id, &auth_type)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .is_some()
     {
         if api_req {
@@ -1762,7 +1762,7 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
     if ap.parent_registration {
         db::deselect_parent_registration(pool, account.id, None)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
     }
 
     apply_deprecated_account_settings(pool, &mut account, &auth_type, &src, now).await?;
@@ -2003,7 +2003,7 @@ async fn destroy_all_action(call: Call, account_id_raw: String) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let active = db::list_active_auth_providers(pool, account.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     for ap in active {
         if !used_on_discovery_page(&ap, &account) {
             let _ = db::soft_delete_auth_provider(pool, account.id, ap.id, now).await;
@@ -2139,10 +2139,10 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         let pool = call.ctx.app.db.default_pool();
         let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .map(|v| v.trim().parse::<u64>().unwrap_or(0))
             .unwrap_or(5);
-        let providers = db::list_active_auth_providers(pool, account.id).await.map_err(|_| Fallback("db error"))?;
+        let providers = db::list_active_auth_providers(pool, account.id).await.map_err(crate::api::raised::db_err)?;
         let mut results = Vec::new();
         for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
             let (Some(host), Some(port)) = (p.auth_host.clone(), p.auth_port) else {
@@ -2354,12 +2354,12 @@ pub async fn test_ldap_binds(
         let pool = call.ctx.app.db.default_pool();
         let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .map(|v| v.trim().parse::<u64>().unwrap_or(0))
             .unwrap_or(5);
         let providers = db::list_active_auth_providers(pool, account.id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let mut results = Vec::new();
         for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
             if p.auth_over_tls.is_some() || p.auth_crypted_password.is_some() {
@@ -2413,12 +2413,12 @@ pub async fn test_ldap_searches(
         let pool = call.ctx.app.db.default_pool();
         let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .map(|v| v.trim().parse::<u64>().unwrap_or(0))
             .unwrap_or(5);
         let providers = db::list_active_auth_providers(pool, account.id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let mut results = Vec::new();
         for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
             if p.auth_over_tls.is_some() || p.auth_crypted_password.is_some() {
@@ -2486,12 +2486,12 @@ pub async fn test_ldap_logins(
         let pool = call.ctx.app.db.default_pool();
         let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .map(|v| v.trim().parse::<u64>().unwrap_or(0))
             .unwrap_or(5);
         let providers = db::list_active_auth_providers(pool, account.id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let ldap_aps: Vec<&AuthProviderRow> = providers
             .iter()
             .filter(|p| p.auth_type.as_deref() == Some("ldap"))

@@ -325,7 +325,7 @@ async fn index_page(
     let pool = req.ctx.app.db.default_pool();
     let configs = db::list_active_auth_providers(pool, account.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     // If any LDAP provider has a `last_timeout_failure` or non-empty `internal_ca` or
     // `ldap_validate_tls_cert_help_text_format` is dated, keep rendering cleanly (all handled).
@@ -375,7 +375,7 @@ async fn index_page(
     let current_ps_aac_id = match req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()) {
         Some(p) => db::find_pseudonym_by_id(pool, p.id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .and_then(|row| row.authentication_provider_id),
         None => None,
     };
@@ -425,7 +425,7 @@ async fn index_page(
     let mut content = String::with_capacity(16384);
     let current_user_row = db::find_user(pool, shell.user.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let friendly = current_user_row
         .as_ref()
         .and_then(|u| u.sortable_name.as_deref())

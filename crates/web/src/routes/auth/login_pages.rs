@@ -264,14 +264,14 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     let root_id = ctx.domain_root_account.id;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
 
     // SECURITY: `before_action :validate_auth_type`
     // `@domain_root_account.authentication_providers.where(auth_type: <controller>).active.take!`
     let aac = db::find_active_auth_provider_by_type(pool, root_id, auth_type)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     // the page reads the canvas provider (`Account#canvas_authentication_provider`)
     let canvas_ap = match (aac.is_some(), auth_type) {
         (_, "canvas") => aac,
@@ -279,7 +279,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         (true, _) => Some(
             db::find_active_auth_provider_by_type(pool, root_id, "canvas")
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::raised::db_err)?
                 .ok_or(Fallback("login/ldap without a canvas provider"))?,
         ),
     };
@@ -290,7 +290,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
 
     let Some(root_row) = db::find_account(pool, root_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Err(Fallback("missing domain root account"));
     };
@@ -371,7 +371,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
 
     let all_aps = db::list_active_auth_providers(pool, root_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let aacs_with_buttons: Vec<&AuthProviderRow> = all_aps
         .iter()
         .filter(|ap| {
@@ -384,7 +384,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     let a = assets::get().map_err(Fallback)?;
     let shard = canvas_db::default_shard_id(pool)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let (_, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
 
     let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
@@ -728,14 +728,14 @@ pub(crate) async fn can_render_login_error(
     }
     if db::account_brand_config_md5(pool, root_row.id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .is_some()
     {
         return Ok(false);
     }
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
     let mut acc_ids = vec![root_row.id];
     if let Some(sa) = site_admin_id {
@@ -785,7 +785,7 @@ pub(crate) async fn render_login_error(
     let root_id = root_row.id;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
     let mut acc_ids = vec![root_id];
     if let Some(sa) = site_admin_id {
@@ -802,7 +802,7 @@ pub(crate) async fn render_login_error(
 
     let all_aps = db::list_active_auth_providers(pool, root_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let aacs_with_buttons: Vec<&AuthProviderRow> = all_aps
         .iter()
         .filter(|ap| ap.auth_type.as_deref().is_some_and(|t| auth_type_svg(t).is_some()))
@@ -811,7 +811,7 @@ pub(crate) async fn render_login_error(
     let a = assets::get().map_err(Fallback)?;
     let shard = canvas_db::default_shard_id(pool)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
     let host = header_str(&parts.headers, "host").unwrap_or("localhost");
     let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
@@ -1151,7 +1151,7 @@ async fn render_new_login_html(
     let (terms_type, passive) =
         db::ensure_terms_of_service(pool, root.id, !(global_req && acct_req), chrono::Utc::now().naive_utc())
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
     let terms_required = !(terms_type == "no_terms" || passive);
     let require_aup = terms_type != "no_terms";
 
@@ -1612,7 +1612,7 @@ async fn oauth2_confirm_page(
     };
     let Some(key) = db::find_developer_key(pool, key_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .filter(|k| k.workflow_state == "active")
     else {
         return Err(Fallback("oauth2 confirm missing developer key"));

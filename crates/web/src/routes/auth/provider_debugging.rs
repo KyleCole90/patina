@@ -147,7 +147,7 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
     let pool = call.ctx.app.db.default_pool();
     // `authentication_providers.active.find(params[:authentication_provider_id])`
     let id: i64 = id_raw.parse().map_err(|_| Fallback("debugging non-numeric provider id"))?;
-    let Some(ap) = db::find_active_auth_provider_by_id(pool, account.id, id).await.map_err(|_| Fallback("db error"))? else {
+    let Some(ap) = db::find_active_auth_provider_by_id(pool, account.id, id).await.map_err(crate::api::raised::db_err)? else {
         return Err(Fallback("debugging missing provider"));
     };
     if canvas_db::default_shard_id(pool).await? != 0 {

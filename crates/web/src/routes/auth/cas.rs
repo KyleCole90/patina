@@ -80,7 +80,7 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
     };
 
     // the flash is translated: English only
-    let root = db::find_account(pool, ctx.domain_root_account.id).await.map_err(|_| Fallback("db error"))?;
+    let root = db::find_account(pool, ctx.domain_root_account.id).await.map_err(crate::api::raised::db_err)?;
     if root.as_ref().is_some_and(|r| r.default_locale.is_some()) || ctx.login.is_some() {
         return Err(Fallback("cas ticket locale or session"));
     }

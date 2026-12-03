@@ -158,7 +158,7 @@ async fn load_valid_dev_key(
     };
     let key = db::find_developer_key(pool, id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     Ok(key.filter(|k| k.workflow_state == "active"))
 }
 
@@ -169,7 +169,7 @@ async fn key_authorized_for_account(
 ) -> Result<bool, Fallback> {
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
     let dk_lite = canvas_db::developer_keys::DeveloperKey {
         id: key.id,
@@ -181,7 +181,7 @@ async fn key_authorized_for_account(
     let binding =
         canvas_db::developer_keys::binding_state(pool, &dk_lite, site_admin, &[root_account_id])
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
     Ok(binding.as_deref() == Some("on")
         && key.workflow_state == "active"
         && key.account_id.is_none_or(|a| a == root_account_id))
@@ -951,12 +951,12 @@ async fn token_action(
 
         let user = db::find_user(pool, user_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .ok_or(Fallback("oauth2 user not found"))?;
         let real_user = if let Some(rid) = real_user_id {
             db::find_user(pool, rid)
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::raised::db_err)?
         } else {
             None
         };
@@ -1239,7 +1239,7 @@ async fn destroy_action(
         .collect();
     let Some(tok) = canvas_db::access_tokens::find_by_crypted(pool, &hashes)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .filter(|t| t.workflow_state != "deleted")
     else {
         return Ok(api_json::Encoding::default().render(
@@ -1273,7 +1273,7 @@ async fn oauth_token_response_json(
 ) -> Result<Value, Fallback> {
     let fake_student = db::user_is_fake_student(pool, user.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let locale = user.locale.as_deref().unwrap_or("en");
 
     let mut m = Map::new();
@@ -1329,7 +1329,7 @@ async fn find_reusable_token(
     let eff_real = real_user_id.filter(|&r| r != user_id);
     let rows = db::list_active_tokens_for_reuse(pool, user_id, key.id, purpose, eff_real, now)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let req_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
     for row in rows {
         if !key.force_token_reuse.unwrap_or(false) && is_userinfo && row.remember_access != Some(true) {

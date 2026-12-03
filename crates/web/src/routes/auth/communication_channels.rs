@@ -99,7 +99,7 @@ pub(super) async fn reject_fake_student(call: &Call) -> Result<i64, Result<Respo
     let pool = call.ctx.app.db.default_pool();
     let is_fake = db::user_is_fake_student(pool, login.user.id)
         .await
-        .map_err(|_| Err(Fallback("db error")))?;
+        .map_err(|e| Err(crate::api::raised::db_err(e)))?;
     if is_fake {
         return Err(Err(Fallback("reject_student_view_student")));
     }
@@ -110,7 +110,7 @@ pub(super) async fn can_read_bounce_details(ctx: &crate::Ctx, actor_id: i64) -> 
     let pool = ctx.app.db.default_pool();
     let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(false);
     };
@@ -149,7 +149,7 @@ pub(super) async fn can_edit_own_comm_channels(
     let pool = ctx.app.db.default_pool();
     let pseudonyms = db::list_pseudonyms_for_user(pool, actor_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let active_account_ids: Vec<i64> = pseudonyms
         .into_iter()
         .filter(|p| p.workflow_state == "active")
@@ -161,7 +161,7 @@ pub(super) async fn can_edit_own_comm_channels(
     for acct_id in active_account_ids {
         if let Some(acct) = db::find_account(pool, acct_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             && account_setting_bool(acct.settings.as_deref(), "users_can_edit_comm_channels", true)
         {
             return Ok(true);
@@ -193,7 +193,7 @@ async fn index_action(call: Call, raw_user_id: String) -> Outcome {
 
     let channels = db::list_unretired_comm_channels(pool, target_user_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let Some(page) = Page::from_params(&call.params, channels.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
@@ -254,14 +254,14 @@ async fn create_action(
     // Check `user_can_have_more_channels?`
     let root_row = db::find_account(pool, call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     if let Some(max_allowed) = root_row
         .as_ref()
         .and_then(|a| account_setting_i64(a.settings.as_deref(), "max_communication_channels"))
     {
         let current_count = db::count_unretired_comm_channels_for_user(pool, actor_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if current_count >= max_allowed {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -280,7 +280,7 @@ async fn create_action(
         };
         let dk = db::find_developer_key(pool, tok.developer_key_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let Some(sns_arn) = dk.and_then(|k| k.sns_arn).filter(|s| !s.is_empty()) else {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -305,7 +305,7 @@ async fn create_action(
     } else if skip_confirmation {
         let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
             .map(|a| a.id);
         let mut accts = vec![call.ctx.domain_root_account.id];
         if let Some(sa) = site_admin_id {
@@ -340,7 +340,7 @@ async fn create_action(
     // Check existing channel for (user, path, type)
     let existing = db::find_comm_channel_by_path_type(pool, target_user_id, &address, &path_type, false)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     if let Some(ref cc) = existing
         && cc.workflow_state != "retired"
@@ -360,7 +360,7 @@ async fn create_action(
         // Check MAX_CCS_PER_USER
         let total = db::count_comm_channels_for_user(pool, target_user_id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if total > MAX_CCS_PER_USER {
             return Err(Fallback("user communication_channels limit exceeded"));
         }
@@ -374,7 +374,7 @@ async fn create_action(
     let now = call.ctx.clock.now_naive();
     let root_account_ids = db::user_associated_root_account_ids(pool, target_user_id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let conf_code = random_hex(20);
 
     let saved = match existing {
@@ -449,7 +449,7 @@ async fn destroy_id_action(call: Call, raw_user_id: String, raw_id: String) -> O
     };
     let Some(cc) = db::find_comm_channel_by_id_for_user(pool, target_user_id, cc_id, true)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -473,7 +473,7 @@ async fn destroy_type_address_action(
     let clean_address = strip_json_ext(&address);
     let Some(cc) = db::find_comm_channel_by_path_type(pool, target_user_id, clean_address, &path_type, true)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -493,13 +493,13 @@ async fn finish_destroy(
     } else if can_edit_own_comm_channels(&call.ctx, target_user_id, actor_id).await? {
         let imported = db::comm_channel_is_imported(pool, cc.id)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::raised::db_err)?;
         if !imported {
             true
         } else {
             let root = db::find_account(pool, call.ctx.domain_root_account.id)
                 .await
-                .map_err(|_| Fallback("db error"))?;
+                .map_err(crate::api::raised::db_err)?;
             account_setting_bool(
                 root.as_ref().and_then(|a| a.settings.as_deref()),
                 "edit_institution_email",
@@ -517,7 +517,7 @@ async fn finish_destroy(
     if cc.path_type == "sms"
         && let Some(u) = db::find_user(pool, target_user_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::raised::db_err)?
         && u.otp_communication_channel_id == Some(cc.id)
     {
         return Ok(call.error(ApiError::Json(
@@ -553,7 +553,7 @@ async fn confirmation_limit_reached_action(
     };
     let Some(_) = db::find_user(pool, target_user_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -575,7 +575,7 @@ async fn confirmation_limit_reached_action(
     };
     let Some(cc) = db::find_comm_channel_by_id_for_user(pool, target_user_id, cc_id, false)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
