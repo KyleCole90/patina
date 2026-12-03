@@ -738,6 +738,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         match canvas_db::auth_rows::find_terms_of_service(pool, account_id).await? {
             Some(t) => Some(t),
             None => {
+                // write-safety: ON CONFLICT DO NOTHING; Rails' rerun finds it
                 adb::create_default_terms_of_service(pool, account_id, false, now).await?;
                 canvas_db::auth_rows::find_terms_of_service(pool, account_id).await?
             }

@@ -223,7 +223,9 @@ pub async fn sets_create(call: &Call, ctx: &Context) -> Outcome {
         }
     }
     tx.commit().await?;
-    let rights = group_rights(&mut perms, &g).await?;
+    let rights = group_rights(&mut perms, &g)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let body = json!({ "grading_period_set": set_json(&g, vec![], &rights) });
     Ok(call.enc.render(StatusCode::CREATED, body))
 }

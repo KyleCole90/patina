@@ -1861,7 +1861,8 @@ async fn destroy_action(
             super::index_page::QUIZ_ASSIGNMENT_VERSION_LEAD,
             now,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
     quiz.workflow_state = "deleted".into();
     quiz.deleted_at = Some(now);

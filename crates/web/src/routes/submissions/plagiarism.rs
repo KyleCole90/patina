@@ -640,6 +640,7 @@ async fn resubmit_action(
             )
             .await?;
         }
+        // write-safety-reset: the Turnitin arm's writes are its own
         ResubmitType::VeriCite => {
             super::turnitin_resubmit::resubmit_vericite(
                 &call,

@@ -806,7 +806,7 @@ pub(crate) async fn set_gradebook_settings(
     )
     .await?;
 
-    let mut prefs = decode_user_prefs(user_prefs_raw)?;
+    let mut prefs = decode_user_prefs(user_prefs_raw).map_err(crate::api::Fallback::after_write)?;
     let already_ext =
         matches!(pref_get(&prefs, "gradebook_settings"), Some(Yaml::Symbol(s)) if s == "external");
     if !already_ext {

@@ -462,7 +462,9 @@ pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_
         super::ResolvedContext::Group(g) => ("groups", g.id),
     };
     let mut res = if wants_json {
-        let body = web_entry_json(&call, &ctx, topic_id, entry_id, me).await?;
+        let body = web_entry_json(&call, &ctx, topic_id, entry_id, me)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         let mut r = call.json(body);
         *r.status_mut() = axum::http::StatusCode::CREATED;
         r

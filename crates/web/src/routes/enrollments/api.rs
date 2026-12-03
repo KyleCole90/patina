@@ -1892,6 +1892,7 @@ pub async fn create(
         Some(s) => s,
         None => match store::default_section(pool, course.id).await? {
             Some(s) => s,
+            // write-safety: default section; Rails' rerun finds it
             None => store::create_default_section(pool, &course, now).await?,
         },
     };
@@ -2053,7 +2054,7 @@ pub async fn create(
     }
     tx.commit().await?;
 
-    let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await?;
+    let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
 }
 
@@ -2175,7 +2176,9 @@ async fn create_self_enrollment(
     let enrollment_id = self_enroll_student(pool, course, section, me, now).await?;
 
     let mut list =
-        render_enrollments_json(call, &[enrollment_id], Some(course.id), &[], false, None).await?;
+        render_enrollments_json(call, &[enrollment_id], Some(course.id), &[], false, None)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
 }
 
@@ -2365,7 +2368,7 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
 
-    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await?;
+    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
 }
 
@@ -2610,7 +2613,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
 
-    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await?;
+    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.remove(0)))
 }
 

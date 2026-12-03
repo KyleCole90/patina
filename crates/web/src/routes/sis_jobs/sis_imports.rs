@@ -701,7 +701,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
         if !api_request {
             db::set_account_current_sis_batch(pool, account.id, batch.id, now).await?;
         }
-        let mut items = serialize_batches_with_preflight(&call, account.id, &[batch], Some(pre_json)).await?;
+        let mut items = serialize_batches_with_preflight(&call, account.id, &[batch], Some(pre_json)).await.map_err(crate::api::Fallback::after_write)?;
         Ok(Some(call.json(items.remove(0))))
     }
     .await;

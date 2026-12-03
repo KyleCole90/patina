@@ -1488,7 +1488,9 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await?;
 
-    let Some(nodes) = view_entries(req, &topic, &entry_refs, "read", true, false, apollo).await?
+    let Some(nodes) = view_entries(req, &topic, &entry_refs, "read", true, false, apollo)
+        .await
+        .map_err(crate::api::Fallback::after_write)?
     else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
@@ -2658,7 +2660,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     }
 
     let sub_hold = topic.is_announcement()
-        || compute_subscription_hold(pool, &topic, req.user_id, false).await?;
+        || compute_subscription_hold(pool, &topic, req.user_id, false).await.map_err(crate::api::Fallback::after_write)?;
     let root_topic_gcid = topic.is_root_topic().then_some(topic.group_category_id).flatten();
     gw7::create_entry_participants(
         pool,
@@ -2677,7 +2679,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     if let Some(aid) = first_submission_assignment {
         // a group topic's course; checked before the entry was written
         let course = ctx.course.as_ref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        submit_first_discussion_entry(req, &topic, course, aid, None, now).await?;
+        submit_first_discussion_entry(req, &topic, course, aid, None, now).await.map_err(crate::api::Fallback::after_write)?;
         // `ensure_submission` then sets the new submission's `attachment_ids`
         if !graded_attachment_ids.is_empty() {
             let Some((sub_id, _, _, att_ids)) = gw7::find_active_submission_for_user(pool, aid, req.user_id)
@@ -2693,7 +2695,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // every one of them takes the entries' attachments
     for (sub_aid, at) in &checkpoint_submits {
         let course = ctx.course.as_ref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        submit_first_discussion_entry(req, &topic, course, *sub_aid, Some(*at), now).await?;
+        submit_first_discussion_entry(req, &topic, course, *sub_aid, Some(*at), now).await.map_err(crate::api::Fallback::after_write)?;
         let Some((sub_id, _, _, att_ids)) =
             gw7::find_active_submission_for_user(pool, *sub_aid, req.user_id).await.map_err(db_err)?
         else {
@@ -2832,13 +2834,16 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             &module_contents,
             crate::routes::discussions::module_action::ModuleAction::Contributed,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
 
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
-    let Some(mut nodes) = view_entries(req, &topic, &[&entry], "read", true, true, apollo).await?
+    let Some(mut nodes) = view_entries(req, &topic, &[&entry], "read", true, true, apollo)
+        .await
+        .map_err(crate::api::Fallback::after_write)?
     else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };

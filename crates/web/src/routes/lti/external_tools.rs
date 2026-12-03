@@ -595,7 +595,9 @@ async fn create_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     tx.commit().await?;
 
     if !e.call.ctx.api {
-        return model_json(e, tool.id, &[]).await;
+        return model_json(e, tool.id, &[])
+            .await
+            .map_err(crate::api::Fallback::after_write);
     }
     let mut tp_map = HashMap::new();
     tp_map.insert(tool.id, placements);
@@ -850,7 +852,9 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
             "context_id", "workflow_state", "name", "context_type", "domain", "url", "consumer_key", "description",
             "identity_hash", "id",
         ];
-        return model_json(e, deleted.id, READ).await;
+        return model_json(e, deleted.id, READ)
+            .await
+            .map_err(crate::api::Fallback::after_write);
     }
     let placement_rows = db::placements_for_tools(e.pool, &[deleted.id]).await?;
     let mut tp_map: HashMap<i64, Vec<String>> = HashMap::new();

@@ -1372,6 +1372,7 @@ async fn run_course_update(
                         return Err(Fallback("offer from non-unpublished state"));
                     }
                     // `do_offer` runs before the course saves
+                    // write-safety: invites only uninvited students; Rails' rerun finds none
                     invite_uninvited_students(&call, course.id).await?;
                     fields.workflow_state = "available".to_string();
                     mixed_event_audit = Some("published");
@@ -1653,7 +1654,8 @@ pub(super) async fn save_syllabus_versions(
         let original = course_version_yaml(&row, old_body, None, leading)?;
         cdb::insert_course_version(conn, course_id, &original, 5, now).await?;
     }
-    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id), leading)?;
+    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id), leading)
+        .map_err(crate::api::Fallback::after_write)?;
     cdb::insert_course_version(conn, course_id, &current, 5, now).await?;
     Ok(())
 }
@@ -3486,7 +3488,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
 
     // `offer` (`api_request? && value_to_boolean(params[:offer])`)
     if do_offer {
-        let domain_chain = cdb::account_chain(pool, call.ctx.domain_root_account.id).await?;
+        let domain_chain = cdb::account_chain(pool, call.ctx.domain_root_account.id)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         let domain_root_settings =
             Settings::parse(domain_chain.last().and_then(|a| a.settings.as_deref()));
         if domain_root_settings.truthy("require_confirmed_email")

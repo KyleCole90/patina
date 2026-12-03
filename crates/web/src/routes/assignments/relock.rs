@@ -69,6 +69,7 @@ async fn evaluate_all(call: &Call, course: &mdb::CourseRow, module_id: i64, now:
         let uid = prog.user_id.ok_or(Fallback("progression without user"))?;
         if mdb::concluded_enrollment_user(pool, course.id, uid).await? {
             if prog.current != Some(true) {
+                // write-safety: marks current; Rails' rerun finds it current
                 mdb::mark_progression_current(pool, prog.id).await?;
             }
             continue;

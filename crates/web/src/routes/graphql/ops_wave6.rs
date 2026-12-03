@@ -3646,6 +3646,7 @@ async fn handle_accept_enrollment_invitation(
     // the enrollment state row
     let now = req.call.ctx.clock.now_naive();
     if !crate::routes::enrollments::api::accept_invited_enrollment(pool, enr.course_id, enr.id, now).await? {
+        // write-safety: `false` is the not-invited answer, before any write
         return graphql_exec_error(
             req,
             "acceptEnrollmentInvitation",
@@ -3657,7 +3658,7 @@ async fn handle_accept_enrollment_invitation(
     if enr.enrollment_type == "StudentEnrollment" {
         canvas_db::grade_calculator::recompute_final_score(pool, &[enr.user_id], enr.course_id, now, Default::default())
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     let mut c_obj = Map::new();
@@ -3713,6 +3714,7 @@ async fn handle_reject_enrollment_invitation(
     // `enrollment.reject`: the save recalculates the enrollment state row
     let now = req.call.ctx.clock.now_naive();
     if !crate::routes::enrollments::api::reject_invited_enrollment(pool, enr.course_id, enr.id, now).await? {
+        // write-safety: `false` is the not-invited answer, before any write
         return graphql_exec_error(
             req,
             "rejectEnrollmentInvitation",
@@ -4078,7 +4080,8 @@ async fn handle_create_student_submission_comment(
 
     if inbox {
         let node = super::ops_reads::inbox_comment_node(req, sub.submission_id, Some(cid))
-            .await?
+            .await
+            .map_err(crate::api::Fallback::after_write)?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let mut payload = Map::new();
         payload.insert("submissionComment".into(), node);

@@ -623,7 +623,9 @@ pub(super) async fn create_action(
     }
 
     if need_reval {
-        reevaluate_stale_progressions(pool, &mut perm, &course, cm.id, now).await?;
+        reevaluate_stale_progressions(pool, &mut perm, &course, cm.id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let created_items = if created_tag_ids.is_empty() {
@@ -1042,7 +1044,9 @@ pub(super) async fn update_action(
         // `@tag.save && set_position && set_completion_requirement` fails on the last step:
         // the tag's changes stay, `update_asset_name!` is skipped, and the errors render.
         for mid in uniq_i64(need_reval_mods) {
-            reevaluate_stale_progressions(pool, &mut perm, &course, mid, now).await?;
+            reevaluate_stale_progressions(pool, &mut perm, &course, mid, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
         }
         return Ok(invalid_requirement_response(&call));
     }
@@ -1053,7 +1057,9 @@ pub(super) async fn update_action(
     }
 
     for mid in uniq_i64(need_reval_mods) {
-        reevaluate_stale_progressions(pool, &mut perm, &course, mid, now).await?;
+        reevaluate_stale_progressions(pool, &mut perm, &course, mid, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let mut items =

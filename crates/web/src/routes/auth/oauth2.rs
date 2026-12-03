@@ -1077,7 +1077,8 @@ async fn token_action(
             expires_at,
             now_dt.timestamp(),
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
         Ok(api_json::Encoding::default().render(StatusCode::OK, body))
     } else {
         // refresh_token grant
@@ -1192,7 +1193,8 @@ async fn token_action(
             new_expires_at,
             now_dt.timestamp(),
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
         Ok(api_json::Encoding::default().render(StatusCode::OK, body))
     }
 }

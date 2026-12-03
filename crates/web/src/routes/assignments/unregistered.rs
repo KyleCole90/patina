@@ -539,7 +539,7 @@ async fn duplicate_action(
         }
     }
 
-    let mut result = render_single_assignment_or_quiz(&call, &course, new_id, use_quiz_json, now).await?;
+    let mut result = render_single_assignment_or_quiz(&call, &course, new_id, use_quiz_json, now).await.map_err(crate::api::Fallback::after_write)?;
     if let Some(obj) = result.as_object_mut() {
         obj.insert("new_positions".into(), Value::Object(positions));
     }
@@ -612,7 +612,7 @@ async fn retry_alignment_clone_action(
     tx.commit().await?;
     store::touch_assignment_group_of(pool, asg_id, now).await?;
 
-    let mut result = render_single_assignment_or_quiz(&call, &course, asg_id, use_quiz_json, now).await?;
+    let mut result = render_single_assignment_or_quiz(&call, &course, asg_id, use_quiz_json, now).await.map_err(crate::api::Fallback::after_write)?;
     let mut positions = Map::new();
     positions.insert(asg_id.to_string(), json!(target.position));
     if let Some(obj) = result.as_object_mut() {
@@ -987,7 +987,10 @@ async fn accessibility_scan_action(
             .await
             .map_err(Fallback::after_write)?;
         tx.commit().await?;
-        return Ok(call.json(a11y_assignment_scan_json(&scan, asg.id, &[])?));
+        return Ok(call.json(
+            a11y_assignment_scan_json(&scan, asg.id, &[])
+                .map_err(crate::api::Fallback::after_write)?,
+        ));
     }
 
     let site_admin_id = env
@@ -1053,7 +1056,10 @@ async fn accessibility_scan_action(
                     )
                     .await?;
                     tx.commit().await?;
-                    return Ok(call.json(a11y_assignment_scan_json(&s, asg.id, &[])?));
+                    return Ok(call.json(
+                        a11y_assignment_scan_json(&s, asg.id, &[])
+                            .map_err(crate::api::Fallback::after_write)?,
+                    ));
                 }
             }
             for iss in &checked {
@@ -1127,7 +1133,10 @@ async fn accessibility_scan_action(
     };
 
     tx.commit().await?;
-    Ok(call.json(a11y_assignment_scan_json(&final_scan, asg.id, &issues)?))
+    Ok(call.json(
+        a11y_assignment_scan_json(&final_scan, asg.id, &issues)
+            .map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 fn a11y_assignment_scan_json(

@@ -154,7 +154,9 @@ async fn write_action(call: Call, uid: String, id: String, delete: bool) -> Outc
             share.updated_at = now;
         }
     }
-    let mut list = shares_json(&call, &[share]).await?;
+    let mut list = shares_json(&call, &[share])
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap_or(Value::Null)))
 }
 
@@ -378,6 +380,6 @@ async fn create_action(mut call: Call, uid: String) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let sent = db::create_content_shares(pool, me, export.id, &name, root, &receivers, now).await?;
     let share = db::content_share_for_user(pool, me, sent).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let mut list = shares_json(&call, &[share]).await?;
+    let mut list = shares_json(&call, &[share]).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.enc.render(StatusCode::CREATED, list.pop().unwrap_or(Value::Null)))
 }

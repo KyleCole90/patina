@@ -1404,6 +1404,7 @@ async fn root_outcome_group_json_for_course(
     let group = match ordb::find_root_outcome_group(pool, Some(("Course", course_id))).await? {
         Some(g) => g,
         None => {
+            // write-safety: find-or-create root outcome group; Rails' rerun finds it
             orw::create_outcome_group(
                 pool,
                 Some(("Course", course_id)),

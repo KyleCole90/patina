@@ -218,6 +218,7 @@ pub(super) async fn check_pre_processing_timeout(
     now: chrono::NaiveDateTime,
 ) -> Result<(), canvas_db::Error> {
     if cm.workflow_state == "pre_processing" && cm.updated_at + TimeDelta::hours(1) < now {
+        // write-safety: timeout issue deduped; Rails' rerun finds it failed
         db::insert_migration_issue_dedup(
             pool,
             cm.id,
@@ -237,6 +238,7 @@ pub(super) async fn check_pre_processing_timeout(
             }
         }
         let finished_at = cm.finished_at.or(Some(now));
+        // write-safety: timeout issue deduped; Rails' rerun finds it failed
         *cm = db::update_content_migration(
             pool,
             cm.id,
@@ -1102,7 +1104,8 @@ async fn finish_update_migration(
             cm.started_at = Some(now);
         }
         // Check quota against `@content_migration.quota_context` (= `@context`)
-        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let store = LocalStore::from_env(call.ctx.app.test_mode)
+            .map_err(crate::api::Fallback::after_write)?;
         let pre_map: Map<String, Value> = pre_att_map
             .iter()
             .map(|(k, v)| (k.clone(), param_to_json(v)))

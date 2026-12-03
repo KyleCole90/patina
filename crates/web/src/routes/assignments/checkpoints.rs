@@ -106,7 +106,7 @@ pub(crate) async fn create_discussion_checkpoint(
     store::create_default_post_policy(pool, course_id, id, root_account_id, now).await?;
     let published = cdb::assignment_workflow_state(pool, id).await?.as_deref() == Some("published");
     for o in &input.overrides {
-        create_checkpoint_override(pool, course_id, root_account_id, id, parent_id, published, o, now).await?;
+        create_checkpoint_override(pool, course_id, root_account_id, id, parent_id, published, o, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     // `update_assignment`: the parent saves when this changes it (a conversion)
     let (ov_was, sub_was, due_was, all_day_was, all_day_date_was) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
@@ -680,7 +680,7 @@ async fn replace_checkpoint_overrides(
         touched |= update_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await?;
     }
     for o in overrides.iter().filter(|o| o.id.is_none()) {
-        create_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await?;
+        create_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await.map_err(crate::api::Fallback::after_write)?;
         created = true;
     }
     Ok((touched, touched || created))
@@ -760,7 +760,7 @@ async fn update_checkpoint_override(
 ) -> Result<bool, Fallback> {
     let (row, parent) = updatable_override(pool, course_id, checkpoint_id, parent_id, o).await?;
     let touched = save_override_dates(pool, root_account_id, &row, o, false, published, now).await?;
-    save_override_dates(pool, root_account_id, &parent, o, true, published, now).await?;
+    save_override_dates(pool, root_account_id, &parent, o, true, published, now).await.map_err(crate::api::Fallback::after_write)?;
     Ok(touched)
 }
 
@@ -925,11 +925,13 @@ pub(crate) async fn delete_discussion_checkpoints(
     for (id, group) in &checkpoints {
         // the checkpoint loaded through `sub_assignments`: its parent and
         // grader defaults read first
-        super::destroy_assignment_saves(call, course_id, root_account_id, *id, *group, CHECKPOINT_DESTROY_LEAD, now).await?;
+        super::destroy_assignment_saves(call, course_id, root_account_id, *id, *group, CHECKPOINT_DESTROY_LEAD, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     // the last destroy's `sync_parent_has_sub_flag` (the deleter's own
     // `update!` then finds the shared parent already unset)
-    parent_has_sub_false(pool, parent_id, parent_lead, now).await?;
+    parent_has_sub_false(pool, parent_id, parent_lead, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     cdb::set_reply_to_entry_required_count(pool, topic_id, 0, now).await?;
     Ok(())
 }

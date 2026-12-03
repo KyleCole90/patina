@@ -324,7 +324,9 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         }
     }
 
-    let body = profile_json(&call, me, &stuck_json).await?;
+    let body = profile_json(&call, me, &stuck_json)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let mut res = call.json(body);
     // Authlogic `maintain_sessions`: the session logged in with the changed
     // login is re-saved with its new persistence token.

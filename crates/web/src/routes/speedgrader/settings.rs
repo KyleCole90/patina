@@ -53,6 +53,7 @@ async fn settings_action(call: Call, course_raw: String) -> Outcome {
             Yaml::Bool(grade_by_q),
         );
         let encoded = yaml::encode(&Yaml::Hash(prefs));
+        // write-safety: the same preferences; Rails' rerun writes the same
         db::update_user_preferences_yaml(pool, me, &encoded, now).await?;
         current_prefs_raw = Some(encoded);
     }
@@ -85,6 +86,7 @@ async fn settings_action(call: Call, course_raw: String) -> Outcome {
         if section_to_show.as_str().is_some_and(|s| !s.is_empty()) {
             ensure_section_view_filter_enabled(&mut context_settings);
         }
+        // write-safety: the same section setting; Rails' rerun writes the same
         set_gradebook_settings(
             pool,
             me,
@@ -173,7 +175,9 @@ async fn settings_action(call: Call, course_raw: String) -> Outcome {
         || !call.params.list("checkboxed_selected_section_ids").is_empty()
     {
         let mut context_settings =
-            get_gradebook_settings(pool, me, current_prefs_raw.as_deref(), course_gid).await?;
+            get_gradebook_settings(pool, me, current_prefs_raw.as_deref(), course_gid)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
 
         let raw_strs = param_list_strings(&call.params, "checkboxed_selected_section_ids");
         let sections_to_show: Value =

@@ -1100,7 +1100,9 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
         inbox_store::bump_unread_count(pool, me, delta, now).await?;
     }
 
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, None).await
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, None)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,7 +1168,9 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         filter_mode: FilterMode::Or,
         masquerade_roots: None,
     };
-    render_single_cp(&call, pool, &cp, &conv, &spec, Some(false), None).await
+    render_single_cp(&call, pool, &cp, &conv, &spec, Some(false), None)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,6 +1427,11 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         .as_ref()
         .map(|rs| rs.iter().map(|u| u.id).collect());
 
+    // read before any write below
+    let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
+        validate_forwarded_messages(pool, me, &param_array(params, "forwarded_message_ids"))
+            .await?;
+
     // `process_new_message`:
     // 1. Add new participants (no_messages: true) if group conversation
     if let Some(ref rids) = rec_id_list {
@@ -1462,9 +1471,6 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let pid_strs: Vec<String> = all_pids_now.iter().map(ToString::to_string).collect();
     let ctx_codes = param_array(params, "context_code");
     let tags = infer_tags(pool, &[], &pid_strs, &ctx_codes).await?;
-    let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
-        validate_forwarded_messages(pool, me, &param_array(params, "forwarded_message_ids"))
-            .await?;
     let extras = resolve_message_media_and_attachments(
         pool,
         me,
@@ -1497,14 +1503,16 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
 
     let conv = inbox_store::find_conversation(pool, conv_id)
         .await?
-        .ok_or(Fallback("reloaded conversation missing"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let cp = inbox_store::find_participant(pool, me, conv_id, true)
         .await?
-        .ok_or(Fallback("reloaded participant missing"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let _ = cp.id;
 
     let msgs = [msg];
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&msgs)).await
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&msgs))
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,7 +1671,9 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
         .map(|m| vec![msg_from_with_tags(m)])
         .unwrap_or_default();
 
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&first_msg)).await
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, Some(&first_msg))
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 // ---------------------------------------------------------------------------
@@ -1724,7 +1734,9 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
     // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
     regenerate_stream_item(pool, conv_id, now).await?;
 
-    render_single_cp(&call, pool, &cp, &conv, &spec, None, None).await
+    render_single_cp(&call, pool, &cp, &conv, &spec, None, None)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 // ---------------------------------------------------------------------------

@@ -1652,7 +1652,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     .await?;
     associations.apply(&crate::user_content::Req::from(&call), new_id).await?;
     if let Some(plan) = &annotatable {
-        let att = apply_annotatable(pool, &course, plan, now).await?;
+        let att = apply_annotatable(pool, &course, plan, now).await.map_err(crate::api::Fallback::after_write)?;
         store::set_assignment_annotatable_attachment(pool, new_id, att).await?;
     }
     if let Some(gs) = grading_standard_id {
@@ -1750,7 +1750,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     if matches!(caller, CreateCaller::Topic { for_checkpoints: true, .. }) {
         store::set_has_sub_assignments(pool, new_id).await?;
     }
-    write_create_versions_in(pool, caller, new_id, (!zone.is_utc()).then_some(&zone), &lti_resource_link_virtuals(ap), now).await?;
+    write_create_versions_in(pool, caller, new_id, (!zone.is_utc()).then_some(&zone), &lti_resource_link_virtuals(ap), now).await.map_err(crate::api::Fallback::after_write)?;
     if classic_quiz {
         let quiz_id = canvas_db::assignments_submittable::insert_quiz_for_assignment(
             pool,
@@ -2954,7 +2954,8 @@ async fn update_action_as(
         &lti_resource_link_virtuals(ap),
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
     if let Some(plan) = &submittable_plan {
         super::submittable::apply(pool, plan, now).await?;
     }
@@ -3301,6 +3302,13 @@ pub(super) async fn destroy_cascade(
     if graded_topic.is_none() && sole_quiz.is_none() && store::assignment_has_submittables_or_tags(pool, asg_id).await? {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }
+    // checked before the sub-assignments' destroys below write
+    if store::assignment_grading_rubric_association_active(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy cascading rubric association"));
+    }
+    if store::assignment_has_conditional_release_rows(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy cascading mastery paths"));
+    }
     if let Some((_, subs)) = &checkpoints {
         for sub in subs {
             if store::assignment_grading_rubric_association_active(pool, *sub).await?
@@ -3312,12 +3320,6 @@ pub(super) async fn destroy_cascade(
         for sub in subs {
             destroy_assignment_saves(call, course.id, course.root_account_id, *sub, existing.assignment_group_id, &["workflow_state"], now).await?;
         }
-    }
-    if store::assignment_grading_rubric_association_active(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy cascading rubric association"));
-    }
-    if store::assignment_has_conditional_release_rows(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy cascading mastery paths"));
     }
     destroy_assignment_saves(
         call,
@@ -3337,11 +3339,13 @@ pub(super) async fn destroy_cascade(
         ],
         now,
     )
-    .await?;
+    .await
+    // after the sub-assignments' destroys, a fallback would redo them
+    .map_err(|f| if checkpoints.is_some() { Fallback::after_write(f) } else { f })?;
     if checkpoints.is_some() {
         // the sub-assignments' `sync_parent_has_sub_flag` (after commit): `update!` and its version
         canvas_db::assignments_submittable::clear_has_sub_assignments(pool, asg_id, now).await?;
-        let post = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assignment destroy version yaml"))?;
+        let post = av::load_attrs(pool, asg_id).await.map_err(Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, asg_id, &post.version_yaml(&["has_sub_assignments"]), now).await?;
         tx.commit().await?;

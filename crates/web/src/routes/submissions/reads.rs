@@ -2179,6 +2179,7 @@ pub(crate) async fn render_submissions_batch_as(
                 .assignments
                 .get(&rows.submissions[&sid].assignment_id)
                 .map_or(domain_root, |a| a.root_account_id);
+            // write-safety: marks read; Rails' rerun finds it read
             sdb::update_stream_item_instances_read_state(pool, sid, uid, "read").await?;
             sdb::participate_submission(
                 pool,

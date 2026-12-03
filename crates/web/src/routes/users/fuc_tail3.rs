@@ -166,7 +166,9 @@ async fn update(call: Call, json_format: bool, xhr: bool) -> Outcome {
         db::upsert_user_profile(pool, me, title.as_deref(), bio.as_deref(), pronunciation.as_deref()).await?;
     }
 
-    let res = super::profile_api::user_profile_action(call, me.to_string(), "includes").await?;
+    let res = super::profile_api::user_profile_action(call, me.to_string(), "includes")
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     // `cache_buster`, an `after_action`
     Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
 }

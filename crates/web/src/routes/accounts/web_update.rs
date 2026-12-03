@@ -1549,7 +1549,8 @@ async fn web_update_action(
         let updated = adb::find_account_full(pool, account.id)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let json_body = render_account_as_json(&call, &updated, &parent_chain)?;
+        let json_body = render_account_as_json(&call, &updated, &parent_chain)
+            .map_err(crate::api::Fallback::after_write)?;
         return Ok(call.json(json_body));
     }
 

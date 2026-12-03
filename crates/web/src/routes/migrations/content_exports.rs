@@ -652,7 +652,9 @@ pub(super) async fn create_export(
     let built_quizzes2 = quizzes2_build.is_some();
     let export = match (quizzes2_build, &ctx) {
         (Some((qid, prep)), MigContext::Course(c)) => {
-            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &prep).await?
+            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &prep)
+                .await
+                .map_err(crate::api::Fallback::after_write)?
         }
         _ => export,
     };

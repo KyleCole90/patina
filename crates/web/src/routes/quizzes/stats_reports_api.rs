@@ -244,6 +244,7 @@ async fn current_statistics_for(
         }
     }
 
+    // write-safety: fresh statistics row; Rails' rerun finds it current
     let created = qdb::insert_quiz_statistics(
         pool,
         quiz.id,
@@ -583,7 +584,7 @@ async fn reports_create_action(
     let inc_list = backward_compatible_includes(&call, jsonapi);
     let inc_refs: Vec<&str> = inc_list.iter().map(String::as_str).collect();
     let obj = serialize_quiz_report(&call, pool, course.id, &quiz, &stat, &inc_refs, jsonapi)
-        .await?;
+        .await.map_err(crate::api::Fallback::after_write)?;
     if jsonapi {
         Ok(call.json(json!({ "quiz_reports": [obj] })))
     } else {

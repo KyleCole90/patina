@@ -412,7 +412,9 @@ async fn create_inner(
     .await?;
     associations.apply(&crate::user_content::Req::from(&call), created.id).await?;
 
-    enqueue_notification_jobs(pool, created.id, start_at, send_message, None, now).await?;
+    enqueue_notification_jobs(pool, created.id, start_at, send_message, None, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
 
     if !is_json {
         let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);
@@ -621,7 +623,7 @@ async fn update_inner(
         a.apply(&crate::user_content::Req::from(&call), existing.id).await?;
     }
 
-    enqueue_notification_jobs(pool, updated.id, start_at, send_message, messages_sent_at, now).await?;
+    enqueue_notification_jobs(pool, updated.id, start_at, send_message, messages_sent_at, now).await.map_err(crate::api::Fallback::after_write)?;
 
     if !is_json {
         let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);

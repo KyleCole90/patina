@@ -205,7 +205,9 @@ async fn relock_action(
         }
     }
 
-    render_single_module_json(&call, &course, cm.id, me, now).await
+    render_single_module_json(&call, &course, cm.id, me, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
@@ -621,7 +623,9 @@ async fn destroy_action(
     }
     let now = call.ctx.clock.now_naive();
     let _deleted = destroy_module_db(&call, &course, &cm, me, now).await?;
-    render_single_module_json(&call, &course, cm.id, me, now).await
+    render_single_module_json(&call, &course, cm.id, me, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 /// Shared `ContextModule#destroy` side effects: soft-delete module + content_tags,
@@ -1135,9 +1139,11 @@ async fn duplicate_module_rows(
         old.position.unwrap_or(0) + 1,
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
 
     // Past this point the rows exist: a fallback would make Rails copy again.
+    // write-safety: its Err arm answers 500 itself
     match super::web_writes::module_as_json_with_tags(call, course, &created, me, false).await {
         Ok(mut body) => {
             if let Some(obj) = body.as_object_mut() {

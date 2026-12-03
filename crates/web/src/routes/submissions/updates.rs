@@ -1048,6 +1048,7 @@ async fn api_update_action(
             .await
             {
                 Ok(pg) => pg,
+                // write-safety: the call's own error, before it writes; nothing earlier on this path wrote
                 Err(e) => return grade_error_to_outcome(&call, e),
             };
             provisional_grade_id = Some(pg.id);
@@ -1080,6 +1081,7 @@ async fn api_update_action(
                 graded_just_now = true;
                 ids
             }
+            // write-safety: the call's own error, before it writes; nothing earlier on this path wrote
             Err(e) => return grade_error_to_outcome(&call, e),
         }
     } else {
@@ -1137,7 +1139,7 @@ async fn api_update_action(
         if let Err(e) =
             crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::apply_status_and_sticker(pool, asg.id, &all_sub_ids, &ss_opts, now)).await?
         {
-            return grade_error_to_outcome(&call, e);
+            return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
         }
     }
 
@@ -1271,7 +1273,9 @@ async fn api_update_action(
                             graded_just_now = true;
                             all_sub_ids = ids;
                         }
-                        Err(e) => return grade_error_to_outcome(&call, e),
+                        Err(e) => {
+                            return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
+                        }
                     }
                 }
             }
@@ -1354,6 +1358,7 @@ async fn api_update_action(
         if let Some(comment_body) = effective_comment {
             if effective_provisional && provisional_grade_id.is_none() {
                 let sga = sga_opt.as_ref().unwrap();
+                // write-safety: its Err arm below answers AFTER_WRITE
                 let pg = match ensure_provisional_grade(
                     pool,
                     sga,
@@ -1367,7 +1372,9 @@ async fn api_update_action(
                 .await
                 {
                     Ok(pg) => pg,
-                    Err(e) => return grade_error_to_outcome(&call, e),
+                    Err(e) => {
+                        return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
+                    }
                 };
                 provisional_grade_id = Some(pg.id);
             }
@@ -1413,7 +1420,7 @@ async fn api_update_action(
                         )
                         .await
                         {
-                            return grade_error_to_outcome(&call, e);
+                            return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
                         }
                     }
                 }
@@ -3176,6 +3183,7 @@ async fn web_comment(
         .await
         {
             Ok(pg) => pg,
+            // write-safety: the call's own error, before it writes; nothing earlier on this path wrote
             Err(e) => return grade_error_to_outcome(&call, e),
         };
         Some(pg)
@@ -3185,7 +3193,12 @@ async fn web_comment(
 
     // `@assignment.attachments.new(...)`, stored and saved before the comment
     let file_id = match file {
-        Some(f) => Some(store_comment_file(&call, f, asg.id, viewer, now).await?),
+        // after a provisional grade's writes, a fallback would redo them
+        Some(f) => Some(
+            store_comment_file(&call, f, asg.id, viewer, now)
+                .await
+                .map_err(|f| if provisional { Fallback::after_write(f) } else { f })?,
+        ),
         None => None,
     };
     let author_name = sdb::find_active_user_short_name(pool, viewer).await?;

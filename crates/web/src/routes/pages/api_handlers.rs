@@ -1319,7 +1319,8 @@ async fn perform_save(
             &[("WikiPage", saved.id)],
             crate::routes::discussions::module_action::ModuleAction::Contributed,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
 
     // `broadcast_notifications` after the commit
@@ -1328,7 +1329,9 @@ async fn perform_save(
     }
 
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await?;
-    render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true).await
+    render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 type WikiBroadcast = (
@@ -1504,7 +1507,9 @@ pub(crate) async fn destroy(
     .await?;
 
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[deleted.id]).await?;
-    render_single_page(&call, &ctx, &wiki, &deleted, &mut perm, false).await
+    render_single_page(&call, &ctx, &wiki, &deleted, &mut perm, false)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 // ============================================================================
@@ -1550,7 +1555,9 @@ pub(crate) async fn duplicate(
     let now = call.ctx.clock.now_naive();
     let dup = duplicate_page_rows(&call, &ctx, &wiki, &page, now).await?;
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await?;
-    render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false).await
+    render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 /// `WikiPage#duplicate` and its `save!`: the copy (and its assignment's), its
@@ -2030,7 +2037,7 @@ pub(crate) async fn revert(
     .await?;
 
     let raw = new_ver.yaml.as_deref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let model = decode_version_yaml(raw)?;
+    let model = decode_version_yaml(raw).map_err(crate::api::Fallback::after_write)?;
     let user_ids = model.user_id.into_iter().collect();
     let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
     let has_brand = has_mobile_brand_overrides(&call, &ctx).await?;

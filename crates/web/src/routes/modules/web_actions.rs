@@ -192,7 +192,10 @@ pub(super) async fn destroy_module_action(
         let loc = format!("{}/courses/{}/modules", call.origin, course.id);
         return redirect_302(&loc, true);
     }
-    Ok(web_json(&call, context_module_as_json(&deleted)?))
+    Ok(web_json(
+        &call,
+        context_module_as_json(&deleted).map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 pub(crate) async fn add_item(

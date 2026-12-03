@@ -1503,6 +1503,38 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         None
     };
 
+    let sub_groups = match group_category_id {
+        Some(gc) => {
+            if context_type != "Course" || is_announcement {
+                return Err(Fallback(
+                    "graphql: CreateDiscussionTopic groupCategoryId context",
+                ));
+            }
+            Some(
+                gw12::course_category_groups(pool, context_id, gc)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or(Fallback("graphql: CreateDiscussionTopic groupCategoryId"))?,
+            )
+        }
+        None => None,
+    };
+    // `update_ungraded_discussion` after the save: checked now (before the
+    // graded create writes), applied below
+    if let Some(list) = &create_overrides {
+        if context_type != "Course" || is_announcement {
+            return Err(Fallback("graphql: CreateDiscussionTopic overrides context"));
+        }
+        super::ops_w12_writes::check_create_ungraded_overrides(
+            req,
+            context_id,
+            list,
+            delayed_post_at,
+            lock_at,
+        )
+        .await?;
+    }
+
     // Graded: `CreateAssignment` before the topic's writes; the topic takes the
     // assignment's `lock_at` / `unlock_at`.
     let graded = match graded_input {
@@ -1549,37 +1581,18 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             let asg_id = api
                 .get("id")
                 .and_then(Value::as_i64)
-                .ok_or(Fallback("graphql: CreateDiscussionTopic assignment id"))?;
+                .ok_or(Fallback::AFTER_WRITE)?;
             Some((asg_id, api, checkpoints))
         }
         None => None,
     };
 
-    let sub_groups = match group_category_id {
-        Some(gc) => {
-            if context_type != "Course" || is_announcement {
-                return Err(Fallback("graphql: CreateDiscussionTopic groupCategoryId context"));
-            }
-            Some(
-                gw12::course_category_groups(pool, context_id, gc)
-                    .await
-                    .map_err(db_err)?
-                    .ok_or(Fallback("graphql: CreateDiscussionTopic groupCategoryId"))?,
-            )
-        }
-        None => None,
-    };
-    // `update_ungraded_discussion` after the save: checked now, applied below
-    if let Some(list) = &create_overrides {
-        if context_type != "Course" || is_announcement {
-            return Err(Fallback("graphql: CreateDiscussionTopic overrides context"));
-        }
-        super::ops_w12_writes::check_create_ungraded_overrides(req, context_id, list, delayed_post_at, lock_at).await?;
-    }
-
     // 10. Perform DB writes.
     if is_announcement {
-        update_user_ann_lock_pref(req, !input_locked.unwrap_or(false), now).await?;
+        // after a graded create above, a fallback would redo it
+        update_user_ann_lock_pref(req, !input_locked.unwrap_or(false), now)
+            .await
+            .map_err(|f| if graded.is_some() { Fallback::after_write(f) } else { f })?;
     }
 
     let sync_attachment_locked =
@@ -1636,11 +1649,15 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     }
     // `refresh_subtopics`: each group's child topic copies a few of the root's attributes
     if let Some(groups) = &sub_groups {
-        refresh_subtopics(pool, topic_id, group_category_id, groups, now).await?;
+        refresh_subtopics(pool, topic_id, group_category_id, groups, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(list) = &create_overrides {
         super::ops_w12_writes::apply_ungraded_overrides(req, context_id, topic_id, list).await?;
-        super::ops_w12_writes::version_ungraded_overrides(req, topic_id, &[], now).await?;
+        super::ops_w12_writes::version_ungraded_overrides(req, topic_id, &[], now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     if should_send_to_stream && !stream_recips.is_empty() {
@@ -1709,7 +1726,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         }
         // the required-replies `update!` saves the topic, refreshing its children
         if let Some(groups) = &sub_groups {
-            refresh_subtopics(pool, topic_id, group_category_id, groups, now).await?;
+            refresh_subtopics(pool, topic_id, group_category_id, groups, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
         }
     }
     let mut dt_obj = Map::new();
@@ -1777,7 +1796,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         dt_obj.insert("sortOrderLocked".into(), Value::Bool(sort_order_locked));
         let assignment_json = match &graded {
             Some((asg_id, api, checkpoints)) => {
-                super::ops_w12_writes::graded_topic_assignment_json(req, *asg_id, api, *checkpoints, true).await?
+                super::ops_w12_writes::graded_topic_assignment_json(req, *asg_id, api, *checkpoints, true).await.map_err(crate::api::Fallback::after_write)?
             }
             None => Value::Null,
         };
@@ -1981,6 +2000,7 @@ async fn enqueue_mv_update(
         ..canvas_jobs::ruby::RubyOptions::default()
     };
     let mut conn = pool.acquire().await.map_err(db_err)?;
+    // write-safety: singleton job; Rails' rerun updates the same row
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map(|_| ())
@@ -2257,7 +2277,9 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
-    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo)
+        .await
+        .map_err(crate::api::Fallback::after_write)?
     else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
@@ -2391,7 +2413,9 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
-    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo)
+        .await
+        .map_err(crate::api::Fallback::after_write)?
     else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
@@ -3046,6 +3070,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
         None => (None, None),
     };
+    // write-safety-reset: the ungraded overrides above apply only without
+    // graded_input, and every graded path below needs it
     let graded = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if !removing => {
             let plan = super::ops_w12_writes::plan_graded_topic(
@@ -3106,6 +3132,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         _ => None,
     };
 
+    // write-safety-reset: creating an assignment excludes the graded update above
     let graded_create = match graded_input {
         Some(input) if creating_assignment => {
             let for_checkpoints = update_checkpoints.is_some();
@@ -3146,7 +3173,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             let asg_id = api
                 .get("id")
                 .and_then(Value::as_i64)
-                .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment id"))?;
+                .ok_or(Fallback::AFTER_WRITE)?;
             Some((asg_id, api, checkpoints))
         }
         _ => None,
@@ -3214,7 +3241,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
     if let Some(groups) = &sub_groups {
         gw12::set_topic_group_category(pool, topic.id, final_group_category).await.map_err(db_err)?;
-        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await?;
+        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     // `update_associated_content_tags`: module items follow the title
     if guards.has_content_tags && Some(&title) != topic.title.as_ref() {
@@ -3319,7 +3346,9 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
     dt.insert("attachment".into(), attachment_json);
     if let Some(before) = &ungraded_before {
-        super::ops_w12_writes::version_ungraded_overrides(req, topic.id, before, now).await?;
+        super::ops_w12_writes::version_ungraded_overrides(req, topic.id, before, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(plan) = &graded_remove {
         super::ops_w12_writes::finish_graded_remove(&req.call, plan, topic.id, topic.root_account_id, &title, message.as_deref(), true, now)
@@ -3419,27 +3448,42 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             &["only_visible_to_overrides", "due_at"],
             now,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
         dt.insert("replyToEntryRequiredCount".into(), json!(0));
     }
     // the checkpoint services' topic saves refresh the children again
     if let (Some(groups), true) = (&sub_groups, update_checkpoints.is_some() || delete_checkpoints || graded_remove.as_ref().is_some_and(|p| p.checkpointed)) {
-        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await?;
+        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     let assignment_json = match (&graded, &graded_remove) {
         _ if graded_create.is_some() => {
             let (asg_id, api, checkpoints) = graded_create.as_ref().unwrap();
-            super::ops_w12_writes::graded_topic_assignment_json(req, *asg_id, api, *checkpoints, false).await?
+            super::ops_w12_writes::graded_topic_assignment_json(
+                req,
+                *asg_id,
+                api,
+                *checkpoints,
+                false,
+            )
+            .await
+            .map_err(crate::api::Fallback::after_write)?
         }
-        (Some((plan, api, checkpoints)), _) => {
-            super::ops_w12_writes::graded_topic_assignment_json(req, plan.assignment.id, api, *checkpoints, false).await?
-        }
+        (Some((plan, api, checkpoints)), _) => super::ops_w12_writes::graded_topic_assignment_json(
+            req,
+            plan.assignment.id,
+            api,
+            *checkpoints,
+            false,
+        )
+        .await
+        .map_err(crate::api::Fallback::after_write)?,
         (None, Some(plan)) => {
             let acct = Target::account(&env, course.account_id)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
             let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
-            super::ops_w12_writes::removed_assignment_json(req, plan, checkpoints).await?
+            super::ops_w12_writes::removed_assignment_json(req, plan, checkpoints).await.map_err(crate::api::Fallback::after_write)?
         }
         (None, None) => Value::Null,
     };

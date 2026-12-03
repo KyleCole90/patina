@@ -199,6 +199,8 @@ async fn update(
         )
         .await?;
     }
+    // after the save above, a fallback would redo it
+    let aw = |f: Fallback| if has_doc { Fallback::after_write(f) } else { f };
     // Signet's `Signet::AuthorizationError`, wrapped by googleauth (its cause)
     let body = String::from_utf8_lossy(&res.body);
     let body = body.trim();
@@ -211,7 +213,7 @@ async fn update(
 
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load(&req).await.map_err(aw)?;
     let (ctx_key, id_s) = (if group { "group_id" } else { "course_id" }, raw_id.clone());
     let act = Action {
         controller: "collaborations",
@@ -227,10 +229,10 @@ async fn update(
         Page::default()
     } else {
         let mut p = if group {
-            let g = GroupShell::load(&req, &shell, ctx_id, &[]).await?;
+            let g = GroupShell::load(&req, &shell, ctx_id, &[]).await.map_err(aw)?;
             g.page(Page { active_tab: Some("collaborations"), ..Page::default() })
         } else {
-            let course = CourseShell::load(&req, &shell, ctx_id, &[]).await?;
+            let course = CourseShell::load(&req, &shell, ctx_id, &[]).await.map_err(aw)?;
             course.page(Page { active_tab: Some("collaborations"), ..Page::default() })
         };
         p.crumbs.clear();
@@ -238,5 +240,8 @@ async fn update(
         p.context_crumbs = 0;
         p
     };
-    crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await
+    // write-safety: aw maps it to AFTER_WRITE after the save
+    crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p)
+        .await
+        .map_err(aw)
 }

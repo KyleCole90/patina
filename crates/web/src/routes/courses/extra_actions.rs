@@ -1849,6 +1849,7 @@ pub(crate) async fn ensure_test_student(
             let s_tok = random_uuid();
             let per_tok = random_uuid();
             let enr_uuids: Vec<String> = (0..active_secs.len().max(1)).map(|_| random_uuid()).collect();
+            // write-safety: find-or-create test student; Rails' rerun finds it
             let new_id = sdb::create_test_student_for_course(
                 pool,
                 course.id,
@@ -2071,7 +2072,9 @@ async fn reset_test_student_action(
         .await?;
     }
     // `enter_student_view` with a new test student, after the notice
-    let new_fake = ensure_test_student(&call, &course).await?;
+    let new_fake = ensure_test_student(&call, &course)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
     use crate::routes::auth::session_cookie::{SessionVal, marshal_hash};
@@ -2137,27 +2140,34 @@ async fn enrollment_invitation_action(
     super::invitation::store_in_session(&mut sess, course.id, &p.enrollment);
     // without previews `check_enrollment` reruns the action with `accept=1`
     let accept = call.params.get("accept").is_some() || !p.previews;
+    // a stored flash Rust can't keep, checked before the transitions write
+    if !sess.clone().flash_keep_set("notice", "") {
+        return Err(Fallback("enrollment_invitation stored flash shape"));
+    }
     let (notice, target) = if call.params.get("reject").is_some() {
         super::invitation::transition(&call.ctx, &course, p.enrollment.id, "rejected").await?;
         sess.delete("enrollment_uuid");
         sess.set_str("permissions_key", &crate::routes::courses::settings::random_uuid());
         ("Invitation canceled.".to_string(), format!("{}/", call.origin))
     } else if accept {
-        super::invitation::transition(&call.ctx, &course, p.enrollment.id, "active").await?;
-        sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
         // `redirect_back_or_to`: a same-host referer, else the course
+        // (read before the transition writes)
         let course_url = format!("{}/courses/{}", call.origin, course.id);
         let target = match headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
             None => course_url,
             Some(r) if r == call.origin || r.starts_with(&format!("{}/", call.origin)) => r.to_string(),
+            // write-safety: the reject branch's transition never reaches here
             Some(_) => return Err(Fallback("enrollment_invitation cross-host referer")),
         };
+        // write-safety: the reject branch's transition never reaches here
+        super::invitation::transition(&call.ctx, &course, p.enrollment.id, "active").await?;
+        sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
         (super::invitation::accepted_notice(&course), target)
     } else {
         (super::invitation::PREVIEW_NOTICE.to_string(), format!("{}/courses/{}", call.origin, course.id))
     };
     if !sess.flash_keep_set("notice", &notice) {
-        return Err(Fallback("enrollment_invitation stored flash shape"));
+        return Err(Fallback::AFTER_WRITE);
     }
     let mut res = crate::redirect::found(&target);
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));

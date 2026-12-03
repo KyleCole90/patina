@@ -129,6 +129,7 @@ async fn acceptable_use_policy_html(req: Req) -> Result<Response, Fallback> {
             .map(|v| !matches!(v, Yaml::Bool(false) | Yaml::Nil))
             .unwrap_or(true);
         let passive = !(terms_req == "true" && acct_terms_req);
+        // write-safety: ON CONFLICT DO NOTHING; Rails' rerun finds it
         adb::create_default_terms_of_service(pool, root_id, passive, req.ctx.clock.now_naive())
             .await?;
         tos = adb::find_terms_of_service(pool, root_id).await?;

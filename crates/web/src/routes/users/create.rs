@@ -619,7 +619,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     } else {
         json!({
             "user": model_json::user(pool, created.user_id, &stuck, self_enroll_course.is_some()).await?,
-            "pseudonym": model_json::pseudonym(pool, created.pseudonym_id).await?,
+            "pseudonym": model_json::pseudonym(pool, created.pseudonym_id).await.map_err(crate::api::Fallback::after_write)?,
             "channel": match created.cc_id {
                 Some(id) => model_json::communication_channel(pool, id).await?,
                 None => Value::Null,
@@ -632,7 +632,8 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         })
     };
     if let Some(mut u) = destination {
-        let token = session_token(&call, created.pseudonym_id)?;
+        let token = session_token(&call, created.pseudonym_id)
+            .map_err(crate::api::Fallback::after_write)?;
         let mut q = form_urlencoded::Serializer::new(String::new());
         for (k, v) in form_urlencoded::parse(u.query.as_deref().unwrap_or("").as_bytes()) {
             if k != "session_token" {

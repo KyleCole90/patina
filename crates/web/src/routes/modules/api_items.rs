@@ -1630,7 +1630,7 @@ async fn duplicate_action(
     // Past this point the rows exist: a fallback would make Rails copy again.
     let body = async {
         let mut body =
-            super::add_item::added_tag_json(&call, &course, &cm, &mut perm, new_tag, me, now, false).await?;
+            super::add_item::added_tag_json(&call, &course, &cm, &mut perm, new_tag, me, now, false).await.map_err(crate::api::Fallback::after_write)?;
         let positions: Vec<Value> = mdb::module_tag_id_positions(pool, cm.id)
             .await?
             .into_iter()

@@ -1257,7 +1257,8 @@ async fn add_existing_questions_action(
             include_bank_id,
             aq.assessment_question_bank_id,
             false,
-        )?;
+        )
+        .map_err(crate::api::Fallback::after_write)?;
         if let Value::Object(ref mut m) = val {
             m.insert(
                 "assessment_question".into(),
@@ -1459,7 +1460,8 @@ async fn questions_create_action(
         };
         let include_bank_id =
             site_admin_feature_enabled(&call, "ams_add_question_bank_to_quiz_question").await?;
-        let mut val = serialize_question_json(&unsaved, None, false, include_bank_id, None, true)?;
+        let mut val = serialize_question_json(&unsaved, None, false, include_bank_id, None, true)
+            .map_err(crate::api::Fallback::after_write)?;
         if let Value::Object(ref mut m) = val {
             m.insert("id".into(), Value::Null);
             m.insert("assessment_question".into(), Value::Null);
@@ -1840,7 +1842,7 @@ async fn questions_update_action(
     }
 
     let aq_qdata_for_json = if let Some(ref aq) = aq_row {
-        decode_yaml_json(aq.question_data.as_deref())?
+        decode_yaml_json(aq.question_data.as_deref()).map_err(crate::api::Fallback::after_write)?
             .and_then(|v| v.as_object().cloned())
     } else {
         None

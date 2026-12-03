@@ -2061,7 +2061,10 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     // `User.where(id: ...)`: Postgres' order
     let mut user_ids = canvas_db::notify_store::heap_order(pool, &existing).await?;
     let now = call.ctx.clock.now_naive();
+    // once a user or membership is written, a fallback would redo it
+    let mut wrote = false;
     for (a, (name, sortable)) in new_users {
+        wrote = true;
         user_ids.push(
             canvas_db::users_rows::create_user_list_user(
                 pool,
@@ -2085,7 +2088,11 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let mut perm = Perm::load(&call, &scope).await?;
     let mut memberships = Vec::with_capacity(user_ids.len());
     for uid in user_ids {
-        match super::memberships::add_user(&call, &group, &mut perm, uid, Some("invited")).await? {
+        let added = super::memberships::add_user(&call, &group, &mut perm, uid, Some("invited"))
+            .await
+            .map_err(|f| if wrote { crate::api::Fallback::after_write(f) } else { f })?;
+        wrote = true;
+        match added {
             Ok((m, _)) => memberships.push(m),
             Err(_) => return Err(crate::api::Fallback::AFTER_WRITE),
         }

@@ -540,7 +540,9 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     after.score = Some(score);
     after.fudge_points = fudge;
     after.workflow_state = workflow.to_string();
-    let kept = super::submit::kept_score(pool, quiz, &after, score).await?;
+    let kept = super::submit::kept_score(pool, quiz, &after, score)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let row = qdb::save_quiz_submission_scores(
         pool,
         qs.id,

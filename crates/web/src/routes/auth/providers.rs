@@ -1864,7 +1864,7 @@ async fn update_action(
     if ap.parent_registration {
         db::deselect_parent_registration(pool, account.id, Some(ap.id))
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     let mut updated = db::update_auth_provider(pool, &ap, now)

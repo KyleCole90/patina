@@ -661,8 +661,10 @@ async fn annotation_notification_action(
     };
     let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
     let asg_row = &rows.assignments[&asg.id];
-    let ek = sub_encryption_key(&call)?.to_string();
-    let jk = sub_jwt_key()?;
+    let ek = sub_encryption_key(&call)
+        .map_err(crate::api::Fallback::after_write)?
+        .to_string();
+    let jk = sub_jwt_key().map_err(crate::api::Fallback::after_write)?;
     let (gs2, cw2) = rows.policy_scopes(Some(viewer), domain_root);
     let mut perm2 = SubPerm::load(&call, &gs2, &cw2, None).await?;
     let post_manually = perm2
@@ -1577,8 +1579,10 @@ async fn comment_api_update_action(
     let extras =
         SubmissionExtrasRows::load(pool, &extras_need, &rows.submissions, domain_root).await?;
     let fscope = extras.files_scope(Some(viewer), domain_root);
-    let ek = sub_encryption_key(&call)?.to_string();
-    let jk = sub_jwt_key()?;
+    let ek = sub_encryption_key(&call)
+        .map_err(crate::api::Fallback::after_write)?
+        .to_string();
+    let jk = sub_jwt_key().map_err(crate::api::Fallback::after_write)?;
     let mut perm2 = SubPerm::load(&call, &gs, &cw, Some(&fscope)).await?;
     let out = perm2
         .ask(|p| {

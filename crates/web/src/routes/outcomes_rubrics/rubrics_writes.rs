@@ -171,6 +171,7 @@ pub async fn course_assoc_create(State(app): State<AppState>, Path(cid): Path<St
         match assoc_upsert(call, ScopeKind::Course, cid, None, false).await {
             // logged out, Rails' authorized_action answers before the lookup
             Err(Fallback("404 error page")) if !logged_in => Ok(api::ApiError::Unauthenticated.render(enc)),
+            // write-safety: assoc_upsert's 404 comes before it writes
             Err(Fallback("404 error page")) => xhr_not_found(&ctx, enc, &headers),
             other => other,
         }
@@ -1467,7 +1468,9 @@ async fn create_or_update(
         }
         let cur = existing_rubric.as_ref().unwrap();
         let id_prefix = cur.rubric_id.unwrap_or(cur.id);
-        let generated = generate_criteria(pool, rparam, &ctx, id_prefix).await?;
+        let generated = generate_criteria(pool, rparam, &ctx, id_prefix)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
 
         let free_form = match rparam.get("free_form_criterion_comments") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => cur.free_form_criterion_comments,
@@ -1620,7 +1623,7 @@ async fn create_or_update(
             }
 
             let replaced = if purpose == "grading" {
-                grading_associations_to_replace(pool, atype, aid, matched.as_ref().map(|m| m.id)).await?
+                grading_associations_to_replace(pool, atype, aid, matched.as_ref().map(|m| m.id)).await.map_err(crate::api::Fallback::after_write)?
             } else {
                 vec![]
             };

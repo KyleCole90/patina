@@ -1064,6 +1064,7 @@ pub(crate) async fn create(
         Some(ap) if can_build_assignment => {
             let asg_id = run_graded_topic_create(&call, ctx.id(), None, ap, title, !publish_later && workflow_state == "active", message.as_deref(), now).await?;
             if publish_later {
+                // write-safety: a failed publish undoes the create just below
                 if let Err(why) = run_graded_topic_publish(&call, ctx.id(), asg_id, title, message.as_deref()).await {
                     ddb::undo_topic_assignment_create(pool, 0, asg_id).await?;
                     return Err(why);
@@ -1123,20 +1124,26 @@ pub(crate) async fn create(
     // `after_save :update_subtopics`
     if group_category_id.is_some() {
         let plan = ddb::plan_subtopics(pool, new_id, None).await?;
-        ddb::refresh_subtopics(pool, new_id, &plan, now).await?;
+        ddb::refresh_subtopics(pool, new_id, &plan, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         // `create_participant` held the author's subscription (`:not_in_group_set`)
         ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
     }
 
     if can_moderate {
-        apply_positioning_params(&call, pool, &ctx, new_id, now).await?;
+        apply_positioning_params(&call, pool, &ctx, new_id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
     }
     if let Some(recips) = &stream_recips {
-        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now).await?;
+        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     associations.apply(&ucreq, new_id).await?;
@@ -2017,6 +2024,7 @@ pub(crate) async fn update(
     if let Some((asg_id, ap)) = &graded {
         run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, new_ws == "active", new_message.as_deref()).await?;
     }
+    // write-safety: the db helper, not graphql's update_discussion_topic
     ddb::update_discussion_topic(
         pool,
         &ddb::UpdateTopicInput {
@@ -2093,7 +2101,9 @@ pub(crate) async fn update(
     }
 
     if can_moderate {
-        apply_positioning_params(&call, pool, &ctx, topic.id, now).await?;
+        apply_positioning_params(&call, pool, &ctx, topic.id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(keep) = &partial_clear_keep {
         ddb::delete_topic_stream_instances_except(pool, topic.id, keep).await?;
@@ -2102,19 +2112,25 @@ pub(crate) async fn update(
         clear_topic_stream_items(&call, pool, topic.id, now).await?;
     }
     if let Some(recips) = &stream_recips {
-        super::topic_stream::upsert_topic_stream_item(pool, &ctx, topic.id, recips, now).await?;
+        super::topic_stream::upsert_topic_stream_item(pool, &ctx, topic.id, recips, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(cat) = new_group_category {
         ddb::set_topic_group_category(pool, topic.id, cat, now).await?;
     }
     if let Some(plan) = &subtopics {
-        ddb::refresh_subtopics(pool, topic.id, plan, now).await?;
+        ddb::refresh_subtopics(pool, topic.id, plan, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     // `@topic.root_topic.try(:save)`: no changes, but `after_save` still syncs the
     // children and touches the course
     if let Some(plan) = &root_subtopics {
         let root_id = topic.root_topic_id.expect("child topic");
-        ddb::refresh_subtopics(pool, root_id, plan, now).await?;
+        ddb::refresh_subtopics(pool, root_id, plan, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         if let ResolvedContext::Group(g) = &ctx {
             if g.context_type == "Course" {
                 canvas_db::modules_rows::touch_course(pool, g.context_id, now).await?;
@@ -2622,13 +2638,16 @@ pub(crate) async fn duplicate(
             crate::routes::modules::duplicate_content::copy_checkpoints(
                 &call, course, *aid, new_aid, new_id, topic.reply_to_entry_required_count, &checkpoints, now,
             )
-            .await?;
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         }
         new_assignment = Some(new_aid);
     }
     schedule_copy_delayed_post(pool, &topic, new_id, now).await?;
     if let Some(recips) = &stream_recips {
-        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now).await?;
+        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let is_course = matches!(ctx, ResolvedContext::Course(_));
@@ -2775,7 +2794,9 @@ pub(crate) async fn duplicate_topic_rows(
     }
     if subtopics.is_some() {
         let plan = ddb::plan_subtopics(pool, new_id, None).await?;
-        ddb::refresh_subtopics(pool, new_id, &plan, now).await?;
+        ddb::refresh_subtopics(pool, new_id, &plan, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     Ok(new_id)
 }

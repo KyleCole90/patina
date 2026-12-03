@@ -484,13 +484,16 @@ async fn reports_create_inner(
         .map_err(Fallback::after_write)?;
 
     let user_map = load_user_displays(&call, &[created.user_id]).await?;
-    Ok(call.json(Value::Object(account_report_json(
-        &created,
-        user_map.get(&created.user_id),
-        &HashMap::new(),
-        &call.origin,
-        now,
-    )?)))
+    Ok(call.json(Value::Object(
+        account_report_json(
+            &created,
+            user_map.get(&created.user_id),
+            &HashMap::new(),
+            &call.origin,
+            now,
+        )
+        .map_err(crate::api::Fallback::after_write)?,
+    )))
 }
 
 async fn reports_show_inner(
@@ -601,13 +604,16 @@ async fn reports_transition(
     }
 
     let user_map = load_user_displays(&call, &[updated.user_id]).await?;
-    Ok(call.json(Value::Object(account_report_json(
-        &updated,
-        user_map.get(&updated.user_id),
-        &atts,
-        &call.origin,
-        now,
-    )?)))
+    Ok(call.json(Value::Object(
+        account_report_json(
+            &updated,
+            user_map.get(&updated.user_id),
+            &atts,
+            &call.origin,
+            now,
+        )
+        .map_err(crate::api::Fallback::after_write)?,
+    )))
 }
 
 async fn load_user_displays(
@@ -1243,7 +1249,8 @@ async fn remove_user_inner(
     let mut res = if web_html {
         crate::redirect::found(&format!("{}/accounts/{}/users", call.origin, account.id))
     } else {
-        let body = json!({ "user": user_to_json(&row, now)? });
+        let body =
+            json!({ "user": user_to_json(&row, now).map_err(crate::api::Fallback::after_write)? });
         call.json(body)
     };
     if let (Some(name), crate::auth::Source::Session) =

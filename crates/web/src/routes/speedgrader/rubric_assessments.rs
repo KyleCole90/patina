@@ -916,7 +916,7 @@ impl OutcomeTracker {
                     },
                 )
                 .await?;
-                version_outcome_result(pool, saved_lor_id, existing_id.is_none(), w.now).await?;
+                version_outcome_result(pool, saved_lor_id, existing_id.is_none(), w.now).await.map_err(crate::api::Fallback::after_write)?;
                 self.existing_by_tag.entry(al.id).or_insert(db::ExistingLorRow {
                     id: saved_lor_id,
                     attempt: Some(w.attempt),

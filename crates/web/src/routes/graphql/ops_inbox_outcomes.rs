@@ -3738,6 +3738,7 @@ async fn find_or_create_root_outcome_group(
     {
         return Ok(g);
     }
+    // write-safety: find-or-create root outcome group; Rails' rerun finds it
     or_writes::create_outcome_group(
         pool,
         context,

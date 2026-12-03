@@ -428,7 +428,9 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
     } else {
         let mut mo_after = mo;
         mo_after.updated_at = now;
-        let body = media_object_api_json(&call, &mo_after, &exclude).await?;
+        let body = media_object_api_json(&call, &mo_after, &exclude)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         Ok(call.json(body))
     }
 }

@@ -611,6 +611,9 @@ async fn handle_update_submission(
                             }
                         };
                     }
+                    // the submission saved above
+                    wrote = true;
+                    // write-safety: its GradeError::Fallback answers AFTER_WRITE (`wrote`)
                     match crate::routes::submissions::ensure_provisional_grade(
                         pool,
                         sga,

@@ -364,7 +364,7 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
     )
     .await?;
     let prefs = db::user_preferences(pool, user_id).await?;
-    if let Some(encoded) = mark_lmgb_settings_external(prefs.as_deref())? {
+    if let Some(encoded) = mark_lmgb_settings_external(prefs.as_deref()).map_err(crate::api::Fallback::after_write)? {
         writes::update_user_preferences(pool, user_id, &encoded, call.ctx.clock.now_naive()).await?;
     }
     Ok(call.json(json!({ "learning_mastery_gradebook_settings": Value::Object(current) })))

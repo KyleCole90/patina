@@ -378,7 +378,7 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
     let mut conn = pool.acquire().await.map_err(|_| Fallback("database error"))?;
     bdb::insert_config(&mut conn, &md5, yaml_vars.as_deref(), &overrides, now).await?;
     let id = bdb::create_progress(&mut conn, me, "User", me, "brand_config_save_and_sync_to_s3", None, now).await?;
-    let progress = progress_row(&mut conn, id).await?;
+    let progress = progress_row(&mut conn, id).await.map_err(crate::api::Fallback::after_write)?;
     let shard = canvas_db::default_shard_id(pool).await?;
     let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
     opts.priority = canvas_jobs::queue::priority::HIGH;
@@ -503,7 +503,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             let tag = format!("brand_config_regenerate_for_{root_gid}");
             let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
             let id = bdb::create_progress(&mut conn, account.id, "Account", me, &tag, Some("Regenerating themes..."), now).await?;
-            let progress = progress_row(&mut conn, id).await?;
+            let progress = progress_row(&mut conn, id).await.map_err(crate::api::Fallback::after_write)?;
             let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
             opts.priority = canvas_jobs::queue::priority::HIGH;
             opts.singleton = Some(tag);
@@ -521,13 +521,16 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             )
             .await
             .map_err(Fallback::after_write)?;
-            let progress = progress_row(&mut conn, progress.id).await?;
+            let progress = progress_row(&mut conn, progress.id)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
             if let Some(md5) = &account.brand_config_md5 {
                 bdb::destroy_if_unused(pool, md5).await?;
             }
             let body = json!({ "subAccountProgresses": [progress_json(&progress, &call.origin)] });
             let mut res = call.json(body);
-            write_session(&call, &mut res, session, before)?;
+            write_session(&call, &mut res, session, before)
+                .map_err(crate::api::Fallback::after_write)?;
             Ok(res)
         }
     }

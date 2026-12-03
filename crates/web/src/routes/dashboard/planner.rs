@@ -2915,9 +2915,10 @@ async fn notes_create_action(call: Call) -> Outcome {
         now,
     )
     .await?;
-    Ok(call
-        .enc
-        .render(StatusCode::CREATED, planner_note_json(&note, &call.origin)?))
+    Ok(call.enc.render(
+        StatusCode::CREATED,
+        planner_note_json(&note, &call.origin).map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 pub async fn notes_update(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
@@ -3007,7 +3008,9 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
         call.ctx.clock.now_naive(),
     )
     .await?;
-    Ok(call.json(planner_note_json(&updated, &call.origin)?))
+    Ok(call.json(
+        planner_note_json(&updated, &call.origin).map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 pub async fn notes_destroy(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
@@ -3044,7 +3047,9 @@ async fn notes_destroy_action(call: Call, raw_id: String) -> Outcome {
         return Ok(call.error(ApiError::NotFound));
     }
     let deleted = db::soft_delete_planner_note(pool, id, call.ctx.clock.now_naive()).await?;
-    Ok(call.json(planner_note_json(&deleted, &call.origin)?))
+    Ok(call.json(
+        planner_note_json(&deleted, &call.origin).map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 // ============================================================================

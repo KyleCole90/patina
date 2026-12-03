@@ -617,7 +617,7 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
     let full = edb::find_lo_full(pool, created.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None)? })))
+    Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None).map_err(crate::api::Fallback::after_write)? })))
 }
 
 async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String) -> Outcome {
@@ -681,7 +681,7 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
     let full = edb::find_lo_full(pool, existing.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None)? })))
+    Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None).map_err(crate::api::Fallback::after_write)? })))
 }
 
 async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String) -> Outcome {
@@ -703,14 +703,14 @@ async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: 
             let deleted = edb::soft_delete_lo_and_links(pool, existing.id, now)
                 .await?
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-            return Ok(call.json(json!({ "learning_outcome": lo_full_json(&deleted, None, None, None)? })));
+            return Ok(call.json(json!({ "learning_outcome": lo_full_json(&deleted, None, None, None).map_err(crate::api::Fallback::after_write)? })));
         }
         if let Some((link_id, content_id)) = edb::find_outcome_link_in_context(pool, ct, cid, oid).await? {
             writes::soft_delete_outcome_link(pool, link_id, None, now).await?;
             let lo = edb::find_lo_full(pool, content_id)
                 .await?
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-            return Ok(call.json(json!({ "learning_outcome": lo_full_json(&lo, None, None, None)? })));
+            return Ok(call.json(json!({ "learning_outcome": lo_full_json(&lo, None, None, None).map_err(crate::api::Fallback::after_write)? })));
         }
     }
     Ok(call.error(ApiError::Json(
@@ -1028,7 +1028,7 @@ async fn add_outcome(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome {
         "delete": can_delete,
     });
     Ok(call.json(json!({
-        "learning_outcome": lo_full_json(&outcome, None, Some(short_name), Some(perms_json))?
+        "learning_outcome": lo_full_json(&outcome, None, Some(short_name), Some(perms_json)).map_err(crate::api::Fallback::after_write)?
     })))
 }
 

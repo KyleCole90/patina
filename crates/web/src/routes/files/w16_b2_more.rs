@@ -259,7 +259,10 @@ pub(super) async fn web_file_destroy(
         call.json(json!({ "attachment": val }))
     } else {
         let (ct, cid) = match ctx_spec {
-            Some((k, ref raw_c)) => (k, parse_numeric_id(raw_c)?),
+            Some((k, ref raw_c)) => (
+                k,
+                parse_numeric_id(raw_c).map_err(crate::api::Fallback::after_write)?,
+            ),
             None => (
                 att.context_type.as_deref().ok_or(crate::api::Fallback::AFTER_WRITE)?,
                 att.context_id.ok_or(crate::api::Fallback::AFTER_WRITE)?,

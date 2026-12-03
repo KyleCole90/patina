@@ -1623,7 +1623,8 @@ async fn update_assignment_inner(
         &[],
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
 
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if new_due != existing.due_at {

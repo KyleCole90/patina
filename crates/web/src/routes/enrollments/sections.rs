@@ -521,10 +521,12 @@ pub async fn update(
     let res = update_in(call, raw_course, raw_id, is_api, lang, accept_json, locale, headers).await?;
     // a failed save sets `flash[:error]` too; its 400s come before any write
     if !is_api && res.status() == axum::http::StatusCode::BAD_REQUEST {
+        // write-safety: update_in answers 400 before it writes
         return Err(Fallback("sections#update failed save flash"));
     }
     // a redirect (the HTML form's answer) is a success too
     if settled && !(res.status().is_success() || res.status().is_redirection()) {
+        // write-safety: update_in answers its errors before it writes
         return Err(Fallback("root account locale"));
     }
     Ok(res)

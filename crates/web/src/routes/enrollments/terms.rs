@@ -705,7 +705,7 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         let kinds = term_dates_changed.then_some(None).into_iter().chain(changed_types.iter().map(|t| Some(*t)));
         for kind in kinds {
             for (course_id, ..) in &courses {
-                crate::routes::courses::recalculate_course_enrollment_states_of(pool, *course_id, kind, now).await?;
+                crate::routes::courses::recalculate_course_enrollment_states_of(pool, *course_id, kind, now).await.map_err(crate::api::Fallback::after_write)?;
             }
         }
     }

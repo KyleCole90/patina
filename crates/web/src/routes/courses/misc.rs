@@ -1975,7 +1975,9 @@ async fn syllabus_a11y_scan_action(
             .map_err(Fallback::after_write)?;
 
         tx.commit().await.map_err(Fallback::after_write)?;
-        return Ok(call.json(syllabus_a11y_scan_json(&scan, &[])?));
+        return Ok(call.json(
+            syllabus_a11y_scan_json(&scan, &[]).map_err(crate::api::Fallback::after_write)?,
+        ));
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -2025,7 +2027,9 @@ async fn syllabus_a11y_scan_action(
                 )
                 .await?;
                 tx.commit().await?;
-                return Ok(call.json(syllabus_a11y_scan_json(&s, &[])?));
+                return Ok(call.json(
+                    syllabus_a11y_scan_json(&s, &[]).map_err(crate::api::Fallback::after_write)?,
+                ));
             }
         }
         for iss in &checked {
@@ -2056,7 +2060,9 @@ async fn syllabus_a11y_scan_action(
     };
 
     tx.commit().await?;
-    Ok(call.json(syllabus_a11y_scan_json(&final_scan, &issues)?))
+    Ok(call.json(
+        syllabus_a11y_scan_json(&final_scan, &issues).map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 // ============================================================================

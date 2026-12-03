@@ -307,7 +307,8 @@ pub(crate) async fn add_item_action(
             new_tab == Some(true),
             now,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(topic_id) = clear_topic_stream {
         canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;

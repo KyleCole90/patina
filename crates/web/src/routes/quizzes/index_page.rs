@@ -415,6 +415,7 @@ async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<St
                 all.into_iter().map(|(_, v)| v).collect()
             };
             if newquizzes_on_quiz_page {
+                // write-safety: a local merge, not users::merge
                 assignment_quizzes = merge(std::mem::take(&mut assignment_keyed), graded);
                 survey_quizzes = merge(std::mem::take(&mut survey_keyed), surveys);
             }
@@ -866,7 +867,8 @@ pub(super) async fn quizzes_web_destroy_action(
             QUIZ_ASSIGNMENT_VERSION_LEAD,
             now,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
     if wants_json {
         // `render json: @quiz`: the destroy's writes lead, then the columns

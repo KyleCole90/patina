@@ -3344,6 +3344,7 @@ pub(super) async fn discussion_node(
         Some(tp) => tp,
         None => {
             let default_sub = topic.user_id == Some(req.user_id) && !sub_hold;
+            // write-safety: default topic participant; Rails' rerun finds it
             ddb::insert_default_topic_participant(
                 pool,
                 topic.id,

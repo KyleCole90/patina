@@ -2864,6 +2864,7 @@ pub(crate) async fn find_or_create_mcc_account(
         .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
         .collect();
     let lti_guid = format!("{uuid}:canvas-lms");
+    // write-safety: find-or-create MCC account; Rails' rerun finds it
     let mcc_id = db::create_mcc_account(pool, root_id, &uuid, &lti_guid, now).await?;
     let mut settings = decode_prefs_hash(root_settings_raw)?;
     pref_hash_set(
@@ -2871,6 +2872,7 @@ pub(crate) async fn find_or_create_mcc_account(
         "manually_created_courses_account_id",
         Yaml::Int(mcc_id),
     );
+    // write-safety: find-or-create MCC account; Rails' rerun finds it
     db::update_account_settings(pool, root_id, &yaml::encode(&Yaml::Hash(settings)), now).await?;
     Ok(mcc_id)
 }

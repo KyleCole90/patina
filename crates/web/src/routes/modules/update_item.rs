@@ -357,7 +357,7 @@ pub(crate) async fn update_item_action(
     // 3. `update_module_link_default_tab(@tag)`
     if let Some(mut prefs) = pref_raw {
         update_module_link_default_tab(pool, me, &mut prefs, saved_tag.new_tab.unwrap_or(false), now)
-            .await?;
+            .await.map_err(crate::api::Fallback::after_write)?;
     }
 
     // 4. `@tag.update_asset_name!(@current_user) if params[:content_tag][:title]`

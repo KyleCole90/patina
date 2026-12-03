@@ -651,7 +651,9 @@ async fn save_conference_event(
     .await?;
     cdb::set_calendar_event_web_conference(pool, row.id, Some(conf_id)).await?;
     cdb::touch_context(pool, "Course", course_id, now).await?;
-    sync_event_conference(call, conf_id, true, Some(title), Some(Some(plan.start_at))).await?;
+    sync_event_conference(call, conf_id, true, Some(title), Some(Some(plan.start_at)))
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     if let Some((n, p, course_name, root)) = &plan.broadcast {
         let base = crate::notifications::base_url(&call.ctx);
         let rendered = if p.deliveries.is_empty() {
@@ -1188,6 +1190,7 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
             tx.commit().await?;
             Ok(conf_id)
         }
+        // write-safety-reset: the insert above is the New arm
         PlanKind::Existing { id, assign } => {
             let Some(a) = assign else { return Ok(*id) };
             let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[*id])

@@ -204,7 +204,9 @@ pub(super) async fn apply(pool: &canvas_db::PgPool, plan: &Plan, now: NaiveDateT
         Plan::Topic { topic_id, title, message, edited, stream } => {
             sdb::update_topic_from_assignment(pool, *topic_id, title, message.as_deref(), *edited, now).await?;
             if let Some((ctx, recips)) = stream {
-                topic_stream::upsert_topic_stream_item(pool, ctx, *topic_id, recips, now).await?;
+                topic_stream::upsert_topic_stream_item(pool, ctx, *topic_id, recips, now)
+                    .await
+                    .map_err(crate::api::Fallback::after_write)?;
             }
         }
     }

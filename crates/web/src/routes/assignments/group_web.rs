@@ -434,7 +434,9 @@ async fn web_update_action(
         let loc = format!("{}/courses/{}/assignments", call.origin, course.id);
         return Ok(with_flash_notice(&call, &headers, crate::redirect::found(&loc), flash));
     }
-    let row = load_group_row_json(pool, group_id).await?;
+    let row = load_group_row_json(pool, group_id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let body = format!(
         "{{\"assignment_group\":{}}}",
         ordered_group_json(

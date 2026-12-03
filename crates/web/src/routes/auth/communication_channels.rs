@@ -429,7 +429,9 @@ async fn create_action(
         let _ = db::increment_cc_confirmation_sent_count(pool, saved.id, now).await;
     }
 
-    let show_bounce = can_read_bounce_details(&call.ctx, actor_id).await?;
+    let show_bounce = can_read_bounce_details(&call.ctx, actor_id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(communication_channel_json(&saved, show_bounce)))
 }
 
@@ -530,7 +532,9 @@ async fn finish_destroy(
         .map_err(|_| Fallback("db retire communication_channel error"))?;
     let _ = db::touch_user(pool, target_user_id, now).await;
 
-    let show_bounce = can_read_bounce_details(&call.ctx, actor_id).await?;
+    let show_bounce = can_read_bounce_details(&call.ctx, actor_id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(communication_channel_json(&retired, show_bounce)))
 }
 
@@ -713,8 +717,10 @@ async fn push_endpoint(
         Some(creds) => {
             let region = super::sns::arn_region(sns_arn).ok_or(Fallback("SNS ARN without a region"))?;
             let global = crate::routes::speedgrader::common::global_id(pool, tok.id).await?;
+            // write-safety: SNS CreatePlatformEndpoint is idempotent for one token
             match super::sns::create_platform_endpoint(&creds, region, sns_arn, token, &global.to_string()).await? {
                 super::sns::SnsResult::Arn(arn) => {
+                    // write-safety: endpoint_exists above: Rails' rerun finds it
                     canvas_db::auth_push::insert_endpoint(pool, tok.id, token, &arn, call.ctx.clock.now_naive()).await?;
                     return Ok(None);
                 }

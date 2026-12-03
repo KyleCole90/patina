@@ -218,7 +218,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
             .as_deref(),
     );
     let can_add_pronouns = root_settings.truthy("can_add_pronouns");
-    let locale = effective_locale(&call).await?;
+    let locale = effective_locale(&call).await.map_err(crate::api::Fallback::after_write)?;
     let mut body = super::profile_settings::known_user_json(pool, target_id, can_add_pronouns, &locale).await?;
     Ok(call.json(body["user"].take()))
 }

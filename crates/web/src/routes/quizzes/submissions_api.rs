@@ -1868,7 +1868,8 @@ async fn flag_action(
     let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
     qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
 
-    let parsed_qdata = decode_yaml_json(qs.quiz_data.as_deref())?;
+    let parsed_qdata =
+        decode_yaml_json(qs.quiz_data.as_deref()).map_err(crate::api::Fallback::after_write)?;
     let qd = parsed_qdata
         .as_ref()
         .and_then(Value::as_array)
@@ -1877,7 +1878,8 @@ async fn flag_action(
                 .find(|item| item.get("id").and_then(Value::as_i64) == Some(question.id))
         });
 
-    let base_json = serialize_question_json(&question, qd, true, false, None, false)?;
+    let base_json = serialize_question_json(&question, qd, true, false, None, false)
+        .map_err(crate::api::Fallback::after_write)?;
     let mut obj = match base_json {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -2175,7 +2177,8 @@ async fn submissions_create_action(
         &cp,
         &rights,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -2376,7 +2379,8 @@ async fn submission_questions_answer_action(
     let mut qsq_out = Vec::with_capacity(quiz_questions.len());
     for q in &quiz_questions {
         let qd = qdata_by_id.get(&q.id);
-        let base_json = serialize_question_json(q, qd, true, false, None, false)?;
+        let base_json = serialize_question_json(q, qd, true, false, None, false)
+            .map_err(crate::api::Fallback::after_write)?;
         let mut obj = match base_json {
             Value::Object(m) => m,
             _ => Map::new(),

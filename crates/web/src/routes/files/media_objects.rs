@@ -660,7 +660,7 @@ async fn update_action(
     mo.user_entered_title = Some(new_title);
     mo.viewer_restrictions_json = restrictions_json;
     mo.updated_at = now;
-    let body = media_object_api_json(&call, &mo, &["sources".to_string(), "tracks".to_string()]).await?;
+    let body = media_object_api_json(&call, &mo, &["sources".to_string(), "tracks".to_string()]).await.map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(body))
 }
 

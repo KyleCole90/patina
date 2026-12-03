@@ -944,6 +944,7 @@ async fn recompute_account_default_inline(
                 let Some(raw_yaml) = ver.yaml.as_deref() else {
                     continue;
                 };
+                // write-safety: yaml::decode, not conf_join's decode
                 let Ok(mut doc) = yaml::decode(raw_yaml) else {
                     continue;
                 };

@@ -1977,7 +1977,8 @@ async fn classic_quizzes_update_action(
         crate::routes::assignments::apply_quiz_override_batch(
             pool, course.id, course.root_account_id, quiz.id, batch, now,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(aid) = quiz.assignment_id {
         let asg_ws = if new_ws == "available" { "published" } else { "unpublished" };

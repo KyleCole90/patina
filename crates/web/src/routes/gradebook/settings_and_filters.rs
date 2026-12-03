@@ -279,7 +279,7 @@ async fn handle_update_settings(call: Call, raw_course_id: String) -> Outcome {
     let colors_yaml = json_to_yaml(&Value::Object(color_settings.clone()));
 
     set_user_preference(pool, login.user.id, "gradebook_settings", &course_sub, Some(&course_yaml), now).await?;
-    set_user_preference(pool, login.user.id, "gradebook_settings", &colors_sub, Some(&colors_yaml), now).await?;
+    set_user_preference(pool, login.user.id, "gradebook_settings", &colors_sub, Some(&colors_yaml), now).await.map_err(crate::api::Fallback::after_write)?;
 
     let mut inner = Map::new();
     inner.insert(course.id.to_string(), Value::Object(course_settings));
@@ -420,7 +420,7 @@ async fn handle_filters_create(call: Call, raw_course_id: String) -> Outcome {
         call.ctx.clock.now_naive(),
     )
     .await?;
-    Ok(call.json(filter_json(&created)?))
+    Ok(call.json(filter_json(&created).map_err(crate::api::Fallback::after_write)?))
 }
 
 pub async fn filters_update(
@@ -498,7 +498,7 @@ async fn handle_filters_update(call: Call, raw_course_id: String, raw_id: String
         call.ctx.clock.now_naive(),
     )
     .await?;
-    Ok(call.json(filter_json(&updated)?))
+    Ok(call.json(filter_json(&updated).map_err(crate::api::Fallback::after_write)?))
 }
 
 pub async fn filters_destroy(
@@ -545,7 +545,7 @@ async fn handle_filters_destroy(call: Call, raw_course_id: String, raw_id: Strin
         return Ok(not_found(&call));
     };
     db::delete_gradebook_filter(pool, existing.id).await?;
-    Ok(call.json(filter_json(&existing)?))
+    Ok(call.json(filter_json(&existing).map_err(crate::api::Fallback::after_write)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +861,8 @@ async fn handle_change_gradebook_version(call: Call, raw_course_id: String) -> O
         version.as_ref(),
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
 
     let location = format!("{}/courses/{}/gradebook", call.origin, course.id);
     Ok(crate::redirect::found(&location))

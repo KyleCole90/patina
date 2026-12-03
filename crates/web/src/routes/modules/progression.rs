@@ -51,6 +51,7 @@ pub(crate) async fn find_or_create_progression(
     }
 
     let root_account_id = cm.root_account_id.unwrap_or(course.root_account_id);
+    // write-safety: create_progression_if_missing; Rails' rerun finds it
     let row = mdb::create_progression_if_missing(pool, cm.id, user_id, root_account_id, now)
         .await?;
     Ok(Some(row))
@@ -223,7 +224,7 @@ fn evaluate_progression<'a>(
                 as_prerequisite_for,
                 now,
             )
-            .await?;
+            .await.map_err(crate::api::Fallback::after_write)?;
         }
 
         Ok(saved)
@@ -332,8 +333,9 @@ async fn trigger_dependent_reevaluation(
     // `progression.evaluate!(self)` on the objects loaded before the `update_all`:
     // one loaded current stays current in memory, and `outdated?` decides
     for (dep_mod, dep_prog) in dependents {
-        let _ =
-            evaluate_progression(pool, perm, course, dep_mod, dep_prog, Some(cm.id), now).await?;
+        let _ = evaluate_progression(pool, perm, course, dep_mod, dep_prog, Some(cm.id), now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
     Ok(())
 }
@@ -1046,6 +1048,7 @@ pub(crate) async fn read_action(
         });
         let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
             .map_err(|_| Fallback("incomplete_requirements yaml"))?;
+        // write-safety: outdated progression re-evaluated; Rails' rerun finds it current
         let updated = mdb::update_progression_requirements_outdated(
             pool,
             prog.id,

@@ -88,6 +88,7 @@ pub(crate) async fn context_module_action(
     met.push(mdb::RequirementMet { id: req.id, kind: req.kind.clone(), min_score: None, min_percentage: None });
     let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
         .map_err(|_| Fallback("progression incomplete_requirements yaml"))?;
+    // write-safety: outdated progression re-evaluated; Rails' rerun finds it current
     let updated = mdb::update_progression_requirements_outdated(
         pool,
         prog.id,

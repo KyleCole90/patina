@@ -278,7 +278,11 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
         }
     };
     tx.commit().await?;
-    Ok(call.json(flag_json(&a, def, &Resolved::Row(saved)).await?))
+    Ok(call.json(
+        flag_json(&a, def, &Resolved::Row(saved))
+            .await
+            .map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 async fn destroy(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outcome {

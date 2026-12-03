@@ -159,6 +159,6 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
         }
     }
     sdb::mark_peer_reviews_assigned(pool, asg_id, count, intra, now).await?;
-    super::api_crud::write_update_versions(pool, super::api_crud::UpdateCaller::Rest, asg_id, &pre_attrs, &pre_stamps, true, &[], now).await?;
+    super::api_crud::write_update_versions(pool, super::api_crud::UpdateCaller::Rest, asg_id, &pre_attrs, &pre_stamps, true, &[], now).await.map_err(crate::api::Fallback::after_write)?;
     Ok(made)
 }

@@ -598,7 +598,7 @@ async fn handle_json_create(e: &Env<'_>, course_id_raw: &str) -> Outcome {
     .await?;
 
     let body =
-        serialize_ai_experience(e, &created, ctx.context_file_upload, None, None).await?;
+        serialize_ai_experience(e, &created, ctx.context_file_upload, None, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(e.call.enc.render(StatusCode::CREATED, body))
 }
 
@@ -711,7 +711,7 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
     .await?;
 
     let body =
-        serialize_ai_experience(e, &updated, ctx.context_file_upload, None, None).await?;
+        serialize_ai_experience(e, &updated, ctx.context_file_upload, None, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(e.call.json(body))
 }
 
@@ -731,7 +731,7 @@ async fn handle_json_destroy(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> 
         .await?
         .unwrap_or(exp);
     let body =
-        serialize_ai_experience(e, &deleted, ctx.context_file_upload, None, None).await?;
+        serialize_ai_experience(e, &deleted, ctx.context_file_upload, None, None).await.map_err(crate::api::Fallback::after_write)?;
     Ok(e.call.json(body))
 }
 

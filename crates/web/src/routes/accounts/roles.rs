@@ -816,7 +816,9 @@ async fn add_role_action(call: Call, raw_account: String, lang: Option<String>) 
         role = reloaded;
     }
 
-    let mut list = render_roles_json(&call, &account, &[role], Some(base_role_type)).await?;
+    let mut list = render_roles_json(&call, &account, &[role], Some(base_role_type))
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap_or(Value::Null)))
 }
 
@@ -1119,7 +1121,9 @@ async fn remove_role_action(
 
     let updated =
         rdb::update_role_state(pool, role.id, "inactive", call.ctx.clock.now_naive()).await?;
-    let mut list = render_roles_json(&call, &account, &[updated], None).await?;
+    let mut list = render_roles_json(&call, &account, &[updated], None)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap_or(Value::Null)))
 }
 
@@ -1172,7 +1176,9 @@ async fn activate_role_action(
 
     let updated =
         rdb::update_role_state(pool, role.id, "active", call.ctx.clock.now_naive()).await?;
-    let mut list = render_roles_json(&call, &account, &[updated], None).await?;
+    let mut list = render_roles_json(&call, &account, &[updated], None)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap_or(Value::Null)))
 }
 
@@ -1994,7 +2000,9 @@ async fn web_remove_role_action(
     }
     let updated = rdb::update_role_state(pool, role.id, "inactive", call.ctx.clock.now_naive()).await?;
     if json_req {
-        let mut list = render_roles_json(&call, &account, &[updated], None).await?;
+        let mut list = render_roles_json(&call, &account, &[updated], None)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         Ok(call.json(list.pop().unwrap_or(Value::Null)))
     } else {
         Ok(crate::redirect::found(&permissions_redirect_url(&call, account.id)))

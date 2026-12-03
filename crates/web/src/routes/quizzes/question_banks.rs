@@ -2167,7 +2167,9 @@ async fn bank_update_action(
         .await?;
     }
     // `@bank.reload` and `as_json(include: { learning_outcome_alignments: { include: :learning_outcome } })`
-    let body = bank_json_with_alignments(pool, bank.id).await?;
+    let body = bank_json_with_alignments(pool, bank.id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(add_web_no_store(call.json(body)))
 }
 

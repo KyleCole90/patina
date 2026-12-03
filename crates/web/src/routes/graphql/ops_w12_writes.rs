@@ -1387,7 +1387,8 @@ pub(crate) async fn finish_graded_remove(
             &[],
             now,
         )
-        .await?;
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     }
     crate::routes::assignments::destroy_assignment_saves(
         call,
@@ -1398,7 +1399,8 @@ pub(crate) async fn finish_graded_remove(
         &[],
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
     if !update_assignment_version {
         return Ok(());
     }

@@ -552,7 +552,9 @@ async fn set_course_csp_inner(call: Call, course_id: String, al: Option<String>)
     let updated = edb::find_course_csp(pool, course.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let body = build_course_csp_json(&call, &updated).await?;
+    let body = build_course_csp_json(&call, &updated)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(Value::Object(body)))
 }
 

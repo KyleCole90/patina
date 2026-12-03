@@ -244,12 +244,16 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
     .await?;
 
     if let Some(pos) = explicit_pos {
-        move_module_position(pool, course.id, created.id, Some(my_init_pos), pos, now).await?;
+        move_module_position(pool, course.id, created.id, Some(my_init_pos), pos, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     } else {
         mdb::touch_course(pool, course.id, now).await?;
     }
 
-    render_single_module_json(&call, &course, created.id, me, now).await
+    render_single_module_json(&call, &course, created.id, me, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)
 }
 
 enum TagPublishOp {
@@ -619,7 +623,9 @@ pub(super) async fn update_action(
 
     // 3. Position change (`set_position`)
     if let Some(pos) = explicit_pos {
-        move_module_position(pool, course.id, cm.id, cm.position, pos, now).await?;
+        move_module_position(pool, course.id, cm.id, cm.position, pos, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     // 4. Invalidate & re-evaluate progressions
@@ -671,7 +677,9 @@ pub(super) async fn update_action(
     }
 
     // 6. Render response + warning fields
-    let res = render_single_module_json(&call, &course, cm.id, me, now).await?;
+    let res = render_single_module_json(&call, &course, cm.id, me, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let (parts, body) = res.into_parts();
     let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
         .await

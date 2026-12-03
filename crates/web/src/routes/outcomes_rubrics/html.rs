@@ -191,6 +191,7 @@ async fn ensure_root_outcome_group(
     if let Some(g) = db::find_root_outcome_group(pool, Some((context_type, context_id))).await? {
         return Ok(g);
     }
+    // write-safety: find-or-create root outcome group; Rails' rerun finds it
     Ok(writes::create_outcome_group(
         pool,
         Some((context_type, context_id)),
@@ -525,6 +526,7 @@ async fn account_outcomes_page(mut req: Req, raw_account: String) -> Result<Resp
     let global_root = match db::find_root_outcome_group(pool, None).await? {
         Some(g) => g,
         None => {
+            // write-safety: find-or-create root outcome group; Rails' rerun finds it
             writes::create_outcome_group(
                 pool,
                 None,

@@ -362,6 +362,7 @@ pub(crate) async fn resolve_load_and_run_progress(
             None => return Err(Fallback("queued progress without delayed_job_id")),
             Some(job_id) => {
                 if db::delayed_job_exists(pool, job_id).await? {
+                    // write-safety: run_at touch; Rails' rerun sets the same
                     db::touch_delayed_job_run_at(pool, job_id, now).await?;
                 } else {
                     // write-safety: the write is in the other branch

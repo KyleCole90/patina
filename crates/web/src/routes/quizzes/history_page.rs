@@ -1414,6 +1414,7 @@ async fn quizzes_history_page_inner(
                 let aid = quiz.assignment_id.ok_or(Fallback("quizzes#history mark_read without assignment"))?;
                 let post_manually = canvas_db::speedgrader_rows::assignment_post_manually(pool, course_id, aid).await?;
                 let content_posted = !post_manually || qdb::submission_posted_at(pool, sid).await?.is_some();
+                // write-safety: marks read; Rails' rerun finds it read
                 canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, sid, me, "read").await?;
                 canvas_db::submissions_rows::participate_submission(
                     pool,

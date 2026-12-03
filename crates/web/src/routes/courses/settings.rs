@@ -436,7 +436,9 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     updated_course.settings = Some(new_yaml);
     updated_course.updated_at = now;
 
-    let json = build_course_settings_json(&call, &updated_course).await?;
+    let json = build_course_settings_json(&call, &updated_course)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(json))
 }
 

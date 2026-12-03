@@ -1226,6 +1226,7 @@ pub(crate) async fn enqueue_materialized_view_update(
         ..canvas_jobs::ruby::RubyOptions::default()
     };
     let mut conn = pool.acquire().await?;
+    // write-safety: singleton job; Rails' rerun updates the same row
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;

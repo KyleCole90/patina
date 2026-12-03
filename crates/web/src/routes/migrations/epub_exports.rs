@@ -93,6 +93,7 @@ async fn fail_stuck_epub_exports(
                 if p.updated_at < cutoff {
                     db::fail_progress(pool, p.id, now).await?;
                     p.workflow_state = "failed".into();
+                    // write-safety: stuck export failed; Rails' rerun finds it failed
                     db::mark_epub_export_failed(pool, e.id, now).await?;
                     e.workflow_state = Some("failed".into());
                 }
@@ -357,7 +358,7 @@ async fn create_action(call: Call, course_id_raw: String) -> Outcome {
     let att_map = db::epub_attachment_ids(pool, &[export.id]).await?;
     let att_pair = att_map.get(&export.id).copied().unwrap_or((None, None));
     let can_read = export.user_id == Some(me_id) || read_as_admin;
-    let ej = serialize_epub_export(&call, &export, progresses.get(&export.id), att_pair, can_read, can_create).await?;
+    let ej = serialize_epub_export(&call, &export, progresses.get(&export.id), att_pair, can_read, can_create).await.map_err(crate::api::Fallback::after_write)?;
     let body = json!({
         "id": course.id,
         "name": course.name,

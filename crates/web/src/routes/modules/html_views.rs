@@ -2234,6 +2234,7 @@ pub(super) async fn external_url_page(
     let now = req.ctx.clock.now_naive();
     if let Some(p) = super::progression::evaluate_for(pool, &mut perm, &course, &cm, me, now).await? {
         if p.collapsed == Some(true) {
+            // write-safety: uncollapse; Rails' rerun finds it uncollapsed
             mdb::update_progression_collapsed(pool, p.id, false, now).await?;
         }
     }

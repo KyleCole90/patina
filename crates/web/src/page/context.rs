@@ -467,7 +467,7 @@ impl CourseShell {
         features.push(("peer_review_allocation_and_grading", json!(peer_review)));
         let (is_master, is_child) = canvas_db::blueprint_ui::master_and_child(pool, id).await?;
         let blueprint = if can("manage") && (is_master || is_child) {
-            blueprint_ui(pool, &facts, &mut flags, &course, is_master, is_child, me, req.ctx.clock.now_naive()).await?
+            blueprint_ui(pool, &facts, &mut flags, &course, is_master, is_child, me, req.ctx.clock.now_naive()).await.map_err(crate::api::Fallback::after_write)?
         } else {
             None
         };
@@ -546,7 +546,8 @@ impl CourseShell {
                 |r| rights.get(r).copied(),
                 deployments.as_deref(),
             )
-            .await?
+            .await
+            .map_err(crate::api::Fallback::after_write)?
         } else {
             vec![]
         };
@@ -563,7 +564,8 @@ impl CourseShell {
                     &chain_rows,
                     |r| rights.get(r).copied(),
                 )
-                .await?,
+                .await
+                .map_err(crate::api::Fallback::after_write)?,
             )
         } else {
             None
@@ -1867,6 +1869,7 @@ async fn badge_for(req: &Req, shell: &Shell, id: i64, is_student: bool) -> Resul
                     0
                 };
                 if count != b.unread_count {
+                    // write-safety: badge count refresh; Rails' rerun writes the same
                     db::update_badge_count(pool, id, me, count, now).await?;
                 }
                 count

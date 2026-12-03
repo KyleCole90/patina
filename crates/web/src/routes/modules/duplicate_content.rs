@@ -140,6 +140,7 @@ impl DupPlan {
                 .await?;
                 Ok(Duplicated { id, title, content_type: "Assignment", table: "assignments" })
             }
+            // write-safety-reset: each plan arm writes only its own rows
             DupPlan::Page { horizon, ctx, wiki, page, links } => {
                 let dup = crate::routes::pages::duplicate_page_rows(call, &ctx, &wiki, &page, now).await?;
                 if horizon {
@@ -148,10 +149,13 @@ impl DupPlan {
                 // `update_attachment_associations` on the copy's save (`saving_user`)
                 mdb::insert_attachment_associations(pool, "WikiPage", dup.id, &links, me, course.root_account_id, now).await?;
                 if !links.is_empty() {
-                    version_with_associations(pool, dup.id).await?;
+                    version_with_associations(pool, dup.id)
+                        .await
+                        .map_err(crate::api::Fallback::after_write)?;
                 }
                 Ok(Duplicated { id: dup.id, title: dup.title.unwrap_or_default(), content_type: "WikiPage", table: "wiki_pages" })
             }
+            // write-safety-reset: each plan arm writes only its own rows
             DupPlan::Topic { ctx, topic, initial_pos, links, checkpoints } => {
                 // `duplicate_base_model`: unpublished, the duplicating user as author;
                 // a group set's root holds the author's subscription
@@ -167,7 +171,7 @@ impl DupPlan {
                         .await?;
                     mdb::link_topic_assignment(pool, id, new_aid).await?;
                     if !checkpoints.is_empty() {
-                        copy_checkpoints(call, course, aid, new_aid, id, topic.reply_to_entry_required_count, &checkpoints, now).await?;
+                        copy_checkpoints(call, course, aid, new_aid, id, topic.reply_to_entry_required_count, &checkpoints, now).await.map_err(crate::api::Fallback::after_write)?;
                     }
                 }
                 crate::routes::discussions::schedule_copy_delayed_post(pool, &topic, id, now).await?;

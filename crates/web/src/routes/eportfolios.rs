@@ -914,6 +914,7 @@ impl<'a> Env<'a> {
                     self.check_spam_settings_empty(false).await?;
                 }
                 let now = self.now();
+                // write-safety: default Home category; Rails' rerun finds it
                 store::create_category(self.pool, ep.id, "Home", 1, "home", now).await?
             }
         };
@@ -1463,7 +1464,8 @@ async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         None,
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
     Ok(e.call.json(eportfolio_category_as_json(&cat)))
 }

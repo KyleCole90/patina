@@ -604,13 +604,19 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
         .into_iter()
         .map(|c| (c.id, c))
         .collect();
-    let r = render_ctx(req).await?;
+    let r = render_ctx(req)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let mut nodes = Vec::with_capacity(cps.len());
     for cp in &cps {
         let conv = convs
             .get(&cp.conversation_id)
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        nodes.push(participant_with_conversation(req, &r, cp, conv, !batch).await?);
+        nodes.push(
+            participant_with_conversation(req, &r, cp, conv, !batch)
+                .await
+                .map_err(crate::api::Fallback::after_write)?,
+        );
     }
     let mut payload = Map::new();
     payload.insert("conversations".into(), Value::Array(nodes));

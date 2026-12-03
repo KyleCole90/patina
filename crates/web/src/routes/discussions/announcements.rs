@@ -733,7 +733,10 @@ pub(crate) async fn topic_accessibility_scan(
             .await
             .map_err(Fallback::after_write)?;
         tx.commit().await?;
-        return Ok(call.json(a11y_scan_json_for(&scan, topic.id, is_ann, &[])?));
+        return Ok(call.json(
+            a11y_scan_json_for(&scan, topic.id, is_ann, &[])
+                .map_err(crate::api::Fallback::after_write)?,
+        ));
     }
 
     let site_admin_id = env
@@ -779,7 +782,10 @@ pub(crate) async fn topic_accessibility_scan(
                 )
                 .await?;
                 tx.commit().await?;
-                return Ok(call.json(a11y_scan_json_for(&s, topic.id, is_ann, &[])?));
+                return Ok(call.json(
+                    a11y_scan_json_for(&s, topic.id, is_ann, &[])
+                        .map_err(crate::api::Fallback::after_write)?,
+                ));
             }
         }
         for iss in &checked {
@@ -850,7 +856,10 @@ pub(crate) async fn topic_accessibility_scan(
     };
 
     tx.commit().await?;
-    Ok(call.json(a11y_scan_json_for(&final_scan, topic.id, is_ann, &issues)?))
+    Ok(call.json(
+        a11y_scan_json_for(&final_scan, topic.id, is_ann, &issues)
+            .map_err(crate::api::Fallback::after_write)?,
+    ))
 }
 
 /// `AnnouncementsController#show` (`GET /courses/:course_id/announcements/:id`):

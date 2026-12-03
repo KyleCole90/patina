@@ -408,7 +408,8 @@ async fn create_inner(call: Call, ctx_kind: AlertCtx, al: Option<String>) -> Out
         now,
     )
     .await?;
-    let body = alert_as_json(&alert, &criteria, &roles)?;
+    let body =
+        alert_as_json(&alert, &criteria, &roles).map_err(crate::api::Fallback::after_write)?;
     let mut res = call.json(body);
     let loc = format!("{}/{}", ctx.location_prefix, alert.id);
     if let Ok(hv) = HeaderValue::from_str(&loc) {
@@ -460,7 +461,8 @@ async fn update_inner(
         now,
     )
     .await?;
-    let body = alert_as_json(&alert, &criteria, &roles)?;
+    let body =
+        alert_as_json(&alert, &criteria, &roles).map_err(crate::api::Fallback::after_write)?;
     let mut res = call.json(body);
     let loc = format!("{}/{}", ctx.location_prefix, alert.id);
     if let Ok(hv) = HeaderValue::from_str(&loc) {

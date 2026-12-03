@@ -4541,7 +4541,8 @@ async fn files_create_success(
                 let plugin = super::migrations::find_migration_plugin(
                     cm.migration_type.as_deref().unwrap_or(""),
                 )
-                .ok_or(Fallback("create_success unknown migration plugin"))?;
+                // complete_upload_begin found the plugin before writing
+                .ok_or(Fallback::AFTER_WRITE)?;
                 canvas_db::migrations_rows::delete_migration_issues(pool, cm.id).await?;
                 cm = canvas_db::migrations_rows::update_content_migration(
                     pool,
@@ -4606,7 +4607,9 @@ async fn files_create_success(
                 .await?;
             }
         }
-        file_store::complete_upload_finish(call, att, now).await
+        file_store::complete_upload_finish(call, att, now)
+            .await
+            .map_err(Fallback::after_write)
     })
     .await
 }
@@ -5610,6 +5613,7 @@ async fn file_download_action(
             axum::http::header::HeaderName::from_static("x-robots-tag"),
             HeaderValue::from_static("noindex, nofollow"),
         );
+        // write-safety: a response header, not a row
         file_store::set_cache_header(res.headers_mut(), &att, att.filename.as_deref().unwrap_or(""), now);
         return Ok(res);
     }

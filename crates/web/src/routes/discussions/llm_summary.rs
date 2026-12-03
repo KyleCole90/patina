@@ -930,7 +930,10 @@ pub(super) async fn generate(call: &Call, topic_id: i64, root_account_id: i64, m
             ("FOCUS", &focus),
             ("LOCALE", pretty),
         ])?;
-        match run_llm_step(call, &ref_cfg, &user_uuid, use_cedar, &prompt, &opts).await? {
+        match run_llm_step(call, &ref_cfg, &user_uuid, use_cedar, &prompt, &opts)
+            .await
+            .map_err(crate::api::Fallback::after_write)?
+        {
             GenOutcome::Response(resp) => return Ok(resp),
             GenOutcome::Generated { text, input_tokens, output_tokens, generation_time } => {
                 let now = call.ctx.clock.now_naive();

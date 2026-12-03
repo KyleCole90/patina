@@ -1645,6 +1645,7 @@ async fn destroy_web_inner(
         if res.status() == StatusCode::NOT_FOUND
             || (!wants_json && !res.status().is_success() && res.status() != StatusCode::BAD_REQUEST)
         {
+            // write-safety: destroy_login answers these before it writes
             return Err(Fallback("pseudonyms#destroy web error"));
         }
         if !xhr {

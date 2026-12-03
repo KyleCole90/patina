@@ -383,6 +383,7 @@ async fn handle_gradebook_show(
             .unwrap_or("");
         if pref_view != req_view {
             if req_view == "learning_mastery" {
+                // write-safety: the same preference; Rails' rerun writes the same
                 set_user_preference(
                     pool,
                     me,

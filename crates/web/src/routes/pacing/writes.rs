@@ -509,7 +509,8 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
         flags.mastery_paths,
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
 
     Ok(call.json(json!({ "course_pace": pace_json, "progress": progress_val })))
 }
@@ -710,7 +711,8 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
         flags.mastery_paths,
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
 
     Ok(call.json(json!({ "course_pace": pace_json, "progress": progress_val })))
 }
@@ -793,7 +795,9 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
             .await?;
     }
 
-    let flags = course_flags(&call, &course).await?;
+    let flags = course_flags(&call, &course)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
@@ -808,7 +812,8 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
         flags.mastery_paths,
         now,
     )
-    .await?;
+    .await
+    .map_err(crate::api::Fallback::after_write)?;
 
     Ok(call.json(json!({ "course_pace": pace_json })))
 }

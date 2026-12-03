@@ -452,7 +452,9 @@ async fn update(req: &GqlRequest) -> Outcome {
     }
 
     np.insert("readPrivacyNoticeDate".into(), privacy_date);
-    let push = push_enabled(req).await?;
+    let push = push_enabled(req)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let mut channels = Vec::new();
     for cc in db::channels(pool, req.user_id).await.map_err(db_err)? {
         match channel_id {

@@ -2019,7 +2019,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         original.web_conference_id = Some(conf_id);
         let title = original.title.clone().unwrap_or_default();
         let start = original.start_at.is_some().then_some(original.start_at);
-        let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), Some(&title), start).await?;
+        let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), Some(&title), start).await.map_err(crate::api::Fallback::after_write)?;
         conference_patch = Some((plan.is_new(), before));
     }
     let includes = compute_includes(&call, Some(&["web_conference", "series_natural_language"]));
@@ -2243,7 +2243,9 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             // write-safety: a refused update wrote nothing
             _ => return Err(Fallback("assignment due_at update via calendar error")),
         }
-        return assignments_cal::show_assignment_event(&call, &raw_id, viewer_id).await;
+        return assignments_cal::show_assignment_event(&call, &raw_id, viewer_id)
+            .await
+            .map_err(Fallback::after_write);
     }
     // write-safety-reset: the assignment branch above returns
     let pool = call.ctx.app.db.default_pool();
@@ -2733,12 +2735,12 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             let conf_id = cw::save_event_conference(&call, plan).await?;
             cdb::set_calendar_event_web_conference(pool, updated.id, Some(conf_id)).await?;
             updated.web_conference_id = Some(conf_id);
-            let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), title_change.as_deref(), start_change).await?;
+            let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), title_change.as_deref(), start_change).await.map_err(crate::api::Fallback::after_write)?;
             conference_patch = Some((plan.is_new(), before));
         }
         _ => {
             if let Some(conf_id) = updated.web_conference_id {
-                let before = cw::sync_event_conference(&call, conf_id, false, title_change.as_deref(), start_change).await?;
+                let before = cw::sync_event_conference(&call, conf_id, false, title_change.as_deref(), start_change).await.map_err(crate::api::Fallback::after_write)?;
                 conference_patch = Some((false, before));
             }
         }

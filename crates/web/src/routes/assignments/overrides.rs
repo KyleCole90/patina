@@ -1548,7 +1548,9 @@ async fn update_action(
         }
         _ => Vec::new(),
     };
-    let after = override_attrs(pool, ov_id).await?;
+    let after = override_attrs(pool, ov_id)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     let override_changed = !changed_students.is_empty() || !before.same_except_updated_at(&after);
     if override_changed && !relock_mods.is_empty() {
         let only = (!changed_students.is_empty()).then_some(changed_students.as_slice());
@@ -2434,7 +2436,9 @@ pub(super) async fn apply_sync_object_overrides(
         } else {
             (Some(false), None)
         };
-        let before = override_attrs(pool, *ov_id).await?;
+        let before = override_attrs(pool, *ov_id)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         store::update_object_override(
             pool,
             *ov_id,
