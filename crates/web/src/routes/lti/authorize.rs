@@ -4,9 +4,9 @@
 //! `Lti::KeyStorage.present_key`. With no key configured for the Rails
 //! environment (no consul, no `lti-keys` in `dynamic_settings.yml`, no
 //! `dynamic_settings:` Setting override) the signing raises `NoMethodError`
-//! and Rails answers the API 500 with its ErrorReport; that is the path
-//! ported here. Every OIDC error page, and a configured key, go to Rails
-//! before the cached launch is consumed.
+//! and Rails answers the API 500 with its ErrorReport. A failed check sets
+//! `@oidc_error` and renders the auto-submitting form that posts the error
+//! to the tool; a request without a user gets the missing-cookie retry page.
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -20,6 +20,8 @@ use super::Outcome;
 use super::crypto::{RedisClient, decode_canvas_jwt};
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
+use crate::page::nav::esc;
+use crate::page::{self, Page, Shell};
 
 const REQUIRED_PARAMS: [&str; 9] =
     ["client_id", "login_hint", "lti_message_hint", "nonce", "prompt", "redirect_uri", "response_mode", "response_type", "scope"];
@@ -40,10 +42,15 @@ async fn present_key_configured(pool: &canvas_db::PgPool, test_mode: bool) -> bo
 
 async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    // `validate_oidc_params!`
     let param = |k: &str| call.params.get(k);
-    if REQUIRED_PARAMS.iter().any(|k| param(k).is_none()) || param("scope") != Some("openid") {
-        return Err(Fallback("authorize oidc params error page"));
+    // `validate_oidc_params!`: the scope message replaces the missing one
+    let mut oidc_error: Option<(&str, String)> = None;
+    let missing: Vec<&str> = REQUIRED_PARAMS.iter().copied().filter(|k| param(k).is_none()).collect();
+    if !missing.is_empty() {
+        oidc_error = Some(("invalid_request_object", format!("The following parameters are missing: {}", missing.join(","))));
+    }
+    if param("scope") != Some("openid") {
+        oidc_error = Some(("invalid_request_object", "The 'scope' must be 'openid'".into()));
     }
     // `decoded_jwt`
     let now = call.ctx.clock.now();
@@ -52,7 +59,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     if hint.get("parent_frame_context").is_some_and(|v| !v.is_null()) {
         return Err(Fallback("authorize parent_frame_context csp"));
     }
-    let verifier = hint.get("verifier").and_then(Value::as_str).ok_or(Fallback("authorize hint without verifier"))?;
+    let verifier = hint.get("verifier").and_then(Value::as_str).ok_or(Fallback("authorize hint without verifier"))?.to_string();
     let shard = canvas_db::default_shard_id(pool).await?;
     let local = |gid: i64| if gid >= shard * IDS_PER_SHARD && gid < (shard + 1) * IDS_PER_SHARD { Some(gid - shard * IDS_PER_SHARD) } else { None };
     let ctx_gid = hint.get("context_id").and_then(Value::as_i64).ok_or(Fallback("authorize hint context_id"))?;
@@ -62,53 +69,92 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         Some("Account") => "Account",
         _ => return Err(Fallback("authorize context type")),
     };
-    // `context`, and the account `validate_client_id!` binds against
-    let (binding_account, root_account_id) = match kind {
+    // `context`, the account `validate_client_id!` binds against, and `public_course?`
+    let (binding_account, root_account_id, public_course) = match kind {
         "Course" => {
             let course = db::find_course(pool, ctx_id).await?.ok_or(Fallback("authorize course not found"))?;
-            (course.account_id, course.root_account_id)
+            let public = course.workflow_state == "available" && course.is_public == Some(true);
+            (course.account_id, course.root_account_id, public)
         }
         _ => {
             let a = db::find_account(pool, ctx_id).await?.ok_or(Fallback("authorize account not found"))?;
             let root = a.root_account_id.filter(|r| *r != 0 && a.parent_account_id.is_some()).unwrap_or(a.id);
-            (a.id, root)
+            (a.id, root, false)
         }
     };
     // `validate_current_user!`: a signed-in user whose opaque id is the login hint
-    let Some(login) = call.ctx.login.as_ref() else {
-        return Err(Fallback("authorize without a user"));
-    };
-    let me = login.user.id;
-    let expected = match db::find_past_lti_id(pool, me, kind, ctx_id).await? {
-        Some(old) => Some(old),
-        None => db::user_lti_ids(pool, me).await?.1,
-    };
-    if expected.as_deref() != param("login_hint") {
-        return Err(Fallback("authorize login_required error page"));
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    if public_course && me.is_none() {
+        return Err(Fallback("authorize public course without a user"));
     }
-    // `validate_client_id!`: `developer_key.usable_in_context?`
+    let hint_matches = match me {
+        None => false,
+        Some(me) => {
+            let expected = match db::find_past_lti_id(pool, me, kind, ctx_id).await? {
+                Some(old) => old,
+                None => db::user_lti_ids(pool, me)
+                    .await?
+                    .1
+                    .ok_or(Fallback("authorize user without lti_context_id (saved on read)"))?,
+            };
+            Some(expected.as_str()) == param("login_hint")
+        }
+    };
+    if !hint_matches {
+        oidc_error = Some(("login_required", "Must have an active user session".into()));
+    }
+    // `validate_client_id!`: `DeveloperKey.find_cached(client_id.to_i).usable_in_context?`
     let client_gid: i64 = param("client_id").unwrap_or_default().parse().map_err(|_| Fallback("authorize client_id"))?;
     let dk_id = local(client_gid).ok_or(Fallback("authorize cross-shard developer key"))?;
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("authorize developer key not found"))?;
-    if dk.test_cluster_only || dk.workflow_state != "active" {
-        return Err(Fallback("authorize developer key usability"));
+    if dk.test_cluster_only {
+        return Err(Fallback("authorize test_cluster_only developer key"));
     }
+    let active = dk.workflow_state == "active";
     let env = super::Env::new(&call).await?;
     let usable = if dk.is_lti_key && env.account_flag(root_account_id, "lti_deactivate_registrations").await? {
         // `usable? && lti_registration&.active?`
-        match dk.lti_registration_id {
-            Some(rid) => canvas_db::lti13_launch::registration_state(pool, rid).await?.as_deref() == Some("active"),
-            None => false,
-        }
+        active
+            && match dk.lti_registration_id {
+                Some(rid) => canvas_db::lti13_launch::registration_state(pool, rid).await?.as_deref() == Some("active"),
+                None => false,
+            }
     } else {
         let key = canvas_db::developer_keys::find(pool, dk_id).await?.ok_or(Fallback("authorize developer key"))?;
         let chain = db::account_chain(pool, binding_account).await?;
         let chain_root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
         let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
         canvas_db::developer_keys::binding_state(pool, &key, site_admin, &chain_root_first).await?.as_deref() == Some("on")
+            && active
     };
     if !usable {
-        return Err(Fallback("authorize unauthorized_client error page"));
+        oidc_error = Some(("unauthorized_client", "Client not authorized in requested context".into()));
+    }
+    // a request without the session cookie: retry it once, then the error screen
+    if me.is_none() {
+        let retried = param("retried") == Some("true");
+        let req = page_req(call, &parts);
+        return if retried {
+            error_page(&req, StatusCode::UNAUTHORIZED, "Launch Error", LOGIN_REQUIRED_SCREEN.into()).await
+        } else {
+            let content = missing_cookie_fix(&req);
+            error_page(&req, StatusCode::OK, "Retrying Login", content).await
+        };
+    }
+    if let Some((error, description)) = oidc_error {
+        // `redirect_uri`: one of the key's redirect URIs
+        let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
+        if dk.redirect_uris.iter().any(|u| u.contains('?')) {
+            return Err(Fallback("authorize redirect_uri with a query"));
+        }
+        let base = redirect_uri.split('?').next().filter(|b| !b.is_empty());
+        if !dk.redirect_uris.iter().any(|u| Some(u.as_str()) == base) {
+            return Err(Fallback("authorize invalid redirect_uri"));
+        }
+        let state = param("state").map(str::to_string);
+        let req = page_req(call, &parts);
+        let content = authorize_form(&req, &redirect_uri, &[("error", Some(error)), ("error_description", Some(&description)), ("state", state.as_deref())]);
+        return error_page(&req, StatusCode::OK, "", content).await;
     }
     if present_key_configured(pool, call.ctx.app.test_mode).await {
         return Err(Fallback("authorize RS256 id_token signing"));
@@ -117,7 +163,24 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     let redis_key = format!("{kind}:external_tool:id_token:{verifier}");
     let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
     let Some(payload) = redis.get(&redis_key) else {
-        return Err(Fallback("authorize launch_no_longer_valid error page"));
+        // `InvalidLaunch`, captured at `:info` (no ErrorReport)
+        let redirect_uri = param("redirect_uri").unwrap_or_default().to_string();
+        let base = redirect_uri.split('?').next().filter(|b| !b.is_empty());
+        if dk.redirect_uris.iter().any(|u| u.contains('?')) || !dk.redirect_uris.iter().any(|u| Some(u.as_str()) == base) {
+            return Err(Fallback("authorize launch_no_longer_valid redirect_uri"));
+        }
+        let state = param("state").map(str::to_string);
+        let req = page_req(call, &parts);
+        let content = authorize_form(
+            &req,
+            &redirect_uri,
+            &[
+                ("error", Some("launch_no_longer_valid")),
+                ("error_description", Some("The launch has either expired or already been consumed")),
+                ("state", state.as_deref()),
+            ],
+        );
+        return error_page(&req, StatusCode::OK, "", content).await;
     };
     let launch: Value = serde_json::from_str(&payload).map_err(|_| Fallback("authorize unparseable cached launch"))?;
     if launch.get("post_payload").is_none_or(|p| !p.is_object()) {
@@ -143,4 +206,63 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }], "error_report_id": id }),
     ))
+}
+
+const LOGIN_REQUIRED_SCREEN: &str = "\n<div class=\"ic-Error-page full-width\">\n  <img class=\"ic-Error-img\" src=\"/images/500_pageerror.svg\" role=\"presentation\" aria-hidden=\"true\">\n\n  <h1>Launch Error</h1>\n  <p>We apologize for the inconvenience, but an error occurred while launching the tool. Please try launching the tool again. If the issue persists, please contact support. You can do so by reaching out to your institution or click on the &#39;Help&#39; button in the Canvas sidebar for assistance.</p>\n\n</div>\n";
+
+/// `lti/ims/authentication/missing_cookie_fix`: resubmits the request with `retried=true`.
+fn missing_cookie_fix(req: &page::Req) -> String {
+    let v = |k: &str| esc(req.params.get(k).unwrap_or_default());
+    let mut out = String::from("\n\n<p>You&#39;re probably using Safari with &#39;Prevent cross-site tracking&#39; enabled. This may cause your login information to not be properly sent with the LTI launch. Let&#39;s try to fix this.</p>\n\n");
+    out.push_str(&format!("<form id=\"retry_login\" action=\"{}/api/lti/authorize\" method=\"get\">\n", esc(&req.base_url())));
+    out.push_str("  <input type=\"hidden\" name=\"retried\" id=\"retried\" value=\"true\" />\n");
+    for k in REQUIRED_PARAMS.iter().copied().chain(["state"]) {
+        out.push_str(&format!("  <input type=\"hidden\" name=\"{k}\" value=\"{}\" />\n", v(k)));
+    }
+    out.push_str("</form>\n\n<script type=\"text/javascript\">\n  document.getElementById('retry_login').submit();\n</script>\n");
+    out
+}
+
+/// `lti/ims/authentication/authorize`: `form_tag(redirect_uri)` with a `hidden_field_tag` per parameter.
+fn authorize_form(req: &page::Req, redirect_uri: &str, fields: &[(&str, Option<&str>)]) -> String {
+    let mut out = format!(
+        "\n<form id=\"authorization_redirect_form\" action=\"{}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />",
+        esc(redirect_uri)
+    );
+    // `form_tag` adds a token only while forgery protection is on
+    if req.ctx.csrf.protect {
+        let mut pad = [0u8; 32];
+        let _ = getrandom::fill(&mut pad);
+        let csrf = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+        out.push_str(&format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", esc(&csrf)));
+    }
+    out.push('\n');
+    for (k, v) in fields {
+        match v {
+            Some(v) => out.push_str(&format!("    <input type=\"hidden\" name=\"{k}\" id=\"{k}\" value=\"{}\" autocomplete=\"off\" />\n", esc(v))),
+            None => out.push_str(&format!("    <input type=\"hidden\" name=\"{k}\" id=\"{k}\" autocomplete=\"off\" />\n")),
+        }
+    }
+    out.push_str("</form>\n\n<script type=\"text/javascript\">\n  document.getElementById('authorization_redirect_form').submit();\n</script>");
+    out
+}
+
+/// The page's request: the API route's default format is JSON, so `js_env`
+/// stays `{}` whatever the `Accept` header.
+fn page_req(call: Call, parts: &Parts) -> page::Req {
+    let mut req = page::Req::from_parts(call.ctx, parts);
+    req.html_format = false;
+    req
+}
+
+/// Renders `content` in the `borderless_lti` layout (`formats: :html`).
+async fn error_page(req: &page::Req, status: StatusCode, title: &str, content: String) -> Outcome {
+    let shell = if req.ctx.login.is_some() { Shell::load_borderless(req).await? } else { Shell::load_anonymous(req).await? };
+    let mut p = Page::default();
+    p.title = (!title.is_empty()).then(|| title.to_string());
+    p.borderless_lti = true;
+    p.content = content;
+    let mut res = page::render(req, &shell, p).await?;
+    *res.status_mut() = status;
+    Ok(res)
 }
