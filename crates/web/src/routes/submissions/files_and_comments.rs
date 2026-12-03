@@ -1924,10 +1924,12 @@ async fn web_comment_update_action(
                     || canvas_db::submissions_grading::is_course_instructor(pool, course_id, aid)
                         .await?;
                 if is_instructor {
-                    canvas_db::submissions_grading::post_submission_for_comment(
-                        pool, asg.id, course_id, sub_id, now,
+                    // `post_submissions`' `recalculate_module_progressions`, inline
+                    crate::routes::modules::module_action::with_module_actions(
+                        &call.ctx,
+                        canvas_db::submissions_grading::post_submission_for_comment(pool, asg.id, course_id, sub_id, now),
                     )
-                    .await
+                    .await?
                     .map_err(crate::api::Fallback::after_write)?;
                 }
             }

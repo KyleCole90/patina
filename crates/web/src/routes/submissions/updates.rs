@@ -1411,14 +1411,11 @@ async fn api_update_action(
                     if causes_post {
                         hidden = false;
                         comment_caused_post = true;
-                        if let Err(e) = sg::post_submission_for_comment(
-                            pool,
-                            asg.id,
-                            ctx.course.id,
-                            sub.id,
-                            now,
+                        if let Err(e) = crate::routes::modules::module_action::with_module_actions(
+                            &call.ctx,
+                            sg::post_submission_for_comment(pool, asg.id, ctx.course.id, sub.id, now),
                         )
-                        .await
+                        .await?
                         {
                             return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
                         }
@@ -3146,7 +3143,12 @@ async fn web_comment(
             acct_admin || sg::is_course_instructor(pool, course_id, viewer).await?;
         if is_instructor {
             hidden = false;
-            if let Err(e) = sg::post_submission_for_comment(pool, asg.id, course_id, sub_id, now).await {
+            if let Err(e) = crate::routes::modules::module_action::with_module_actions(
+                &call.ctx,
+                sg::post_submission_for_comment(pool, asg.id, course_id, sub_id, now),
+            )
+            .await?
+            {
                 return grade_error_to_outcome(&call, e);
             }
         }
