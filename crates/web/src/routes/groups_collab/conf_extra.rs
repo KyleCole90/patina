@@ -454,17 +454,22 @@ async fn settings_action(
     raw_conf: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    let ctx_id: i64 = raw_ctx.parse().map_err(|_| Fallback("non-numeric id"))?;
-    let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let before_kind = match kind {
+        CtxKind::Course => super::before::Kind::Course,
+        CtxKind::Group => super::before::Kind::Group,
+    };
+    let ctx_id = match super::before::page_context(&req, before_kind, &raw_ctx, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
     }
-    let pool = req.ctx.app.db.default_pool();
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
-    if plugins.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &kind.path(ctx_id)).await? {
+        return Ok(res);
     }
+    let pool = req.ctx.app.db.default_pool();
     let extra = &["read", "create_conferences", "manage_course_content_edit"];
     let (can_create, can_edit, unauth_page) = match kind {
         CtxKind::Course => {
@@ -482,8 +487,12 @@ async fn settings_action(
             (cc, ce, (public, Box::new(move |p| ctx.page(p)) as Box<dyn FnOnce(page::Page) -> page::Page + Send>))
         }
     };
-    let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+    let conf = match super::before::find_id(&raw_conf)? {
+        Some(id) => edb::find_conference_full(pool, kind.type_name(), ctx_id, id).await?,
+        None => None,
+    };
+    let Some(conf) = conf else {
+        return super::before::context_not_found(&req, &shell, &headers, unauth_page.1, Some("conferences")).await;
     };
     let now = req.ctx.clock.now_naive();
     let finished = if conf.started_at.is_some() {
@@ -510,24 +519,9 @@ async fn settings_action(
         return Err(Fallback("conference settings advanced url"));
     }
     let target = format!("{}{}/conferences/{}", shell.base_url, kind.path(ctx_id), conf.id);
-    flash_redirect(&req, &headers, "error", "The conference does not have an advanced settings page", &target)
+    super::before::flash_redirect(&req, &headers, &target, "error", "The conference does not have an advanced settings page")
 }
 
-fn flash_redirect(req: &Req, headers: &HeaderMap, key: &str, msg: &str, location: &str) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let cookie_key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers(cookie_key, headers, now);
-    let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
-    sess.set(
-        "flash",
-        marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![(key, val)]))]),
-    );
-    let cookie = sess.to_set_cookie(cookie_key, now);
-    let mut res = crate::routes::modules::redirect_302(location, true)?;
-    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
-    Ok(res)
-}
 
 // ===========================================================================
 // 3. recording (GET) & delete_recording (DELETE)

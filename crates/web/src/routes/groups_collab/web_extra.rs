@@ -484,7 +484,10 @@ pub async fn course_new_html(
 }
 
 async fn course_new_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, &["manage_groups_add"]).await?;
     if !ctx.can("manage_groups_add") {

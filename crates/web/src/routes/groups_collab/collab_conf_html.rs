@@ -8,7 +8,6 @@ use canvas_db::PgPool;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{self as gdb, CollabHtmlRow, WebConferenceRow};
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
-use canvas_serializers::locked_for::datetime_string_event;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use yaml_rust2::{Yaml, YamlLoader};
@@ -50,7 +49,8 @@ pub async fn course_collaborations_html(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_collaborations_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_collaborations_page(req, course_id, headers)).await
 }
 
 pub async fn course_lti_collaborations_html(
@@ -112,7 +112,8 @@ pub async fn group_conference_show(
     Path((group_id, conf_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_conference_show_inner(req, group_id, conf_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_conference_show_inner(req, group_id, conf_id, headers)).await
 }
 
 fn yaml_get_str<'a>(yaml: Option<&'a str>, key: &str) -> Option<String> {
@@ -221,13 +222,18 @@ pub(crate) struct CollabContextInfo<'a> {
     pub can_manage_content_delete: bool,
     pub can_manage_content: bool,
     pub account_chain: Vec<i64>,
+    /// The request's headers (the session cookie a flash redirect keeps).
+    pub headers: axum::http::HeaderMap,
     /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
     pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
-async fn course_collaborations_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+async fn course_collaborations_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -268,6 +274,7 @@ async fn course_collaborations_page(mut req: Req, raw_course: String) -> Result<
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: ctx.can("manage_content"),
         account_chain: chain,
+        headers,
         unauthorized: None,
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
@@ -279,7 +286,10 @@ async fn course_lti_collaborations_page(
     raw_course: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -408,7 +418,13 @@ pub(crate) async fn render_collaborations_index(
         && lti_collab_tools.is_empty()
         && !new_collab_root
     {
-        return Err(Fallback("collaborations not configured redirect"));
+        // `require_collaborations_configured`
+        let default = "Collaborations have not been enabled for this Canvas site";
+        let msg = crate::i18n::t(&shell.locale, "collaborations.errors.not_enabled", default, &[]);
+        let location = format!("{}{}", req.base_url(), info.path_prefix);
+        let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+        let now = req.ctx.clock.now().timestamp();
+        return super::before::flash_redirect_with(key, now, &info.headers, &location, "error", &msg, false);
     }
 
     if !info.can_read {
@@ -882,7 +898,8 @@ pub async fn course_conferences_html(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_conferences_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_conferences_page(req, course_id, headers)).await
 }
 
 pub async fn course_conference_show(
@@ -890,29 +907,32 @@ pub async fn course_conference_show(
     Path((course_id, conf_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_conference_show_inner(req, course_id, conf_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_conference_show_inner(req, course_id, conf_id, headers)).await
 }
 
 async fn course_conference_show_inner(
     mut req: Req,
     raw_course: String,
     raw_conf: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
+    let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if req.params.has("external_url") {
         return Err(Fallback("conference show external_url"));
     }
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
-    let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
     }
-    let pool = req.ctx.app.db.default_pool();
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
-    if plugins.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/courses/{cid}")).await? {
+        return Ok(res);
     }
+    let pool = req.ctx.app.db.default_pool();
     let extra = &[
         "read",
         "create_conferences",
@@ -921,9 +941,12 @@ async fn course_conference_show_inner(
         "manage_course_content_delete",
     ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
-    let conf = gdb::find_course_conference_owner(pool, cid, conf_id).await?;
+    let conf = match super::before::find_id(&raw_conf)? {
+        Some(id) => gdb::find_course_conference_owner(pool, cid, id).await?,
+        None => None,
+    };
     let Some((id, _owner)) = conf else {
-        return Err(Fallback("conference not found"));
+        return super::before::context_not_found(&req, &shell, &headers, |p| ctx.page(p), Some("conferences")).await;
     };
     let is_participant = gdb::is_conference_participant(pool, id, shell.user.id).await?;
     let can_read = (is_participant && ctx.can("read"))
@@ -959,10 +982,16 @@ pub(crate) struct ConfContextInfo<'a> {
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
-async fn course_conferences_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    let cid = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/courses/{cid}")).await? {
+        return Ok(res);
+    }
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
     }
@@ -1004,7 +1033,10 @@ async fn course_conferences_page(mut req: Req, raw_course: String) -> Result<Res
 }
 
 async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_group, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -1039,6 +1071,7 @@ async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axu
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: false,
         account_chain: chain,
+        headers: headers.clone(),
         unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
@@ -1046,7 +1079,10 @@ async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axu
 }
 
 async fn group_lti_collaborations_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_group, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -1092,9 +1128,15 @@ async fn group_lti_collaborations_page(mut req: Req, raw_group: String, headers:
 }
 
 async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_group, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/groups/{gid}")).await? {
+        return Ok(res);
+    }
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
     }
@@ -1146,21 +1188,23 @@ async fn group_conference_show_inner(
     req: Req,
     raw_group: String,
     raw_conf: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
+    let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_group, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if req.params.has("external_url") {
         return Err(Fallback("conference show external_url"));
     }
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
-    let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
     }
-    let pool = req.ctx.app.db.default_pool();
-    let plugins = gdb::enabled_conference_plugins(pool).await?;
-    if plugins.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/groups/{gid}")).await? {
+        return Ok(res);
     }
+    let pool = req.ctx.app.db.default_pool();
     let extra = &[
         "read",
         "create_conferences",
@@ -1169,9 +1213,12 @@ async fn group_conference_show_inner(
         "manage_course_content_delete",
     ];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
-    let conf = gdb::find_group_conference_owner(pool, gid, conf_id).await?;
+    let conf = match super::before::find_id(&raw_conf)? {
+        Some(id) => gdb::find_group_conference_owner(pool, gid, id).await?,
+        None => None,
+    };
     let Some((id, _owner)) = conf else {
-        return Err(Fallback("conference not found"));
+        return super::before::context_not_found(&req, &shell, &headers, |p| ctx.page(p), Some("conferences")).await;
     };
     let is_participant = gdb::is_conference_participant(pool, id, shell.user.id).await?;
     let can_read = (is_participant && ctx.can("read"))

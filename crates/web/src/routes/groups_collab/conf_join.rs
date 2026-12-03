@@ -180,19 +180,22 @@ async fn join(
             return Err(Fallback("CSRF token"));
         }
     }
-    let ctx_id: i64 = raw_ctx.parse().map_err(|_| Fallback("non-numeric id"))?;
-    let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let kind = if is_course { super::before::Kind::Course } else { super::before::Kind::Group };
+    let ctx_id = match super::before::page_context(&req, kind, &raw_ctx, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx_type = if is_course { "Course" } else { "Group" };
     let ctx_path = if is_course { format!("/courses/{ctx_id}") } else { format!("/groups/{ctx_id}") };
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
     }
+    if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &ctx_path).await? {
+        return Ok(res);
+    }
     let pool = req.ctx.app.db.default_pool();
     let plugins = gdb::enabled_conference_plugins(pool).await?;
-    if plugins.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
-    }
     let extra = &[
         "read",
         "create_conferences",
@@ -241,8 +244,12 @@ async fn join(
         (r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, Box::new(move |p| ctx.page(p)))
     };
 
-    let Some(row) = gdb::find_context_conference(pool, ctx_type, ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+    let row = match super::before::find_id(&raw_conf)? {
+        Some(id) => gdb::find_context_conference(pool, ctx_type, ctx_id, id).await?,
+        None => None,
+    };
+    let Some(row) = row else {
+        return super::before::context_not_found(&req, &shell, &headers, wrap_page, Some("conferences")).await;
     };
     let me = shell.user.id;
     let my_type = jdb::participant_type(pool, row.id, me).await?;
@@ -321,13 +328,14 @@ async fn join(
         }
     };
     if !allowed {
-        return flash_redirect(
-            &req,
+        return super::before::flash_redirect_with(
             cookie_key,
+            req.ctx.clock.now().timestamp(),
             &headers,
             &format!("{}{ctx_path}", shell.base_url),
             "notice",
             "That conference is not currently active",
+            true,
         );
     }
 
@@ -462,13 +470,14 @@ async fn join(
             None => return Err(crate::api::Fallback::AFTER_WRITE),
         }
     } else {
-        flash_redirect(
-            &req,
+        super::before::flash_redirect_with(
             cookie_key,
+            req.ctx.clock.now().timestamp(),
             &headers,
             &format!("{}{ctx_path}", shell.base_url),
             "error",
             "There was an error joining the conference",
+            true,
         )?
     };
 
@@ -605,25 +614,3 @@ async fn author_has_create_conferences(
     Ok(res)
 }
 
-/// `flash[kind] = message; redirect_to location`.
-fn flash_redirect(
-    req: &Req,
-    key: &canvas_core::cookie::CookieKey,
-    headers: &axum::http::HeaderMap,
-    location: &str,
-    kind: &str,
-    message: &str,
-) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers(key, headers, now);
-    let msg = SessionVal::Str(message.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
-    sess.set(
-        "flash",
-        marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![(kind, msg)]))]),
-    );
-    let cookie = sess.to_set_cookie(key, now);
-    let mut res = crate::routes::modules::redirect_302(location, true)?;
-    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
-    Ok(res)
-}

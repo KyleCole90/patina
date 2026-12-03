@@ -38,7 +38,10 @@ pub async fn course_groups_html(
 }
 
 async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let course_id = match super::before::page_context(&req, super::before::Kind::Course, &raw_course, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if req.params.has("collaboration_state")
         || req.params.has("filter")
         || req.params.has("user_id")
@@ -215,11 +218,15 @@ pub async fn account_groups_html(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| account_groups_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| account_groups_page(req, account_id, headers)).await
 }
 
-async fn account_groups_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
-    let account_id: i64 = raw_account.parse().map_err(|_| Fallback("non-numeric id"))?;
+async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    let account_id = match super::before::page_context(&req, super::before::Kind::Account, &raw_account, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let extra = &[
@@ -674,7 +681,10 @@ async fn group_show_page(
     if raw_id.contains('.') {
         return Err(Fallback("groups#show format suffix"));
     }
-    let gid: i64 = raw_id.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_id, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if req.params.has("join") || req.params.has("leave") {
         return Err(Fallback("groups#show join/leave"));
     }
