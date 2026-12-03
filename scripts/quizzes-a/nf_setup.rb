@@ -30,4 +30,4 @@ gone = Course.create!(name: "qa gone", account: root, workflow_state: "available
 gone.enroll_teacher(t, enrollment_state: "active")
 gq = gone.quizzes.create!(title: "gone quiz")
 gone.destroy
-puts({ gone: gone.id, gq: gq.id,  c: c.id, q: q.id, u: u.id, g: g.id, d: d.id, t: t.pseudonym.id, s: s.pseudonym.id, o: o.pseudonym.id }.to_json)
+puts({ gone: gone.id, gq: gq.id,  c: c.id, q: q.id, u: u.id, g: g.id, gs: gs.id, d: d.id, t: t.pseudonym.id, s: s.pseudonym.id, o: o.pseudonym.id }.to_json)

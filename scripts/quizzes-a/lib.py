@@ -7,6 +7,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
 opener = urllib.request.build_opener(NoRedirect)
 
+def flash_of(base, resp, pid):
+    """Follow a redirect with the response's cookies; the flash messages the page shows."""
+    cookies = [c.split(";")[0] for c in resp[4].get_all("Set-Cookie") or []]
+    loc = resp[2].replace("http://www.example.com", "")
+    r = send(base, "GET", loc, pid, headers={"Cookie": "; ".join(cookies)} if cookies else None)
+    return re.findall(r'"notices":\[[^\]]*\]', r[3])
+
 def send(base, method, path, pid=None, accept="text/html", body=None, headers=None):
     h = {"Host": "www.example.com", "Accept": accept}
     if pid: h["X-Canvas-Test-Pseudonym"] = str(pid)
@@ -35,6 +42,11 @@ def run(rails, rust, cases, verbose=False):
         a, b = send(rails, method, path, pid, **kw), send(rust, method, path, pid, **kw)
         la = (a[2] or "").replace(rails, "BASE"); lb = (b[2] or "").replace(rust, "BASE")
         same = a[0] == b[0] and a[1] == b[1] and la == lb and norm(a[3], rails, rust) == norm(b[3], rails, rust)
+        if same and a[0] == 302 and la.startswith("BASE"):
+            fa, fb = flash_of(rails, a, pid), flash_of(rust, b, pid)
+            if fa != fb:
+                same = False
+                print("   flash", fa, "\n   vs", fb)
         ok += same
         who = "rust" if rust_served(b[4]) else "PROXY"
         print("SAME" if same else "DIFF", who, name, a[0], b[0], a[1], b[1], la, lb)

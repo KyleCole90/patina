@@ -24,5 +24,19 @@ for p in pages:
     cases.append((f"s course missing{p}", "GET", f"/courses/{c + 100000}/quizzes/{s['q']}{p}", s["s"]))
     cases.append((f"t course deleted{p}", "GET", f"/courses/{s['gone']}/quizzes/{s['gq']}{p}", s["t"]))
     cases.append((f"t abc{p}", "GET", f"/courses/{c}/quizzes/abc{p}", s["t"]))
+# quizzes#index
+for who in ("t", "s", "o"):
+    cases.append((f"{who} index", "GET", f"/courses/{c}/quizzes", s[who]))
+cases.append(("t index course abc", "GET", "/courses/abc/quizzes", s["t"]))
+cases.append(("s index course missing", "GET", f"/courses/{c + 100000}/quizzes", s["s"]))
+cases.append(("t index course deleted", "GET", f"/courses/{s['gone']}/quizzes", s["t"]))
+# quiz_submission_events#index (the submission log)
+log = f"/courses/{c}/quizzes/{s['g']}/submissions/{s['gs']}/log"
+for who in ("t", "s", "o"):
+    cases.append((f"{who} log", "GET", log, s[who]))
+cases.append(("t log missing submission", "GET", f"/courses/{c}/quizzes/{s['g']}/submissions/{s['gs'] + 100000}/log", s["t"]))
+cases.append(("t log abc submission", "GET", f"/courses/{c}/quizzes/{s['g']}/submissions/abc/log", s["t"]))
+cases.append(("t log missing quiz", "GET", f"/courses/{c}/quizzes/{missing}/submissions/{s['gs']}/log", s["t"]))
+cases.append(("t log course abc", "GET", f"/courses/abc/quizzes/{s['g']}/submissions/{s['gs']}/log", s["t"]))
 run(rails, rust, cases)
 print("IDS a 0"); print("IDS b 0")
