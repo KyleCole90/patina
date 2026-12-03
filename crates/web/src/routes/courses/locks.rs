@@ -1,0 +1,171 @@
+//! `CoursesController#locks`: `locked_for?(@current_user)` per asset type.
+
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::discussion::{DiscussionNeed, DiscussionRows, DiscussionView};
+use canvas_serializers::locked_for::LockInfo;
+use serde_json::Value;
+
+use crate::api::{Call, Fallback};
+use crate::routes::submissions::{SubPerm, sub_encryption_key, sub_jwt_key};
+
+/// `locked_for?`'s answer: `false` or the lock hash.
+pub(super) fn lock_value(info: Option<LockInfo>) -> Value {
+    match info {
+        None => Value::Bool(false),
+        Some(info) => Value::Object(info.to_json()),
+    }
+}
+
+/// `Assignment#locked_for?(user)` for `ids`, in their order.
+pub(super) async fn assignment_locks(
+    call: &Call,
+    course_id: i64,
+    me: i64,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<LockInfo>)>, Fallback> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: ids.to_vec(),
+        users: vec![me],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let (gs, cw) = arows.policy_scopes(Some(me), domain_root);
+    let mut sperm = SubPerm::load(call, &gs, &cw, None).await?;
+    let ek = sub_encryption_key(call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let infos = sperm
+        .ask(|p| {
+            let v = super::view(call, p, &arows.base);
+            let av = AssignmentView { view: &v, rows: &arows, encryption_key: &ek, jwt_key: jk };
+            ids.iter()
+                .map(|id| {
+                    let a = arows.assignments.get(id).ok_or(canvas_serializers::Unported("courses#locks assignment row"))?;
+                    av.assignment_lock_info_unchecked(a)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await??;
+    for info in infos.iter().flatten() {
+        // `touch_on_unlock_if_necessary` enqueues a job inside the hour
+        if info.unlock_at.is_some_and(|u| u < now + chrono::Duration::hours(1)) {
+            return Err(Fallback("courses#locks touch_on_unlock job"));
+        }
+    }
+    Ok(ids.iter().copied().zip(infos).collect())
+}
+
+/// `Quizzes::Quiz#locked_for?(user)`, keyed by `quiz.asset_string`.
+pub(super) async fn quiz_locks(
+    call: &Call,
+    course_id: i64,
+    me: i64,
+    ids: &[i64],
+    perm: &mut super::Perm<'_>,
+) -> Result<Vec<(String, Value)>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let rows = canvas_db::locks_rows::course_active_quizzes(pool, course_id, ids, me).await?;
+    if rows.iter().any(|q| q.has_overrides || q.has_module_tags) {
+        return Err(Fallback("courses#locks quiz with overrides or module items"));
+    }
+    let paced = canvas_db::quizzes_store::course_enable_paces(pool, course_id).await?;
+    let now = call.ctx.clock.now_naive();
+    // `!context.is_public && !context.grants_right?(user, :participate_as_student)`
+    let missing_participate = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course_id)];
+            !c.is_public && !p.grants(c, Some(UserId(me)), "participate_as_student")
+        })
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for q in rows {
+        let asset_string = format!("quizzes:quiz_{}", q.id);
+        let blank = LockInfo {
+            asset_string: asset_string.clone(),
+            unlock_at: None,
+            lock_at: None,
+            can_view: None,
+            context_module: None,
+            manually_locked: None,
+            missing_permission: None,
+        };
+        let info = if q.manually_unlocked == Some(true) {
+            None
+        } else if !paced && q.unlock_at.is_some_and(|u| u > now) {
+            Some(LockInfo { unlock_at: q.unlock_at, ..blank })
+        } else if !paced && q.lock_at.is_some_and(|l| l <= now) {
+            Some(LockInfo { lock_at: q.lock_at, can_view: Some(true), ..blank })
+        } else if let Some(asg) = quiz_assignment_lock(call, course_id, me, q.assignment_id).await? {
+            Some(asg)
+        } else if missing_participate {
+            Some(LockInfo { missing_permission: Some("participate_as_student".into()), ..blank })
+        } else {
+            None
+        };
+        out.push((asset_string, lock_value(info)));
+    }
+    Ok(out)
+}
+
+/// `locked_by_assignment?`: `assignment.low_level_locked_for?(user)` for a graded quiz.
+async fn quiz_assignment_lock(call: &Call, course_id: i64, me: i64, assignment_id: Option<i64>) -> Result<Option<LockInfo>, Fallback> {
+    let Some(aid) = assignment_id else {
+        return Ok(None);
+    };
+    let mut locks = assignment_locks(call, course_id, me, &[aid]).await?;
+    Ok(locks.pop().and_then(|(_, info)| info))
+}
+
+/// `DiscussionTopic#locked_for?(user)` for the course's active topics in
+/// `ids`, in the association's order.
+pub(super) async fn topic_locks(
+    call: &Call,
+    course_id: i64,
+    me: i64,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<LockInfo>)>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let rows = canvas_db::locks_rows::course_active_topics(pool, course_id, ids).await?;
+    if rows.windows(2).any(|w| (w[0].1, w[0].2) == (w[1].1, w[1].2)) {
+        return Err(Fallback("courses#locks topic order ties"));
+    }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let topic_ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let now = call.ctx.clock.now_naive();
+    let domain_root = call.ctx.domain_root_account.id;
+    let drows = DiscussionRows::load(
+        pool,
+        &DiscussionNeed {
+            course: Some(course_id),
+            topics: topic_ids.clone(),
+            viewer: Some(me),
+            include_assignment: true,
+            ..DiscussionNeed::default()
+        },
+        domain_root,
+        now,
+    )
+    .await?;
+    let (gs, cw, fs) = drows.policy_scopes(Some(me), domain_root);
+    let mut dperm = crate::routes::discussions::DiscPerm::load(call, &gs, &cw, &fs).await?;
+    let enc_key = crate::routes::discussions::encryption_key(call)?;
+    let jwt_key = crate::routes::discussions::jwt_encryption_key()?;
+    let infos = dperm
+        .ask(|p| -> Result<Vec<Option<LockInfo>>, Fallback> {
+            let v = crate::routes::discussions::view(call, p, &drows.base);
+            let dv = DiscussionView { view: &v, rows: &drows, encryption_key: enc_key, jwt_key };
+            topic_ids.iter().map(|&tid| Ok(dv.topic_lock_info(tid, false)?)).collect()
+        })
+        .await??;
+    Ok(topic_ids.into_iter().zip(infos).collect())
+}

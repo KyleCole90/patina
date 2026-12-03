@@ -62,7 +62,7 @@ async fn start_scan_action(call: Call, raw_course: String, lang: Option<String>)
         now,
     )
     .await
-    .map_err(|_| Fallback("enqueue youtube scan"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(render(progress.id, &progress.workflow_state))
 }
@@ -148,11 +148,8 @@ pub async fn locks(State(app): State<AppState>, Path(course_id): Path<String>, r
 /// `courses#locks`: `locked_for?` per requested asset (no `check_policies`,
 /// so teachers see locks too). Quizzes and topics stay in Rails.
 async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Option<String>) -> Outcome {
-    use canvas_policy::coursework_facts::CourseworkScope;
     use canvas_policy::enrollment_facts::GroupScope;
     use canvas_policy::ids::{AccountId, CourseId, UserId};
-    use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
-    use crate::routes::submissions::{SubPerm, sub_encryption_key, sub_jwt_key};
 
     super::english(&call, lang.as_deref()).await?;
     let course = match super::find_course_full(&call, &raw_course, false).await? {
@@ -193,10 +190,8 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
     }
     let mut out = serde_json::Map::new();
     for (kind, ids) in types {
-        match kind.as_str() {
-            "quiz" | "discussion_topic" => return Err(Fallback("courses#locks quiz or topic")),
-            "assignment" => {}
-            _ => continue,
+        if !matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic") {
+            continue;
         }
         let Some(me) = me else {
             return Err(Fallback("courses#locks logged out"));
@@ -206,48 +201,27 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
             .map(|i| i.parse::<i64>().map_err(|_| Fallback("courses#locks non-numeric id")))
             .collect::<Result<_, _>>()?;
         let pool = call.ctx.app.db.default_pool();
-        let rows = canvas_db::courses_rows::course_active_assignments_by_created(pool, course.id, &ids).await?;
-        if rows.windows(2).any(|w| w[0].1 == w[1].1) {
-            return Err(Fallback("courses#locks created_at ties"));
-        }
-        if rows.is_empty() {
-            continue;
-        }
-        let domain_root = call.ctx.domain_root_account.id;
-        let now = call.ctx.clock.now_naive();
-        let need = AssignmentNeed {
-            course: Some(course.id),
-            assignments: rows.iter().map(|r| r.0).collect(),
-            users: vec![me],
-            viewer: Some(me),
-            ..AssignmentNeed::default()
-        };
-        let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
-        let (gs, cw): (GroupScope, CourseworkScope) = arows.policy_scopes(Some(me), domain_root);
-        let mut sperm = SubPerm::load(&call, &gs, &cw, None).await?;
-        let ek = sub_encryption_key(&call)?.to_string();
-        let jk = sub_jwt_key()?;
-        let infos = sperm
-            .ask(|p| {
-                let v = super::view(&call, p, &arows.base);
-                let av = AssignmentView { view: &v, rows: &arows, encryption_key: &ek, jwt_key: jk };
-                rows.iter()
-                    .map(|(id, _)| av.assignment_lock_info_unchecked(&arows.assignments[id]))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await??;
-        for ((id, _), info) in rows.iter().zip(infos) {
-            let value = match info {
-                None => serde_json::Value::Bool(false),
-                Some(info) => {
-                    // `touch_on_unlock_if_necessary` enqueues a job inside the hour
-                    if info.unlock_at.is_some_and(|u| u < now + chrono::Duration::hours(1)) {
-                        return Err(Fallback("courses#locks touch_on_unlock job"));
-                    }
-                    serde_json::Value::Object(info.to_json())
+        match kind.as_str() {
+            "assignment" => {
+                let rows = canvas_db::courses_rows::course_active_assignments_by_created(pool, course.id, &ids).await?;
+                if rows.windows(2).any(|w| w[0].1 == w[1].1) {
+                    return Err(Fallback("courses#locks created_at ties"));
                 }
-            };
-            out.insert(format!("assignment_{id}"), value);
+                let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+                for (id, info) in super::locks::assignment_locks(&call, course.id, me, &ids).await? {
+                    out.insert(format!("assignment_{id}"), super::locks::lock_value(info));
+                }
+            }
+            "quiz" => {
+                for (key, value) in super::locks::quiz_locks(&call, course.id, me, &ids, &mut perm).await? {
+                    out.insert(key, value);
+                }
+            }
+            _ => {
+                for (id, info) in super::locks::topic_locks(&call, course.id, me, &ids).await? {
+                    out.insert(format!("discussion_topic_{id}"), super::locks::lock_value(info));
+                }
+            }
         }
     }
     Ok(call.json(serde_json::Value::Object(out)))

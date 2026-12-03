@@ -110,7 +110,7 @@ pub(super) async fn user(pool: &canvas_db::PgPool, id: i64, stuck: &[&str], upda
     Ok(json!({ "user": m }))
 }
 
-pub(super) async fn pseudonym(pool: &canvas_db::PgPool, id: i64) -> Result<Value, Fallback> {
+pub(crate) async fn pseudonym(pool: &canvas_db::PgPool, id: i64) -> Result<Value, Fallback> {
     let mut m = row(
         pool,
         "pseudonyms",
