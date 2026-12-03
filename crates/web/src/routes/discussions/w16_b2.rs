@@ -412,7 +412,7 @@ pub(crate) async fn web_entry_update(
 /// `POST /{courses,groups}/:id/discussion_entries` (`discussion_entries#create`):
 /// JSON refusals only (an HTML refusal goes to Rails with its body). A viewer the entry's `:create` policy may grant goes to
 /// Rails, which creates the entry.
-pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_json: bool) -> Outcome {
+pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_json: bool, headers: axum::http::HeaderMap) -> Outcome {
     let me = require_session_user(&call)?;
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
@@ -437,8 +437,104 @@ pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_
             context_can(p, &ctx, u, "post_to_forum") || context_can(p, &ctx, u, "participate_as_student")
         })
         .await?;
-    if maybe {
-        return Err(Fallback("discussion_entries#create"));
+    if !maybe {
+        return refuse(&call, wants_json);
     }
-    refuse(&call, wants_json)
+    let me = me.ok_or(Fallback("discussion_entries#create user"))?;
+    if h.get("parent_id").and_then(crate::api::Param::text).is_some_and(|v| !v.is_empty())
+        || h.contains_key("plaintext_message")
+    {
+        return Err(Fallback("discussion_entries#create reply or plaintext"));
+    }
+    let message = match h.get("message") {
+        None => "",
+        Some(m) => m.text().ok_or(Fallback("discussion_entries#create non-text message"))?,
+    };
+    // `authorized_action(@entry, :create)` refusals and invalid entries fall back
+    // before any write
+    let entry_id = match super::entry_create::save_entry(&call, &ctx, topic_id, None, me, None, message).await? {
+        Ok(id) => id,
+        Err(_) => return Err(Fallback("discussion_entries#create refused or invalid")),
+    };
+    let (seg, cid) = match &ctx {
+        super::ResolvedContext::Course(c) => ("courses", c.id),
+        super::ResolvedContext::Group(g) => ("groups", g.id),
+    };
+    let mut res = if wants_json {
+        let body = web_entry_json(&call, &ctx, topic_id, entry_id, me).await?;
+        let mut r = call.json(body);
+        *r.status_mut() = axum::http::StatusCode::CREATED;
+        r
+    } else {
+        crate::redirect::found(&format!("{}/{seg}/{cid}/discussion_topics/{topic_id}", call.origin))
+    };
+    crate::routes::accounts::reports_misc::add_flash_cookie(&call, &headers, &mut res, "notice", "Entry was successfully created.");
+    let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest"));
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+}
+
+/// `@entry.as_json(include: :attachment, methods: [:user_name, :read_state],
+/// permissions: ...)`: the row's columns, then the methods and every right of
+/// the entry's policy in its declared order. A new entry has no attachment.
+async fn web_entry_json(call: &Call, ctx: &super::ResolvedContext, topic_id: i64, entry_id: i64, me: i64) -> Result<Value, Fallback> {
+    use canvas_policy::coursework_facts::DiscussionEntry as PolicyEntry;
+    let pool = call.ctx.app.db.default_pool();
+    let raw = canvas_db::fuc_tail3_rows::discussion_entry_row_json(pool, entry_id)
+        .await?
+        .ok_or(Fallback("discussion_entries#create row"))?;
+    let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(&raw) else {
+        return Err(Fallback("discussion_entries#create row json"));
+    };
+    for (k, v) in row.iter_mut() {
+        if let (true, Value::String(t)) = (k.ends_with("_at"), &*v) {
+            let t = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
+                .map_err(|_| Fallback("discussion_entries#create timestamp"))?;
+            *v = json!(crate::api::json::time(t.and_utc()));
+        }
+    }
+    let (user_name, read_state) = canvas_db::fuc_tail3_rows::entry_user_name_and_read_state(pool, entry_id, me).await?;
+    row.insert("user_name".into(), json!(user_name));
+    row.insert("read_state".into(), json!(read_state));
+    let topic = canvas_db::graphql_discussions::find_topic(pool, topic_id)
+        .await?
+        .ok_or(Fallback("discussion_entries#create topic row"))?;
+    let mut topics = vec![topic.id];
+    topics.extend(topic.root_topic_id);
+    let assignment = match topic.root_topic_id {
+        Some(rt) => canvas_db::graphql_discussions::find_topic(pool, rt).await?.and_then(|t| t.assignment_id),
+        None => None,
+    };
+    let cw = CourseworkScope {
+        discussion_topics: topics,
+        assignments: topic.assignment_id.or(assignment).into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let scope = context_base_scope(ctx, Some(me));
+    let mut perm = DiscPerm::load(call, &scope, &cw, &FilesScope::default()).await?;
+    const RIGHTS: [&str; 8] = ["read", "reply", "update", "delete", "create", "attach", "pin", "rate"];
+    let granted = perm
+        .ask(|p| {
+            let e = PolicyEntry {
+                id: entry_id,
+                discussion_topic_id: topic.id,
+                user_id: Some(UserId(me)),
+                workflow_state: "active".into(),
+            };
+            RIGHTS.map(|r| p.grants(&e, Some(UserId(me)), r))
+        })
+        .await?;
+    // `DiscussionTopic#threaded?`: threaded type, or a live reply with a
+    // parent (the shared policy still treats every topic as threaded)
+    let threaded = topic.discussion_type.as_deref() == Some("threaded")
+        || canvas_db::fuc_tail3_rows::topic_has_threaded_replies(pool, topic.id).await?;
+    let mut granted = granted;
+    if !threaded {
+        granted[1] = false;
+    }
+    let mut perms = serde_json::Map::new();
+    for (r, g) in RIGHTS.iter().zip(granted) {
+        perms.insert((*r).into(), json!(g));
+    }
+    row.insert("permissions".into(), Value::Object(perms));
+    Ok(json!({ "discussion_entry": row }))
 }

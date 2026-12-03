@@ -2030,7 +2030,8 @@ async fn course_web_entry_create(State(app): State<AppState>, Path(cid): Path<St
     let wants_json = crate::routes::inbox::wants_json(&req);
     let (parts, body) = req.into_parts();
     let again = parts.clone();
-    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_create(call, ContextParam::Course(cid), wants_json)).await;
+    let hdrs = parts.headers.clone();
+    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_create(call, ContextParam::Course(cid), wants_json, hdrs)).await;
     crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 
@@ -2038,7 +2039,8 @@ async fn group_web_entry_create(State(app): State<AppState>, Path(gid): Path<Str
     let wants_json = crate::routes::inbox::wants_json(&req);
     let (parts, body) = req.into_parts();
     let again = parts.clone();
-    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_create(call, ContextParam::Group(gid), wants_json)).await;
+    let hdrs = parts.headers.clone();
+    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| w16_b2::web_entry_create(call, ContextParam::Group(gid), wants_json, hdrs)).await;
     crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 

@@ -35,6 +35,38 @@ pub(crate) async fn create_entry(
     me: i64,
     upload: Option<UploadedFile>,
 ) -> Outcome {
+    let raw = call.params.get("message").unwrap_or("");
+    let entry_id = match save_entry(call, ctx, topic_id, parent, me, upload, raw).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let eargs = EntryArgs {
+        context: ctx.kind(),
+        include_user_name: true,
+        include_subentries: false,
+        include_display_user: true,
+        include_read_state: true,
+        placeholder_host: false,
+        no_avatar_fallback: false,
+    };
+    let out = super::entries::serialize_entries(call, ctx, &[entry_id], eargs)
+        .await?
+        .pop()
+        .ok_or(Fallback("discussion_entry#add_entry serialize"))?;
+    Ok(call.enc.render(StatusCode::CREATED, out))
+}
+
+/// The authorization and every write of a new entry with the raw `message`
+/// HTML: the new entry's id, or the response that refused or rejected it.
+pub(crate) async fn save_entry(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    parent: Option<Parent>,
+    me: i64,
+    upload: Option<UploadedFile>,
+    raw: &str,
+) -> Result<Result<i64, axum::response::Response>, Fallback> {
     if call.params.has("attachment") {
         return Err(Fallback("discussion_entry#add_entry attachment"));
     }
@@ -75,7 +107,7 @@ pub(crate) async fn create_entry(
         })
         .await?;
     if !can_create {
-        return Ok(unauthorized(call));
+        return Ok(Err(unauthorized(call)));
     }
 
     let disc_type = topic.discussion_type.as_deref().unwrap_or("not_threaded");
@@ -93,14 +125,14 @@ pub(crate) async fn create_entry(
                 if call.params.has("attachment") {
                     return Err(Fallback("discussion_entry#add_reply max depth"));
                 }
-                return Ok(call.enc.render(
+                return Ok(Err(call.enc.render(
                     axum::http::StatusCode::BAD_REQUEST,
                     serde_json::json!({ "errors": { "base": [{
                         "attribute": null,
                         "message": "Maximum entry depth reached",
                         "type": "Maximum entry depth reached",
                     }] } }),
-                ));
+                )));
             }
             (Some(proot.unwrap_or(pid)), d)
         }
@@ -109,7 +141,6 @@ pub(crate) async fn create_entry(
 
     // `process_incoming_html_content`, then `DiscussionEntry`'s sanitize on save, which
     // strips `id` attributes; `parse_and_create_mentions` scans `[data-mention]`.
-    let raw = call.params.get("message").unwrap_or("");
     let lower = raw.to_ascii_lowercase();
     if raw.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
         return Err(Fallback("discussion_entry#add_entry html sanitize or mentions"));
@@ -381,20 +412,7 @@ pub(crate) async fn create_entry(
         attach_upload(call, plan, entry_id, &touched, me, now).await?;
     }
 
-    let eargs = EntryArgs {
-        context: ctx.kind(),
-        include_user_name: true,
-        include_subentries: false,
-        include_display_user: true,
-        include_read_state: true,
-        placeholder_host: false,
-        no_avatar_fallback: false,
-    };
-    let out = super::entries::serialize_entries(call, ctx, &[entry_id], eargs)
-        .await?
-        .pop()
-        .ok_or(Fallback("discussion_entry#add_entry serialize"))?;
-    Ok(call.enc.render(StatusCode::CREATED, out))
+    Ok(Ok(entry_id))
 }
 
 /// An uploaded `attachment` as `Attachment#uploaded_data=` reads it, checked
