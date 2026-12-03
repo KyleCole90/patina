@@ -891,6 +891,7 @@ async fn submission_show_action(
             submission_user_id: target_uid,
             assignment_id: asg.id,
             course_id: cid,
+            course_account_id: course.account_id,
             posted,
             viewer,
             read_grade_for_plagiarism: perms.asg_user_can_read_grades || viewer == target_uid || perms.can_read_grade_sub,
