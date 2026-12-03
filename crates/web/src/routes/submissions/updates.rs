@@ -1075,7 +1075,7 @@ async fn api_update_action(
             grader_is_account_admin,
             request_id: &call.ctx.request_id(),
         };
-        match sg::grade_student(pool, asg.id, target_uid, &opts, now).await {
+        match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::grade_student(pool, asg.id, target_uid, &opts, now)).await? {
             Ok(ids) => {
                 graded_just_now = true;
                 ids
@@ -1135,7 +1135,7 @@ async fn api_update_action(
             request_id: &call.ctx.request_id(),
         };
         if let Err(e) =
-            sg::apply_status_and_sticker(pool, asg.id, &all_sub_ids, &ss_opts, now).await
+            crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::apply_status_and_sticker(pool, asg.id, &all_sub_ids, &ss_opts, now)).await?
         {
             return grade_error_to_outcome(&call, e);
         }
@@ -1266,7 +1266,7 @@ async fn api_update_action(
                         grader_is_account_admin,
                         request_id: &call.ctx.request_id(),
                     };
-                    match sg::grade_student(pool, asg.id, target_uid, &opts, now).await {
+                    match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::grade_student(pool, asg.id, target_uid, &opts, now)).await? {
                         Ok(ids) => {
                             graded_just_now = true;
                             all_sub_ids = ids;
@@ -2672,13 +2672,18 @@ async fn create_submission_action(
         request_id: &call.ctx.request_id(),
     };
 
-    let res = match sg::submit_homework(pool, asg.id, submission_uid, &submit_opts, now).await {
+    let res = match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, asg.id, submission_uid, &submit_opts, now)).await? {
         Ok(r) => r,
         Err(e) => return grade_error_to_outcome(&call, e),
     };
     associations.apply(&ucreq, res.primary_sub_id).await?;
 
     enqueue_submission_save_jobs(pool, ctx.course.id, &res.all_sub_ids, now).await?;
+
+    // `log_asset_access(@assignment, "assignments", @assignment_group, "submit")`
+    // (no `@assignment_group` here, so "unknown")
+    canvas_db::asset_access::log_submit_assignment(pool, viewer, ctx.course.id, asg.root_account_id, asg.id, now)
+        .await?;
 
     let tardiness = if res.primary_late {
         2

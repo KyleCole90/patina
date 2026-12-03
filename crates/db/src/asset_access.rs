@@ -31,6 +31,94 @@ pub fn record(id: i64, participated: bool) {
     let _ = ACCESSED.try_with(|c| c.set(Some(Accessed { id, participated })));
 }
 
+/// `AssetUserAccess#log` for `log_asset_access(asset, category, group, "submit")`:
+/// participate_score bumps, view_score doesn't, action_level becomes participate.
+#[allow(clippy::too_many_arguments)]
+pub async fn log_submit(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    title: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.asset_user_accesses
+         WHERE user_id = $1 AND asset_code = $2 AND context_type = 'Course' AND context_id = $3
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(asset_code)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    // `membership_type ||= @context_membership.class`
+    let membership_type = crate::courses_rows::first_course_enrollment_type(pool, course_id, user_id).await?;
+    let id: i64 = match existing {
+        Some(id) => {
+            sqlx::query(
+                "UPDATE public.asset_user_accesses
+                 SET participate_score = COALESCE(participate_score, 0) + 1, action_level = 'participate',
+                     last_access = $2, updated_at = $2,
+                     asset_category = COALESCE(asset_category, $3), asset_group_code = COALESCE(asset_group_code, $4),
+                     membership_type = COALESCE(membership_type, $5)
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(now)
+            .bind(asset_category)
+            .bind(asset_group_code)
+            .bind(membership_type.as_deref())
+            .execute(pool)
+            .await?;
+            id
+        }
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO public.asset_user_accesses
+                   (asset_code, asset_group_code, user_id, context_id, context_type, last_access,
+                    created_at, updated_at, asset_category, participate_score, action_level,
+                    display_name, membership_type, root_account_id)
+                 VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1, 'participate', $7, $8, $9)
+                 RETURNING id",
+            )
+            .bind(asset_code)
+            .bind(asset_group_code)
+            .bind(user_id)
+            .bind(course_id)
+            .bind(now)
+            .bind(asset_category)
+            .bind(display_name(asset_code, title))
+            .bind(membership_type.as_deref())
+            .bind(root_account_id)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    record(id, true);
+    Ok(())
+}
+
+/// `log_asset_access(@assignment, "assignments", nil, "submit")`.
+pub async fn log_submit_assignment(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM public.assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await?;
+    let code = format!("assignment_{assignment_id}");
+    log_submit(pool, user_id, course_id, root_account_id, &code, "assignments", "unknown", title.as_deref(), now).await
+}
+
 /// `Context::ASSET_TYPES`, as asset string prefixes.
 const ASSET_TYPES: &[&str] = &[
     "announcement", "assessment_question", "assessment_question_bank", "assignment", "assignment_group",

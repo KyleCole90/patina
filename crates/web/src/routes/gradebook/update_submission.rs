@@ -663,7 +663,7 @@ async fn handle_update_submission(
                     grader_is_account_admin: is_account_admin,
                     request_id: &call.ctx.request_id(),
                 };
-                match sg::grade_student_as(pool, e.assignment_id, e.user_id, &opts, (!no_grader).then_some(viewer), now).await {
+                match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::grade_student_as(pool, e.assignment_id, e.user_id, &opts, (!no_grader).then_some(viewer), now)).await? {
                     Ok(ids) => {
                         graded_just_now = true;
                         wrote = true;
@@ -707,14 +707,11 @@ async fn handle_update_submission(
                         discussion_checkpoints_enabled,
                         request_id: &call.ctx.request_id(),
                     };
-                    match sg::apply_status_and_sticker(
-                        pool,
-                        e.assignment_id,
-                        &[ex.id],
-                        &ss_opts,
-                        now,
+                    match crate::routes::modules::module_action::with_module_actions(
+                        &call.ctx,
+                        sg::apply_status_and_sticker(pool, e.assignment_id, &[ex.id], &ss_opts, now),
                     )
-                    .await
+                    .await?
                     {
                         Ok(()) => {
                             wrote = true;
