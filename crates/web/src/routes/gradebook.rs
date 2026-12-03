@@ -470,7 +470,7 @@ impl<'a> Perms<'a> {
         self.pf
             .settle(&self.fenv, |f| Policy::new(facts, f, now).grants(c, u, right))
             .await
-            .map_err(|_| Fallback("policy flag eval"))
+            .map_err(crate::api::raised::db_err)
     }
 
     pub async fn grants_course_any(
@@ -490,25 +490,25 @@ impl<'a> Perms<'a> {
     pub async fn site_admin_flag(&self, flag: &str) -> Result<bool, Fallback> {
         let t = Target::account(&self.fenv, self.site_admin)
             .await
-            .map_err(|_| Fallback("flag target"))?;
+            .map_err(crate::api::raised::db_err)?;
         self.fenv
             .feature_enabled(&t, flag)
             .await
-            .map_err(|_| Fallback("flag eval"))
+            .map_err(crate::api::raised::db_err)
     }
 
     #[allow(dead_code)]
     pub async fn course_flag(&self, course_id: i64, flag: &str) -> Result<bool, Fallback> {
         let Some(t) = Target::load(&self.fenv, ContextRef::Course(course_id))
             .await
-            .map_err(|_| Fallback("flag target"))?
+            .map_err(crate::api::raised::db_err)?
         else {
             return Ok(false);
         };
         self.fenv
             .feature_enabled(&t, flag)
             .await
-            .map_err(|_| Fallback("flag eval"))
+            .map_err(crate::api::raised::db_err)
     }
 
     pub async fn visibility_filter(

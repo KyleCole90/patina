@@ -72,7 +72,7 @@ pub async fn gradebook_show(
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| handle_gradebook_show(req, course_id, headers)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_gradebook_show(req, course_id, headers)).await
 }
 
 pub(crate) fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
@@ -274,13 +274,13 @@ fn section_json(s: &VisibleSectionRow, course_sis_id: Option<&str>, manage_sis: 
 pub(crate) async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, flag: &str) -> Result<bool, Fallback> {
     let Some(t) = Target::load(fenv, target_ref)
         .await
-        .map_err(|_| Fallback("flag target"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(false);
     };
     fenv.feature_enabled(&t, flag)
         .await
-        .map_err(|_| Fallback("flag eval"))
+        .map_err(crate::api::raised::db_err)
 }
 
 pub(crate) async fn restrict_quantitative_data(
@@ -317,7 +317,7 @@ pub(crate) async fn restrict_quantitative_data(
             Policy::new(&facts, f, now).grants(acc, Some(UserId(user_id)), "manage")
         })
         .await
-        .map_err(|_| Fallback("account manage policy eval"))?
+        .map_err(crate::api::raised::db_err)?
     } else {
         false
     };
@@ -332,7 +332,10 @@ async fn handle_gradebook_show(
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebooks#show format suffix"));
     }
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
@@ -984,7 +987,7 @@ pub(crate) async fn build_grading_periods_json(
             let acct_read = pf
                 .settle(fenv, |f| Policy::new(&facts, f, now).grants(acct, me, "read"))
                 .await
-                .map_err(|_| Fallback("policy flag eval"))?;
+                .map_err(crate::api::raised::db_err)?;
             let associated = facts
                 .user_accounts
                 .iter()
@@ -992,7 +995,7 @@ pub(crate) async fn build_grading_periods_json(
             let acct_manage = pf
                 .settle(fenv, |f| Policy::new(&facts, f, now).grants(acct, me, "manage"))
                 .await
-                .map_err(|_| Fallback("policy flag eval"))?;
+                .map_err(crate::api::raised::db_err)?;
             (acct_read || associated, acct_manage, acct_manage)
         }
         None => (ctx.can("read"), ctx.can("manage"), false),
@@ -1771,17 +1774,19 @@ pub async fn gradebook_history_page(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| {
-        handle_gradebook_history_page(req, course_id)
-    })
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_gradebook_history_page(req, course_id, headers))
     .await
 }
 
-async fn handle_gradebook_history_page(mut req: Req, raw_course_id: String) -> Result<Response, Fallback> {
+async fn handle_gradebook_history_page(mut req: Req, raw_course_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebooks#history format suffix"));
     }
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades", "view_all_grades"]).await?;
@@ -1850,17 +1855,22 @@ pub async fn gradebook_uploads_new(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| handle_gradebook_uploads_new(req, course_id)).await
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_gradebook_uploads_new(req, course_id, headers)).await
 }
 
 async fn handle_gradebook_uploads_new(
     mut req: Req,
     raw_course_id: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebook_uploads#new format suffix"));
     }
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
@@ -2116,7 +2126,8 @@ pub async fn show_submissions_upload(
     Path((course_id, assignment_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| handle_show_submissions_upload(req, course_id, assignment_id)).await
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_show_submissions_upload(req, course_id, assignment_id, headers)).await
 }
 
 fn yaml_get<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
@@ -2148,9 +2159,13 @@ async fn handle_show_submissions_upload(
     mut req: Req,
     raw_course_id: String,
     raw_assignment_id: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     use std::fmt::Write as _;
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
+    };
     let assignment_id = parse_id(&raw_assignment_id).ok_or(Fallback("invalid assignment_id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;

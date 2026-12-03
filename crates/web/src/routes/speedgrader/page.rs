@@ -102,9 +102,8 @@ pub async fn speed_grader_route(
         "eg_sort_by",
     );
 
-    page::serve(app, req, move |r| {
-        speed_grader_page_action(r, course_id, eg_sort_by)
-    })
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| speed_grader_page_action(r, course_id, eg_sort_by, headers))
     .await
 }
 
@@ -124,9 +123,11 @@ async fn speed_grader_page_action(
     req: Req,
     course_raw: String,
     eg_sort_by: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let Some(cid) = parse_id_or_404(&course_raw) else {
-        return Err(Fallback("invalid course_id"));
+    let cid = match crate::routes::courses::page_course_id(&req, &course_raw, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
     };
 
     let shell = Shell::load(&req).await?;

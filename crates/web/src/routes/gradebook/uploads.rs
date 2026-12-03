@@ -46,18 +46,23 @@ pub async fn show(
         .get("referer")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    page::serve(app, req, move |req| handle_show(req, course_id, referer)).await
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_show(req, course_id, referer, headers)).await
 }
 
 async fn handle_show(
     mut req: Req,
     raw_course_id: String,
     referer: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebook_uploads#show format suffix"));
     }
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
+    };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;

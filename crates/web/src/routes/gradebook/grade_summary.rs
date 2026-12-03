@@ -52,7 +52,7 @@ pub async fn grade_summary_index(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         handle_grade_summary(req, headers, course_id, None)
     })
     .await
@@ -64,7 +64,7 @@ pub async fn grade_summary_show(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         handle_grade_summary(req, headers, course_id, Some(user_id))
     })
     .await
@@ -440,7 +440,7 @@ async fn read_grades_permissions(
         out
     })
     .await
-    .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
+    .map_err(crate::api::raised::db_err)
 }
 
 /// The users `course.grants_any_right?(user, *rights)` holds for, via `canvas_policy`.
@@ -484,7 +484,7 @@ async fn users_granted_any(
         allowed
     })
     .await
-    .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
+    .map_err(crate::api::raised::db_err)
 }
 
 /// Checks `student_enrollment.grants_right?(me, :read_grades)` via `canvas_policy`.
@@ -544,7 +544,10 @@ async fn handle_grade_summary(
     if raw_course_id.contains('.') || raw_user_id.as_deref().is_some_and(|u| u.contains('.')) {
         return Err(Fallback("gradebooks#grade_summary format suffix"));
     }
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(not_found) => return Ok(not_found),
+    };
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let course = db::find_course_by_id(pool, course_id)
@@ -1385,7 +1388,7 @@ async fn handle_grade_summary(
         if let Some(sa) = sa_facts.accounts.get(&AccountId(shell.site_admin)) {
             pf.settle(&fenv, |f| Policy::new(&sa_facts, f, now).grants(sa, Some(UserId(me)), "manage_students"))
                 .await
-                .map_err(|_| Fallback("site_admin policy eval"))?
+                .map_err(crate::api::raised::db_err)?
         } else {
             false
         }
