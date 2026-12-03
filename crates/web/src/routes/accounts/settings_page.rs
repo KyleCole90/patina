@@ -571,6 +571,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     }
     let ms_sync_ff = is_root && fe(acct_target.clone(), "microsoft_group_enrollments_syncing").await?;
     let csp_ff = fe(root_target.clone(), "javascript_csp").await?;
+    let sis_grade_export = crate::page::sis_grade_export_enabled(&req, &shell, None, account_id).await?;
     let horizon_ff = fe(acct_target.clone(), "horizon_course_setting").await?;
     let membership_ff = fe(root_target.clone(), "membership_service_for_lti_tools").await?;
     let nav_menu_ff = fe(root_target.clone(), "nav_menu_links").await?;
@@ -2239,8 +2240,8 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                     "",
                 );
                 out.push_str(r#" <label for="account_settings_sis_syncing_locked">Lock this setting for sub-accounts</label></div>"#);
-                // `Assignment.sis_grade_export_enabled?(@account)` -> post_grades enabled on account
-                if fe(acct_target.clone(), "post_grades").await? {
+                // `Assignment.sis_grade_export_enabled?(@account)`
+                if sis_grade_export {
                     let def_exp = resolve_inheritable_bool(&chain_settings, "sis_default_grade_export", false);
                     let def_dis = sync_locked_subs || (def_exp.locked && def_exp.inherited);
                     out.push_str("          <div>");
@@ -2316,7 +2317,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
       </fieldset>"#,
                 );
             }
-            if fe(acct_target.clone(), "post_grades").await? {
+            if sis_grade_export {
                 let def_exp = resolve_inheritable_bool(&chain_settings, "sis_default_grade_export", false);
                 out.push_str("      <fieldset id=\"sis_grade_export_settings\"><legend>SIS Grade Export Settings</legend><table class=\"formtable\">\n");
                 render_inheritable_rows(

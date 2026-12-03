@@ -1071,7 +1071,7 @@ async fn index_build<'a>(
     let sis_default_grade_export =
         account_inherited_bool(&account_chain, "sis_default_grade_export", false);
     let default_post_to_sis = sis_default_grade_export && !due_date_required;
-    let post_to_sis = sis_syncing && new_sis_integrations;
+    let post_to_sis = crate::page::sis_grade_export_enabled(&req, &shell, Some(cid), course_row.account_id).await?;
     let publish_final_grade = aedb::find_plugin_setting(pool, "grade_export")
         .await
         .map_err(|_| Fallback("grade_export plugin lookup"))?
