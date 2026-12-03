@@ -319,3 +319,15 @@ pub(crate) async fn api_error(
     });
     Ok(call.error(crate::api::ApiError::Json(StatusCode::INTERNAL_SERVER_ERROR, body)))
 }
+
+/// `Canvas::Errors.capture` alone, for an exception raised after the action
+/// already rendered (`AbstractController::DoubleRenderError`): the report is
+/// written and the first render stays the answer.
+pub(crate) async fn log_only(
+    ctx: &crate::ctx::Ctx,
+    f: &RequestFacts,
+    act: &Action<'_>,
+    raised: &Raised<'_>,
+) -> Result<i64, Fallback> {
+    log_exception(ctx, f, act, raised, &crate::api::error_report::request_context_id(), false).await
+}
