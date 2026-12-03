@@ -20,7 +20,7 @@ use super::html_fragments::{
 };
 use super::web_actions::content_tag_as_json;
 use super::{
-    ModPerm, Outcome, check_english, course_has_course_paces_setting, encryption_key, find_course,
+    ModPerm, Outcome, check_english, encryption_key, find_course,
     jwt_encryption_key, map_unported, parse_id, require_web_user, wants_json, web_json,
     web_status_json, web_unauthorized,
 };
@@ -118,10 +118,6 @@ pub(crate) async fn add_item_action(
         return web_unauthorized(&call, wants_json(accept.as_deref()));
     }
     let me = me.ok_or(Fallback("add_item without user"))?;
-    // The new tag runs `update_course_pace_module_items`, which only acts on published paces.
-    if course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await? {
-        return Err(Fallback("context_modules#add_item with course_paces"));
-    }
     let p = |k: &str| call.params.get(&format!("item[{k}]"));
     let kind = p("type").map(underscore);
     let kind = match kind.as_deref() {
@@ -297,6 +293,8 @@ pub(crate) async fn add_item_action(
     if let Some(ls) = &link_settings {
         mdb::set_tag_link_settings(pool, tag_id, ls).await?;
     }
+    let saved = [super::course_paces::SavedTag { id: tag_id, deleted: false, position_changed: true }];
+    super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
     if kind == "external_url" || is_tool {
         let raw_prefs = mdb::user_preferences_raw(pool, me).await?;
         let mut prefs = super::update_item::decode_prefs_hash(raw_prefs.as_deref())?;

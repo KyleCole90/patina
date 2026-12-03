@@ -183,9 +183,6 @@ pub(super) async fn destroy_module_action(
     if !can_delete {
         return web_unauthorized(&call, is_json);
     }
-    if super::course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules#destroy with course_paces"));
-    }
     let now = call.ctx.clock.now_naive();
     let deleted = super::api_modules::destroy_module_db(&call, &course, &cm, me, now).await?;
     if !is_json {
@@ -271,9 +268,6 @@ pub(super) async fn remove_item_action(
         .await?;
     if !can_update {
         return web_unauthorized(&call, true);
-    }
-    if super::course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules#remove_item with course_paces"));
     }
     let now = call.ctx.clock.now_naive();
     let deleted = super::api_items::destroy_tag_db(&call, &course, cm_id, &tag, me, now).await?;

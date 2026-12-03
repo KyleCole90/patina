@@ -160,9 +160,6 @@ pub(crate) async fn update_item_action(
     if !matches!(call.params.value("content_tag"), Some(Param::Hash(_))) {
         return Err(Fallback("context_modules#update_item missing content_tag"));
     }
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules#update_item with course_paces"));
-    }
 
     let is_horizon = is_horizon_course(&perm, &course).await?;
     let ct = tag.content_type_str();
@@ -273,6 +270,15 @@ pub(crate) async fn update_item_action(
         None
     };
 
+    // Renaming a submittable saves it, and its save runs
+    // `update_course_pace_module_items` on every tag it has.
+    if title_param.is_some()
+        && matches!(ct, "DiscussionTopic" | "WikiPage" | "Quizzes::Quiz")
+        && course_has_course_paces_setting(&course)
+        && mdb::course_has_published_paces(pool, course.id).await?
+    {
+        return Err(Fallback("context_modules#update_item with course_paces"));
+    }
     let now = call.ctx.clock.now_naive();
 
     // 1. Estimated duration (Horizon courses only), matching Rails order before `@tag.save`.
@@ -353,6 +359,8 @@ pub(crate) async fn update_item_action(
         mdb::mark_could_be_locked(pool, table, &[cid]).await?;
     }
     mdb::touch_context_modules(pool, &[cm_id], now).await?;
+    let saved = [super::course_paces::SavedTag { id: tag.id, deleted: false, position_changed: false }];
+    super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
 
     // 3. `update_module_link_default_tab(@tag)`
     if let Some(mut prefs) = pref_raw {

@@ -87,9 +87,6 @@ pub(crate) async fn create_module_action(
     if !can_create {
         return web_unauthorized(&call, is_json);
     }
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules#create with course_paces"));
-    }
     let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
     // Rails saves a blank name (no presence validation here); not modeled.
     let Some(name) = call
@@ -232,9 +229,6 @@ pub(crate) async fn reorder_modules_action(
     if !can_update {
         return web_unauthorized(&call, is_json);
     }
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules#reorder with course_paces"));
-    }
     let Some(raw_order) = call.params.get("order") else {
         return Err(Fallback("context_modules#reorder missing order"));
     };
@@ -246,7 +240,7 @@ pub(crate) async fn reorder_modules_action(
         .collect();
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let existing = mdb::course_modules_not_deleted_conn(&mut tx, course.id).await?;
     if existing.is_empty() {
         tx.commit().await?;
@@ -291,6 +285,7 @@ pub(crate) async fn reorder_modules_action(
     }
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;
+    super::course_paces::republish_all(pool, &course, now).await?;
 
     let updated = mdb::course_modules(pool, course.id, true).await?;
     let mut out = Vec::with_capacity(updated.len());
@@ -672,9 +667,6 @@ pub(crate) async fn update_module_action(
     }
     if !matches!(call.params.value("context_module"), Some(Param::Hash(_))) {
         return Err(Fallback("context_modules#update missing context_module"));
-    }
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules#update with course_paces"));
     }
     let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
 

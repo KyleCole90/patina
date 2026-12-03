@@ -14,6 +14,7 @@ mod api_modules;
 mod api_modules_writes;
 pub(crate) mod duplicate_content;
 mod assignment_info;
+mod course_paces;
 mod html_fragments;
 mod html_views;
 mod item_tail;
@@ -338,7 +339,10 @@ pub(crate) async fn find_course(
     call: &Call,
     raw: &str,
 ) -> Result<Result<CourseRow, Response>, Fallback> {
-    let id = parse_id(raw, "non-numeric course_id")?;
+    // `get_context`'s `api_find(Course.active, params[:course_id])`
+    let Some(id) = crate::api::find::course_id(call, raw.strip_suffix(".json").unwrap_or(raw)).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = mdb::find_course(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));

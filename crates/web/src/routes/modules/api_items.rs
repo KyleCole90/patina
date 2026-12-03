@@ -1004,9 +1004,6 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    if super::course_has_course_paces_setting(&course) {
-        return Err(Fallback("module_items_api destroy with course_paces"));
-    }
     let now = call.ctx.clock.now_naive();
     let _deleted = destroy_tag_db(&call, &course, cm_id, &tag, me, now).await?;
 
@@ -1090,6 +1087,9 @@ pub(crate) async fn destroy_tag_db(
     reqs.retain(|r| r.id != tag.id);
     let new_reqs_yaml = (reqs.len() != before).then(|| mdb::dump_completion_requirements(&reqs));
 
+    if super::course_paces::deletes_need_rails(pool, course, &[tag.id]).await? {
+        return Err(Fallback("content_tag destroy paced assignment overrides"));
+    }
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
@@ -1126,6 +1126,8 @@ pub(crate) async fn destroy_tag_db(
     }
 
     tx.commit().await?;
+    let saved = [super::course_paces::SavedTag { id: tag.id, deleted: true, position_changed: false }];
+    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     Ok(deleted)
 }
 

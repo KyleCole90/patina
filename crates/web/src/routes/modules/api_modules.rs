@@ -618,9 +618,6 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    if super::course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_module destroy with course_paces"));
-    }
     let now = call.ctx.clock.now_naive();
     let _deleted = destroy_module_db(&call, &course, &cm, me, now).await?;
     render_single_module_json(&call, &course, cm.id, me, now)
@@ -646,6 +643,16 @@ pub(crate) async fn destroy_module_db(
         return Err(Fallback("context_module destroy test_mode SLM with overrides"));
     }
 
+    // `ContentTag.where(context_module_id:).where.not(workflow_state: "deleted").update(...)`
+    // saves each tag in the order it loads them.
+    let paced_tags = if super::course_has_course_paces_setting(course) {
+        canvas_db::module_course_paces::module_live_tag_ids(pool, cm.id).await?
+    } else {
+        vec![]
+    };
+    if super::course_paces::deletes_need_rails(pool, course, &paced_tags).await? {
+        return Err(Fallback("context_module destroy paced assignment overrides"));
+    }
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
@@ -702,6 +709,11 @@ pub(crate) async fn destroy_module_db(
     }
 
     tx.commit().await?;
+    let saved: Vec<_> = paced_tags
+        .iter()
+        .map(|&id| super::course_paces::SavedTag { id, deleted: true, position_changed: false })
+        .collect();
+    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     Ok(deleted)
 }
 
@@ -853,9 +865,6 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     }
 
     // write-safety-reset: the background branch above returns
-    if super::course_has_course_paces_setting(&course) {
-        return Err(Fallback("batch_update_context_modules with course_paces"));
-    }
 
     if event == "delete" {
         for cm in &found_mods {
@@ -929,6 +938,13 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
         }
     }
 
+    // `publish_items!` saves each tag through `update_course_pace_module_items`
+    if !skip_content_tags
+        && super::course_has_course_paces_setting(&course)
+        && mdb::course_has_published_paces(pool, course.id).await?
+    {
+        return Err(Fallback("batch_update_context_modules with course_paces"));
+    }
     let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     for cm in &found_mods {
         if cm.workflow_state != target_state {

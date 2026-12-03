@@ -158,11 +158,11 @@ async fn flag_enabled_on(
     };
     let target = FlagTarget::load(&fenv, ctx_ref)
         .await
-        .map_err(|_| Fallback("feature flag target load"))?
+        .map_err(crate::routes::graphql::raised::db_err)?
         .ok_or(Fallback("feature flag target missing"))?;
     fenv.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::routes::graphql::raised::db_err)
 }
 
 fn cookie_value<'a>(cookie_header: Option<&'a str>, name: &str) -> Option<&'a str> {

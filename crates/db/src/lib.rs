@@ -77,6 +77,7 @@ pub mod pg_error;
 pub mod submission_plagiarism;
 pub mod tool_proxy_update;
 pub mod master_courses;
+pub mod module_course_paces;
 pub mod modules_rows;
 pub mod modules_html_rows;
 pub mod nav_tabs;

@@ -15,6 +15,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::update_item::{apply_asset_rename, encode_wiki_version_yaml, plan_asset_rename};
+use super::course_paces::SavedTag;
 use super::{
     ModPerm, Outcome, bad_request_msg, check_english, course_has_course_paces_setting, find_course,
     map_unported, parse_id, require_user, unauthorized,
@@ -266,9 +267,6 @@ pub(super) async fn create_action(
 
     if !call.params.has("module_item") && !call.params.has("module_items") {
         return Ok(bad_request_msg(&call, "missing module item parameter"));
-    }
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("module_items_api create with course_paces"));
     }
 
     let is_bulk = call.params.has("module_items");
@@ -532,8 +530,9 @@ pub(super) async fn create_action(
     let mut errors: Vec<Value> = Vec::new();
     let mut need_reval = false;
     let mut invalid_req = false;
+    let mut pace_saves = Vec::new();
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     for plan in plans {
         match plan {
             CreatePlan::Err { index, message } => {
@@ -581,6 +580,7 @@ pub(super) async fn create_action(
                 if let Some(ls) = &link_settings {
                     mdb::set_tag_link_settings_conn(&mut tx, tag_id, ls).await?;
                 }
+                pace_saves.push(SavedTag { id: tag_id, deleted: false, position_changed: true });
                 if let Some(t) = tbl {
                     mdb::mark_could_be_locked_conn(&mut tx, t, &[content_id]).await?;
                 }
@@ -588,6 +588,8 @@ pub(super) async fn create_action(
                     if pos != init_pos {
                         mdb::tag_insert_at(&mut tx, cm.id, tag_id, Some(init_pos), pos, now)
                             .await?;
+                        // `insert_at`'s `update_attribute` saves the tag again
+                        pace_saves.push(SavedTag { id: tag_id, deleted: false, position_changed: true });
                     }
                     mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
                     mdb::touch_course_conn(&mut tx, course.id, now).await?;
@@ -614,6 +616,7 @@ pub(super) async fn create_action(
         mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
     }
     tx.commit().await?;
+    super::course_paces::after_tag_saves(pool, &course, &pace_saves, now).await?;
     for topic_id in clear_topics {
         canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;
     }
@@ -719,9 +722,6 @@ pub(super) async fn update_action(
     let Param::Hash(mi) = raw_mi else {
         return Err(Fallback("module_items_api update module_item shape"));
     };
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("module_items_api update with course_paces"));
-    }
 
     let ct = tag.content_type_str();
     let title_param: Option<&str> = match mi.get("title") {
@@ -924,7 +924,21 @@ pub(super) async fn update_action(
         ));
     }
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    // A move, a publish or a submittable's rename saves more tags (the old
+    // module's list, the asset's tags) through `update_course_pace_module_items`.
+    let paced = course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await?;
+    let renames_submittable =
+        title_param.is_some() && matches!(ct, "DiscussionTopic" | "WikiPage" | "Quizzes::Quiz");
+    if paced && (moving_module || mi.contains_key("published") || renames_submittable) {
+        return Err(Fallback("module_items_api update with course_paces"));
+    }
+    // `@tag.save`, then `insert_at`'s save when the position moves
+    let mut pace_saves = vec![SavedTag { id: tag.id, deleted: false, position_changed: false }];
+    if explicit_position.is_some_and(|p| tag.position != Some(p)) {
+        pace_saves.push(SavedTag { id: tag.id, deleted: false, position_changed: true });
+    }
+
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     if moving_module {
         mdb::tag_remove_from_list(&mut tx, old_cm_id, tag.id, cur_position, now).await?;
         cur_position = None;
@@ -1027,6 +1041,7 @@ pub(super) async fn update_action(
     }
 
     tx.commit().await?;
+    super::course_paces::after_tag_saves(pool, &course, &pace_saves, now).await?;
 
     crate::master_courses::mark_downstream_if_child(
         pool,

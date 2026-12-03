@@ -119,7 +119,7 @@ async fn convert_tag_overrides_action(
     if !students.is_empty() {
         // `create!(set_type: "ADHOC")`: `set_title_if_needed` runs before any
         // student is attached
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         let oid = mdb::insert_module_override_row(
             &mut tx,
             module_id,
@@ -462,7 +462,7 @@ async fn overrides_bulk_update_action(
         }
     }
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let existing_ids = mdb::module_active_override_ids(&mut tx, module_id).await?;
     let to_delete: Vec<i64> = existing_ids
         .into_iter()
@@ -1091,7 +1091,7 @@ async fn rules_create_action(call: Call, raw_course: String, lang: Option<String
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let created = mdb::insert_conditional_release_rule(
         &mut tx,
         course.id,
@@ -1239,7 +1239,7 @@ async fn rules_update_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let updated_rule = if Some(new_trigger_id) != rule.trigger_assignment_id {
         mdb::update_conditional_release_rule_trigger(&mut tx, rule.id, new_trigger_id, now).await?
     } else {

@@ -156,9 +156,6 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
     if name.trim().is_empty() {
         return Ok(bad_request_msg(&call, "missing module name"));
     }
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules_api create with course_paces"));
-    }
 
     let unlock_at = match m.get("unlock_at") {
         None => None,
@@ -326,9 +323,6 @@ pub(super) async fn update_action(
     let Param::Hash(m) = raw_mod else {
         return Err(Fallback("context_modules_api update module shape"));
     };
-    if course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules_api update with course_paces"));
-    }
 
     let name = match m.get("name") {
         None => cm.name.clone(),
@@ -500,7 +494,15 @@ pub(super) async fn update_action(
         ));
     }
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    // Publishing saves the module's tags and assets, which run
+    // `update_course_pace_module_items`; nothing else here saves a tag.
+    if has_published_param
+        && course_has_course_paces_setting(&course)
+        && mdb::course_has_published_paces(pool, course.id).await?
+    {
+        return Err(Fallback("context_modules_api update with course_paces"));
+    }
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
 
     // 1. Apply module workflow_state + tag/asset publish/unpublish (Rails runs this before @module.update)
     let wf_changed = new_wf_state != cm.workflow_state;
@@ -880,7 +882,7 @@ pub(super) async fn move_module_position(
     target_pos: i32,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     mdb::module_insert_at(&mut tx, course_id, module_id, cur_pos, target_pos, now).await?;
     // Re-validate prerequisites of all non-deleted modules after reorder (`validate_prerequisites`)
     let mods = mdb::course_modules_not_deleted_conn(&mut tx, course_id).await?;
