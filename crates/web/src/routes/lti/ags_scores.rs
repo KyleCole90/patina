@@ -394,6 +394,12 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         _ => Fallback("AGS scores grade error"),
     };
 
+    // the module actions `submit_homework` and `grade_student` run inline
+    let module_env = crate::routes::modules::module_action::ActionEnv {
+        app: &call.app,
+        clock: &call.clock,
+        domain_root_account_id: call.domain_root_account_id.unwrap_or(adv.course.root_account_id),
+    };
     // `submit_homework` if `new_submission? && trigger_submission?`
     if is_assignment_li && new_submission && NEEDS_GRADING.contains(&activity.as_deref().unwrap_or("")) {
         let listed = SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str());
@@ -420,7 +426,9 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         if existing_sub.as_ref().is_some_and(|s| s.score.is_some() && !s.grader_id.is_some_and(|g| g < 0)) {
             return Err(Fallback("AGS scores submit over a human grade"));
         }
-        sg::submit_homework(pool, asg.id, user, &opts, now).await.map_err(grade_err)?;
+        crate::routes::modules::module_action::with_module_actions_env(module_env, sg::submit_homework(pool, asg.id, user, &opts, now))
+            .await?
+            .map_err(grade_err)?;
     }
     // `update_or_create_result`: `score_submission`
     let submission_id = if is_assignment_li {
@@ -447,7 +455,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             request_id: &request_id,
         };
         // `rescue Assignment::GradeError => e`: 422 with its message
-        let ids = match sg::grade_student(pool, asg.id, user, &opts, now).await {
+        let graded = crate::routes::modules::module_action::with_module_actions_env(module_env, sg::grade_student(pool, asg.id, user, &opts, now));
+        let ids = match graded.await? {
             Ok(ids) => ids,
             Err(sg::GradeError::BadRequest(m) | sg::GradeError::Forbidden(m)) => return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, &m)),
             Err(e) => return Err(grade_err(e)),
