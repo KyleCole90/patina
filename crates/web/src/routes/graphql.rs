@@ -11,6 +11,8 @@
 
 mod doc;
 mod helpers;
+mod raised;
+mod variables;
 mod introspection;
 mod ops_batch2;
 mod ops_batch3;
