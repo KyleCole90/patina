@@ -714,11 +714,12 @@ pub async fn get_or_create_unfiled_folder(
     }
     let pos = next_folder_position(pool, root.id).await?;
     let full_name = format!("{}/unfiled", root.name.as_deref().unwrap_or(""));
-    sqlx::query_as::<_, FolderRow>(&format!(
+    // `save!`: locked stays NULL; after_save `touch_context`
+    let f = sqlx::query_as::<_, FolderRow>(&format!(
         "INSERT INTO public.folders
             (name, full_name, context_type, context_id, parent_folder_id,
              workflow_state, locked, position, root_account_id, created_at, updated_at)
-         VALUES ('unfiled', $1, $2, $3, $4, 'visible', false, $5, $6, $7, $7)
+         VALUES ('unfiled', $1, $2, $3, $4, 'visible', NULL, $5, $6, $7, $7)
          RETURNING {FOLDER_COLS}"
     ))
     .bind(full_name)
@@ -729,7 +730,9 @@ pub async fn get_or_create_unfiled_folder(
     .bind(root_account_id)
     .bind(now)
     .fetch_one(pool)
-    .await
+    .await?;
+    touch_context(pool, context_type, context_id, now).await?;
+    Ok(f)
 }
 
 /// `Folder.unique_folder(context, unique_type, default_name)`
@@ -2686,6 +2689,17 @@ pub async fn user_has_account_users(pool: &PgPool, user_id: i64) -> Result<bool,
         .bind(user_id)
         .fetch_one(pool)
         .await
+}
+
+/// Whether the user has an active `account_users` row on this account.
+pub async fn user_is_direct_account_user(pool: &PgPool, account_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.account_users WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active')",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Whether the user has an active pseudonym on the account (`SisPseudonym.for(..., require_sis: false)`).

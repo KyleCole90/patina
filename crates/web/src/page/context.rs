@@ -65,6 +65,9 @@ pub struct LoadOpts {
     /// A course `time_zone` other than UTC: the shell sets
     /// `ENV.CONTEXT_TIMEZONE`; the page must format any course-zone times.
     pub time_zone: bool,
+    /// Skip `set_badge_counts_for` until the caller calls
+    /// [`CourseShell::set_badge`] (courses#show, which skips get_context).
+    pub defer_badge: bool,
 }
 
 /// An account page's `@context`.
@@ -241,6 +244,15 @@ impl CourseShell {
         Self::load_with(req, shell, id, extra, LoadOpts::default()).await
     }
 
+    /// The badge a `defer_badge` load skipped.
+    pub async fn set_badge(&mut self, req: &Req, shell: &Shell) -> Result<(), Fallback> {
+        let badge = badge_for(req, shell, self.course.id, self.env.is_student).await?;
+        if let Some(c) = self.env.course.as_mut() {
+            c.badge = badge;
+        }
+        Ok(())
+    }
+
     /// [`CourseShell::load`] with the course kinds a handler has ported opted in.
     /// A handler that sets `horizon` must apply its own `horizon_course?` branches.
     pub async fn load_opts(req: &Req, shell: &Shell, id: i64, extra: &[&'static str], opts: LoadOpts) -> Result<CourseShell, Fallback> {
@@ -267,7 +279,7 @@ impl CourseShell {
         extra: &[&'static str],
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
-        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, time_zone: allow_tz } = opts;
+        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, time_zone: allow_tz, defer_badge } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
@@ -402,8 +414,9 @@ impl CourseShell {
         } else {
             nav::course_tabs(&cf, &can)
         };
-        // `sortable_tabs` on the settings page (plain courses only)
-        let mut reorder_tabs = (!k5_enabled && !horizon).then(|| nav::course_tabs_for_reordering(&cf, &can));
+        // `sortable_tabs` on the settings page (K-5 subject courses build
+        // their own from `course_subject_tabs`; homerooms have none)
+        let mut reorder_tabs = (!k5_enabled).then(|| nav::course_tabs_for_reordering(&cf, &can, horizon));
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {
@@ -424,37 +437,9 @@ impl CourseShell {
             .collect();
         let is_observer = !user_course_enrollments.is_empty()
             && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
-        // set_badge_counts_for, for a user: Rails creates the row on a first visit and
-        // refreshes stale non-zero rows after the 30-minute TTL.
-        let now = req.ctx.clock.now_naive();
-        // `@set_badge_counts` is set only for an HTML request
-        let badge = if shell.anonymous || !req.html_format {
-            None
-        } else {
-            Some(match db::badge_count(pool, id, me).await? {
-            Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
-            Some(b) => {
-                let count = if is_student {
-                    db::unread_submission_count(pool, id, me).await?
-                } else {
-                    0
-                };
-                if count != b.unread_count {
-                    db::update_badge_count(pool, id, me, count, now).await?;
-                }
-                count
-            }
-            None => {
-                let count = if is_student {
-                    db::unread_submission_count(pool, id, me).await?
-                } else {
-                    0
-                };
-                db::upsert_badge_count(pool, id, me, count, shell.root.id, now).await?;
-                count
-            }
-        })
-        };
+        // `@set_badge_counts` comes from get_context; courses#show sets it
+        // only once authorized (`defer_badge`, then `set_badge`)
+        let badge = if defer_badge { None } else { badge_for(req, shell, id, is_student).await? };
         let account_chain = chain(&facts, course.account_id);
         let is_admin = facts.account_users.iter().any(|au| {
             au.active && au.user == UserId(me) && account_chain.contains(&au.account.0)
@@ -1320,7 +1305,7 @@ async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], cours
 const ADMIN_ANALYTICS: &str = "admin-analytics";
 
 /// What [`tool_tabs`] reads besides the tools.
-pub(super) struct ToolGate {
+pub(crate) struct ToolGate {
     /// With the root's `lti_registrations_next`, the 1.3 deployments an
     /// available `Lti::ContextControl` keeps
     /// (`ToolFinderUtils.filter_by_unavailable_context_controls`).
@@ -1413,7 +1398,7 @@ impl<'a> ToolSettings<'a> {
 
 /// `required_permissions` of every tool `scope` keeps with the placement,
 /// as the rights `M` names: the ones [`tool_tabs`]'s `granted` reads.
-pub(super) fn tool_permissions<M: Model>(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> bool) -> Vec<&'static str> {
+pub(crate) fn tool_permissions<M: Model>(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> bool) -> Vec<&'static str> {
     let mut out = vec![];
     for t in tools.iter().filter(|t| scope(t) && t.placements.iter().any(|p| p == placement)) {
         if let Ok(Some(perms)) = ToolSettings::new(t, placement).str("required_permissions") {
@@ -1423,12 +1408,65 @@ pub(super) fn tool_permissions<M: Model>(tools: &[NavTool], placement: &str, sco
     out
 }
 
+/// A course's or account's place for the tabs API: the course (if any) and
+/// its account chain, leaf first.
+pub(crate) struct ToolScope<'a> {
+    pub course: Option<i64>,
+    pub chain: &'a [i64],
+}
+
+impl ToolScope<'_> {
+    fn has(&self, t: &NavTool) -> bool {
+        (t.context_type == "Course" && Some(t.context_id) == self.course)
+            || (t.context_type == "Account" && self.chain.contains(&t.context_id))
+    }
+}
+
+/// The rights `required_permissions` names on the scope's `placement`
+/// tools, for a caller outside the page shell (the tabs API).
+pub(crate) fn scope_tool_rights<M: Model>(tools: &[NavTool], placement: &str, scope: &ToolScope) -> Vec<&'static str> {
+    tool_permissions::<M>(tools, placement, |t| scope.has(t))
+}
+
+/// What `tabs_available` adds for the scope's `placement` tools
+/// (`external_tool_tabs`, `lti_apps_tabs`, the Item Banks relabel), as
+/// the page shell computes them, and which of them are quiz LTI tools.
+/// `lti_next`: the root's `lti_registrations_next`; `analytics`:
+/// `analytics_2` on a course, `admin_analytics` on an account.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scope_tool_tabs(
+    pool: &canvas_db::PgPool,
+    tools: &[NavTool],
+    placement: &str,
+    scope: &ToolScope<'_>,
+    lti_next: bool,
+    analytics: bool,
+    sub_account: bool,
+    locale: &str,
+    granted: impl Fn(&str) -> bool,
+) -> Result<(Vec<ToolTab>, Vec<i64>), Fallback> {
+    let deployments = if lti_next {
+        let mut root_first = scope.chain.to_vec();
+        root_first.reverse();
+        Some(control_deployments(pool, &root_first, scope.course).await?)
+    } else {
+        None
+    };
+    let gate = ToolGate { deployments, analytics };
+    let mut tabs = tool_tabs(tools, placement, gate, locale, sub_account, granted, |t| scope.has(t))?;
+    let (ctx_type, id) = scope.course.map_or(("Account", scope.chain[0]), |c| ("Course", c));
+    tabs.extend(lti2_tabs(pool, ctx_type, id, scope.chain, placement).await?);
+    relabel_item_banks(&mut tabs, locale);
+    let quiz = quiz_lti_tabs(tools, &tabs);
+    Ok((tabs, quiz))
+}
+
 /// `Lti::ExternalToolTab#tabs` for the tools `scope` keeps that have the
 /// placement and pass `permission_given?` (`granted`, a right of the
 /// context) and `feature_flag_enabled?`, sorted by id.
 /// `sub_account`: `Account#external_tool_tabs` drops `root_account_only` tools.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tool_tabs(
+pub(crate) fn tool_tabs(
     tools: &[NavTool],
     placement: &str,
     gate: ToolGate,
@@ -1808,4 +1846,39 @@ fn bedrock_client_present() -> Result<bool, Fallback> {
         }))
     });
     found.ok_or(Fallback("smart_search bedrock credentials"))
+}
+
+/// `set_badge_counts_for`, for a user: Rails creates the row on a first visit
+/// and refreshes stale non-zero rows after the 30-minute TTL. `@set_badge_counts`
+/// is set only for an HTML request.
+async fn badge_for(req: &Req, shell: &Shell, id: i64, is_student: bool) -> Result<Option<i32>, Fallback> {
+    if shell.anonymous || !req.html_format {
+        return Ok(None);
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    Ok(Some(match db::badge_count(pool, id, me).await? {
+            Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
+            Some(b) => {
+                let count = if is_student {
+                    db::unread_submission_count(pool, id, me).await?
+                } else {
+                    0
+                };
+                if count != b.unread_count {
+                    db::update_badge_count(pool, id, me, count, now).await?;
+                }
+                count
+            }
+            None => {
+                let count = if is_student {
+                    db::unread_submission_count(pool, id, me).await?
+                } else {
+                    0
+                };
+                db::upsert_badge_count(pool, id, me, count, shell.root.id, now).await?;
+                count
+            }
+        }))
 }

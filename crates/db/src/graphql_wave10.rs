@@ -265,7 +265,7 @@ pub async fn insert_gql_discussion_topic(
          (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
           root_account_id, created_at, updated_at, sort_order, summary_enabled, \
           show_pinned_entries, has_unread_pinned_entry) \
-         VALUES ($1, $2, 0, 'read', $3, $4, $5, $5, 'inherit', FALSE, FALSE, FALSE)",
+         VALUES ($1, $2, 0, 'read', $3, $4, $5, $5, 'inherit', FALSE, TRUE, FALSE)",
     )
     .bind(id)
     .bind(inp.user_id)
@@ -288,7 +288,7 @@ pub async fn insert_gql_discussion_topic(
              (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
               root_account_id, created_at, updated_at, sort_order, summary_enabled, \
               show_pinned_entries, has_unread_pinned_entry) \
-             SELECT $1, u.uid, 0, 'unread', FALSE, $2, $3, $3, 'inherit', FALSE, FALSE, FALSE \
+             SELECT $1, u.uid, 0, 'unread', FALSE, $2, $3, $3, 'inherit', FALSE, TRUE, FALSE \
              FROM UNNEST($4::bigint[]) AS u(uid) \
              ON CONFLICT (discussion_topic_id, user_id) DO NOTHING",
         )

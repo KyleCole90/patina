@@ -1803,7 +1803,7 @@ pub async fn upsert_topic_participant(
              (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
               root_account_id, created_at, updated_at, sort_order, summary_enabled, \
               show_pinned_entries, has_unread_pinned_entry) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'inherit', $8, FALSE, FALSE)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'inherit', $8, TRUE, FALSE)",
         )
         .bind(u.topic_id)
         .bind(u.user_id)
@@ -3831,7 +3831,7 @@ pub async fn insert_discussion_topic(
          (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
           root_account_id, created_at, updated_at, sort_order, summary_enabled, \
           show_pinned_entries, has_unread_pinned_entry) \
-         VALUES ($1, $2, 0, 'read', $5, $3, $4, $4, 'inherit', FALSE, FALSE, FALSE)",
+         VALUES ($1, $2, 0, 'read', $5, $3, $4, $4, 'inherit', FALSE, TRUE, FALSE)",
     )
     .bind(id)
     .bind(inp.user_id)
@@ -3847,7 +3847,7 @@ pub async fn insert_discussion_topic(
              (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
               root_account_id, created_at, updated_at, sort_order, summary_enabled, \
               show_pinned_entries, has_unread_pinned_entry) \
-             SELECT $1, u.uid, 0, 'unread', FALSE, $2, $3, $3, 'inherit', FALSE, FALSE, FALSE \
+             SELECT $1, u.uid, 0, 'unread', FALSE, $2, $3, $3, 'inherit', FALSE, TRUE, FALSE \
              FROM UNNEST($4::bigint[]) AS u(uid) \
              ON CONFLICT (discussion_topic_id, user_id) DO NOTHING",
         )
@@ -4587,7 +4587,7 @@ pub async fn duplicate_discussion_topic(
          (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
           root_account_id, created_at, updated_at, sort_order, summary_enabled, \
           show_pinned_entries, has_unread_pinned_entry) \
-         VALUES ($1, $2, 0, 'read', TRUE, $3, $4, $4, 'inherit', FALSE, FALSE, FALSE)",
+         VALUES ($1, $2, 0, 'read', TRUE, $3, $4, $4, 'inherit', FALSE, TRUE, FALSE)",
     )
     .bind(id)
     .bind(user_id)
@@ -5083,7 +5083,7 @@ pub async fn refresh_subtopics(
                        EXISTS (SELECT 1 FROM public.group_memberships gm \
                                WHERE gm.group_id = t.context_id AND gm.user_id = t.user_id \
                                  AND gm.workflow_state = 'accepted'), \
-                       t.root_account_id, $2, $2, 'inherit', FALSE, FALSE, FALSE \
+                       t.root_account_id, $2, $2, 'inherit', FALSE, TRUE, FALSE \
                      FROM public.discussion_topics t WHERE t.id = $1 AND t.user_id IS NOT NULL",
                 )
                 .bind(cid)

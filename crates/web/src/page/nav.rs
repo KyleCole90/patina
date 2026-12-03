@@ -611,8 +611,9 @@ pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
 
 /// `Course#tabs_available(user, for_reordering: true)`, as the settings
 /// page's `sortable_tabs` reads it: no access filters, so hidden tools stay.
-pub fn course_tabs_for_reordering(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    course_tabs_full(c, can, false, false, true, vec![])
+/// `horizon`: `Course.horizon_course_nav_tabs`.
+pub fn course_tabs_for_reordering(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool) -> Vec<Tab> {
+    course_tabs_full(c, can, horizon, false, true, vec![])
 }
 
 /// [`course_tabs`] for the tabs API (`tabs_available(api: true)`): hidden

@@ -2714,11 +2714,11 @@ pub async fn grade_summary_submissions(
                 s.student_entered_score::float8 AS student_entered_score,
                 s.attachment_ids, s.grader_id, s.turnitin_data
          FROM public.submissions s
-         JOIN public.assignments a ON a.id = s.assignment_id
-         WHERE a.context_type = 'Course' AND a.context_id = $1
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.course_id = $1 AND s.workflow_state <> 'deleted'
            AND a.workflow_state != 'deleted'
            AND s.user_id = $2
-         ORDER BY s.id ASC",
+         ORDER BY s.updated_at DESC",
     )
     .bind(course_id)
     .bind(student_id)
