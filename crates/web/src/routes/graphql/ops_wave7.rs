@@ -1883,7 +1883,16 @@ pub(super) fn safe_entry_html(s: &str, req_host: &str) -> bool {
     stack.is_empty()
 }
 
+/// A string scalar as Psych writes it after `key: `: plain or quoted by
+/// Psych's rules (`canvas_core::yaml::encode`), or double-quoted when Psych
+/// would need a multi-line block.
 fn yaml_quote_str(s: &str) -> String {
+    let doc = canvas_core::yaml::encode(&canvas_core::yaml::Value::Str(s.to_string()));
+    if let Some(body) = doc.strip_prefix("--- ").and_then(|b| b.strip_suffix('\n')) {
+        if !body.contains('\n') {
+            return body.to_string();
+        }
+    }
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

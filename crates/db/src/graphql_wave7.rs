@@ -357,7 +357,7 @@ pub async fn create_entry_participants(
     user_id: i64,
     root_account_id: i64,
     root_topic_group_category_id: Option<i64>,
-    topic_summary_enabled: bool,
+    _topic_summary_enabled: bool,
     subscribe_author: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
@@ -416,9 +416,8 @@ pub async fn create_entry_participants(
             sqlx::query(
                 "INSERT INTO public.discussion_topic_participants \
                  (discussion_topic_id, user_id, root_account_id, unread_entry_count, \
-                  workflow_state, subscribed, summary_enabled, sort_order, \
-                  show_pinned_entries, has_unread_pinned_entry, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, 'unread', $5, $6, 'inherit', false, false, $7, $7) \
+                  workflow_state, subscribed, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, 'unread', $5, $6, $6) \
                  ON CONFLICT (discussion_topic_id, user_id) DO NOTHING",
             )
             .bind(topic_id)
@@ -426,7 +425,6 @@ pub async fn create_entry_participants(
             .bind(root_account_id)
             .bind(new_count)
             .bind(subscribe_author)
-            .bind(topic_summary_enabled)
             .bind(now)
             .execute(pool)
             .await?;
