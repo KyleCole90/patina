@@ -338,3 +338,54 @@ pub async fn not_found_page(
     res.extensions_mut().insert(crate::page::FlashSwept);
     Ok(res)
 }
+
+/// [`not_found_page`] for a `RecordNotFound` raised after `@context` was set
+/// (the context exists, a record under it doesn't): the 404 message in the
+/// context's layout. `p` is the page as the `before_action`s left it: the
+/// context (`CourseShell::page` and the like), their `js_env`, the active
+/// tab. The rescue clears the crumbs. HTML only; anything else falls back.
+pub async fn not_found_in_context(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    headers: &axum::http::HeaderMap,
+    mut p: crate::page::Page,
+) -> Result<Response, Fallback> {
+    use axum::http::HeaderValue;
+    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    if hv(header::REFERER).is_some() {
+        return Err(Fallback("404 page with a referer"));
+    }
+    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("404 page session state"));
+    }
+    let accept = hv(header::ACCEPT).unwrap_or("*/*");
+    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+        return Err(Fallback("404 page format"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
+    let l = shell.locale.as_str();
+    p.title = Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]));
+    p.js_bundles = vec!["not_found_index"];
+    p.css_bundles = vec!["not_found_index"];
+    p.content = format!(
+        "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
+        crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
+    );
+    p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
+    // `clear_crumbs`
+    p.crumbs.clear();
+    p.crumb_ids.clear();
+    p.context_crumbs = 0;
+    let mut res = crate::page::render(req, shell, p).await?;
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    let h = res.headers_mut();
+    h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.remove(header::PRAGMA);
+    sess.delete("flash");
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(res)
+}
