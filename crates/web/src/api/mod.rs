@@ -10,6 +10,7 @@ pub mod locale;
 pub mod json;
 pub mod paginate;
 pub mod params;
+pub mod raised;
 
 use std::future::Future;
 
