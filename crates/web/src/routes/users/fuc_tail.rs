@@ -69,16 +69,21 @@ async fn destroy_action(call: Call, raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // `remove_from_root_account(:all)`: the port covers users with only
-    // logins, account admin rows, channels and filters; anything that
-    // cascades further (enrollments, groups, observers, eportfolios) is
-    // left to Rails before the first write
+    // `remove_from_root_account(:all)`: logins, account admin rows,
+    // channels and filters, student enrollments and group memberships;
+    // observers, eportfolios and enrollment callbacks with further side
+    // effects are left to Rails before the first write
     let scope = ddb::destroy_scope(pool, target).await?;
     if scope.cascades {
-        return Err(Fallback("users#destroy enrollment or group cascade"));
+        if let Some(reason) = canvas_db::fuc_tail3_rows::user_destroy_unported(pool, target).await? {
+            return Err(Fallback(reason));
+        }
     }
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
+    if scope.cascades {
+        canvas_db::fuc_tail3_rows::delete_user_enrollments_and_memberships(&mut tx, target, now).await?;
+    }
     for p in &scope.pseudonyms {
         let mut raw = [0u8; 15];
         getrandom::fill(&mut raw).map_err(|_| Fallback("random token"))?;
