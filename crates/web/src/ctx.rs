@@ -397,6 +397,11 @@ impl Ctx {
         if let (Some(rc), Some(sid)) = (rc, &session_id) {
             rc.load_session_id(sid);
         }
+        crate::after_write::note_who(
+            login.as_ref().map(|l| l.user.id),
+            domain_root_account.id,
+            session_id.clone(),
+        );
         // `get_context`'s course
         let context_course =
             activity::resolve_course_id(app, &parts.method, parts.uri.path(), is_xhr, domain_root_account.id).await?;

@@ -41,6 +41,11 @@ impl RequestContext {
         self.with(|i| i.id.clone())
     }
 
+    /// The meta headers added so far (`RequestContext::Generator`'s, mid-action).
+    pub(crate) fn meta(&self) -> String {
+        self.with(|i| i.meta.clone())
+    }
+
     /// `add_meta_header`: a blank value adds nothing.
     pub fn add_meta(&self, name: &str, value: impl Display) {
         let v = value.to_string();
@@ -102,7 +107,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
     }
     req.extensions_mut().insert(rc.clone());
-    let mut res = next.run(req).await;
+    let mut res = crate::after_write::scope(next.run(req)).await;
     if res.extensions().get::<Proxied>().is_some() {
         return res;
     }

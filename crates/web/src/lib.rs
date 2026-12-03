@@ -1,6 +1,7 @@
 //! The axum app. Routes in `routes::table` are served here; every other
 //! request goes to Rails through `proxy`, unchanged.
 
+mod after_write;
 pub mod api;
 mod browser_support;
 mod canvas_http;

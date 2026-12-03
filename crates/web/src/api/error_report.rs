@@ -234,6 +234,29 @@ pub async fn log_for(
     log_for_team_fmt(pool, now, who, parts, raised, request_context_id, "unknown", false).await
 }
 
+/// [`log_for`] with the owning team (`inst.team`).
+pub async fn log_for_team(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    who: &Who,
+    parts: &Parts,
+    raised: &Raised<'_>,
+    request_context_id: &str,
+    team: &str,
+) -> Result<i64, canvas_db::Error> {
+    log_for_team_fmt(
+        pool,
+        now,
+        who,
+        parts,
+        raised,
+        request_context_id,
+        team,
+        false,
+    )
+    .await
+}
+
 async fn log_for_team_fmt(
     pool: &canvas_db::PgPool,
     now: chrono::NaiveDateTime,
@@ -388,11 +411,15 @@ mod tests {
 }
 
 /// `request.path_parameters` from the check suite's route table
-/// (`rust/docs/route-actions.tsv`): API routes put their `format: "json"`
+/// (`rust/docs/route-actions.tsv`, then `rust/oracle/route-coverage.tsv`): API routes put their `format: "json"`
 /// default first; a `.json` suffix elsewhere comes last. Empty when no
 /// route matches.
 pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
-    static TABLE: &str = include_str!("../../../../docs/route-actions.tsv");
+    // the suite's routes, then the full list (a tie keeps the first)
+    static TABLES: [&str; 2] = [
+        include_str!("../../../../docs/route-actions.tsv"),
+        include_str!("../../../../oracle/route-coverage.tsv"),
+    ];
     let method = parts.method.as_str();
     let raw = parts.uri.path();
     let api = raw.starts_with("/api/");
@@ -402,7 +429,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     };
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut best: Option<(usize, Vec<(String, String)>, &str)> = None;
-    for line in TABLE.lines().skip(1) {
+    for line in TABLES.iter().flat_map(|t| t.lines().skip(1)) {
         let mut cols = line.split('\t');
         let (Some(m), Some(pat), Some(ca)) = (cols.next(), cols.next(), cols.next()) else { continue };
         if m != method || pat.contains('(') {

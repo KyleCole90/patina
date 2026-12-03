@@ -57,8 +57,9 @@ impl Fallback {
     pub const AFTER_WRITE: Fallback = Fallback("error after a write");
 
     /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
-    pub fn after_write(e: impl std::fmt::Debug) -> Fallback {
+    pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
         tracing::error!(error = ?e, "error after a write");
+        crate::after_write::note_error(&e, &e);
         Fallback::AFTER_WRITE
     }
 }

@@ -1,0 +1,292 @@
+//! Rails' answer to an exception raised after the action already wrote
+//! ([`crate::api::Fallback::AFTER_WRITE`]): the rows stay (a controller
+//! action isn't one transaction), `Canvas::Errors.capture` writes an
+//! `ErrorReport`, and `rescue_action_in_api` renders the 500 with its id.
+//! Proxying instead would make Rails redo the writes.
+//!
+//! [`scope`] wraps each request. `Ctx::build` notes who is asking
+//! ([`note_who`]) and `Fallback::after_write` notes the error ([`note_error`]),
+//! so [`respond`] can write the report from the request parts alone.
+
+use std::any::Any;
+use std::cell::RefCell;
+
+use axum::body::{Body, to_bytes};
+use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::AppState;
+use crate::api::error_report::{self, Raised, Who};
+
+#[derive(Default)]
+struct State {
+    /// `@current_user`, `@domain_root_account` and the session's id.
+    who: Option<(Option<i64>, i64, Option<String>)>,
+    /// `exception.class.name` and the report's message.
+    raised: Option<(String, String)>,
+}
+
+tokio::task_local! {
+    static STATE: RefCell<State>;
+}
+
+/// Runs a request with room for [`note_who`] and [`note_error`].
+pub async fn scope<F: std::future::Future>(f: F) -> F::Output {
+    STATE.scope(RefCell::new(State::default()), f).await
+}
+
+pub(crate) fn note_who(user_id: Option<i64>, account_id: i64, session_id: Option<String>) {
+    let _ = STATE.try_with(|s| s.borrow_mut().who = Some((user_id, account_id, session_id)));
+}
+
+/// The first error behind a request's `AFTER_WRITE`.
+pub(crate) fn note_error(e: &dyn Any, debug: &dyn std::fmt::Debug) {
+    let _ = STATE.try_with(|s| {
+        let mut s = s.borrow_mut();
+        if s.raised.is_none() {
+            s.raised = Some(describe(e, debug));
+        }
+    });
+}
+
+/// The class and `ErrorReport` message Rails would have for `e`.
+fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
+    let sql = e.downcast_ref::<canvas_db::Error>().or_else(|| match e
+        .downcast_ref::<canvas_jobs::queue::EnqueueError>(
+    ) {
+        Some(canvas_jobs::queue::EnqueueError::Db(e)) => Some(e),
+        _ => None,
+    });
+    if let Some(p) = sql.and_then(canvas_db::pg_error::parts) {
+        // libpq's `PQresultErrorMessage`; `ActiveRecord::StatementInvalid`
+        // prefixes the `PG::Error` class, and the report adds its cause
+        let mut pg = format!("ERROR:  {}\n", p.message);
+        for (label, v) in [
+            ("DETAIL", &p.detail),
+            ("HINT", &p.hint),
+            ("CONTEXT", &p.context),
+        ] {
+            if let Some(v) = v {
+                pg.push_str(&format!("{label}:  {v}\n"));
+            }
+        }
+        let (ar, pg_class) = classes(&p.code);
+        return (ar.to_string(), format!("{pg_class}: {pg} caused by {pg}"));
+    }
+    if let Some(canvas_jobs::queue::EnqueueError::Invalid(m)) =
+        e.downcast_ref::<canvas_jobs::queue::EnqueueError>()
+    {
+        return ("ArgumentError".into(), m.to_string());
+    }
+    ("RuntimeError".into(), format!("{debug:?}"))
+}
+
+/// `ActiveRecord`'s exception class and `PG`'s for a SQLSTATE.
+fn classes(code: &str) -> (&'static str, &'static str) {
+    match code {
+        "23505" => ("ActiveRecord::RecordNotUnique", "PG::UniqueViolation"),
+        "23503" => ("ActiveRecord::InvalidForeignKey", "PG::ForeignKeyViolation"),
+        "23502" => ("ActiveRecord::NotNullViolation", "PG::NotNullViolation"),
+        "23514" => ("ActiveRecord::StatementInvalid", "PG::CheckViolation"),
+        "40P01" => ("ActiveRecord::Deadlocked", "PG::TRDeadlockDetected"),
+        "40001" => (
+            "ActiveRecord::SerializationFailure",
+            "PG::TRSerializationFailure",
+        ),
+        "22001" => (
+            "ActiveRecord::ValueTooLong",
+            "PG::StringDataRightTruncation",
+        ),
+        "22003" => ("ActiveRecord::RangeError", "PG::NumericValueOutOfRange"),
+        "57014" => ("ActiveRecord::QueryCanceled", "PG::QueryCanceled"),
+        "55P03" => ("ActiveRecord::LockWaitTimeout", "PG::LockNotAvailable"),
+        "P0001" => ("ActiveRecord::StatementInvalid", "PG::RaiseException"),
+        _ => ("ActiveRecord::StatementInvalid", "PG::Error"),
+    }
+}
+
+/// `CodeOwnership.for_backtrace`, read as the team owning the action's
+/// controller file (`config/teams/*.yml`), else `unknown`.
+fn team(controller: &str) -> String {
+    const TEAMS: &[&str] = &[
+        include_str!("../../../../config/teams/evaluate.yml"),
+        include_str!("../../../../config/teams/learning-experience.yml"),
+        include_str!("../../../../config/teams/quizzes.yml"),
+        include_str!("../../../../config/teams/rich-content-experience.yml"),
+        include_str!("../../../../config/teams/vice.yml"),
+    ];
+    let file = format!("app/controllers/{controller}_controller.rb");
+    for t in TEAMS {
+        let name = t
+            .lines()
+            .find_map(|l| l.strip_prefix("name:"))
+            .map(str::trim);
+        let owns = t
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- "))
+            .any(|g| glob(g.trim(), &file));
+        if let (Some(name), true) = (name, owns) {
+            return name.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// A `File.fnmatch` glob: `**/` any directories, `*` within one segment.
+fn glob(pat: &str, path: &str) -> bool {
+    if let Some(rest) = pat.strip_prefix("**/") {
+        return glob(rest, path) || path.split_once('/').is_some_and(|(_, p)| glob(pat, p));
+    }
+    match pat.split_once('*') {
+        None => pat == path,
+        Some((pre, post)) => {
+            let Some(rest) = path.strip_prefix(pre) else {
+                return false;
+            };
+            (0..=rest.len())
+                .take_while(|&i| !rest[..i].contains('/'))
+                .any(|i| rest.is_char_boundary(i) && glob(post, &rest[i..]))
+        }
+    }
+}
+
+/// `@context` from the route (`get_context`'s params): `t=…;i=…;`.
+fn context_meta(path_params: &[(String, String)]) -> String {
+    for (k, t) in [
+        ("course_id", "Course"),
+        ("group_id", "Group"),
+        ("account_id", "Account"),
+        ("user_id", "User"),
+    ] {
+        if let Some((_, v)) = path_params.iter().find(|(n, _)| n == k) {
+            return format!("t={t};i={v};");
+        }
+    }
+    String::new()
+}
+
+/// Writes the `ErrorReport` and renders Rails' 500.
+pub(crate) async fn respond(app: &AppState, parts: &Parts, body: Body) -> Response {
+    tracing::error!(method = %parts.method, path = parts.uri.path(), "500 after a write");
+    let api = parts.uri.path().starts_with("/api/");
+    let id = match report(app, parts, body).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = ?e, "error report after a write");
+            None
+        }
+    };
+    if api {
+        let mut body = serde_json::json!({
+            "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }],
+        });
+        if let Some(id) = id {
+            body["error_report_id"] = id.into();
+        }
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            body.to_string(),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "Internal Server Error",
+        )
+            .into_response()
+    }
+}
+
+async fn report(
+    app: &AppState,
+    parts: &Parts,
+    body: Body,
+) -> Result<Option<i64>, canvas_db::Error> {
+    let Ok((who, raised)) = STATE.try_with(|s| {
+        let s = s.borrow();
+        (s.who.clone(), s.raised.clone())
+    }) else {
+        return Ok(None);
+    };
+    let (Some((user_id, account_id, session_id)), Some((class, message))) = (who, raised) else {
+        return Ok(None);
+    };
+    let rc = parts
+        .extensions
+        .get::<crate::request_context::RequestContext>();
+    let path_params = error_report::route_path_parameters(parts);
+    let mut meta = rc.map(|rc| rc.meta()).unwrap_or_default();
+    meta.push_str(&context_meta(&path_params));
+    let controller = path_params
+        .iter()
+        .find(|(k, _)| k == "controller")
+        .map_or("", |(_, v)| v.as_str());
+    let form = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    let request_parameters = if form {
+        error_report::inspect_form(&bytes)
+    } else {
+        "{}".to_string()
+    };
+    let pp: Vec<(&str, &str)> = path_params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let raised = Raised {
+        class: &class,
+        message: &message,
+        response_code: 500,
+        meta_headers: &meta,
+        path_parameters: &pp,
+        request_parameters: &request_parameters,
+        json: parts.uri.path().starts_with("/api/"),
+    };
+    let who = Who {
+        user_id,
+        account_id,
+        session_id,
+    };
+    let request_context_id = rc
+        .map(|rc| rc.id())
+        .unwrap_or_else(error_report::request_context_id);
+    let pool = app.db.default_pool();
+    let now = crate::ctx::request_clock(app, &parts.headers).now_naive();
+    error_report::log_for_team(
+        pool,
+        now,
+        &who,
+        parts,
+        &raised,
+        &request_context_id,
+        &team(controller),
+    )
+    .await
+    .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_and_teams() {
+        assert!(glob(
+            "app/controllers/discussion*_controller.rb",
+            "app/controllers/discussion_topics_api_controller.rb"
+        ));
+        assert!(!glob(
+            "app/controllers/discussion*_controller.rb",
+            "app/controllers/x/discussion_controller.rb"
+        ));
+        assert!(glob("**/foo.rb", "a/b/foo.rb"));
+        assert_eq!(team("discussion_topics_api"), "vice");
+        assert_eq!(team("no_such"), "unknown");
+    }
+}

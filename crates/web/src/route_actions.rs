@@ -1,10 +1,12 @@
 //! `request.path_parameters[:controller]` / `[:action]` for a request, read
 //! from `docs/route-actions.tsv` (the Rails routes the check suite reaches).
-//! `None` for a route the table doesn't list.
+//! A route the suite never reached falls back to the full Rails route list
+//! (`oracle/route-coverage.tsv`); `None` for a route neither lists.
 
 use std::sync::OnceLock;
 
 const TSV: &str = include_str!("../../../docs/route-actions.tsv");
+const ALL: &str = include_str!("../../../oracle/route-coverage.tsv");
 
 struct Route {
     method: &'static str,
@@ -13,20 +15,31 @@ struct Route {
     action: &'static str,
 }
 
-fn table() -> &'static [Route] {
-    static TABLE: OnceLock<Vec<Route>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        TSV.lines()
-            .skip(1)
-            .filter_map(|l| {
-                let mut f = l.split('\t');
-                let (method, path, ca) = (f.next()?, f.next()?, f.next()?);
-                let (controller, action) = ca.split_once('#')?;
-                let path = path.split('(').next()?;
-                Some(Route { method, segments: path.trim_matches('/').split('/').collect(), controller, action })
+fn parse(tsv: &'static str) -> Vec<Route> {
+    tsv.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (method, path, ca) = (f.next()?, f.next()?, f.next()?);
+            let (controller, action) = ca.split_once('#')?;
+            let path = path.split('(').next()?;
+            Some(Route {
+                method,
+                segments: path.trim_matches('/').split('/').collect(),
+                controller,
+                action,
             })
-            .collect()
-    })
+        })
+        .collect()
+}
+
+fn tables() -> [&'static [Route]; 2] {
+    static SUITE: OnceLock<Vec<Route>> = OnceLock::new();
+    static FULL: OnceLock<Vec<Route>> = OnceLock::new();
+    [
+        SUITE.get_or_init(|| parse(TSV)),
+        FULL.get_or_init(|| parse(ALL)),
+    ]
 }
 
 /// The (controller, action) whose route matches; literal segments beat
@@ -34,7 +47,15 @@ fn table() -> &'static [Route] {
 pub(crate) fn find(method: &str, path: &str) -> Option<(&'static str, &'static str)> {
     let path = path.strip_suffix(".json").unwrap_or(path);
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
-    table()
+    tables().into_iter().find_map(|t| find_in(t, method, &segs))
+}
+
+fn find_in(
+    table: &'static [Route],
+    method: &str,
+    segs: &[&str],
+) -> Option<(&'static str, &'static str)> {
+    table
         .iter()
         .filter(|r| r.method == method)
         .filter_map(|r| {
@@ -43,7 +64,7 @@ pub(crate) fn find(method: &str, path: &str) -> Option<(&'static str, &'static s
                 return None;
             }
             let mut literals = 0;
-            for (p, s) in r.segments.iter().zip(&segs) {
+            for (p, s) in r.segments.iter().zip(segs) {
                 if p.starts_with('*') {
                     break;
                 }
@@ -70,5 +91,9 @@ mod tests {
         assert_eq!(super::find("GET", "/api/v1/courses"), Some(("courses", "index")));
         assert_eq!(super::find("GET", "/api/v1/release_notes/unread_count"), Some(("release_notes", "unread_count")));
         assert_eq!(super::find("GET", "/api/v1/nope/nothing/here"), None);
+        assert_eq!(
+            super::find("POST", "/api/v1/groups/1/discussion_topics/4/entries"),
+            Some(("discussion_topics_api", "add_entry"))
+        );
     }
 }
