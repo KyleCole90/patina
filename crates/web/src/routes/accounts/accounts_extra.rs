@@ -21,11 +21,10 @@ use std::collections::HashSet;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::accounts_ext_rows as edb;
 use canvas_db::accounts_rows as adb;
-use canvas_flags::{Env as FlagEnv, EvalError, Target as FlagTarget};
+use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_jobs::progress;
 use canvas_jobs::queue::priority;
 use canvas_jobs::ruby::{RubyOptions, RubyValue, Target, progress_process_job, shard_id_from_default};
@@ -86,16 +85,6 @@ fn titleize(s: &str) -> String {
         .join(" ")
 }
 
-fn parse_account_id(raw: &str, shell: &Shell) -> Result<i64, Fallback> {
-    if raw == "self" {
-        return Ok(shell.root.id);
-    }
-    let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric account_id"))?;
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account_id"));
-    }
-    Ok(gid.0)
-}
 
 async fn render_unauthorized_html(req: &Req, shell: &Shell, ctx: AccountShell) -> Result<Response, Fallback> {
     super::pages::render_unauthorized_html(req, shell, ctx).await
@@ -337,10 +326,7 @@ async fn help_links_action(call: Call, raw_account: String, lang: Option<String>
     let ada = flag_env
         .feature_enabled(&acct_target, "ada_chatbot")
         .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .map_err(crate::routes::courses::flag_error)?;
     let show_feedback = canvas_db::settings::get(pool, "show_feedback_link")
         .await?
         .as_deref()
@@ -591,15 +577,19 @@ pub async fn reports(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        reports_page(req, account_id)
+        reports_page(req, account_id, headers)
     })
     .await
 }
 
-async fn reports_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn reports_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let pool = req.ctx.app.db.default_pool();
     let Some(acct) = adb::find_account(pool, account_id).await? else {
         return Err(Fallback("accounts#reports missing account"));
@@ -618,10 +608,7 @@ async fn reports_page(req: Req, account_raw: String) -> Result<Response, Fallbac
     let new_ui = flag_env
         .feature_enabled(&root_target, "new_account_reports_ui")
         .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .map_err(crate::routes::courses::flag_error)?;
     if !new_ui {
         let mut res = page::render(
             &req,
@@ -665,15 +652,19 @@ pub async fn eportfolio_moderation(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        eportfolio_moderation_page(req, account_id)
+        eportfolio_moderation_page(req, account_id, headers)
     })
     .await
 }
 
-async fn eportfolio_moderation_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn eportfolio_moderation_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = AccountShell::load(&req, &shell, account_id, &["moderate_user_content"]).await?;
     if !ctx.can("moderate_user_content") {
         return render_unauthorized_html(&req, &shell, ctx).await;
@@ -1064,19 +1055,23 @@ pub async fn confirm_delete_user(
     Path((account_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        confirm_delete_user_page(req, account_id, user_id)
+        confirm_delete_user_page(req, account_id, headers, user_id)
     })
     .await
 }
 
 async fn confirm_delete_user_page(
     req: Req,
-    account_raw: String,
+    account_raw: String, headers: axum::http::HeaderMap,
     user_raw: String,
 ) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let pool = req.ctx.app.db.default_pool();
     let Some(acct) = adb::find_account(pool, account_id).await? else {
         return Err(Fallback("confirm_delete_user missing account"));

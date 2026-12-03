@@ -744,10 +744,7 @@ impl<'a> Perm<'a> {
                 f(&p)
             })
             .await
-            .map_err(|e| match e {
-                canvas_flags::EvalError::Unported(what) => Fallback(what),
-                canvas_flags::EvalError::Db(_) => Fallback("database error"),
-            })
+            .map_err(crate::routes::courses::flag_error)
     }
 
     pub async fn feature_enabled_account(
@@ -758,10 +755,7 @@ impl<'a> Perm<'a> {
         let target = canvas_flags::Target::account(&self.env, account_id)
             .await
             .map_err(|_| Fallback("flag target"))?;
-        self.env.feature_enabled(&target, flag).await.map_err(|e| match e {
-            canvas_flags::EvalError::Unported(what) => Fallback(what),
-            canvas_flags::EvalError::Db(_) => Fallback("database error"),
-        })
+        self.env.feature_enabled(&target, flag).await.map_err(crate::routes::courses::flag_error)
     }
 }
 
@@ -1272,4 +1266,27 @@ pub(crate) fn rails_tz_to_iana(name: &str) -> Option<&'static str> {
 
 pub(crate) fn status_json(call: &Call, status: StatusCode, body: Value) -> Response {
     call.error(ApiError::Json(status, body))
+}
+
+/// `get_context`'s `api_find(Account.active, params[:account_id])` for a
+/// page, after `reject_student_view_student`: the account's id, or the
+/// `RecordNotFound` 404 page for an id that names no active account.
+pub(crate) async fn page_account_id(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    raw: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<Result<i64, Response>, Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    if raw == "self" {
+        return Ok(Ok(shell.root.id));
+    }
+    if let Some(id) = crate::api::find::plain_id(raw)?
+        && adb::find_account(req.ctx.app.db.default_pool(), id).await?.is_some_and(|a| a.workflow_state != "deleted")
+    {
+        return Ok(Ok(id));
+    }
+    crate::page::error_pages::not_found_page(req, headers, None).await.map(Err)
 }

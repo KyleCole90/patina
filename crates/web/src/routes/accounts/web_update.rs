@@ -1598,10 +1598,7 @@ async fn feature_allowed_account(
     perm.env
         .feature_allowed(&target, flag)
         .await
-        .map_err(|e| match e {
-            canvas_flags::EvalError::Unported(what) => Fallback(what),
-            canvas_flags::EvalError::Db(_) => Fallback("database error"),
-        })
+        .map_err(crate::routes::courses::flag_error)
 }
 
 async fn apply_terms_of_service(

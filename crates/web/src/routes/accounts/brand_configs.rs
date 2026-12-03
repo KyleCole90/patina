@@ -375,7 +375,7 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
     });
     let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("brand_configs without a user"))?;
     let now = call.ctx.clock.now_naive();
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("database error"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     bdb::insert_config(&mut conn, &md5, yaml_vars.as_deref(), &overrides, now).await?;
     let id = bdb::create_progress(&mut conn, me, "User", me, "brand_config_save_and_sync_to_s3", None, now).await?;
     let progress = progress_row(&mut conn, id).await.map_err(crate::api::Fallback::after_write)?;

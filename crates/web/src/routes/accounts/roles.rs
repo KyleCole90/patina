@@ -1478,10 +1478,7 @@ pub(crate) async fn build_permissions_page_env(
             )
         })
         .await
-        .map_err(|e| match e {
-            canvas_flags::EvalError::Unported(w) => Fallback(w),
-            canvas_flags::EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .map_err(crate::routes::courses::flag_error)?;
     if is_horizon {
         return Err(Fallback("permissions page horizon account label overrides"));
     }
@@ -1645,10 +1642,7 @@ pub(crate) async fn build_permissions_page_env(
             Ok((acc_r, crs_r, acc_groups, crs_groups))
         })
         .await
-        .map_err(|e| match e {
-            canvas_flags::EvalError::Unported(w) => Fallback(w),
-            canvas_flags::EvalError::Db(_) => Fallback("database error"),
-        })??;
+        .map_err(crate::routes::courses::flag_error)??;
 
     let mut permission_groups = Map::new();
     for (k, gm) in &meta.groups {

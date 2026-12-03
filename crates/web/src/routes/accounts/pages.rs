@@ -10,9 +10,8 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::accounts_roles_rows as rdb;
-use canvas_flags::{Env, EvalError, Target};
+use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, UserId};
@@ -29,8 +28,9 @@ pub async fn show(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        course_user_search_page(req, account_id, false)
+        course_user_search_page(req, account_id, headers, false)
     })
     .await
 }
@@ -40,8 +40,9 @@ pub async fn users(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        course_user_search_page(req, account_id, true)
+        course_user_search_page(req, account_id, headers, true)
     })
     .await
 }
@@ -51,8 +52,9 @@ pub async fn permissions(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
-        permissions_page(req, account_id)
+        permissions_page(req, account_id, headers)
     })
     .await
 }
@@ -62,7 +64,8 @@ pub async fn sub_accounts(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| sub_accounts_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| sub_accounts_page(req, account_id, headers)).await
 }
 
 pub async fn avatars(
@@ -70,7 +73,8 @@ pub async fn avatars(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| avatars_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| avatars_page(req, account_id, headers)).await
 }
 
 pub async fn statistics(
@@ -78,7 +82,8 @@ pub async fn statistics(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| statistics_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| statistics_page(req, account_id, headers)).await
 }
 
 pub async fn sis_import(
@@ -86,11 +91,12 @@ pub async fn sis_import(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     // `respond_to`: the import page polls `format.json` for the current batch
     if rails_wants_json(&req) {
         return crate::api::serve(app, req, move |call| sis_import_json(call, account_id)).await;
     }
-    page::serve(app, req, move |req| sis_import_page(req, account_id)).await
+    page::serve(app, req, move |req| sis_import_page(req, account_id, headers)).await
 }
 
 pub async fn theme_editor(
@@ -98,7 +104,8 @@ pub async fn theme_editor(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| theme_editor_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| theme_editor_page(req, account_id, headers)).await
 }
 
 pub async fn reports_tab(
@@ -106,7 +113,8 @@ pub async fn reports_tab(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| reports_tab_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| reports_tab_page(req, account_id, headers)).await
 }
 
 pub async fn admin_tools(
@@ -114,7 +122,8 @@ pub async fn admin_tools(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| admin_tools_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| admin_tools_page(req, account_id, headers)).await
 }
 
 pub async fn account_calendar_settings(
@@ -122,24 +131,18 @@ pub async fn account_calendar_settings(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| calendar_settings_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| calendar_settings_page(req, account_id, headers)).await
 }
 
-fn parse_account_id(raw: &str, shell: &Shell) -> Result<i64, Fallback> {
-    if raw == "self" {
-        return Ok(shell.root.id);
-    }
-    let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric account_id"))?;
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account_id"));
-    }
-    Ok(gid.0)
-}
 
-async fn admin_tools_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("admin_tools on site_admin"));
     }
@@ -185,10 +188,7 @@ async fn admin_tools_page(mut req: Req, account_raw: String) -> Result<Response,
     let mutation_flag = env_flags
         .feature_enabled(&flag_target, "mutation_audit_log")
         .await
-        .map_err(|e| match e {
-            EvalError::Unported(what) => Fallback(what),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .map_err(crate::routes::courses::flag_error)?;
 
     let authentication_logging = ctx.can("view_statistics") || ctx.can("manage_user_logins");
     let grade_change_logging = ctx.can("view_grade_changes");
@@ -215,10 +215,7 @@ async fn admin_tools_page(mut req: Req, account_raw: String) -> Result<Response,
                 p.grants(r, Some(me), "manage_grades") || p.grants(r, Some(me), "view_all_grades")
             })
             .await
-            .map_err(|e| match e {
-                EvalError::Unported(what) => Fallback(what),
-                EvalError::Db(_) => Fallback("database error"),
-            })?;
+            .map_err(crate::routes::courses::flag_error)?;
         !has_root_grades
     };
     let course_logging = ctx.can("view_course_changes");
@@ -267,10 +264,7 @@ async fn admin_tools_page(mut req: Req, account_raw: String) -> Result<Response,
                 p.grants(p.account(AccountId(shell.site_admin)), Some(me), "read_messages")
             })
             .await
-            .map_err(|e| match e {
-                EvalError::Unported(what) => Fallback(what),
-                EvalError::Db(_) => Fallback("database error"),
-            })?;
+            .map_err(crate::routes::courses::flag_error)?;
     }
 
     let mut env = Map::new();
@@ -310,10 +304,13 @@ async fn admin_tools_page(mut req: Req, account_raw: String) -> Result<Response,
     page::render(&req, &shell, page).await
 }
 
-async fn calendar_settings_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn calendar_settings_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx =
         AccountShell::load(&req, &shell, account_id, &["manage_account_calendar_visibility"])
             .await?;
@@ -433,7 +430,7 @@ async fn calendar_settings_page(mut req: Req, account_raw: String) -> Result<Res
 /// both render `course_user_search` (`render html: "", layout: true`).
 async fn course_user_search_page(
     mut req: Req,
-    account_raw: String,
+    account_raw: String, headers: axum::http::HeaderMap,
     is_users: bool,
 ) -> Result<Response, Fallback> {
     if is_users && req.params.has("term") {
@@ -441,7 +438,10 @@ async fn course_user_search_page(
     }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("course_user_search on site_admin"));
     }
@@ -521,10 +521,7 @@ async fn course_user_search_page(
             env_flags
                 .feature_enabled(root_target, flag)
                 .await
-                .map_err(|e| match e {
-                    EvalError::Unported(w) => Fallback(w),
-                    EvalError::Db(_) => Fallback("database error"),
-                })
+                .map_err(crate::routes::courses::flag_error)
         }
     };
     let inst_tags_on = eval_flag("institutional_tags").await?;
@@ -564,10 +561,7 @@ async fn course_user_search_page(
             )
         })
         .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .map_err(crate::routes::courses::flag_error)?;
 
     let l = shell.locale.as_str();
     let course_roles = course_roles_json_in(pool, root_id, account_id, &ctx, l).await?;
@@ -676,9 +670,12 @@ async fn course_user_search_page(
 }
 
 /// `RoleOverridesController#index` (`GET /accounts/:account_id/permissions`).
-async fn permissions_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn permissions_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("permissions page on site_admin"));
     }
@@ -735,13 +732,16 @@ async fn permissions_page(req: Req, account_raw: String) -> Result<Response, Fal
 }
 
 /// `SubAccountsController#index` (`GET /accounts/:account_id/sub_accounts`).
-async fn sub_accounts_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if req.params.has("term") || req.params.value("account").is_some() {
         return Err(Fallback("sub_accounts#index query search"));
     }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("sub_accounts on site_admin"));
     }
@@ -806,10 +806,13 @@ fn fmt_avatar_link_label_in(locale: &str, key: &str, base: &str, count: i64) -> 
 }
 
 /// `AccountsController#avatars` (`GET /accounts/:account_id/avatars`).
-async fn avatars_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn avatars_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("avatars on site_admin"));
     }
@@ -1040,11 +1043,14 @@ async fn avatars_page(mut req: Req, account_raw: String) -> Result<Response, Fal
 }
 
 /// `AccountsController#statistics` (`accounts/statistics.html.erb`).
-async fn statistics_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn statistics_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     use canvas_db::accounts_ext_rows as xdb;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("statistics on site_admin"));
     }
@@ -1280,9 +1286,12 @@ pub(crate) async fn course_roles_json_in(
 /// `brand_configs#new` (`GET /accounts/:id/theme_editor`), on the bare layout.
 /// `Shell::load` keeps any stored brand config (and so any parent's or a
 /// session's) on Rails, so the schema is the stock one.
-async fn theme_editor_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("theme_editor on site_admin"));
     }
@@ -1340,10 +1349,7 @@ async fn theme_editor_page(req: Req, account_raw: String) -> Result<Response, Fa
     if fenv
         .feature_enabled(&root_target, "login_registration_ui_identity")
         .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?
+        .map_err(crate::routes::courses::flag_error)?
     {
         return Err(Fallback("theme_editor new login UI schema"));
     }
@@ -1390,9 +1396,12 @@ fn theme_editor_schema() -> &'static Value {
 /// plugin's reports with their description and parameter partials, dumped
 /// from Rails for an account whose root has only its default term. Report
 /// history, plugin report settings and institutional tags stay in Rails.
-async fn reports_tab_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("reports_tab on site_admin"));
     }
@@ -1427,10 +1436,7 @@ async fn reports_tab_page(req: Req, account_raw: String) -> Result<Response, Fal
         let fenv = &fenv;
         async move {
             let t = Target::account(fenv, id).await.map_err(|_| Fallback("flag target"))?;
-            fenv.feature_enabled(&t, name).await.map_err(|e| match e {
-                EvalError::Unported(w) => Fallback(w),
-                EvalError::Db(_) => Fallback("database error"),
-            })
+            fenv.feature_enabled(&t, name).await.map_err(crate::routes::courses::flag_error)
         }
     };
     if flag(root_id, "institutional_tags").await? {
@@ -1621,11 +1627,14 @@ fn render_inline_md_link(raw: &str) -> String {
 }
 
 /// `accounts#sis_import` (HTML) for an account with no SIS batches yet.
-async fn sis_import_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     use canvas_db::accounts_ext_rows as xdb;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("sis_import on site_admin"));
     }
@@ -1653,10 +1662,7 @@ async fn sis_import_page(mut req: Req, account_raw: String) -> Result<Response, 
         local: req.ctx.app.test_mode,
     };
     let root_target = Target::account(&env_flags, account_id).await.map_err(|_| Fallback("flag target"))?;
-    let inst_tags = env_flags.feature_enabled(&root_target, "institutional_tags").await.map_err(|e| match e {
-        EvalError::Unported(w) => Fallback(w),
-        EvalError::Db(_) => Fallback("database error"),
-    })?;
+    let inst_tags = env_flags.feature_enabled(&root_target, "institutional_tags").await.map_err(crate::routes::courses::flag_error)?;
     let mut env = serde_json::Map::new();
     env.insert("SHOW_SITE_ADMIN_CONFIRMATION".into(), json!(false));
     env.insert("INSTITUTIONAL_TAGS_ENABLED".into(), json!(inst_tags));

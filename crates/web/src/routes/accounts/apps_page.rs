@@ -4,7 +4,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_flags::{Env, EvalError, Target};
+use canvas_flags::{Env, Target};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -66,10 +66,7 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
         "lti_dr_registrations_update",
         "lti_edit_json",
     ] {
-        let on = fenv.feature_enabled(&target, name).await.map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        let on = fenv.feature_enabled(&target, name).await.map_err(crate::routes::courses::flag_error)?;
         flags.insert(name.into(), Value::Bool(on));
     }
     let on = |name: &str| flags[name].clone();

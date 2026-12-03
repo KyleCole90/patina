@@ -10,12 +10,11 @@ use std::fmt::Write as _;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::accounts_ext_rows as edb;
 use canvas_db::accounts_roles_rows as rdb;
 use canvas_db::accounts_rows::{self as adb, AccountRow};
-use canvas_flags::{Env, EvalError, Target};
+use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, UserId};
@@ -35,19 +34,10 @@ pub async fn settings(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| settings_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| settings_page(req, account_id, headers)).await
 }
 
-fn parse_account_id(raw: &str, shell: &Shell) -> Result<i64, Fallback> {
-    if raw == "self" {
-        return Ok(shell.root.id);
-    }
-    let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric account_id"))?;
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account_id"));
-    }
-    Ok(gid.0)
-}
 
 fn html_esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -446,7 +436,7 @@ fn announcements_will_paginate(account_raw: &str, current: i64, total: i64) -> S
     format!("<div role=\"navigation\" aria-label=\"Pagination\" class=\"pagination\">{}</div>", parts.join(" "))
 }
 
-async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn settings_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     // `paginate(page: params[:page], per_page: 10)` on the announcements;
     // links carry only `page`, so another query param stays with Rails
     let query = req.fullpath.split_once('?').map_or("", |(_, q)| q);
@@ -462,7 +452,10 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     let only_page_query = query.is_empty()
         || query.split('&').all(|kv| ["page=", "context_id=", "context_type="].iter().any(|k| kv.starts_with(k)));
     let shell = Shell::load_k5_any_services_root_tz(&req).await?;
-    let account_id = parse_account_id(&account_raw, &shell)?;
+    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if account_id == shell.site_admin {
         return Err(Fallback("accounts#settings on site_admin"));
     }
@@ -546,19 +539,13 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     let fe = |t: Target, name: &'static str| {
         let env_ref = &env_flags;
         async move {
-            env_ref.feature_enabled(&t, name).await.map_err(|e| match e {
-                EvalError::Unported(w) => Fallback(w),
-                EvalError::Db(_) => Fallback("database error"),
-            })
+            env_ref.feature_enabled(&t, name).await.map_err(crate::routes::courses::flag_error)
         }
     };
     let fa = |t: Target, name: &'static str| {
         let env_ref = &env_flags;
         async move {
-            env_ref.feature_allowed(&t, name).await.map_err(|e| match e {
-                EvalError::Unported(w) => Fallback(w),
-                EvalError::Db(_) => Fallback("database error"),
-            })
+            env_ref.feature_allowed(&t, name).await.map_err(crate::routes::courses::flag_error)
         }
     };
 
@@ -640,10 +627,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             )
         })
         .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .map_err(crate::routes::courses::flag_error)?;
     // `sa_manage` controls the Impact settings fieldset rendered below.
 
     // Load announcements (if > 10, fall back for will_paginate)
