@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -91,8 +91,9 @@ pub async fn course_external_tool_show_html(
     Path((course_id, tool_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| async move {
-        external_tool_show_html_action(req, course_id, tool_id).await
+        external_tool_show_html_action(req, course_id, tool_id, &headers).await
     })
     .await
 }
@@ -454,6 +455,7 @@ async fn external_tool_show_html_action(
     req: page::Req,
     raw_course_id: String,
     raw_tool_id: String,
+    headers: &HeaderMap,
 ) -> Result<Response, Fallback> {
     let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
     let cid = parse_local_id(&raw_course_id, shard)?;
@@ -488,7 +490,7 @@ async fn external_tool_show_html_action(
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
     let Some(tool) = tools.into_iter().find(|t| t.id == tid) else {
-        return Err(Fallback("external tool not found redirect"));
+        return tool_not_found(&req, headers, course.id);
     };
     if tool.lti_version == "1.3" {
         return Err(Fallback("lti 1.3 html launch"));
@@ -503,7 +505,7 @@ async fn external_tool_show_html_action(
     let placement_rows = db::placements_for_tools(pool, &[tool.id]).await?;
     let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
     if !has_placement(&tool, &tp, placement) {
-        return Err(Fallback("external tool not found redirect"));
+        return tool_not_found(&req, headers, course.id);
     }
     let settings = parse_settings(tool.settings.as_deref())?;
     let msg_type = extension_setting_prop(&tool, &settings, placement, "message_type");
@@ -767,8 +769,9 @@ pub async fn course_resource_selection_html(
     Path((course_id, tool_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| async move {
-        resource_selection_action(req, course_id, tool_id).await
+        resource_selection_action(req, course_id, tool_id, &headers).await
     })
     .await
 }
@@ -780,8 +783,9 @@ pub async fn course_resource_selection_post(
     Path((course_id, tool_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve_csrf_exempt(app, req, move |req| async move {
-        resource_selection_action(req, course_id, tool_id).await
+        resource_selection_action(req, course_id, tool_id, &headers).await
     })
     .await
 }
@@ -792,6 +796,7 @@ async fn resource_selection_action(
     req: page::Req,
     raw_course_id: String,
     raw_tool_id: String,
+    headers: &HeaderMap,
 ) -> Result<Response, Fallback> {
     let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
     let cid = parse_local_id(&raw_course_id, shard)?;
@@ -856,10 +861,10 @@ async fn resource_selection_action(
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
     let Some(tool) = tools.into_iter().find(|t| t.id == tid) else {
-        return Err(Fallback("external tool not found redirect"));
+        return tool_not_found(&req, headers, course.id);
     };
     if tool.lti_version == "1.3" {
-        return lti13_resource_selection(&req, &shell, cshell, &course, &tool, &chain, selection_type, secure_params.as_deref(), assignment_param.is_some()).await;
+        return lti13_resource_selection(&req, &shell, cshell, &course, &tool, &chain, selection_type, secure_params.as_deref(), assignment_param.is_some(), headers).await;
     }
     if !lti1_placement || secure_params.is_some() {
         return Err(Fallback("resource_selection complex param"));
@@ -872,7 +877,7 @@ async fn resource_selection_action(
     let placement_rows = db::placements_for_tools(pool, &[tool.id]).await?;
     let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
     if !has_placement(&tool, &tp, selection_type) {
-        return Err(Fallback("external tool not found redirect"));
+        return tool_not_found(&req, headers, course.id);
     }
     let settings = parse_settings(tool.settings.as_deref())?;
     let msg_type = extension_setting_prop(&tool, &settings, selection_type, "message_type");
@@ -1139,6 +1144,7 @@ async fn lti13_resource_selection(
     selection_type: &str,
     secure_params: Option<&str>,
     has_assignment_param: bool,
+    headers: &HeaderMap,
 ) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     if has_assignment_param {
@@ -1147,14 +1153,14 @@ async fn lti13_resource_selection(
     // `ToolFinder.from_id(placement:)`: a 1.3 tool needs the placement row
     let placements: Vec<String> = db::placements_for_tools(pool, &[tool.id]).await?.into_iter().map(|(_, p)| p).collect();
     if !placements.iter().any(|p| p == selection_type) {
-        return Err(Fallback("external tool not found redirect"));
+        return tool_not_found(&req, headers, course.id);
     }
     // `filter_by_unavailable_context_controls`
     if page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "lti_registrations_next").await? {
         let ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
         let paths = super::lti_apps::context_control_paths(&ids, Some(course.id));
         if !db::context_control_available_deployment_ids(pool, &paths).await?.contains(&tool.id) {
-            return Err(Fallback("external tool not found redirect"));
+            return tool_not_found(&req, headers, course.id);
         }
     }
     let settings = parse_settings(tool.settings.as_deref())?;
@@ -2805,5 +2811,30 @@ async fn sessionless_launch_page(
         )
         .await;
     }
+    Ok(res)
+}
+
+/// `find_tool` found no tool for the placement: `flash[:error]` and a
+/// redirect to the course.
+fn tool_not_found(req: &page::Req, headers: &HeaderMap, course_id: i64) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("external tool not found without a cookie key"))?;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let msg = "Couldn't find valid settings for this tool";
+    let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![("error", val)]))]),
+    );
+    let mut res = crate::redirect::found(&format!("{}/courses/{course_id}", req.base_url()));
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    // the `_csrf_token` cookie every response carries
+    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    let _ = getrandom::fill(&mut pad);
+    let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+    let csrf = HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("csrf cookie"))?;
+    res.headers_mut().append(header::SET_COOKIE, csrf);
     Ok(res)
 }
