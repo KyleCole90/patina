@@ -2431,6 +2431,18 @@ pub async fn teacher_activity_students(pool: &PgPool, course_id: i64) -> Result<
     .await
 }
 
+/// `course.all_student_enrollments` as Rails reads it (the same SQL, no
+/// `ORDER BY`): the enrollment ids in the heap order Rails sees.
+pub async fn all_student_enrollment_ids_rails_order(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT \"enrollments\".* FROM \"public\".\"enrollments\" WHERE \"enrollments\".\"course_id\" = $1 AND (enrollments.workflow_state<>'deleted' AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment'))",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
 /// `student.student_enrollments.active`: `(enrollment id, course id)` in
 /// Rails' order (no `ORDER BY`, so heap order like Rails).
 pub async fn active_student_enrollment_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {

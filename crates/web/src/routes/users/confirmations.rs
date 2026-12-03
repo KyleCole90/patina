@@ -48,7 +48,7 @@ async fn action(call: Call, raw_user: String, raw_id: Option<String>, json: bool
     if let Some(login) = &call.ctx.login
         && canvas_db::auth_rows::user_is_fake_student(pool, login.user.id).await?
     {
-        return Err(Fallback("reject_student_view_student"));
+        return refuse(ApiError::Unauthorized);
     }
     // a format suffix or a non-numeric id: Rails' router and `find` decide
     let Some(user_id) = parse_local_id(&raw_user)? else {

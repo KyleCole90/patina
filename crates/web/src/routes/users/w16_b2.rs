@@ -131,7 +131,7 @@ pub async fn delete_user_service(
         };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
-            return Err(Fallback("users#delete_user_service unregistered"));
+            return super::registration_incomplete(&call, wants_json, xhr);
         }
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -139,7 +139,8 @@ pub async fn delete_user_service(
         };
         let mut perm = Perm::load(&call, &scope).await?;
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
-            return Err(Fallback("student view user"));
+            // `reject_student_view_student`
+            return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
         let Ok(sid) = id.parse::<i64>() else {
             return Err(Fallback("users#delete_user_service non-numeric id"));
@@ -169,7 +170,7 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
         };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
-            return Err(Fallback("users#create_user_service unregistered"));
+            return super::registration_incomplete(&call, wants_json, xhr);
         }
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -177,7 +178,8 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
         };
         let mut perm = Perm::load(&call, &scope).await?;
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
-            return Err(Fallback("student view user"));
+            // `reject_student_view_student`
+            return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
         let service_name = match call.params.value("user_service") {
             Some(Param::Hash(h)) => h.get("service").and_then(Param::text),
@@ -218,7 +220,8 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
         };
         let mut perm = Perm::load(&call, &scope).await?;
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
-            return Err(Fallback("student view user"));
+            // `reject_student_view_student`
+            return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
         if let Some(Param::Hash(user_prefs)) = call.params.value("user") {
             let Some(user) = db::find_user(pool, me).await? else {

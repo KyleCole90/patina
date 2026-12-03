@@ -24,7 +24,8 @@ use crate::page::{self, AccountShell, Crumb, Page, Req, Shell, assets, nav};
 use crate::policy_flags::PolicyFlags;
 
 pub async fn content_shares(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, content_shares_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| content_shares_page(r, headers)).await
 }
 
 pub async fn admin_merge(
@@ -69,11 +70,11 @@ pub async fn register_from_website(State(app): State<AppState>, req: Request) ->
     page::serve(app, req, register_from_website_page).await
 }
 
-async fn content_shares_page(mut req: Req) -> Result<Response, Fallback> {
+async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return super::reject_student_view_page(&req, &shell, &headers).await;
     }
     // `User#can_view_content_shares?`: `non_student_enrollment? || account_membership?`
     let uid = UserId(shell.user.id);
@@ -992,7 +993,7 @@ fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> Result<String,
     if m.context_type.as_deref() == Some("ErrorReport") {
         return Err(Fallback("messages#index ErrorReport reply address"));
     }
-    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    let key = &req.ctx.app.encryption_keys[0];
     // `IncomingMail::ReplyToAddress`: the pool is the test server's outgoing address
     let mut secure_id = canvas_core::token::hashed(&m.id.to_string(), key);
     secure_id.truncate(16);
@@ -1113,11 +1114,17 @@ pub async fn teacher_activity_course(
     Path((user_id, course_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| teacher_activity_page(req, user_id, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| teacher_activity_page(req, user_id, course_id, headers)).await
 }
 
 /// `users#teacher_activity` for `course_id` (`users/teacher_activity.html.erb`).
-async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: String) -> Result<Response, Fallback> {
+async fn teacher_activity_page(
+    mut req: Req,
+    raw_user: String,
+    raw_course: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let teacher_id = parse_local_id(&raw_user)?;
@@ -1156,7 +1163,8 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
         })
         .await?;
     if !teacher_ok {
-        return Err(Fallback("teacher_activity unauthorized"));
+        // `authorized_action`; nothing set `@context`
+        return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
     // `user_has_been_instructor?` (not deleted Teacher/TA), else a flash redirect
     let kinds = db::user_course_enrollment_kinds(pool, course_id, teacher_id).await?;
@@ -1165,7 +1173,7 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
         return Err(Fallback("teacher_activity not an instructor"));
     }
     if !course_ok {
-        return Err(Fallback("teacher_activity course unauthorized"));
+        return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
     // `apply_enrollment_visibility(.., teacher)` leaves the scope alone at
     // `:full`: every enrollment unrestricted and an instructor type
@@ -1175,7 +1183,14 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
     let me_instructor = me == teacher_id
         || db::user_course_enrollment_kinds(pool, course_id, me).await?.iter().any(|k| instructor(&k));
 
-    let students = db::teacher_activity_students(pool, course_id).await?;
+    let mut students = db::teacher_activity_students(pool, course_id).await?;
+    let order: HashMap<i64, usize> = db::all_student_enrollment_ids_rails_order(pool, course_id)
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect();
+    students.sort_by_key(|s| order.get(&s.enrollment_id).copied().unwrap_or(usize::MAX));
     let report = teacher_activity_report(pool, course_id, teacher_id, students).await?;
     let l = shell.locale.as_str();
     let mut o = String::from("\n<style type=\"text/css\" media=\"screen\">\n  a.view_full_link {\n    font-size: 85%;\n  }\n  table.report td {\n    vertical-align: top;\n  }\n</style>\n\n");
@@ -1211,21 +1226,26 @@ async fn teacher_activity_report(
     pool: &canvas_db::PgPool,
     course_id: i64,
     teacher_id: i64,
-    mut students: Vec<db::TeacherActivityStudent>,
+    students: Vec<db::TeacherActivityStudent>,
 ) -> Result<TaReport, Fallback> {
     let ids: Vec<i64> = students.iter().map(|s| s.user_id).collect();
-    if ids.len() != ids.iter().collect::<std::collections::HashSet<_>>().len() {
-        return Err(Fallback("teacher_activity several enrollments per student"));
+    // `data[e.user.id] = ...` in enrollment order: a user keeps the first
+    // one's place and the last one's enrollment
+    let mut deduped: Vec<db::TeacherActivityStudent> = Vec::with_capacity(students.len());
+    for st in students {
+        match deduped.iter_mut().find(|d| d.user_id == st.user_id) {
+            Some(d) => *d = st,
+            None => deduped.push(st),
+        }
     }
+    let mut students = deduped;
     // `Canvas::ICU.collate_by(...) { sortable_name }`: the `en` collator is
-    // the root ICU collation with numeric ordering, Postgres' "und-u-kn-true"
+    // the root ICU collation with numeric ordering, Postgres' "und-u-kn-true".
+    // `sort { }` is glibc's merge sort, stable: equal names keep their order.
     let names: Vec<String> = students.iter().map(|s| s.sortable_name.clone().unwrap_or_default()).collect();
     let rank: HashMap<String, usize> =
         db::icu_order(pool, &names).await?.into_iter().enumerate().map(|(i, v)| (v, i)).collect();
     students.sort_by_key(|s| rank[s.sortable_name.as_deref().unwrap_or("")]);
-    if students.windows(2).any(|w| w[0].sortable_name.as_deref().unwrap_or("") == w[1].sortable_name.as_deref().unwrap_or("")) {
-        return Err(Fallback("teacher_activity sortable_name ties"));
-    }
     let last: HashMap<i64, NaiveDateTime> = db::teacher_last_interactions(pool, course_id, teacher_id, &ids).await?.into_iter().collect();
     let mut ungraded: HashMap<i64, Vec<(i64, Option<String>, Option<NaiveDateTime>)>> = HashMap::new();
     for (uid, aid, title, at) in db::ungraded_course_submissions(pool, course_id, &ids).await? {
@@ -1392,13 +1412,19 @@ pub async fn teacher_activity_student(
     Path((user_id, student_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| teacher_activity_student_page(req, user_id, student_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| teacher_activity_student_page(req, user_id, student_id, headers)).await
 }
 
 /// `users#teacher_activity` for `student_id`: one block per active
 /// student enrollment in a course the teacher has taught and the viewer
 /// may report on.
-async fn teacher_activity_student_page(mut req: Req, raw_user: String, raw_student: String) -> Result<Response, Fallback> {
+async fn teacher_activity_student_page(
+    mut req: Req,
+    raw_user: String,
+    raw_student: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let teacher_id = parse_local_id(&raw_user)?;
@@ -1427,7 +1453,8 @@ async fn teacher_activity_student_page(mut req: Req, raw_user: String, raw_stude
             .await?
     };
     if !teacher_ok {
-        return Err(Fallback("teacher_activity unauthorized"));
+        // `authorized_action`; nothing set `@context`
+        return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
     if db::find_user(pool, student_id).await?.is_none() {
         return Err(Fallback("teacher_activity missing student"));

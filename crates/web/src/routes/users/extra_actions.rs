@@ -101,7 +101,7 @@ pub async fn masquerade_get(
                 Ok(res)
             }
             MasqueradeOutcome::HtmlNotFound => Ok(call.error(ApiError::NotFound)),
-            MasqueradeOutcome::HtmlUnauthorized => Ok(unauthorized(&call)),
+            MasqueradeOutcome::HtmlUnauthorized | MasqueradeOutcome::HtmlStudentView => Ok(unauthorized(&call)),
         }
     })
     .await
@@ -143,6 +143,10 @@ async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMa
         MasqueradeOutcome::HtmlUnauthorized => {
             let shell = crate::page::Shell::load(&req).await?;
             return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
+        }
+        MasqueradeOutcome::HtmlStudentView => {
+            let shell = crate::page::Shell::load(&req).await?;
+            return super::reject_student_view_page(&req, &shell, &headers).await;
         }
         MasqueradeOutcome::RenderPage(id) => id,
     };
@@ -232,6 +236,10 @@ pub async fn masquerade_post(
             MasqueradeOutcome::HtmlUnauthorized => {
                 let shell = crate::page::Shell::load(&page_req).await?;
                 crate::routes::groups_collab::pages::render_unauthorized_no_context(&page_req, &shell, &headers).await
+            }
+            MasqueradeOutcome::HtmlStudentView => {
+                let shell = crate::page::Shell::load(&page_req).await?;
+                super::reject_student_view_page(&page_req, &shell, &headers).await
             }
             MasqueradeOutcome::RenderPage(_) => unreachable!("POST always redirects"),
         }
@@ -345,6 +353,8 @@ enum MasqueradeOutcome {
     RenderPage(i64),
     HtmlNotFound,
     HtmlUnauthorized,
+    /// `reject_student_view_student`'s 401 page
+    HtmlStudentView,
 }
 
 async fn masquerade_action(
@@ -376,7 +386,11 @@ async fn masquerade_action(
     // `before_action :reject_student_view_student`
     let (me_prefs, me_has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
     if me_has_sv && Settings::parse(me_prefs.as_deref()).truthy("fake_student") {
-        return Err(Fallback("student view student rejected"));
+        return Ok(if accept_json {
+            MasqueradeOutcome::Response(unauthorized(call))
+        } else {
+            MasqueradeOutcome::HtmlStudentView
+        });
     }
 
     // `before_action :require_password_session`

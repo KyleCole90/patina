@@ -26,7 +26,8 @@ use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::pages::course_roles_json;
 
 pub async fn show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |r| show_page(r, id, None)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| show_page(r, id, None, headers)).await
 }
 
 /// `GET /accounts/:account_id/users/:id`: the same page inside the account's shell.
@@ -35,7 +36,8 @@ pub async fn show_in_account(
     Path((account_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| show_page(r, id, Some(account_id))).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| show_page(r, id, Some(account_id), headers)).await
 }
 
 /// `I18nTimeZone.all` as `{ name, name_with_hour_offset }` (en).
@@ -133,6 +135,21 @@ fn type_rank(t: &str) -> Option<u8> {
     })
 }
 
+/// `render_unauthorized_action` before `@context ||= @user`: the account
+/// from the route, or no context.
+async fn unauthorized(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    account_id: Option<i64>,
+) -> Result<Response, Fallback> {
+    use crate::routes::groups_collab::pages as gp;
+    match account_id {
+        Some(id) => gp::render_unauthorized_in_account(req, shell, headers, id, None).await,
+        None => gp::render_unauthorized_no_context(req, shell, headers).await,
+    }
+}
+
 fn readable_type(t: &str) -> &'static str {
     match t {
         "TeacherEnrollment" => "Teacher",
@@ -143,7 +160,12 @@ fn readable_type(t: &str) -> &'static str {
     }
 }
 
-async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Result<Response, Fallback> {
+async fn show_page(
+    req: Req,
+    raw_id: String,
+    account_raw: Option<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     if ["account_id", "course_id", "group_id", "include_deleted_users"].iter().any(|k| req.params.has(k)) {
         return Err(Fallback("users#show with context params"));
     }
@@ -162,13 +184,14 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
                 return Err(Fallback("users#show non-root account context"));
             }
             if !canvas_db::accounts_ext_rows::user_associated_with_account(pool, id, target_id).await? {
-                return Err(Fallback("users#show user outside the account"));
+                // `@context.all_users` finds nobody: `render_unauthorized_action` in the account
+                return unauthorized(&req, &shell, &headers, Some(id)).await;
             }
             Some(id)
         }
     };
     let Some(user) = sdb::show_user(pool, target_id).await? else {
-        return Err(Fallback("users#show unknown user"));
+        return unauthorized(&req, &shell, &headers, account_id).await;
     };
     if user.workflow_state == "deleted" {
         return Err(Fallback("users#show deleted user"));
@@ -247,7 +270,7 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
         .await?;
     let ur = |r: &str| rights.user[USER_RIGHTS.iter().position(|x| *x == r).expect("user right")];
     if !ur("read_full_profile") {
-        return Err(Fallback("users#show unauthorized"));
+        return unauthorized(&req, &shell, &headers, account_id).await;
     }
     // `users/_logins` for a site admin login manager: every root account's
     // password policy and an account picker

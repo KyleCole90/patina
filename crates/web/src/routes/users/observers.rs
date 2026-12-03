@@ -518,9 +518,6 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
     } else {
         return observees_create_by_credentials(call, me, observer_id, admin_ras).await;
     };
-    if student_id == observer_id {
-        return Err(Fallback("self-observation validation"));
-    }
     let filter_ra = match resolve_new_link_root_account(&call).await? {
         Ok(ra) => ra,
         Err(res) => return Ok(res),
@@ -666,9 +663,6 @@ async fn observees_create_by_credentials(
             json!({ "errors": [{ "message": "Invalid credentials provided." }] }),
         )));
     }
-    if student_id == observer_id {
-        return Err(Fallback("self-observation validation"));
-    }
     if observer_id != me {
         let allowed_set: HashSet<i64> = admin_ras.clone().unwrap_or_default().into_iter().collect();
         common_ras.retain(|ra| allowed_set.contains(ra));
@@ -813,9 +807,6 @@ async fn observees_update_action(call: Call, user_id_raw: String, observee_id_ra
             Some(v) if v.is_empty() => return Ok(unauthorized(&call)),
             Some(v) => v,
         };
-    if student_id == observer_id {
-        return Err(Fallback("self-observation validation"));
-    }
     if db::student_has_active_or_pending_enrollments(pool, student_id, &root_accounts).await? {
         return Err(Fallback("observees update linked enrollments"));
     }
@@ -1396,13 +1387,27 @@ async fn validate_threshold_input(
     }
 }
 
+/// `ActionController::ParameterMissing` in the API.
+fn parameter_missing(call: &Call, param: &str) -> Response {
+    call.error(ApiError::Json(
+        StatusCode::BAD_REQUEST,
+        json!({ "errors": [{ "message": format!("{param} is missing") }] }),
+    ))
+}
+
 async fn thresholds_create_action(call: Call, _user_id_raw: String) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let Some(Param::Hash(attrs)) = call.params.value("observer_alert_threshold") else {
-        return Err(Fallback("missing observer_alert_threshold param"));
+    // `params.require(:observer_alert_threshold)`: a blank value is
+    // `ParameterMissing`, rescued as a 400
+    let attrs = match call.params.value("observer_alert_threshold") {
+        Some(Param::Hash(h)) if !h.is_empty() => h,
+        None | Some(Param::Null | Param::Hash(_)) => return Ok(parameter_missing(&call, "observer_alert_threshold")),
+        Some(Param::Str(t)) if t.trim().is_empty() => return Ok(parameter_missing(&call, "observer_alert_threshold")),
+        Some(Param::List(l)) if l.is_empty() => return Ok(parameter_missing(&call, "observer_alert_threshold")),
+        Some(_) => return Err(Fallback("observer_alert_threshold non-hash param")),
     };
     let uid_raw = attrs.get("user_id").and_then(Param::text);
     let pool = call.ctx.app.db.default_pool();
@@ -1559,17 +1564,13 @@ async fn pairing_codes_create_action(call: Call, user_id_raw: String) -> Outcome
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut code = String::new();
-    for _ in 0..16 {
+    // `generate_observer_pairing_code`: draw until no active code has it
+    let code = loop {
         let cand = generate_code_candidate();
-        if cand.len() == 6 && db::find_active_pairing_code(pool, &cand, now).await?.is_none() {
-            code = cand;
-            break;
+        if db::find_active_pairing_code(pool, &cand, now).await?.is_none() {
+            break cand;
         }
-    }
-    if code.len() != 6 {
-        return Err(Fallback("pairing code generation collision"));
-    }
+    };
     let expires_at = now + Duration::days(7);
     let row = db::insert_pairing_code(pool, target_id, &code, expires_at, now).await?;
     Ok(call.json(json!({

@@ -84,8 +84,8 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         )));
     }
     // `reject_student_view_student`, `require_password_session`
-    if Settings::parse(user.preferences.as_deref()).truthy("fake_student") {
-        return Err(Fallback("profile#update student view user"));
+    if crate::auth::is_fake_student(pool, me).await? {
+        return crate::routes::modules::web_unauthorized(&call, json_format);
     }
     if call.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
         return Err(Fallback("profile#update remember-me session"));

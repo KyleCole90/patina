@@ -734,3 +734,69 @@ async fn account_update_user_web(
 ) -> Response {
     profile_api::api_update(axum::extract::State(app), axum::extract::Path(id), req).await
 }
+
+/// `reject_student_view_student` on an HTML page: the 401 page with
+/// `@unauthorized_message` and no `@context`.
+pub(crate) async fn reject_student_view_page(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    let msg = crate::i18n::t(
+        shell.locale.as_str(),
+        "application.errors.student_view_unauthorized",
+        "You cannot access this functionality in student view.",
+        &[],
+    );
+    let mut res = crate::routes::groups_collab::pages::render_unauthorized_message(req, shell, headers, &msg).await?;
+    // the before_action renders before `cache_buster` runs; `set_no_cache_headers`
+    // leaves `no-cache` and no Pragma
+    let h = res.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.remove(axum::http::header::PRAGMA);
+    Ok(res)
+}
+
+/// `require_password_session` refusing a session that logged in with a
+/// remember-me token: `flash[:warning]`, `store_location`, `302 /login`.
+pub(crate) fn password_session_redirect(
+    req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    locale: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
+    // a session was read, so the cookie key is set
+    let key = req.ctx.app.cookie_key.as_ref().expect("session without a cookie key");
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
+    let origin = req.base_url();
+    let return_to = clean_return_to(&req.fullpath, &origin).ok_or(Fallback("login redirect return_to"))?;
+    let msg = crate::i18n::t(
+        locale,
+        "application.warnings.please_log_in",
+        "For security purposes, please enter your password to continue",
+        &[],
+    );
+    sess.set_str("return_to", &return_to);
+    if !sess.flash_keep_set("warning", &msg) {
+        return Err(Fallback("login redirect flash shape"));
+    }
+    let mut res = crate::redirect::found(&format!("{origin}/login"));
+    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    // `cache_buster` ran before the action
+    Ok(crate::routes::auth::login_redirect::no_cache(res))
+}
+
+/// `require_registered_user` refusing an unregistered user on a web route:
+/// the JSON 401 (the HTML `shared/registration_incomplete` page isn't ported).
+pub(crate) fn registration_incomplete(call: &Call, json_format: bool, xhr: bool) -> Result<Response, Fallback> {
+    if !json_format {
+        return Err(Fallback("registration_incomplete HTML"));
+    }
+    let res = call.error(ApiError::Json(
+        axum::http::StatusCode::UNAUTHORIZED,
+        serde_json::json!({ "status": "unauthorized", "message": "You need to confirm your email address before you can view this page" }),
+    ));
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+}

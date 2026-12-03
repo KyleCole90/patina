@@ -297,7 +297,7 @@ async fn set_data_action(call: Call, user_id_raw: String, scope: Option<String>)
             )));
         }
     };
-    let encoded = serde_json::to_string(&root).map_err(|_| Fallback("custom_data encode"))?;
+    let encoded = root.to_string();
     db::update_custom_data(pool, cd.id, &encoded, now).await?;
     let stored = hash_get_data(&root, &keys).unwrap_or(&Value::Null).clone();
     let status = if overwrite { StatusCode::OK } else { StatusCode::CREATED };
@@ -355,7 +355,7 @@ async fn delete_data_action(call: Call, user_id_raw: String, scope: Option<Strin
         db::delete_custom_data(pool, cd.id).await?;
     } else {
         // write-safety: the delete is in the other branch
-        let encoded = serde_json::to_string(&root).map_err(|_| Fallback("custom_data encode"))?;
+        let encoded = root.to_string();
         db::update_custom_data(pool, cd.id, &encoded, call.ctx.clock.now_naive()).await?;
     }
     Ok(call.json(json!({ "data": deleted })))

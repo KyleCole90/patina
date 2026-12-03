@@ -737,7 +737,7 @@ fn recognize_path(path: &str) -> Option<bool> {
 /// the first encryption key; the hex digest is a binary string).
 fn session_token(call: &Call, pseudonym_id: i64) -> Result<String, Fallback> {
     use base64::Engine;
-    let key = call.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    let key = &call.ctx.app.encryption_keys[0];
     let created_at = call.ctx.clock.now().timestamp();
     let sig = canvas_core::token::hashed(&format!("{created_at}::{pseudonym_id}::::"), key);
     let mut b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_bytes());

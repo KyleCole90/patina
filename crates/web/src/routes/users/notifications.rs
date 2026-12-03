@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::users_rows as db;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -442,10 +443,21 @@ fn extract_single_frequency(call: &Call) -> Result<String, Fallback> {
     let Some(freq) = pref.and_then(|p| p.get("frequency")).and_then(Param::text) else {
         return Err(Fallback("missing notification_preferences[frequency]"));
     };
-    if !VALID_FREQS.contains(&freq) {
-        return Err(Fallback("invalid notification frequency"));
-    }
     Ok(freq.to_string())
+}
+
+/// `np.save!` with a frequency outside `VALID_FREQS`: the API's
+/// `RecordInvalid` rescue, a 422 with the presence and inclusion errors.
+fn invalid_frequency(call: &Call, freq: &str) -> Option<Response> {
+    if VALID_FREQS.contains(&freq) {
+        return None;
+    }
+    let mut errors = Vec::with_capacity(2);
+    if freq.trim().is_empty() {
+        errors.push(json!({ "field": "frequency", "message": "can't be blank", "error_code": "blank" }));
+    }
+    errors.push(json!({ "field": "frequency", "message": "is not included in the list", "error_code": "inclusion" }));
+    Some(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": errors }))))
 }
 
 async fn update_action(call: Call, lookup: CcLookup, notification_raw: String) -> Outcome {
@@ -462,6 +474,9 @@ async fn update_action(call: Call, lookup: CcLookup, notification_raw: String) -
     let Some(notif) = find_notification_by_param(pool, &notification_raw).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if let Some(res) = invalid_frequency(&call, &freq) {
+        return Ok(res);
+    }
     let row = db::upsert_notification_policy(pool, cc.id, notif.id, &freq, call.ctx.clock.now_naive())
         .await?;
     Ok(call.json(json!({ "notification_preferences": [policy_json(&row.frequency, &notif)] })))
@@ -486,6 +501,10 @@ async fn update_category_action(call: Call, lookup: CcLookup, category_raw: Stri
         .collect();
     if matching.is_empty() {
         return Ok(call.error(ApiError::NotFound));
+    }
+    // the first policy's `save!` fails before anything is written
+    if let Some(res) = invalid_frequency(&call, &freq) {
+        return Ok(res);
     }
     let now = call.ctx.clock.now_naive();
     let mut out = Vec::with_capacity(matching.len());
@@ -512,9 +531,6 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
                 let Some(f) = val.get("frequency").and_then(Param::text) else {
                     return Err(Fallback("update_all missing frequency"));
                 };
-                if !VALID_FREQS.contains(&f) {
-                    return Err(Fallback("invalid notification frequency"));
-                }
                 v.push((k.clone(), f.to_string()));
             }
             v
@@ -528,9 +544,6 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
                 let Some(f) = item.get("frequency").and_then(Param::text) else {
                     return Err(Fallback("update_all list missing frequency"));
                 };
-                if !VALID_FREQS.contains(&f) {
-                    return Err(Fallback("invalid notification frequency"));
-                }
                 v.push((name.to_string(), f.to_string()));
             }
             v
@@ -539,7 +552,10 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
     };
     let pool = call.ctx.app.db.default_pool();
     let all_notifs = db::list_all_notifications(pool).await?;
-    let mut resolved = Vec::with_capacity(pairs.len());
+    let now = call.ctx.clock.now_naive();
+    // `preferences.map { find_or_update_for }`: each one saves before the
+    // next is looked at, so a later 404 or 422 keeps the earlier saves
+    let mut out = Vec::with_capacity(pairs.len());
     for (name, freq) in pairs {
         let target = if name == "Confirm SMS Communication Channel" {
             name.clone()
@@ -549,12 +565,10 @@ async fn update_all_action(call: Call, lookup: CcLookup) -> Outcome {
         let Some(notif) = all_notifs.iter().find(|n| n.name == target) else {
             return Ok(call.error(ApiError::NotFound));
         };
-        resolved.push((notif.clone(), freq));
-    }
-    let now = call.ctx.clock.now_naive();
-    let mut out = Vec::with_capacity(resolved.len());
-    for (notif, freq) in &resolved {
-        let row = db::upsert_notification_policy(pool, cc.id, notif.id, freq, now).await?;
+        if let Some(res) = invalid_frequency(&call, &freq) {
+            return Ok(res);
+        }
+        let row = db::upsert_notification_policy(pool, cc.id, notif.id, &freq, now).await?;
         out.push(policy_json(&row.frequency, notif));
     }
     Ok(call.json(json!({ "notification_preferences": out })))

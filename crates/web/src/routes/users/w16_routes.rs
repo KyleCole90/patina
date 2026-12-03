@@ -44,10 +44,11 @@ fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
 
 /// `GET /profile/observees` (`profile#observees`).
 pub async fn profile_observees(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, profile_observees_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| profile_observees_page(r, headers)).await
 }
 
-async fn profile_observees_page(mut req: Req) -> Result<Response, Fallback> {
+async fn profile_observees_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();
@@ -56,7 +57,7 @@ async fn profile_observees_page(mut req: Req) -> Result<Response, Fallback> {
         return Err(Fallback("profile#observees unregistered user"));
     }
     if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return super::reject_student_view_page(&req, &shell, &headers).await;
     }
     let short_name = shell.user.short_name().to_string();
     let page = Page {
@@ -86,7 +87,7 @@ pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) 
         };
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
-            return Err(Fallback("profile#qr_mobile_login unregistered"));
+            return super::registration_incomplete(&call, wants_json, xhr);
         }
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -94,7 +95,8 @@ pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) 
         };
         let mut perm = Perm::load(&call, &scope).await?;
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
-            return Err(Fallback("student view user"));
+            // `reject_student_view_student`
+            return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
         // `instructure_misc_plugin_available? && @domain_root_account&.mobile_qr_login_is_enabled?`
         // Canvas OSS does not ship instructure_misc_plugin, so this returns `head :not_found`.
@@ -120,7 +122,7 @@ pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Requ
             return Err(Fallback("profile#toggle_disable_inbox missing user"));
         };
         if user.workflow_state != "registered" {
-            return Err(Fallback("profile#toggle_disable_inbox unregistered"));
+            return super::registration_incomplete(&call, wants_json, xhr);
         }
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -128,7 +130,8 @@ pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Requ
         };
         let mut perm = Perm::load(&call, &scope).await?;
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
-            return Err(Fallback("student view user"));
+            // `reject_student_view_student`
+            return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
         let Some(crate::api::Param::Hash(user_hash)) = call.params.value("user") else {
             return Err(Fallback("profile#toggle_disable_inbox missing user param"));

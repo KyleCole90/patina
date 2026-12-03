@@ -12,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::users_rows as db;
-use canvas_flags::{Env as FlagEnv, EvalError, Target};
+use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::load_groups;
 use canvas_policy::facts::Settings;
@@ -27,23 +27,24 @@ use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::settings_data::{CROWDSOURCED_LOCALES, LOCALES, TIME_ZONES};
 
 pub async fn settings(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, settings_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| settings_page(r, headers)).await
 }
 
 pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, profile_show_self_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| profile_show_self_page(r, headers)).await
 }
 
-async fn profile_show_self_page(req: Req) -> Result<Response, Fallback> {
-    // `require_password_session`
-    if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
-        return Err(Fallback("require_password_session"));
-    }
+async fn profile_show_self_page(req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return super::reject_student_view_page(&req, &shell, &headers).await;
+    }
     if shell.root_settings.truthy("enable_profiles") {
         return profile_show_own(req, shell).await;
     }
-    settings_page_with_shell(req, shell).await
+    settings_page_with_shell(req, shell, headers).await
 }
 
 pub async fn profile_show_about(
@@ -51,11 +52,12 @@ pub async fn profile_show_about(
     axum::extract::Path(id): axum::extract::Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| about_page(req, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| about_page(req, id, headers)).await
 }
 
 /// `GET /about/:id` (`ProfileController#show` with `params[:id]`).
-async fn about_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let id = canvas_core::id::GlobalId::parse(&raw_id)
         .filter(|g| g.shard() == 0)
         .ok_or(Fallback("profile#show non-numeric id"))?
@@ -66,8 +68,11 @@ async fn about_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
     let Some(target) = db::find_user_for_profile_settings(pool, id).await? else {
         return Err(Fallback("profile#show missing user"));
     };
+    if shell.fake_student() {
+        return super::reject_student_view_page(&req, &shell, &headers).await;
+    }
     if !shell.root_settings.truthy("enable_profiles") {
-        return settings_page_with_shell(req, shell).await;
+        return settings_page_with_shell(req, shell, headers).await;
     }
     if id == shell.user.id {
         return profile_show_own(req, shell).await;
@@ -198,11 +203,7 @@ pub(crate) async fn other_profile_form(
             let p = Policy::new(&facts, flags, now);
             p.grants(&p.facts.users[&UserId(tid)], Some(UserId(me)), "remove_avatar")
         })
-        .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .await.map_err(Fallback::from)?;
     let is_account_admin = facts.account_users.iter().any(|au| {
         au.user == UserId(me) && au.active && (au.account == AccountId(shell.root.id) || au.account == AccountId(shell.site_admin))
     });
@@ -372,11 +373,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
                 p.grants(r, Some(UserId(me)), "manage"),
             )
         })
-        .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .await.map_err(Fallback::from)?;
     let ed = details_editable(&pseudonyms, user.avatar_state.as_deref());
     let l = shell.locale.as_str();
     let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
@@ -888,20 +885,20 @@ fn url_encode_query_val(s: &str) -> String {
     form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-pub(crate) async fn settings_page(mut req: Req) -> Result<Response, Fallback> {
+pub(crate) async fn settings_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     // the page's strings are in `shell.locale` (`⟦⟧` runs resolved below)
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    settings_page_with_shell(req, shell).await
+    settings_page_with_shell(req, shell, headers).await
 }
 
-async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response, Fallback> {
+async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    if shell.fake_student() {
+        return super::reject_student_view_page(&req, &shell, &headers).await;
+    }
     // `require_password_session`
     if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
-        return Err(Fallback("require_password_session"));
-    }
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return super::password_session_redirect(&req, &headers, &shell.locale);
     }
 
     let l = shell.locale.clone();
@@ -1055,19 +1052,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     let fe = |t: Target, flag: &'static str| {
         let env_ref = &fenv;
         async move {
-            env_ref.feature_enabled(&t, flag).await.map_err(|e| match e {
-                EvalError::Unported(w) => Fallback(w),
-                EvalError::Db(_) => Fallback("database error"),
-            })
+            env_ref.feature_enabled(&t, flag).await.map_err(Fallback::from)
         }
     };
     let fa = |t: Target, flag: &'static str| {
         let env_ref = &fenv;
         async move {
-            env_ref.feature_allowed(&t, flag).await.map_err(|e| match e {
-                EvalError::Unported(w) => Fallback(w),
-                EvalError::Db(_) => Fallback("database error"),
-            })
+            env_ref.feature_allowed(&t, flag).await.map_err(Fallback::from)
         }
     };
 
@@ -1149,11 +1140,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 p_del,
             )
         })
-        .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?;
+        .await.map_err(Fallback::from)?;
 
     let token_rows: String = tokens
         .iter()
@@ -2720,11 +2707,7 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                 active_ps.and_then(|ps| ps.integration_id.clone()),
             ))
         })
-        .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?
+        .await.map_err(Fallback::from)?
         .map_err(|u| Fallback(u.0))?;
 
     if profile_json.contains_key("pronouns") {

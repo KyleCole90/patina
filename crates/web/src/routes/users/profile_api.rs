@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_core::yaml::{self, RubyValue, Value as Yaml};
 use canvas_db::users_rows as db;
 use canvas_jobs::ruby::{self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, shard_id_from_default};
@@ -1477,8 +1477,7 @@ async fn account_users_index_action(
     let bookmarked = sort == "id" && !in_app && !ui_invoked;
     let include_deleted = call.params.boolean("include_deleted_users");
     if include_deleted {
-        let plain = search_term.is_none()
-            && role_filter_id.is_none()
+        let plain = role_filter_id.is_none()
             && !temp_recipients
             && !temp_providers
             && sort.is_empty()
@@ -1487,8 +1486,30 @@ async fn account_users_index_action(
         if !plain {
             return Err(Fallback("account users include_deleted_users"));
         }
-        return include_deleted_users(&call, &raw, account_id).await;
+        let search = search_term.map(|st| DeletedSearch { term: st, root_id, include_login, include_sis, include_email });
+        return include_deleted_users(&call, &raw, account_id, search).await;
     }
+
+    // `UserSearch.roles_scope`: `validate_enrollment_types` runs while the
+    // scope is built (before the `uuids` check), and only without a role filter
+    let enrollment_types: Option<Vec<String>> = match call.params.get("enrollment_type") {
+        Some(et) if role_filter_id.is_none() => {
+            let class = enrollment_type_class(et);
+            if !matches!(
+                class.as_str(),
+                "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" | "StudentEnrollment"
+                    | "StudentViewEnrollment" | "ObserverEnrollment"
+            ) {
+                // `RequestError#error_json`, rescued at info level
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": "bad_request", "message": format!("Invalid enrollment type: {et}") }),
+                )));
+            }
+            Some(vec![class])
+        }
+        _ => None,
+    };
 
     // Validate `uuids`
     let uuids_list = ruby_array(&call.params, "uuids");
@@ -1498,23 +1519,6 @@ async fn account_users_index_action(
             json!({ "error": format!("Too many UUIDs in filter. Current limit is {MAX_UUIDS_IN_FILTER}") }),
         )));
     }
-
-    // Validate `enrollment_type`
-    let et_raw = call.params.get("enrollment_type").filter(|s| !s.is_empty());
-    let enrollment_types: Option<Vec<String>> = match et_raw {
-        None => None,
-        Some(et) => {
-            let mapped = match et {
-                "student" | "StudentEnrollment" => "StudentEnrollment",
-                "teacher" | "TeacherEnrollment" => "TeacherEnrollment",
-                "ta" | "TaEnrollment" => "TaEnrollment",
-                "observer" | "ObserverEnrollment" => "ObserverEnrollment",
-                "designer" | "DesignerEnrollment" => "DesignerEnrollment",
-                _ => return Err(Fallback("invalid enrollment_type")),
-            };
-            Some(vec![mapped.to_string()])
-        }
-    };
 
     let mut includes: Vec<String> = raw_includes
         .into_iter()
@@ -1846,8 +1850,12 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&user_id_raw, me)?;
     let pool = call.ctx.app.db.default_pool();
+    // `reject_student_view_student`
+    if crate::auth::is_fake_student(pool, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    let target_id = parse_user_param(&user_id_raw, me)?;
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1860,12 +1868,6 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     let rows = Rows::load(pool, &need, root_id).await?;
     let pscope = rows.policy_scope(Some(me), root_id);
     let mut perm = Perm::load(&call, &pscope).await?;
-
-    // `reject_student_view_student`
-    let is_fake = perm.ask(|p| p.fake_student(UserId(me))).await?;
-    if is_fake {
-        return Err(Fallback("student view user"));
-    }
 
     let (can_read_profile, can_read_email, can_read_sis) = perm
         .ask(|p| {
@@ -2132,6 +2134,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
 
 pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
         let Some(login) = &call.ctx.login else {
             return Err(Fallback("profile#profile_pics unauthenticated"));
@@ -2150,7 +2153,7 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
         };
         let mut perm = Perm::load(&call, &scope).await?;
         if perm.ask(|p| p.fake_student(UserId(me))).await? {
-            return Err(Fallback("student view user"));
+            return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
         let allowed = perm
             .ask(|p| p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "update_avatar"))
@@ -2161,13 +2164,7 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
         if db::user_has_profile_pic_attachments(pool, me).await? {
             return Err(Fallback("avatar attachment_json"));
         }
-        let key = call
-            .ctx
-            .app
-            .encryption_keys
-            .first()
-            .map(String::as_str)
-            .ok_or(Fallback("no encryption key"))?;
+        let key = call.ctx.app.encryption_keys[0].as_str();
         let email = canvas_db::users::email(pool, me).await?;
         let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
         let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
@@ -2204,6 +2201,10 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
             json!({ "status": "unauthorized", "message": "You need to confirm your email address before you can view this page" }),
         )));
     }
+    // `reject_student_view_student`
+    if crate::auth::is_fake_student(pool, me).await? {
+        return Ok(unauthorized(&call));
+    }
     let target_id = parse_user_param(&user_id_raw, me)?;
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -2213,10 +2214,6 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
         ..GroupScope::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let is_fake = perm.ask(|p| p.fake_student(UserId(me))).await?;
-    if is_fake {
-        return Err(Fallback("student view user"));
-    }
     let allowed = perm
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "update_avatar"))
         .await?;
@@ -2226,13 +2223,7 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
     if db::user_has_profile_pic_attachments(pool, target_id).await? {
         return Err(Fallback("avatar attachment_json"));
     }
-    let key = call
-        .ctx
-        .app
-        .encryption_keys
-        .first()
-        .map(String::as_str)
-        .ok_or(Fallback("no encryption key"))?;
+    let key = call.ctx.app.encryption_keys[0].as_str();
     let email = canvas_db::users::email(pool, target_id).await?;
     let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
     let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
@@ -2264,9 +2255,7 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
     let Some((uid_str, sig)) = key_raw.split_once('-') else {
         return Ok(crate::redirect::found(&default_fallback));
     };
-    let Some(enc_key) = call.ctx.app.encryption_keys.first() else {
-        return Err(Fallback("no encryption key"));
-    };
+    let enc_key = &call.ctx.app.encryption_keys[0];
     // Verify HMAC-SHA1(key, uid_str)[0..10] using `construct_token`? No, Rails signs `uid_str` directly.
     // Let's verify using pure-Rust HMAC-SHA1 via `canvas_core` or `hmac`+`sha1` — since `sha1` isn't in web Cargo.toml,
     // check whether we can fall back or compute SHA-1 directly (25 lines). Let's compute exact HMAC-SHA1 right here!
@@ -3595,7 +3584,7 @@ async fn avatar_image_param(
         if db::user_has_profile_pic_attachments(pool, target_id).await? {
             return Err(Fallback("users#update avatar token with attachments"));
         }
-        let key = call.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+        let key = &call.ctx.app.encryption_keys[0];
         let email = canvas_db::users::email(pool, target_id).await?;
         let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
         let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
@@ -3800,9 +3789,18 @@ fn plainly_valid_email(e: &str) -> bool {
 /// `UserSearch` with `include_deleted_users`: the pagination count Rails
 /// runs first filters on `users.delete_me_frd`. Where Postgres rejects it,
 /// `ActiveRecord::StatementInvalid` is the 500 and its ErrorReport.
-async fn include_deleted_users(call: &Call, raw: &crate::routes::raw_request::RawRequest, account_id: i64) -> Outcome {
+async fn include_deleted_users(
+    call: &Call,
+    raw: &crate::routes::raw_request::RawRequest,
+    account_id: i64,
+    search: Option<DeletedSearch<'_>>,
+) -> Outcome {
+    let from = match &search {
+        None => "\"public\".\"users\"".to_string(),
+        Some(s) => format!("({}) AS users", s.union_sql()),
+    };
     let sql = format!(
-        "WITH \"user_scope\" AS (WITH inner_user_scope AS MATERIALIZED ( SELECT \"user_account_associations\".\"user_id\" FROM \"public\".\"user_account_associations\" WHERE \"user_account_associations\".\"account_id\" = {account_id} UNION SELECT \"pseudonyms\".\"user_id\" FROM \"public\".\"pseudonyms\" WHERE \"pseudonyms\".\"account_id\" = {account_id} ) SELECT user_id FROM inner_user_scope) SELECT COUNT(*) FROM \"public\".\"users\" INNER JOIN user_scope ON users.id = user_scope.user_id WHERE \"users\".\"delete_me_frd\" != TRUE"
+        "WITH \"user_scope\" AS (WITH inner_user_scope AS MATERIALIZED ( SELECT \"user_account_associations\".\"user_id\" FROM \"public\".\"user_account_associations\" WHERE \"user_account_associations\".\"account_id\" = {account_id} UNION SELECT \"pseudonyms\".\"user_id\" FROM \"public\".\"pseudonyms\" WHERE \"pseudonyms\".\"account_id\" = {account_id} ) SELECT user_id FROM inner_user_scope) SELECT COUNT(*) FROM {from} INNER JOIN user_scope ON users.id = user_scope.user_id WHERE \"users\".\"delete_me_frd\" != TRUE"
     );
     let pool = call.ctx.app.db.default_pool();
     let Err(pg) = canvas_db::pg_raw::count(pool, &sql).await? else {
@@ -3822,4 +3820,103 @@ async fn include_deleted_users(call: &Call, raw: &crate::routes::raw_request::Ra
         Some(("Account", account_id)),
     )
     .await
+}
+
+/// `e.camelize`, plus `Enrollment` unless it already ends so
+/// (`UserSearch.validate_enrollment_types`).
+fn enrollment_type_class(e: &str) -> String {
+    let alnum = |c: char| c.is_ascii_alphanumeric();
+    let capitalize = |run: &str| {
+        let mut it = run.chars();
+        it.next().map_or(String::new(), |f| f.to_ascii_uppercase().to_string() + &it.as_str().to_ascii_lowercase())
+    };
+    // `sub(/^[a-z\d]*/) { $&.capitalize }`
+    let lead = e.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit())).unwrap_or(e.len());
+    let mut out = capitalize(&e[..lead]);
+    // `gsub(/(?:_|(\/))([a-z\d]*)/i) { "#{$1}#{$2.capitalize}" }`, then `/` to `::`
+    let rest = &e[lead..];
+    let mut i = 0;
+    while i < rest.len() {
+        let c = rest[i..].chars().next().expect("in bounds");
+        if c == '_' || c == '/' {
+            let run_end = rest[i + 1..].find(|c: char| !alnum(c)).map_or(rest.len(), |j| i + 1 + j);
+            if c == '/' {
+                out.push_str("::");
+            }
+            out.push_str(&capitalize(&rest[i + 1..run_end]));
+            i = run_end;
+        } else {
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    if !out.ends_with("Enrollment") {
+        out.push_str("Enrollment");
+    }
+    out
+}
+
+/// `UserSearch#complex_sql` with `include_deleted_users`, as the SQL text
+/// Rails sends (the count above wraps it).
+struct DeletedSearch<'a> {
+    term: &'a str,
+    root_id: i64,
+    include_login: bool,
+    include_sis: bool,
+    include_email: bool,
+}
+
+impl DeletedSearch<'_> {
+    fn union_sql(&self) -> String {
+        let root = self.root_id;
+        // `wildcard_pattern`, then `connection.quote`
+        let escaped = self.term.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let pat = format!("'%{}%'", escaped.replace('\'', "''"));
+        let base = "SELECT users.*, MAX(pseudonyms.current_login_at) as last_login FROM \"public\".\"users\" INNER JOIN user_scope ON users.id = user_scope.user_id";
+        let left = format!("LEFT JOIN \"public\".\"pseudonyms\" ON pseudonyms.user_id = users.id\n AND pseudonyms.account_id = {root}");
+        let logins = format!(
+            "SELECT users.*, MAX(logins.current_login_at) as last_login FROM \"public\".\"users\" INNER JOIN user_scope ON users.id = user_scope.user_id INNER JOIN \"public\".\"pseudonyms\" ON \"pseudonyms\".\"user_id\" = \"users\".\"id\" LEFT JOIN \"public\".\"pseudonyms\" AS logins ON logins.user_id = users.id\n AND logins.account_id = {root}"
+        );
+        let group = "GROUP BY \"users\".\"id\"";
+        let mut parts = vec![format!(
+            "{base} {left} WHERE (((COALESCE(LOWER(users.name), '') || ' ' || COALESCE(LOWER(users.short_name), '')) LIKE {pat})) {group}"
+        )];
+        // `@is_id`: `Api::ID_REGEX` and `Api::MAX_ID_RANGE`
+        let digits = !self.term.is_empty() && self.term.len() <= 19 && self.term.bytes().all(|b| b.is_ascii_digit());
+        if let Some(id) = self.term.parse::<i64>().ok().filter(|&id| digits && id != i64::MAX) {
+            parts.push(format!("{base} {left} WHERE \"users\".\"id\" = {id} {group}"));
+        }
+        if self.include_login {
+            parts.push(format!(
+                "{logins} WHERE \"pseudonyms\".\"account_id\" = {root} AND (LOWER(pseudonyms.unique_id) LIKE lower({pat})) {group}"
+            ));
+        }
+        if self.include_sis {
+            parts.push(format!("{logins} WHERE (LOWER(pseudonyms.sis_user_id) LIKE lower({pat})) {group}"));
+            parts.push(format!("{logins} WHERE (LOWER(pseudonyms.integration_id) LIKE lower({pat})) {group}"));
+        }
+        if self.include_email {
+            parts.push(format!(
+                "{base} INNER JOIN \"public\".\"communication_channels\" ON \"communication_channels\".\"user_id\" = \"users\".\"id\" {left} WHERE \"communication_channels\".\"workflow_state\" IN ('active', 'unconfirmed') AND \"communication_channels\".\"path_type\" = 'email' AND (LOWER(communication_channels.path) LIKE lower({pat})) {group}"
+            ));
+        }
+        parts.join("\nUNION\n")
+    }
+}
+
+#[cfg(test)]
+mod enrollment_type_tests {
+    #[test]
+    fn camelizes_like_active_support() {
+        let f = super::enrollment_type_class;
+        assert_eq!(f("student"), "StudentEnrollment");
+        assert_eq!(f("StudentEnrollment"), "StudentEnrollment");
+        assert_eq!(f("student_view"), "StudentViewEnrollment");
+        assert_eq!(f("ta"), "TaEnrollment");
+        assert_eq!(f("TA"), "TAEnrollment");
+        assert_eq!(f("studENT"), "StudENTEnrollment");
+        assert_eq!(f("student_VIEW"), "StudentViewEnrollment");
+        assert_eq!(f(""), "Enrollment");
+        assert_eq!(f("a/b"), "A::BEnrollment");
+    }
 }
