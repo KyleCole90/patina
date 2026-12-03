@@ -97,34 +97,8 @@ fn parse_account_id(raw: &str, shell: &Shell) -> Result<i64, Fallback> {
     Ok(gid.0)
 }
 
-async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result<Response, Fallback> {
-    // Rails' page keeps the account as its context and lists its
-    // top_navigation tools; this page renders without one.
-    if shell.lists_top_navigation_tools() {
-        return Err(Fallback("unauthorized account page with top_navigation tools"));
-    }
-    let content = "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
-      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
-      <h1>Access Denied</h1>\n\
-      <p>You don't have access to view this resource.</p>\n\
-    </div>";
-    let mut res = page::render(
-        req,
-        shell,
-        HtmlPage {
-            title: Some("Unauthorized".into()),
-            body_classes: vec!["full-width"],
-            content: content.into(),
-            ..HtmlPage::default()
-        },
-    )
-    .await?;
-    *res.status_mut() = StatusCode::UNAUTHORIZED;
-    res.headers_mut()
-        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(res)
+async fn render_unauthorized_html(req: &Req, shell: &Shell, ctx: AccountShell) -> Result<Response, Fallback> {
+    super::pages::render_unauthorized_html(req, shell, ctx).await
 }
 
 // ============================================================================
@@ -666,7 +640,7 @@ async fn reports_page(req: Req, account_raw: String) -> Result<Response, Fallbac
 
     let ctx = AccountShell::load(&req, &shell, account_id, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
-        return render_unauthorized_html(&req, &shell).await;
+        return render_unauthorized_html(&req, &shell, ctx).await;
     }
     let acct_name = acct.name.unwrap_or_default();
     let page = ctx.page(HtmlPage {
@@ -701,7 +675,7 @@ async fn eportfolio_moderation_page(req: Req, account_raw: String) -> Result<Res
     let account_id = parse_account_id(&account_raw, &shell)?;
     let ctx = AccountShell::load(&req, &shell, account_id, &["moderate_user_content"]).await?;
     if !ctx.can("moderate_user_content") {
-        return render_unauthorized_html(&req, &shell).await;
+        return render_unauthorized_html(&req, &shell, ctx).await;
     }
     let pool = req.ctx.app.db.default_pool();
     let page_num: i64 = req
@@ -1179,7 +1153,7 @@ async fn confirm_delete_user_page(
     let delete = if check.sis_user_id.is_some() { manage_sis } else { update };
     let allowed = delete && (manage_sis || !edb::has_active_sis_pseudonym(pool, account_id, me).await?);
     if !allowed {
-        return render_unauthorized_html(&req, &shell).await;
+        return render_unauthorized_html(&req, &shell, AccountShell::load(&req, &shell, account_id, &[]).await?).await;
     }
 
     let ctx = AccountShell::load(&req, &shell, account_id, &[]).await?;

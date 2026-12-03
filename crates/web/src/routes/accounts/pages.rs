@@ -476,7 +476,7 @@ async fn course_user_search_page(
     ];
     let ctx = AccountShell::load_any_root(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return render_unauthorized_html(&req, &shell).await;
+        return render_unauthorized_html(&req, &shell, ctx).await;
     }
     let can_read_course_list = ctx.can("read_course_list");
     let can_read_roster = ctx.can("read_roster");
@@ -488,7 +488,7 @@ async fn course_user_search_page(
                 account_id
             )));
         }
-        return render_unauthorized_html(&req, &shell).await;
+        return render_unauthorized_html(&req, &shell, ctx).await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -684,7 +684,7 @@ async fn permissions_page(req: Req, account_raw: String) -> Result<Response, Fal
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["manage_role_overrides"]).await?;
     if !ctx.can("manage_role_overrides") {
-        return render_unauthorized_html(&req, &shell).await;
+        return render_unauthorized_html(&req, &shell, ctx).await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -1843,12 +1843,9 @@ fn regex_lite_browser_like(accept: &str) -> bool {
     })
 }
 
-pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result<Response, Fallback> {
-    // Rails' page keeps the account as its context and lists its
-    // top_navigation tools; this page renders without one.
-    if shell.lists_top_navigation_tools() {
-        return Err(Fallback("unauthorized account page with top_navigation tools"));
-    }
+/// `render_unauthorized_action` on an account page: the 401 page keeps the
+/// account as `@context` (its ENV, tabs and top_navigation tools).
+pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell, ctx: AccountShell) -> Result<Response, Fallback> {
     use axum::http::{HeaderValue, StatusCode, header};
     let l = shell.locale.as_str();
     let heading = html_esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
@@ -1864,16 +1861,20 @@ pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result
       <p>{body_msg}</p>\n\
     </div>"
     );
-    let mut res = page::render(
-        req,
-        shell,
-        Page {
+    let mut page = ctx.page(Page {
             title: Some(crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[])),
             body_classes: vec!["full-width"],
             content,
+            // nothing called `js_env` before the 401, so the head has no
+            // `CANVAS_COOKIE_CONSENT_STATE` script
+            js_env_from_view: true,
             ..Page::default()
-        },
-    )
+        });
+    // the 401 page has no section tabs (no left side) and no crumbs:
+    // Rails adds the account crumb only in the actions it denies
+    page.tabs = None;
+    page.crumbs.clear();
+    let mut res = page::render(req, shell, page)
     .await?;
     *res.status_mut() = StatusCode::UNAUTHORIZED;
     res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
