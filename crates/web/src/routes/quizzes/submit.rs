@@ -415,9 +415,11 @@ async fn complete(
     let (snap, params_hash, event) = match mode {
         Completion::Outstanding => (None, stored, None),
         Completion::Api => {
-            // `complete!` with no data: `snapshot!({}, full_snapshot: true)` is the answers
+            // `complete!` with no data: `snapshot!({}, full_snapshot: true)` merges the
+            // answers into a plain `{}` (a Hash, not indifferent access)
             let _ = sanitized;
-            (Some(yaml::encode(&params_yaml(&stored))), stored, None)
+            let plain = Yaml::Hash(stored.iter().map(|(k, v)| (Yaml::Str(k.clone()), super::common::json_to_yaml(v))).collect());
+            (Some(yaml::encode(&plain)), stored, None)
         }
         Completion::Web => {
             let snap = yaml::encode(&params_yaml(&sanitized));
@@ -452,8 +454,10 @@ async fn complete(
     };
 
     if for_assignment {
-        sg::quiz_grade_guards(pool, quiz.assignment_id.unwrap_or(0), user_id, now)
+        // under a collector: the save below runs the module actions it owes
+        canvas_db::module_events::collect(sg::quiz_grade_guards(pool, quiz.assignment_id.unwrap_or(0), user_id, now))
             .await
+            .0
             .map_err(grade_fallback)?;
     }
 
@@ -487,6 +491,7 @@ async fn complete(
         let aid = quiz.assignment_id.unwrap_or(0);
         let post_manually =
             canvas_db::speedgrader_rows::assignment_post_manually(pool, course.id, aid).await?;
+        let request_id = call.ctx.request_id();
         let fields = QuizGradeFields {
             quiz_id: quiz.id,
             quiz_submission_id: qs.id,
@@ -496,14 +501,18 @@ async fn complete(
             pending_review: pending,
             attempt,
             post_manually,
-            request_id: "MISSING",
+            request_id: &request_id,
             grader_id: None,
             just_completed: true,
         };
         let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
-        let sub = sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now)
-            .await
-            .map_err(grade_fallback)?;
+        // `update_final_score`'s `multiple_module_actions`, inline outside production
+        let sub = crate::routes::modules::module_action::with_module_actions(
+            &call.ctx,
+            sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
+        )
+        .await?
+        .map_err(grade_fallback)?;
         submission_id = Some(sub.id);
         if row.submission_id != submission_id {
             row = qdb::set_quiz_submission_submission_id(pool, qs.id, sub.id).await?;

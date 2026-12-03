@@ -290,7 +290,8 @@ fn reject(call: &Call, status: StatusCode, msg: &str) -> Response {
         StatusCode::FORBIDDEN => "forbidden",
         _ => "error",
     };
-    call.enc.render(status, json!({ "message": msg, "status": sym }))
+    // a `Quizzes::QuizSubmissionService::RequestError` renders `{ status:, message: }`
+    call.enc.render(status, json!({ "status": sym, "message": msg }))
 }
 
 async fn update_api_action(
@@ -418,8 +419,10 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
         None => false,
     };
     if for_assignment {
-        sg::quiz_grade_guards(pool, quiz.assignment_id.unwrap_or(0), user_id, now)
+        // under a collector: the save below runs the module actions it owes
+        canvas_db::module_events::collect(sg::quiz_grade_guards(pool, quiz.assignment_id.unwrap_or(0), user_id, now))
             .await
+            .0
             .map_err(grade_fallback)?;
     }
     if quiz.quiz_type.as_deref() == Some("assignment")
@@ -530,7 +533,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
             pool,
             quiz.assignment_id.unwrap_or(0),
             user_id,
-            "MISSING",
+            &call.ctx.request_id(),
             now,
         )
         .await
@@ -557,6 +560,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     .await?;
     if for_assignment {
         let aid = quiz.assignment_id.unwrap_or(0);
+        let request_id = call.ctx.request_id();
         let fields = QuizGradeFields {
             quiz_id: quiz.id,
             quiz_submission_id: qs.id,
@@ -566,13 +570,17 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
             pending_review: workflow == "pending_review",
             attempt: qs.attempt.unwrap_or(1),
             post_manually,
-            request_id: "MISSING",
+            request_id: &request_id,
             grader_id: p.grader_id,
             just_completed: qs.workflow_state != workflow,
         };
-        let sub = sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now)
-            .await
-            .map_err(grade_fallback)?;
+        // `update_final_score`'s `multiple_module_actions`, inline outside production
+        let sub = crate::routes::modules::module_action::with_module_actions(
+            &call.ctx,
+            sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
+        )
+        .await?
+        .map_err(grade_fallback)?;
         super::submit::enqueue_submission_save_jobs(pool, l.course.id, sub.id, now).await?;
     }
     if row.workflow_state == "complete"
