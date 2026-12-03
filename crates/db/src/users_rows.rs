@@ -2061,11 +2061,28 @@ pub struct GlobalGradeEnrollmentRow {
     pub override_score: Option<f64>,
 }
 
+/// `@user.enrollments.current` in `users#grades`: Rails' own SQL picks the
+/// rows and their order (no ORDER BY, so heap order), then the columns the
+/// presenter reads are loaded for those ids.
 pub async fn user_current_enrollments_for_grades(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<GlobalGradeEnrollmentRow>, sqlx::Error> {
-    sqlx::query_as(
+    use sqlx::Row;
+    let ids: Vec<i64> = sqlx::query(
+        "SELECT \"enrollments\".* FROM \"public\".\"enrollments\" \
+         INNER JOIN \"public\".\"courses\" ON \"courses\".\"id\" = \"enrollments\".\"course_id\" \
+         WHERE \"enrollments\".\"user_id\" = $1 AND (enrollments.workflow_state='active' AND \
+         (courses.workflow_state='available' OR courses.workflow_state IN ('created', 'claimed') \
+         AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(|r| r.get::<i64, _>("id"))
+    .collect();
+    let rows: Vec<GlobalGradeEnrollmentRow> = sqlx::query_as(
         "SELECT e.id, e.course_id, e.user_id, e.type, e.associated_user_id, e.workflow_state,
                 e.start_at, e.end_at,
                 c.name AS course_name, c.workflow_state AS course_workflow_state,
@@ -2081,14 +2098,15 @@ pub async fn user_current_enrollments_for_grades(
          LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
          LEFT JOIN public.scores s
            ON s.enrollment_id = e.id AND s.course_score = true AND s.workflow_state = 'active'
-         WHERE e.user_id = $1
-           AND e.workflow_state = 'active'
-           AND c.workflow_state IN ('available', 'claimed', 'created')
-         ORDER BY e.id ASC",
+         WHERE e.id = ANY($1)",
     )
-    .bind(user_id)
+    .bind(&ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(ids
+        .iter()
+        .filter_map(|id| rows.iter().find(|r| r.id == *id).cloned())
+        .collect())
 }
 
 pub async fn courses_with_active_grading_periods(
