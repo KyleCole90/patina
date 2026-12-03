@@ -69,6 +69,17 @@ use crate::api::{self, Call, Fallback, Page, Param, Params};
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
+/// A version yaml load before any write: a shape the loader can't version
+/// hands the request to Rails. After a write, use [`Fallback::after_write`].
+impl From<canvas_db::assignment_versions::VersionError> for Fallback {
+    fn from(e: canvas_db::assignment_versions::VersionError) -> Fallback {
+        match e {
+            canvas_db::assignment_versions::VersionError::Unsupported(why) => Fallback(why),
+            canvas_db::assignment_versions::VersionError::Db(e) => e.into(),
+        }
+    }
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         // Assignment groups API (+ .json)

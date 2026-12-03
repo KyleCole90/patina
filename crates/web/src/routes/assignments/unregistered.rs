@@ -472,6 +472,21 @@ async fn duplicate_action(
         false
     };
 
+    // the copy's save runs `update_attachment_associations` for its
+    // description, as `saving_user` (`duplicate(user: @current_user)`)
+    let description = match av::load_attrs(pool, asg_id).await?.get("description") {
+        Some(canvas_core::yaml::Value::Str(d)) => Some(d.clone()),
+        _ => None,
+    };
+    let associations = super::api_crud::plan_description_associations(
+        &call,
+        description.as_deref(),
+        None,
+        course.id,
+        course.root_account_id,
+    )
+    .await?;
+
     let copy_title = assignment_copy_title(pool, course.id, old.title.as_deref().unwrap_or("")).await?;
     let target_pos = old.position.map(|p| p + 1);
 
@@ -481,6 +496,10 @@ async fn duplicate_action(
         store::shift_group_positions_for_insert(pool, gid, pos).await?;
     }
     let new_id = store::insert_duplicate_assignment_at(pool, asg_id, &copy_title, target_pos, now).await?;
+    associations
+        .apply(&crate::user_content::Req::from(&call), new_id)
+        .await
+        .map_err(|_| crate::api::Fallback::AFTER_WRITE)?;
     if is_horizon {
         canvas_db::modules_rows::copy_estimated_duration(
             pool,

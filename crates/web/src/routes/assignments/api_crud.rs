@@ -1463,10 +1463,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let description = description_owned.as_deref();
     let associations = plan_description_associations(&call, description, None, course.id, course.root_account_id).await?;
     check_description_renders(&call, description, course.id).await?;
-    // the version yaml would list them (`versioned_associations`)
-    if !associations.is_empty() {
-        return Err(Fallback("assignment create description attachment associations"));
-    }
     if !associations.is_empty() && ap.get("peer_reviews").is_some_and(param_to_bool) {
         return Err(Fallback("assignment description associations with peer reviews"));
     }
@@ -1860,7 +1856,7 @@ pub(crate) async fn update_for_topic(
     group_category: Option<i64>,
 ) -> Outcome {
     let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false, group_category };
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, false).await
 }
 
 /// `update_for_topic` from `DiscussionTopicsController#update`'s
@@ -1874,7 +1870,7 @@ pub(crate) async fn update_for_rest_topic(
     description: Option<String>,
 ) -> Outcome {
     let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false, group_category: None };
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, false).await
 }
 
 /// The `publish!` that follows a REST create's `apply_assignment_parameters`
@@ -1887,13 +1883,13 @@ pub(crate) async fn publish_for_rest_topic(
     description: Option<String>,
 ) -> Outcome {
     let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true, group_category: None };
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, false).await
 }
 
 /// `@event.update(due_at:)` from `PUT /api/v1/calendar_events/assignment_:id`:
 /// the API update path with `call.params` holding `assignment[due_at]`.
 pub(crate) async fn update_for_calendar(call: Call, course_id: i64, asg_id: i64) -> Outcome {
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, UpdateCaller::Rest).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, UpdateCaller::Rest, false).await
 }
 
 async fn update_action(
@@ -1902,7 +1898,7 @@ async fn update_action(
     raw_asg: String,
     lang: Option<String>,
 ) -> Outcome {
-    update_action_as(call, raw_course, raw_asg, lang, UpdateCaller::Rest).await
+    update_action_as(call, raw_course, raw_asg, lang, UpdateCaller::Rest, true).await
 }
 
 async fn update_action_as(
@@ -1911,6 +1907,8 @@ async fn update_action_as(
     raw_asg: String,
     lang: Option<String>,
     caller: UpdateCaller<'_>,
+    // `assignments_api#update`, whose `track_update_metrics` reads `hide_in_gradebook`
+    api_update: bool,
 ) -> Outcome {
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let wins = matches!(caller, UpdateCaller::Rest) && crate::api::locale::course_locale_wins_for(&call, &raw_course).await?;
@@ -2681,8 +2679,7 @@ async fn update_action_as(
     let ldb_settings = lockdown_browser_settings(ap, old_settings.as_deref())?;
     // simply_versioned and `update_submissions_later` need the row before the save
     let pre_attrs = av::load_attrs(pool, asg_id)
-        .await
-        .map_err(|_| Fallback("assignment update version yaml"))?;
+        .await?;
     let pre_override_stamps = av::override_stamps(pool, asg_id).await?;
     let points_resave = new_points != existing.points_possible && has_subs;
     if points_resave && !call.ctx.app.test_mode {
@@ -2950,7 +2947,11 @@ async fn update_action_as(
         asg_id,
         &pre_attrs,
         &pre_override_stamps,
-        ap.contains_key("due_at") || !ap.contains_key("assignment_overrides"),
+        match (api_update, ap.contains_key("due_at"), ap.contains_key("assignment_overrides")) {
+            (true, true, _) => RestLead::ApiDueAssigned,
+            (true, false, overrides) => RestLead::Api { due_at: !overrides },
+            (false, due, overrides) => RestLead::Plain { due_at: due || !overrides },
+        },
         &lti_resource_link_virtuals(ap),
         now,
     )
@@ -3074,7 +3075,7 @@ async fn write_create_versions_in(
 ) -> Result<(), Fallback> {
     let mut attrs = av::load_attrs(pool, asg_id)
         .await
-        .map_err(|_| Fallback("assignment create version yaml"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     if let Some(z) = zone {
         attrs.in_zone(&z.iana, |t| z.utc_to_local(t));
     }
@@ -3100,6 +3101,18 @@ async fn write_create_versions_in(
     Ok(())
 }
 
+/// The attributes a REST update's save touched before the rest, which its
+/// version lists first: `context_id`, then (`assignments_api#update`'s
+/// `track_update_metrics`) `hide_in_gradebook`, then `only_visible_to_overrides`
+/// and `due_at`, in the order the update assigned them.
+#[derive(Clone, Copy)]
+pub(crate) enum RestLead {
+    Plain { due_at: bool },
+    Api { due_at: bool },
+    /// the API update assigned `due_at` before `only_visible_to_overrides`
+    ApiDueAssigned,
+}
+
 /// The versions an update's saves create. `UpdateAssignment` from a topic
 /// first versions the topic's sync save (when it changes something) and then
 /// always versions its own; the API versions a change to any column. The
@@ -3110,14 +3123,14 @@ pub(super) async fn write_update_versions(
     asg_id: i64,
     pre: &av::AssignmentAttrs,
     pre_overrides: &[(i64, Option<chrono::NaiveDateTime>)],
-    due_at_leads: bool,
+    rest_lead: RestLead,
     virtuals: &[(&str, canvas_core::yaml::Value)],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_core::yaml::Value as Y;
     let mut post = av::load_attrs(pool, asg_id)
         .await
-        .map_err(|_| Fallback("assignment update version yaml"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     // virtual attributes the save assigned (`lti_resource_link_*`): in the version,
     // and a change of their own
     let virtual_change = virtuals.iter().any(|(_, v)| *v != Y::Nil);
@@ -3161,10 +3174,12 @@ pub(super) async fn write_update_versions(
         }
         UpdateCaller::Rest => {
             if virtual_change || !post.same_except_updated_at(pre) {
-                let lead: &[&str] = if due_at_leads {
-                    &["context_id", "only_visible_to_overrides", "due_at"]
-                } else {
-                    &["context_id", "only_visible_to_overrides"]
+                let lead: &[&str] = match rest_lead {
+                    RestLead::Plain { due_at: true } => &["context_id", "only_visible_to_overrides", "due_at"],
+                    RestLead::Plain { due_at: false } => &["context_id", "only_visible_to_overrides"],
+                    RestLead::Api { due_at: true } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides", "due_at"],
+                    RestLead::Api { due_at: false } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides"],
+                    RestLead::ApiDueAssigned => &["context_id", "hide_in_gradebook", "due_at", "only_visible_to_overrides"],
                 };
                 av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await?;
             }
@@ -3378,7 +3393,7 @@ pub(crate) async fn destroy_assignment_saves(
     let pool = call.ctx.app.db.default_pool();
     let has_students = store::course_has_student_enrollments(pool, course_id).await?;
     // fail before writing if the row can't be versioned
-    av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assignment destroy version yaml"))?;
+    av::load_attrs(pool, asg_id).await?;
 
     // `destroy` saves the row deleted; its overrides stay as they are
     canvas_db::assignments_submittable::soft_delete_assignment_row(pool, asg_id, group_id, now).await?;
@@ -3572,7 +3587,7 @@ async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fallback
 }
 
 /// `LinkedAttachmentHandler` for an assignment's `description`.
-async fn plan_description_associations(
+pub(super) async fn plan_description_associations(
     call: &Call,
     description: Option<&str>,
     id: Option<i64>,

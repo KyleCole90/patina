@@ -95,7 +95,7 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
     // `submissions.sort_by { rand }`
     let mut order: Vec<(u64, &PeerSubmission)> = subs.iter().map(|s| (rand_u64(), s)).collect();
     order.sort_by_key(|(r, _)| *r);
-    let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assign_peer_reviews version yaml"))?;
+    let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id).await?;
     let pre_stamps = canvas_db::assignment_versions::override_stamps(pool, asg_id).await?;
     let mut made = Vec::new();
     for (_, sub) in order {
@@ -159,6 +159,6 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
         }
     }
     sdb::mark_peer_reviews_assigned(pool, asg_id, count, intra, now).await?;
-    super::api_crud::write_update_versions(pool, super::api_crud::UpdateCaller::Rest, asg_id, &pre_attrs, &pre_stamps, true, &[], now).await.map_err(crate::api::Fallback::after_write)?;
+    super::api_crud::write_update_versions(pool, super::api_crud::UpdateCaller::Rest, asg_id, &pre_attrs, &pre_stamps, super::api_crud::RestLead::Plain { due_at: true }, &[], now).await.map_err(crate::api::Fallback::after_write)?;
     Ok(made)
 }

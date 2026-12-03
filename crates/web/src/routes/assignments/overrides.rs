@@ -2562,7 +2562,8 @@ pub(crate) async fn apply_sync_assignment_overrides(
 }
 
 async fn override_attrs(pool: &canvas_db::PgPool, id: i64) -> Result<av::RowAttrs, Fallback> {
-    av::load_override_attrs(pool, id).await.map_err(|_| Fallback("assignment override version yaml"))
+    // an override row versions every column; only a database error fails here
+    av::load_override_attrs(pool, id).await.map_err(crate::api::Fallback::after_write)
 }
 
 /// An override a batch saved, with its attributes before the save (none for a

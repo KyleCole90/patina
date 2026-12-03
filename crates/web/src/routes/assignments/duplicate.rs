@@ -70,7 +70,23 @@ pub(crate) async fn duplicate_assignment_in(
         false
     };
 
+    // the copy's first save runs `update_attachment_associations` for the
+    // description, as `saving_user` (the duplicating user)
+    let description = match av::load_attrs(pool, src_id).await?.get("description") {
+        Some(canvas_core::yaml::Value::Str(d)) => Some(d.clone()),
+        _ => None,
+    };
+    let associations =
+        super::api_crud::plan_description_associations(call, description.as_deref(), None, course_id, root_account_id).await?;
+    if !associations.is_empty() && pr_sub.is_some() {
+        return Err(Fallback("assignment description associations with peer reviews"));
+    }
+
     let new_id = canvas_db::assignments_store::insert_duplicate_assignment(pool, src_id, copy_title, now).await?;
+    associations
+        .apply(&crate::user_content::Req::from(call), new_id)
+        .await
+        .map_err(|_| crate::api::Fallback::AFTER_WRITE)?;
     if horizon == Some(true) {
         canvas_db::modules_rows::copy_estimated_duration(pool, "assignment_id", src_id, new_id, root_account_id, now).await?;
     }

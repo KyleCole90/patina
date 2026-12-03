@@ -803,7 +803,7 @@ async fn save_override_dates(
         return Ok(false);
     }
     let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
-    let before = av::load_override_attrs(pool, row.id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
+    let before = av::load_override_attrs(pool, row.id).await.map_err(crate::api::Fallback::after_write)?;
     if dates_changed || row.assignment_version != Some(version) {
         cdb::update_override_dates(pool, row.id, overridden, due_at, all_day, all_day_date, unlock_at, lock_at, version, now).await?;
         let after = av::load_override_attrs(pool, row.id).await.map_err(crate::api::Fallback::after_write)?;
@@ -949,7 +949,7 @@ const CHECKPOINT_DESTROY_LEAD: &[&str] = &[
 
 async fn parent_has_sub_false(pool: &canvas_db::PgPool, parent_id: i64, lead: &[&str], now: NaiveDateTime) -> Result<(), Fallback> {
     cdb::clear_has_sub_assignments(pool, parent_id, now).await?;
-    let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
+    let attrs = av::load_attrs(pool, parent_id).await.map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, parent_id, &attrs.version_yaml(lead), now).await?;
     tx.commit().await?;

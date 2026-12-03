@@ -352,7 +352,7 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
         _ => Fallback("assignments#toggle_mute post_submissions"),
     })?;
 
-    let pre = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("toggle_mute version yaml"))?;
+    let pre = av::load_attrs(pool, asg_id).await?;
     store::set_assignment_muted(pool, asg_id, false, now).await?;
     let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
     if !post.same_except_updated_at(&pre) {

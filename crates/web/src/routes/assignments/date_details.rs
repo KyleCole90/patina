@@ -1572,8 +1572,7 @@ async fn update_assignment_inner(
     };
     // `update_api_assignment` versions the assignment and the overrides it saves
     let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id)
-        .await
-        .map_err(|_| Fallback("date_details assignment version yaml"))?;
+        .await?;
     let pre_override_stamps = canvas_db::assignment_versions::override_stamps(pool, asg_id).await?;
     let (all_day, all_day_date) = all_day_interpretation(
         new_due,
@@ -1619,7 +1618,7 @@ async fn update_assignment_inner(
         asg_id,
         &pre_attrs,
         &pre_override_stamps,
-        call.params.has("due_at") || !call.params.has("assignment_overrides"),
+        super::api_crud::RestLead::Plain { due_at: call.params.has("due_at") || !call.params.has("assignment_overrides") },
         &[],
         now,
     )
