@@ -15,6 +15,7 @@ use crate::routes::auth::login_redirect;
 const FILE_RIGHTS: [&str; 4] = ["read_files", "manage_files_add", "manage_files_edit", "manage_files_delete"];
 
 pub(super) async fn account_files_html(State(app): State<AppState>, Path(raw): Path<String>, req: Request) -> Response {
+    let headers = req.headers().clone();
     let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let html = req
         .headers()
@@ -28,11 +29,12 @@ pub(super) async fn account_files_html(State(app): State<AppState>, Path(raw): P
         if !html {
             return Err(Fallback("account files non-HTML format"));
         }
-        let aid: i64 = raw.parse().map_err(|_| Fallback("account files non-numeric account_id"))?;
+        // `get_context`: `api_find(Account, params[:account_id])`, else the 404 page
         let pool = r.ctx.app.db.default_pool();
-        if canvas_db::auth_rows::find_account(pool, aid).await?.is_none() {
-            return Err(Fallback("account files missing account"));
-        }
+        let aid = match crate::api::find::plain_id(&raw)? {
+            Some(aid) if canvas_db::auth_rows::find_account(pool, aid).await?.is_some_and(|a| a.workflow_state != "deleted") => aid,
+            _ => return crate::page::error_pages::not_found_page(&r, &headers, None).await,
+        };
         if r.ctx.login.is_none() {
             // `authorized_action(@context, nil, ...)`
             return login_redirect::unauthorized_to_login(&r, cookie.as_deref()).map(login_redirect::no_cache);

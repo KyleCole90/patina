@@ -21,8 +21,40 @@ async fn show_page(req: Req, course: String, headers: axum::http::HeaderMap) -> 
     if !req.ctx.app.test_mode {
         return Err(Fallback("smart_search outside test mode (Bedrock)"));
     }
-    let course: i64 = course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let hv = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+    let html = hv("accept").is_some_and(|a| a.starts_with("text/html"));
+    // `fix_xhr_requests` makes an XHR's html format js: `format.all`'s plain 401s
+    let js = html
+        && hv("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+        && !req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
+    // `require_user` runs before `require_context`
+    if req.ctx.login.is_none() {
+        if !html {
+            return Err(Fallback("smart_search require_user format"));
+        }
+        if js {
+            return Ok(plain_401("Unauthenticated"));
+        }
+        return crate::routes::auth::login_redirect::redirect_to_login(&req, hv("cookie"));
+    }
+    let course = match crate::routes::courses::page_course_id(&req, &course, &headers, None).await? {
+        Ok(id) => id,
+        Err(page) => return Ok(page),
+    };
+    if js {
+        // `render_unauthorized_action` sets no-cache headers first
+        return Ok(crate::routes::auth::login_redirect::no_cache(plain_401("Unauthorized")));
+    }
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course, &[]).await?;
-    render_course_unauthorized(&req, &shell, ctx, &headers, CourseUnauthOpts::default()).await
+    // `show` calls no `js_env` before `render_unauthorized_action`
+    let opts = CourseUnauthOpts { js_env_from_view: true, ..CourseUnauthOpts::default() };
+    render_course_unauthorized(&req, &shell, ctx, &headers, opts).await
+}
+
+fn plain_401(body: &'static str) -> Response {
+    use axum::http::{HeaderValue, StatusCode, header};
+    let mut res = axum::response::IntoResponse::into_response((StatusCode::UNAUTHORIZED, body));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    res
 }
