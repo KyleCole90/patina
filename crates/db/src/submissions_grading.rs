@@ -3453,8 +3453,36 @@ pub async fn post_submissions(
     course_id: i64,
     submission_ids: Option<&[i64]>,
     skip_updating_timestamp: bool,
+    skip_muted_changed: bool,
+    skip_content_participation_refresh: bool,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let recompute = RecomputeOptions::default();
+    post_submissions_with(
+        pool,
+        assignment_id,
+        course_id,
+        submission_ids,
+        skip_updating_timestamp,
+        skip_muted_changed,
+        skip_content_participation_refresh,
+        recompute,
+        now,
+    )
+    .await
+}
+
+/// [`post_submissions`] with `recompute_student_scores`' options.
+#[allow(clippy::too_many_arguments)]
+async fn post_submissions_with(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    submission_ids: Option<&[i64]>,
+    skip_updating_timestamp: bool,
     _skip_muted_changed: bool,
     skip_content_participation_refresh: bool,
+    recompute: RecomputeOptions,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     let rows: Vec<(i64, i64, Option<NaiveDateTime>)> = if let Some(ids) = submission_ids {
@@ -3589,7 +3617,7 @@ pub async fn post_submissions(
             &visible_uids,
             course_id,
             now,
-            RecomputeOptions::default(),
+            recompute,
         )
         .await?;
     }
@@ -3699,6 +3727,10 @@ pub async fn post_submission_for_comment(
     if has_cr {
         return Err(GradeError::Fallback("comment_post conditional release"));
     }
+    // `update!(posted_at:)` runs `post_submissions` inside its transaction, and
+    // `update_score_statistics` reads on the secondary connection, which
+    // sees only committed rows: the statistics of the scores before this request
+    crate::score_statistics::update(pool, course_id, now).await?;
     // `update!(posted_at:)`: its `before_save :set_lti_id` fills a missing lti_id
     sqlx::query(
         "UPDATE public.submissions SET posted_at = $2, updated_at = $2, lti_id = COALESCE(lti_id, gen_random_uuid()::text) WHERE id = $1",
@@ -3707,8 +3739,16 @@ pub async fn post_submission_for_comment(
     .bind(now)
     .execute(pool)
     .await?;
+    // the save's `on_update_send_to_streams` and `touch_user`, before
+    // `handle_posted_at_changed` posts it
+    if let Some(sub) = load_submission_by_id(pool, submission_id).await? {
+        // `save_comment_to_submission` assigns `group` to the submission
+        // `find_or_create_submission` scoped to the assignment
+        crate::submission_callbacks::send_to_stream(pool, &sub, &["assignment_id", "group_id"], now).await?;
+        crate::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
+    }
 
-    post_submissions(
+    post_submissions_with(
         pool,
         assignment_id,
         course_id,
@@ -3716,6 +3756,7 @@ pub async fn post_submission_for_comment(
         true,
         true,
         true,
+        RecomputeOptions { score_statistics: false, ..RecomputeOptions::default() },
         now,
     )
     .await

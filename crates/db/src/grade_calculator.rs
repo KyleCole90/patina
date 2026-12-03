@@ -466,6 +466,9 @@ pub struct RecomputeOptions {
     pub update_course_score: bool,
     pub ignore_unposted_anonymous: bool,
     pub deprioritize_nonactive_section_overrides: bool,
+    /// `update_score_statistics`; off where Rails' statistics read (on the
+    /// secondary connection) can't see the open transaction's scores
+    pub score_statistics: bool,
 }
 
 impl Default for RecomputeOptions {
@@ -477,6 +480,7 @@ impl Default for RecomputeOptions {
             update_course_score: true,
             ignore_unposted_anonymous: false,
             deprioritize_nonactive_section_overrides: false,
+            score_statistics: true,
         }
     }
 }
@@ -577,6 +581,7 @@ pub async fn recompute_final_score(
         periods,
         now,
         deprioritize_nonactive_section_overrides: opts.deprioritize_nonactive_section_overrides,
+        score_statistics: opts.score_statistics,
     };
 
     for chunk in uids.chunks(100) {
@@ -658,6 +663,7 @@ struct SharedData {
     periods: Vec<GradingPeriodCalcRow>,
     now: NaiveDateTime,
     deprioritize_nonactive_section_overrides: bool,
+    score_statistics: bool,
 }
 
 struct BatchData<'a> {
@@ -1090,7 +1096,7 @@ fn compute_and_save_branch<'a>(
         }
 
         // `update_score_statistics`: course final scores only
-        if grading_period.is_none() && ignore_muted {
+        if grading_period.is_none() && ignore_muted && shared.score_statistics {
             crate::score_statistics::update(pool, shared.course.id, shared.now).await?;
         }
 
