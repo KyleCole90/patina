@@ -557,13 +557,25 @@ impl<'a> ModPerm<'a> {
     /// [`ModPerm::load`] for handlers that hold a [`crate::ctx::Ctx`] but no `Call` (pages).
     pub async fn load_ctx(
         ctx: &'a crate::ctx::Ctx,
+        scope: GroupScope,
+        cw: Option<&CourseworkScope>,
+        module_ids: &[i64],
+        tag_ids: &[i64],
+    ) -> Result<ModPerm<'a>, Fallback> {
+        Self::load_env(&ctx.app, &ctx.clock, ctx.domain_root_account.id, scope, cw, module_ids, tag_ids).await
+    }
+
+    /// [`ModPerm::load`] from the app, clock and domain root account alone (no request
+    /// `Ctx`: LTI service calls).
+    pub async fn load_env(
+        app: &'a crate::AppState,
+        clock: &crate::ctx::Clock,
+        domain_root_account_id: i64,
         mut scope: GroupScope,
         cw: Option<&CourseworkScope>,
         module_ids: &[i64],
         tag_ids: &[i64],
     ) -> Result<ModPerm<'a>, Fallback> {
-        let call = ctx;
-        let app = &call.app;
         let pool = app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?
@@ -571,7 +583,7 @@ impl<'a> ModPerm<'a> {
             .id;
         scope
             .accounts
-            .extend([AccountId(site_admin), AccountId(call.domain_root_account.id)]);
+            .extend([AccountId(site_admin), AccountId(domain_root_account_id)]);
         let mut facts = load_groups(pool, &scope).await?;
         if let Some(cw_scope) = cw {
             coursework_facts::load(pool, &mut facts, cw_scope).await?;
@@ -584,10 +596,10 @@ impl<'a> ModPerm<'a> {
                 pool,
                 registry: &app.flags,
                 site_admin_id: Some(site_admin),
-                domain_root_account_id: Some(call.domain_root_account.id),
+                domain_root_account_id: Some(domain_root_account_id),
                 local: app.test_mode,
             },
-            now: call.clock.now_naive(),
+            now: clock.now_naive(),
         })
     }
 

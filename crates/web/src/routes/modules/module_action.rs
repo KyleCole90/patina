@@ -12,21 +12,50 @@ use super::{ModPerm, course_conditional_release_enabled, progression};
 use crate::api::Fallback;
 use crate::ctx::Ctx;
 
+/// What running module actions needs from the request: the app, its clock and the
+/// domain root account (a `Ctx`, or an LTI service call that has none).
+#[derive(Clone, Copy)]
+pub(crate) struct ActionEnv<'a> {
+    pub app: &'a crate::AppState,
+    pub clock: &'a crate::ctx::Clock,
+    pub domain_root_account_id: i64,
+}
+
+impl<'a> From<&'a Ctx> for ActionEnv<'a> {
+    fn from(ctx: &'a Ctx) -> Self {
+        ActionEnv { app: &ctx.app, clock: &ctx.clock, domain_root_account_id: ctx.domain_root_account.id }
+    }
+}
+
+impl<'a> ActionEnv<'a> {
+    async fn perm(&self, scope: GroupScope, module_ids: &[i64]) -> Result<ModPerm<'a>, Fallback> {
+        ModPerm::load_env(self.app, self.clock, self.domain_root_account_id, scope, None, module_ids, &[]).await
+    }
+}
+
 /// Runs `f` (a grading write) with a module event collector, then the module
 /// actions Rails runs inline during that write.
 pub(crate) async fn with_module_actions<T, E, F>(ctx: &Ctx, f: F) -> Result<Result<T, E>, Fallback>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
+    with_module_actions_env(ActionEnv::from(ctx), f).await
+}
+
+/// [`with_module_actions`] without a `Ctx`.
+pub(crate) async fn with_module_actions_env<T, E, F>(env: ActionEnv<'_>, f: F) -> Result<Result<T, E>, Fallback>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
     let (out, events) = ev::collect(f).await;
     if out.is_ok() {
-        run_events(ctx, &events).await?;
+        run_events(env, &events).await?;
     }
     Ok(out)
 }
 
 /// `assignment.context_module_action(user, action, points)` for each event, in order.
-pub(crate) async fn run_events(ctx: &Ctx, events: &[ModuleEvent]) -> Result<(), Fallback> {
+pub(crate) async fn run_events(ctx: ActionEnv<'_>, events: &[ModuleEvent]) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     for e in events {
         match e {
@@ -56,7 +85,7 @@ pub(crate) async fn run_events(ctx: &Ctx, events: &[ModuleEvent]) -> Result<(), 
 /// conditional release): a Progress whose job runs `OverrideHandler.handle_grade_change`,
 /// then the module actions the grade's `update_final_score` left to it.
 async fn queue_conditional_release_handler(
-    ctx: &Ctx,
+    ctx: ActionEnv<'_>,
     assignment_id: i64,
     submission_id: i64,
     user_id: i64,
@@ -72,7 +101,7 @@ async fn queue_conditional_release_handler(
         return Ok(());
     };
     let scope = GroupScope { courses: vec![CourseId(course.id)], ..Default::default() };
-    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
+    let mut perm = ctx.perm(scope, &[]).await?;
     if !course_conditional_release_enabled(&mut perm, &course).await? {
         return Ok(());
     }
@@ -109,7 +138,7 @@ async fn queue_conditional_release_handler(
 /// `AbstractAssignment#recalculate_module_progressions(submission_ids)`: modules with a
 /// score requirement on the assignment mark the students' progressions outdated, then
 /// `evaluate_all_progressions` (inline outside production).
-async fn recalculate_module_progressions(ctx: &Ctx, assignment_id: i64, submission_ids: &[i64]) -> Result<(), Fallback> {
+async fn recalculate_module_progressions(ctx: ActionEnv<'_>, assignment_id: i64, submission_ids: &[i64]) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     let student_ids = ev::submitted_or_graded_user_ids(pool, assignment_id, submission_ids).await?;
     if student_ids.is_empty() {
@@ -122,7 +151,7 @@ async fn recalculate_module_progressions(ctx: &Ctx, assignment_id: i64, submissi
         return Ok(());
     };
     let scope = GroupScope { courses: vec![CourseId(course.id)], ..Default::default() };
-    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
+    let mut perm = ctx.perm(scope, &[]).await?;
     let wiki_pages = asg.submission_types.as_deref() == Some("wiki_page")
         && course_conditional_release_enabled(&mut perm, &course).await?;
     let tags = ev::all_context_module_tags(pool, &asg, wiki_pages).await?;
@@ -153,7 +182,7 @@ async fn recalculate_module_progressions(ctx: &Ctx, assignment_id: i64, submissi
 
 /// `ContextModule#evaluate_all_progressions`: every outdated progression of the module,
 /// in id batches; a concluded student's is only marked current.
-async fn evaluate_all_progressions(ctx: &Ctx, course: &CourseRow, cm: &mdb::ContextModuleRow) -> Result<(), Fallback> {
+async fn evaluate_all_progressions(ctx: ActionEnv<'_>, course: &CourseRow, cm: &mdb::ContextModuleRow) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     let progs = ev::outdated_progression_ids(pool, cm.id).await?;
     if progs.is_empty() {
@@ -166,7 +195,7 @@ async fn evaluate_all_progressions(ctx: &Ctx, course: &CourseRow, cm: &mdb::Cont
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[cm.id], &[]).await?;
+    let mut perm = ctx.perm(scope, &[cm.id]).await?;
     let now = ctx.clock.now_naive();
     for (prog_id, user_id) in progs {
         if concluded.contains(&user_id) {
@@ -182,7 +211,7 @@ async fn evaluate_all_progressions(ctx: &Ctx, course: &CourseRow, cm: &mdb::Cont
 }
 
 async fn assignment_module_action(
-    ctx: &Ctx,
+    ctx: ActionEnv<'_>,
     asg: &ActionAssignment,
     user_id: i64,
     action: &str,
@@ -197,7 +226,7 @@ async fn assignment_module_action(
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
+    let mut perm = ctx.perm(scope, &[]).await?;
     let wiki_pages = asg.submission_types.as_deref() == Some("wiki_page")
         && course_conditional_release_enabled(&mut perm, &course).await?;
     let tags = ev::all_context_module_tags(pool, asg, wiki_pages).await?;
