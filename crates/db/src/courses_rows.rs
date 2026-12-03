@@ -3861,7 +3861,8 @@ pub async fn conclude_course_in_tx(
     if let Some(gs_id) = grading_standard_id {
         sqlx::query(
             "UPDATE public.courses
-             SET workflow_state = 'completed', grading_standard_id = $2, updated_at = $3
+             SET stuck_sis_fields = CASE WHEN conclude_at IS NULL THEN array_to_string(ARRAY(SELECT DISTINCT f COLLATE \"C\" FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY['conclude_at']) f WHERE f <> '' ORDER BY 1), ',') ELSE stuck_sis_fields END,
+                 conclude_at = COALESCE(conclude_at, $3), workflow_state = 'completed', grading_standard_id = $2, updated_at = $3
              WHERE id = $1",
         )
         .bind(course_id)
@@ -3873,7 +3874,8 @@ pub async fn conclude_course_in_tx(
     } else {
         sqlx::query(
             "UPDATE public.courses
-             SET workflow_state = 'completed', updated_at = $2
+             SET stuck_sis_fields = CASE WHEN conclude_at IS NULL THEN array_to_string(ARRAY(SELECT DISTINCT f COLLATE \"C\" FROM unnest(string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY['conclude_at']) f WHERE f <> '' ORDER BY 1), ',') ELSE stuck_sis_fields END,
+                 conclude_at = COALESCE(conclude_at, $2), workflow_state = 'completed', updated_at = $2
              WHERE id = $1",
         )
         .bind(course_id)
@@ -4261,8 +4263,8 @@ pub async fn ensure_default_assignment_group(
     if !exists {
         sqlx::query(
             "INSERT INTO public.assignment_groups
-               (name, context_id, context_type, workflow_state, position, root_account_id, created_at, updated_at)
-             VALUES ('Assignments', $1, 'Course', 'available', 1, $2, $3, $3)",
+               (name, default_assignment_name, group_weight, context_code, context_id, context_type, workflow_state, position, root_account_id, created_at, updated_at)
+             VALUES ('Assignments', 'Assignment', 0, 'course_' || $1, $1, 'Course', 'available', 1, $2, $3, $3)",
         )
         .bind(course_id)
         .bind(root_account_id)
@@ -4331,8 +4333,8 @@ pub async fn find_or_create_default_section(
     }
     sqlx::query_scalar(
         "INSERT INTO public.course_sections
-           (course_id, root_account_id, name, default_section, workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, TRUE, 'active', $4, $4)
+           (course_id, root_account_id, name, default_section, workflow_state, stuck_sis_fields, created_at, updated_at)
+         VALUES ($1, $2, $3, TRUE, 'active', 'course_id,name', $4, $4)
          RETURNING id",
     )
     .bind(course_id)
