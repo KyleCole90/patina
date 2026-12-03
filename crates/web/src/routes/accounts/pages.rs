@@ -1844,6 +1844,11 @@ fn regex_lite_browser_like(accept: &str) -> bool {
 }
 
 pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result<Response, Fallback> {
+    // Rails' page keeps the account as its context and lists its
+    // top_navigation tools; this page renders without one.
+    if shell.lists_top_navigation_tools() {
+        return Err(Fallback("unauthorized account page with top_navigation tools"));
+    }
     use axum::http::{HeaderValue, StatusCode, header};
     let l = shell.locale.as_str();
     let heading = html_esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));

@@ -98,6 +98,11 @@ fn parse_account_id(raw: &str, shell: &Shell) -> Result<i64, Fallback> {
 }
 
 async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result<Response, Fallback> {
+    // Rails' page keeps the account as its context and lists its
+    // top_navigation tools; this page renders without one.
+    if shell.lists_top_navigation_tools() {
+        return Err(Fallback("unauthorized account page with top_navigation tools"));
+    }
     let content = "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
       <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
       <h1>Access Denied</h1>\n\
