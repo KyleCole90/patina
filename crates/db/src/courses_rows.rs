@@ -853,6 +853,7 @@ pub async fn upsert_course_post_policy(
     }
 }
 
+#[derive(Clone, PartialEq)]
 pub struct CourseUpdateFields {
     pub name: Option<String>,
     pub course_code: Option<String>,

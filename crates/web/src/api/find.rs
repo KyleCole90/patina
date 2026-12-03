@@ -10,6 +10,11 @@ use super::{Call, Fallback};
 /// `RecordNotFound` (also for an id like `-1` that matches no lookup). Handles numeric ids, `sis_course_id:`,
 /// `sis_integration_id:`, `lti_context_id:`, their `hex:` forms and `uuid:`.
 pub async fn course_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
+    course_id_in(&call.ctx, raw).await
+}
+
+/// [`course_id`] for a page handler, which has a `Ctx` but no `Call`.
+pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
     let raw = raw.trim();
     if let Some(id) = GlobalId::parse(raw) {
         if id.shard() != 0 {
@@ -49,8 +54,8 @@ pub async fn course_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> 
         };
         (column, value)
     };
-    let pool = call.ctx.app.db.default_pool();
-    let ids = course_id_by(pool, column, &value, call.ctx.domain_root_account.id).await?;
+    let pool = ctx.app.db.default_pool();
+    let ids = course_id_by(pool, column, &value, ctx.domain_root_account.id).await?;
     match ids.as_slice() {
         [] => Ok(None),
         [id] => Ok(Some(*id)),
@@ -163,4 +168,22 @@ fn decode_hex(v: &str) -> Option<String> {
         .map(|i| u8::from_str_radix(v.get(i..i + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     String::from_utf8(bytes).ok()
+}
+
+/// `api_find(Account or Group, raw)`'s id when no SIS lookup applies: a
+/// numeric id, or `Ok(None)` for the `RecordNotFound` of a string
+/// `sis_parse_id` maps to nothing. SIS-style ids (`sis_account_id:`) and
+/// other shards go to Rails.
+pub fn plain_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    let raw = raw.trim();
+    if let Some(id) = GlobalId::parse(raw) {
+        if id.shard() != 0 {
+            return Err(Fallback("cross-shard id"));
+        }
+        return Ok(Some(id.0));
+    }
+    if raw.contains(':') {
+        return Err(Fallback("api_find with a sis id"));
+    }
+    Ok(None)
 }

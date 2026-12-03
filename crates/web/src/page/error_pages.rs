@@ -266,3 +266,75 @@ pub async fn exception_page(
     })
     .await
 }
+
+/// `rescue_action_in_public` for a `RecordNotFound` an HTML action raised
+/// before it had a context (`get_context` found no such course): no
+/// `ErrorReport` (404s write none), `session[:last_error_id] = nil`, and
+/// `shared/errors/404_message` in the application layout, or for an XHR
+/// `render_xhr_exception`'s JSON.
+pub async fn record_not_found(
+    req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    use axum::http::HeaderValue;
+    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    // `send_broken_content!` reads the referer
+    if hv(header::REFERER).is_some() {
+        return Err(Fallback("404 page with a referer"));
+    }
+    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("404 page session state"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = match req.ctx.session {
+        Some(_) => SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after),
+        None => SessionHash::default(),
+    };
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let mut res = if xhr {
+        crate::api::Encoding::default().render(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" }),
+        )
+    } else {
+        let accept = hv(header::ACCEPT).unwrap_or("*/*");
+        if !(accept.contains("text/html") || accept.starts_with("*/*")) {
+            return Err(Fallback("404 page format"));
+        }
+        let shell = match req.ctx.login {
+            Some(_) => crate::page::Shell::load(req).await?,
+            None => crate::page::Shell::load_anonymous(req).await?,
+        };
+        let l = shell.locale.as_str();
+        let mut p = crate::page::Page {
+            title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
+            js_bundles: vec!["not_found_index"],
+            css_bundles: vec!["not_found_index"],
+            active_tab,
+            content: format!(
+                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>",
+                crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
+            ),
+            ..Default::default()
+        };
+        // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
+        p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
+        let mut res = crate::page::render(req, &shell, p).await?;
+        *res.status_mut() = StatusCode::NOT_FOUND;
+        let h = res.headers_mut();
+        // the rescue skips `cache_buster`
+        h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.remove(header::PRAGMA);
+        res
+    };
+    sess.delete("flash");
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(res)
+}
