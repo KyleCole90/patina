@@ -18,6 +18,7 @@ mod html_fragments;
 mod html_views;
 mod item_tail;
 mod mastery_paths;
+pub(crate) mod module_action;
 mod overrides_and_rules;
 pub(crate) mod progression;
 mod update_item;

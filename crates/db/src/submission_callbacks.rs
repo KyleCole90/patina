@@ -153,6 +153,25 @@ async fn stream_data(pool: &PgPool, sub: &SubmissionFullRow, leading: &[&str], c
     Ok((yaml::encode_ruby(&R::Hash(res)), asg.suppress_assignment))
 }
 
+/// `change_item_read_state`'s tail: `StreamItem.update_read_state_for_asset(self,
+/// read_state(user), user.id)` after `ContentParticipation.participate`.
+pub(crate) async fn update_stream_read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<(), sqlx::Error> {
+    let state = read_state(pool, sub).await?;
+    sqlx::query(
+        "UPDATE public.stream_item_instances SET workflow_state = $3
+         WHERE id = (SELECT sii.id FROM public.stream_item_instances sii
+                     JOIN public.stream_items si ON si.id = sii.stream_item_id
+                     WHERE si.asset_type = 'Submission' AND si.asset_id = $1 AND sii.user_id = $2 LIMIT 1)
+           AND workflow_state IS DISTINCT FROM $3",
+    )
+    .bind(sub.id)
+    .bind(sub.user_id)
+    .bind(state)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// `Submission#read_state(user)` for the submission's own student.
 async fn read_state(pool: &PgPool, sub: &SubmissionFullRow) -> Result<&'static str, sqlx::Error> {
     let states: Vec<String> = sqlx::query_scalar(

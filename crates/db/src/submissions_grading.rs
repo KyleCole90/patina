@@ -1252,7 +1252,8 @@ async fn check_write_guards(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    if has_cr {
+    // the caller queues the handler and runs the module actions when it collects them
+    if has_cr && (!crate::module_events::active() || crate::module_events::conditional_release_tuned(pool).await?) {
         return Err(GradeError::Fallback("grade_student conditional release"));
     }
 
@@ -1271,7 +1272,8 @@ async fn check_write_guards(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    if has_module_tag {
+    // the caller runs the module actions when it collects them (`module_events`)
+    if has_module_tag && !crate::module_events::active() {
         return Err(GradeError::Fallback("grade_student module completion"));
     }
 
@@ -2481,6 +2483,25 @@ async fn save_submission_with_callbacks(
         .await?;
     }
 
+    // (update_final_score) `assignment.delay_if_production.multiple_module_actions(
+    //  [user_id], :scored, score)`, inline outside production; trigger assignments
+    //  wait for the conditional release handler (guarded before any write)
+    let is_trigger =
+        crate::module_events::active() && crate::module_events::is_trigger_assignment(pool, asg.id).await?;
+    if (score_changed
+        || excused_changed
+        || (before.workflow_state == "pending_review" && sub.workflow_state == "graded"))
+        && !is_trigger
+    {
+        crate::module_events::push(crate::module_events::ModuleEvent::Action {
+            assignment_id: asg.id,
+            user_id: sub.user_id,
+            action: "scored".into(),
+            points: sub.score,
+            students_only: true,
+        });
+    }
+
     // 10. after_save :update_participation
     if score_changed || grade_changed || excused_changed {
         // Only if user is a student in course (`participate_as_student`)
@@ -2515,6 +2536,8 @@ async fn save_submission_with_callbacks(
                 now,
             )
             .await?;
+            // `change_item_read_state`: the stream item follows the new read state
+            crate::submission_callbacks::update_stream_read_state(pool, sub).await?;
         }
     }
 
@@ -2589,6 +2612,16 @@ async fn save_submission_with_callbacks(
             now,
         )
         .await?;
+        // `maybe_queue_conditional_release_grade_change_handler` (after commit)
+        let graded = sub.excused == Some(true) || (sub.score.is_some() && sub.workflow_state == "graded");
+        if is_trigger && graded && sub.posted_at.is_some() {
+            crate::module_events::push(crate::module_events::ModuleEvent::ConditionalRelease {
+                assignment_id: asg.id,
+                submission_id: sub.id,
+                user_id: sub.user_id,
+                score: sub.score,
+            });
+        }
     }
 
     Ok(())
@@ -3601,6 +3634,14 @@ pub async fn post_submissions(
         .await?;
         // `touch_context` (after the save's transaction commits)
         crate::assignments_store::touch_course(pool, course_id, now).await?;
+    }
+    // `delay_if_production.recalculate_module_progressions(submission_ids)`
+    // (nil ids find no submissions)
+    if let Some(ids) = submission_ids {
+        crate::module_events::push(crate::module_events::ModuleEvent::Recalculate {
+            assignment_id,
+            submission_ids: ids.to_vec(),
+        });
     }
 
     if !skip_content_participation_refresh && !prev_unposted_ids.is_empty() {
@@ -4651,6 +4692,17 @@ pub async fn submit_homework(
                 .await?;
             }
         }
+    }
+
+    // `context_module_action(homework.student, homework.workflow_state.to_sym)`
+    for s in &all_subs {
+        crate::module_events::push(crate::module_events::ModuleEvent::Action {
+            assignment_id: asg.id,
+            user_id: s.user_id,
+            action: s.workflow_state.clone(),
+            points: None,
+            students_only: false,
+        });
     }
 
     // Optional initial comment (`homework.add_comment`)

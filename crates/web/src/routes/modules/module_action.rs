@@ -1,0 +1,300 @@
+//! `ContextModule#update_for` and `ContextModuleProgression#update_requirement_met!`
+//! for an assignment's module items, run for the module events a grading write
+//! collected (`canvas_db::module_events`).
+
+use canvas_db::module_events::{self as ev, ActionAssignment, ModuleEvent};
+use canvas_db::modules_rows::{self as mdb, CourseRow, RequirementMet};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use chrono::NaiveDateTime;
+
+use super::{ModPerm, course_conditional_release_enabled, progression};
+use crate::api::Fallback;
+use crate::ctx::Ctx;
+
+/// Runs `f` (a grading write) with a module event collector, then the module
+/// actions Rails runs inline during that write.
+pub(crate) async fn with_module_actions<T, E, F>(ctx: &Ctx, f: F) -> Result<Result<T, E>, Fallback>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let (out, events) = ev::collect(f).await;
+    if out.is_ok() {
+        run_events(ctx, &events).await?;
+    }
+    Ok(out)
+}
+
+/// `assignment.context_module_action(user, action, points)` for each event, in order.
+pub(crate) async fn run_events(ctx: &Ctx, events: &[ModuleEvent]) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    for e in events {
+        match e {
+            ModuleEvent::Action { assignment_id, user_id, action, points, students_only } => {
+                let Some(asg) = ev::action_assignment(pool, *assignment_id).await? else {
+                    continue;
+                };
+                // `context.students.where(id: student_ids)`
+                if *students_only && !ev::is_current_student(pool, asg.context_id, *user_id).await? {
+                    continue;
+                }
+                assignment_module_action(ctx, &asg, *user_id, action, *points).await?;
+            }
+            ModuleEvent::Recalculate { assignment_id, submission_ids } => {
+                recalculate_module_progressions(ctx, *assignment_id, submission_ids).await?;
+            }
+            ModuleEvent::ConditionalRelease { assignment_id, submission_id, user_id, score } => {
+                queue_conditional_release_handler(ctx, *assignment_id, *submission_id, *user_id, *score).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `Submission#queue_conditional_release_grade_change_handler`, when
+/// `assignment.queue_conditional_release_grade_change_handler?` (the course has
+/// conditional release): a Progress whose job runs `OverrideHandler.handle_grade_change`,
+/// then the module actions the grade's `update_final_score` left to it.
+async fn queue_conditional_release_handler(
+    ctx: &Ctx,
+    assignment_id: i64,
+    submission_id: i64,
+    user_id: i64,
+    score: Option<f64>,
+) -> Result<(), Fallback> {
+    use canvas_jobs::queue::Strand;
+    use canvas_jobs::ruby::{RubyValue, Target, progress_job_options, progress_process_job, shard_id_from_default};
+    let pool = ctx.app.db.default_pool();
+    let Some(asg) = ev::action_assignment(pool, assignment_id).await? else {
+        return Ok(());
+    };
+    let Some(course) = mdb::find_course(pool, asg.context_id).await? else {
+        return Ok(());
+    };
+    let scope = GroupScope { courses: vec![CourseId(course.id)], ..Default::default() };
+    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
+    if !course_conditional_release_enabled(&mut perm, &course).await? {
+        return Ok(());
+    }
+    let now = ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let gid = |id: i64| if default_shard == 0 { id } else { default_shard * 10_000_000_000_000 + id };
+    let mut tx = pool.begin().await?;
+    let progress =
+        canvas_jobs::progress::create(&mut tx, "conditional_release_handler", "Submission", submission_id, None, now)
+            .await?;
+    let mut opts = progress_job_options(shard_id_from_default(default_shard));
+    opts.strand = Strand::One(format!("conditional_release_grade_change:{}", gid(assignment_id)));
+    progress_process_job(
+        &mut tx,
+        &progress,
+        Target::Module("ConditionalRelease::OverrideHandler".into()),
+        "handle_grade_change",
+        vec![RubyValue::ActiveRecord { class: "Submission".into(), id: submission_id }],
+        vec![],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("conditional release handler enqueue"))?;
+    tx.commit().await?;
+    // `assignment.delay_if_production(strand:).multiple_module_actions([user_id], :scored, score)`
+    if ev::is_current_student(pool, asg.context_id, user_id).await? {
+        assignment_module_action(ctx, &asg, user_id, "scored", score).await?;
+    }
+    Ok(())
+}
+
+/// `AbstractAssignment#recalculate_module_progressions(submission_ids)`: modules with a
+/// score requirement on the assignment mark the students' progressions outdated, then
+/// `evaluate_all_progressions` (inline outside production).
+async fn recalculate_module_progressions(ctx: &Ctx, assignment_id: i64, submission_ids: &[i64]) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let student_ids = ev::submitted_or_graded_user_ids(pool, assignment_id, submission_ids).await?;
+    if student_ids.is_empty() {
+        return Ok(());
+    }
+    let Some(asg) = ev::action_assignment(pool, assignment_id).await? else {
+        return Ok(());
+    };
+    let Some(course) = mdb::find_course(pool, asg.context_id).await? else {
+        return Ok(());
+    };
+    let scope = GroupScope { courses: vec![CourseId(course.id)], ..Default::default() };
+    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
+    let wiki_pages = asg.submission_types.as_deref() == Some("wiki_page")
+        && course_conditional_release_enabled(&mut perm, &course).await?;
+    let tags = ev::all_context_module_tags(pool, &asg, wiki_pages).await?;
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let tag_ids: Vec<i64> = tags.iter().map(|t| t.0).collect();
+    let module_ids: Vec<i64> = mdb::uniq_i64(tags.iter().filter_map(|t| t.1).collect::<Vec<i64>>());
+    // `ContextModule.where(id:).ordered`
+    let mut modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
+    modules.sort_by_key(|m| (m.position.is_none(), m.position, m.id));
+    for cm in &modules {
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let scored = reqs
+            .iter()
+            .any(|r| (r.kind == "min_score" || r.kind == "min_percentage") && tag_ids.contains(&r.id));
+        if !scored {
+            continue;
+        }
+        if ev::outdate_current_progressions(pool, cm.id, &student_ids).await? == 0 {
+            continue;
+        }
+        evaluate_all_progressions(ctx, &course, cm).await?;
+    }
+    Ok(())
+}
+
+/// `ContextModule#evaluate_all_progressions`: every outdated progression of the module,
+/// in id batches; a concluded student's is only marked current.
+async fn evaluate_all_progressions(ctx: &Ctx, course: &CourseRow, cm: &mdb::ContextModuleRow) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let progs = ev::outdated_progression_ids(pool, cm.id).await?;
+    if progs.is_empty() {
+        return Ok(());
+    }
+    let user_ids: Vec<i64> = progs.iter().map(|p| p.1).collect();
+    let concluded = ev::concluded_user_ids(pool, course.id, &user_ids).await?;
+    let scope = GroupScope {
+        users: user_ids.iter().map(|u| UserId(*u)).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[cm.id], &[]).await?;
+    let now = ctx.clock.now_naive();
+    for (prog_id, user_id) in progs {
+        if concluded.contains(&user_id) {
+            ev::mark_progression_current(pool, prog_id).await?;
+            continue;
+        }
+        let Some(prog) = mdb::find_progression(pool, cm.id, user_id).await? else {
+            continue;
+        };
+        progression::evaluate_existing(pool, &mut perm, course, cm, prog, now).await?;
+    }
+    Ok(())
+}
+
+async fn assignment_module_action(
+    ctx: &Ctx,
+    asg: &ActionAssignment,
+    user_id: i64,
+    action: &str,
+    points: Option<f64>,
+) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let Some(course) = mdb::find_course(pool, asg.context_id).await? else {
+        return Ok(());
+    };
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
+    let wiki_pages = asg.submission_types.as_deref() == Some("wiki_page")
+        && course_conditional_release_enabled(&mut perm, &course).await?;
+    let tags = ev::all_context_module_tags(pool, asg, wiki_pages).await?;
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let module_ids: Vec<i64> = mdb::uniq_i64(tags.iter().filter_map(|t| t.1).collect::<Vec<i64>>());
+    let tag_ids: Vec<i64> = tags.iter().map(|t| t.0).collect();
+    canvas_policy::modules_facts::load_into(pool, &mut perm.facts, &module_ids, &tag_ids).await?;
+    let now = ctx.clock.now_naive();
+    for (tag_id, module_id) in tags {
+        let Some(module_id) = module_id else { continue };
+        // each tag reloads its module: an earlier pass can evaluate it as a prerequisite
+        let Some(cm) = mdb::context_modules_by_ids(pool, &[module_id]).await?.into_iter().next() else {
+            continue;
+        };
+        update_for(pool, &mut perm, &course, &cm, tag_id, asg, user_id, action, points, now).await?;
+    }
+    Ok(())
+}
+
+/// `ContextModule#update_for(user, action, tag, points)`.
+#[allow(clippy::too_many_arguments)]
+async fn update_for(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &mdb::ContextModuleRow,
+    tag_id: i64,
+    asg: &ActionAssignment,
+    user_id: i64,
+    action: &str,
+    points: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let participates = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(user_id)), "participate_as_student"))
+        .await?;
+    if !participates {
+        return Ok(());
+    }
+    let Some(prog) = progression::evaluate_for(pool, perm, course, cm, user_id, now).await? else {
+        return Ok(());
+    };
+    if prog.workflow_state == "locked" {
+        return Ok(());
+    }
+    // `completion_requirement_for(action, tag)`
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let Some(req) = reqs.iter().find(|r| {
+        r.id == tag_id
+            && match r.kind.as_str() {
+                "must_view" => action == "read" || action == "contributed",
+                "must_mark_done" => action == "done",
+                "must_contribute" => action == "contributed",
+                "must_submit" | "min_score" | "min_percentage" => action == "scored" || action == "submitted",
+                _ => false,
+            }
+    }) else {
+        return Ok(());
+    };
+    // `update_requirement_met`
+    let muted = asg.muted == Some(true);
+    let met = match req.kind.as_str() {
+        "must_submit" => false,
+        "min_score" => points.is_some_and(|p| p >= req.min_score.unwrap_or(0.0)) && !muted,
+        "min_percentage" => match asg.points_possible.filter(|pp| *pp > 0.0) {
+            Some(pp) => points.is_some_and(|p| p / pp * 100.0 >= req.min_percentage.unwrap_or(0.0)) && !muted,
+            None => true,
+        },
+        _ => true,
+    };
+    let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
+        .map_err(|_| Fallback("progression requirements_met yaml"))?;
+    let as_met = RequirementMet {
+        id: req.id,
+        kind: req.kind.clone(),
+        min_score: req.min_score,
+        min_percentage: req.min_percentage,
+    };
+    if !met {
+        reqs_met.retain(|r| r != &as_met);
+    } else if !reqs_met.contains(&as_met) {
+        reqs_met.push(as_met);
+    } else {
+        return Ok(());
+    }
+    // `save!` (after_save :touch_user), then `delay_if_production.evaluate!` inline
+    let saved = canvas_db::quizzes_store::save_progression_requirements_met(
+        pool,
+        prog.id,
+        &mdb::dump_requirements_met(&reqs_met),
+        now,
+    )
+    .await?;
+    mdb::touch_user(pool, user_id, now).await?;
+    progression::evaluate_existing(pool, perm, course, cm, saved, now).await?;
+    Ok(())
+}
