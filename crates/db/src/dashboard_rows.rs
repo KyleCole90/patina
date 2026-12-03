@@ -5372,3 +5372,17 @@ pub async fn assignment_ids_with_topic(pool: &PgPool, assignment_ids: &[i64]) ->
     .fetch_all(pool)
     .await
 }
+
+/// `@current_user.current_groups`, with Rails' own SQL (no ORDER BY): id and name.
+pub async fn user_current_groups_for_planner(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT groups.id, groups.name FROM public.groups \
+         INNER JOIN public.group_memberships ON groups.id = group_memberships.group_id \
+         WHERE group_memberships.user_id = $1 AND groups.non_collaborative = FALSE \
+           AND (group_memberships.workflow_state = 'accepted' AND groups.workflow_state <> 'deleted') \
+           AND (groups.workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

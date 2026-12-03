@@ -565,6 +565,29 @@ pub fn root_folder_name(context_type: &str) -> &'static str {
     }
 }
 
+/// `Folder#populate_root_account_id`: 0 for a user's folders, else the
+/// context's root account (an account root is its own).
+pub fn folder_root_account_id(context_type: &str, root_account_id: i64) -> i64 {
+    if context_type == "User" { 0 } else { root_account_id }
+}
+
+/// `touch_context` (after_save, after commit): the context's `updated_at`.
+pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let table = match context_type {
+        "Course" => "courses",
+        "User" => "users",
+        "Group" => "groups",
+        "Account" => "accounts",
+        _ => return Ok(()),
+    };
+    sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))
+        .bind(context_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
 /// `Folder.get_or_create_root_folder_for(context, name)`
 pub async fn get_or_create_root_folder(
     pool: &PgPool,
@@ -590,23 +613,26 @@ pub async fn get_or_create_root_folder(
         return Ok(existing);
     }
 
+    // `folder.insert`: only the given columns (no position or locked), the
+    // before_create root account, and after_save's `touch_context`
     let inserted = sqlx::query_as::<_, FolderRow>(&format!(
         "INSERT INTO public.folders
-            (name, full_name, context_type, context_id, parent_folder_id,
-             workflow_state, locked, position, root_account_id, created_at, updated_at)
-         VALUES ($1, $1, $2, $3, NULL, 'visible', false, 1, $4, $5, $5)
+            (name, full_name, context_type, context_id,
+             workflow_state, root_account_id, created_at, updated_at)
+         VALUES ($1, $1, $2, $3, 'visible', $4, $5, $5)
          ON CONFLICT DO NOTHING
          RETURNING {FOLDER_COLS}"
     ))
     .bind(name)
     .bind(context_type)
     .bind(context_id)
-    .bind(root_account_id)
+    .bind(folder_root_account_id(context_type, root_account_id))
     .bind(now)
     .fetch_optional(pool)
     .await?;
 
     if let Some(f) = inserted {
+        touch_context(pool, context_type, context_id, now).await?;
         return Ok(f);
     }
 
@@ -622,6 +648,43 @@ pub async fn get_or_create_root_folder(
     .bind(name)
     .fetch_one(pool)
     .await
+}
+
+/// `User#initialize_default_folder(name)`: the user's first active folder
+/// with that name, else a new one under `my files` (`create!`:
+/// acts_as_list's bottom position among the siblings, root account 0, and
+/// `touch_context` on the user).
+pub async fn user_default_folder(pool: &PgPool, user_id: i64, name: &str, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders
+         WHERE context_id = $1 AND context_type = 'User' AND workflow_state <> 'deleted' AND name = $2
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(name)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    let root = get_or_create_root_folder(pool, "User", user_id, 0, now).await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO public.folders
+           (name, full_name, context_id, context_type, parent_folder_id,
+            workflow_state, position, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, 'User', $4, 'visible',
+                 (SELECT COALESCE(MAX(position), 0) + 1 FROM public.folders WHERE parent_folder_id = $4), 0, $5, $5)
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(format!("{}/{name}", root.full_name.as_deref().unwrap_or("my files")))
+    .bind(user_id)
+    .bind(root.id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    touch_context(pool, "User", user_id, now).await?;
+    Ok(id)
 }
 
 /// `Folder.unfiled_folder(context)`

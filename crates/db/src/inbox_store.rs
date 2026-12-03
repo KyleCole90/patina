@@ -362,78 +362,10 @@ pub async fn bump_unread_count(
 pub async fn get_or_create_conversation_attachments_folder(
     pool: &PgPool,
     user_id: i64,
-    root_account_id: i64,
+    _root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, Error> {
-    if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders \
-         WHERE context_type = 'User' AND context_id = $1 \
-           AND workflow_state <> 'deleted' AND name = 'conversation attachments' \
-         ORDER BY id LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(id);
-    }
-
-    let root_id: i64 = match sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders \
-         WHERE context_type = 'User' AND context_id = $1 \
-           AND parent_folder_id IS NULL AND workflow_state <> 'deleted' AND name = 'my files' \
-         ORDER BY id LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        Some(id) => id,
-        None => {
-            sqlx::query_scalar(
-                "INSERT INTO public.folders \
-                 (name, full_name, context_id, context_type, parent_folder_id, workflow_state, \
-                  created_at, updated_at, root_account_id) \
-                 VALUES ('my files', 'my files', $1, 'User', NULL, 'visible', $2, $2, $3) \
-                 ON CONFLICT DO NOTHING RETURNING id",
-            )
-            .bind(user_id)
-            .bind(now)
-            .bind(root_account_id)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or(0)
-        }
-    };
-    let root_id = if root_id == 0 {
-        sqlx::query_scalar(
-            "SELECT id FROM public.folders \
-             WHERE context_type = 'User' AND context_id = $1 \
-               AND parent_folder_id IS NULL AND workflow_state <> 'deleted' AND name = 'my files' \
-             ORDER BY id LIMIT 1",
-        )
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?
-    } else {
-        root_id
-    };
-
-    let sub_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.folders \
-         (name, full_name, context_id, context_type, parent_folder_id, workflow_state, \
-          created_at, updated_at, root_account_id) \
-         VALUES ('conversation attachments', 'my files/conversation attachments', $1, 'User', $2, \
-                 'visible', $3, $3, $4) \
-         RETURNING id",
-    )
-    .bind(user_id)
-    .bind(root_id)
-    .bind(now)
-    .bind(root_account_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(sub_id)
+    crate::files_store::user_default_folder(pool, user_id, "conversation attachments", now).await
 }
 
 /// Active non-deleted course enrollment types for `inbox_settings_student?`.

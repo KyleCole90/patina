@@ -38,6 +38,7 @@ pub struct CourseShell {
     /// `ENV.top_navigation_tools`, under the root's `top_navigation_placement`.
     top_nav_tools: Option<Vec<serde_json::Value>>,
     hidden_tabs: Vec<TabId>,
+    reorder_tabs: Option<Vec<Tab>>,
     k5_enabled: bool,
     k5_subject: bool,
     k5_homeroom: bool,
@@ -105,6 +106,12 @@ impl CourseShell {
     /// `tab_enabled?(id, no_render: true)` for a built-in `TAB_*` constant.
     pub fn tab_enabled(&self, id: i64) -> bool {
         self.tabs.iter().any(|t| t.id == TabId::Builtin(id))
+    }
+
+    /// `tabs_available(for_reordering: true)` for a course that is neither
+    /// K-5 nor horizon; `None` otherwise.
+    pub fn reorder_tabs(&self) -> Option<&[Tab]> {
+        self.reorder_tabs.as_deref()
     }
 
     /// `course.tab_hidden?(id)` for a built-in `TAB_*` constant.
@@ -395,10 +402,15 @@ impl CourseShell {
         } else {
             nav::course_tabs(&cf, &can)
         };
+        // `sortable_tabs` on the settings page (plain courses only)
+        let mut reorder_tabs = (!k5_enabled && !horizon).then(|| nav::course_tabs_for_reordering(&cf, &can));
         if !quiz_tools.is_empty()
             && (!flags.get(sa, "new_quizzes_account_course_level_item_banks").await? || !flags.get(ctx, "quizzes_next").await?)
         {
             tabs.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
+            if let Some(r) = &mut reorder_tabs {
+                r.retain(|t| !matches!(t.id, TabId::Tool(i) if quiz_tools.contains(&i)));
+            }
         }
 
         let is_student = c.state == canvas_policy::facts::CourseState::Available
@@ -582,6 +594,7 @@ impl CourseShell {
             editor_buttons,
             top_nav_tools,
             hidden_tabs,
+            reorder_tabs,
             k5_enabled,
             k5_subject,
             k5_homeroom,

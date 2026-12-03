@@ -1661,6 +1661,34 @@ pub async fn list_active_syllabus_issues(
 // Asset User Access (`log_asset_access` on course show & roster)
 // ============================================================================
 
+/// `log_asset_access(["<kind>", @context], "<kind>", group)` on a page under
+/// `/courses/:course_id`: the membership is `get_context`'s
+/// `@context_enrollment` class (nil when the user has none).
+pub async fn log_course_context_access(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    kind: &str,
+    asset_group_code: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let membership = crate::assignments_store::context_enrollment_type(pool, course_id, user_id).await?;
+    log_course_asset_access(
+        pool,
+        user_id,
+        course_id,
+        root_account_id,
+        &format!("{kind}:course_{course_id}"),
+        kind,
+        asset_group_code,
+        membership.as_deref(),
+        None,
+        now,
+    )
+    .await
+}
+
 /// `AssetUserAccess.log` for a plain course view (e.g. `home:course_123`).
 pub async fn log_course_asset_access(
     pool: &PgPool,
@@ -1689,7 +1717,7 @@ pub async fn log_course_asset_access(
         sqlx::query(
             "UPDATE public.asset_user_accesses
              SET view_score = $2, last_access = $3, updated_at = $3,
-                 membership_type = COALESCE($4, membership_type)
+                 membership_type = COALESCE(membership_type, $4)
              WHERE id = $1",
         )
         .bind(id)
@@ -6234,3 +6262,27 @@ pub async fn enrollment_row_json(pool: &PgPool, id: i64) -> Result<Option<String
     sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.enrollments t WHERE id = $1").bind(id).fetch_optional(pool).await
 }
 
+
+/// A course group for `load_all_contexts`' CONTEXTS map.
+#[derive(Clone, Debug, FromRow)]
+pub struct ContextsGroupRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub category: Option<String>,
+}
+
+/// `course.groups.active` (collaborative, not deleted), Rails' query with no
+/// ORDER BY (the map keeps load order), and each group's category name.
+pub async fn course_groups_for_contexts(pool: &PgPool, course_id: i64) -> Result<Vec<ContextsGroupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id, g.name, g.workflow_state,
+                (SELECT gc.name FROM public.group_categories gc WHERE gc.id = g.group_category_id) AS category
+         FROM public.groups g
+         WHERE g.context_id = $1 AND g.context_type = 'Course' AND g.non_collaborative = false
+           AND g.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

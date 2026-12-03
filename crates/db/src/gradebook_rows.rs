@@ -1915,6 +1915,17 @@ pub async fn course_group_categories_with_groups(
     .await
 }
 
+/// `user.save if user.changed?` where the only change is a nil `preferences`
+/// read back as {}.
+pub async fn save_unset_user_preferences(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET preferences = E'--- {}\\n', updated_at = $2 WHERE id = $1 AND preferences IS NULL")
+        .bind(user_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
 /// Ensures the user's root folder and `"conversation attachments"` subfolder exist,
 /// mirroring `User#conversation_attachments_folder` (`app/models/user.rb`).
 pub async fn find_or_create_conversation_attachments_folder(
@@ -1922,62 +1933,7 @@ pub async fn find_or_create_conversation_attachments_folder(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
-         WHERE context_id = $1 AND context_type = 'User'
-           AND workflow_state <> 'deleted'
-           AND full_name = 'my files/conversation attachments'
-         ORDER BY id ASC LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(id);
-    }
-
-    let root_id: i64 = match sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
-         WHERE context_id = $1 AND context_type = 'User'
-           AND workflow_state <> 'deleted'
-           AND parent_folder_id IS NULL
-         ORDER BY id ASC LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        Some(id) => id,
-        None => {
-            sqlx::query_scalar(
-                "INSERT INTO public.folders
-                   (name, full_name, context_id, context_type, parent_folder_id,
-                    workflow_state, root_account_id, created_at, updated_at)
-                 VALUES ('my files', 'my files', $1, 'User', NULL,
-                         'visible', 0, $2, $2)
-                 RETURNING id",
-            )
-            .bind(user_id)
-            .bind(now)
-            .fetch_one(pool)
-            .await?
-        }
-    };
-
-    let sub_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.folders
-           (name, full_name, context_id, context_type, parent_folder_id,
-            workflow_state, position, root_account_id, created_at, updated_at)
-         VALUES ('conversation attachments', 'my files/conversation attachments', $1, 'User', $2,
-                 'visible', 1, 0, $3, $3)
-         RETURNING id",
-    )
-    .bind(user_id)
-    .bind(root_id)
-    .bind(now)
-    .fetch_one(pool)
-    .await?;
-    Ok(sub_id)
+    crate::files_store::user_default_folder(pool, user_id, "conversation attachments", now).await
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1992,6 +1948,7 @@ pub struct VisibleSectionRow {
     pub end_at: Option<NaiveDateTime>,
     pub restrict_enrollments_to_section_dates: Option<bool>,
     pub created_at: NaiveDateTime,
+    pub sis_batch_id: Option<i64>,
 }
 
 pub async fn course_visible_sections(
@@ -2001,7 +1958,7 @@ pub async fn course_visible_sections(
 ) -> Result<Vec<VisibleSectionRow>, sqlx::Error> {
     let mut q = QueryBuilder::<Postgres>::new(
         "SELECT id, name, course_id, sis_source_id, integration_id, nonxlist_course_id,
-                start_at, end_at, restrict_enrollments_to_section_dates, created_at
+                start_at, end_at, restrict_enrollments_to_section_dates, created_at, sis_batch_id
          FROM public.course_sections
          WHERE course_id = ",
     );
@@ -3064,23 +3021,31 @@ pub async fn grade_summary_student_courses(
     pool: &PgPool,
     student_id: i64,
 ) -> Result<Vec<GradeSummaryCourseRow>, sqlx::Error> {
+    // `Course.where(id: participating_student_current_and_unrestricted_concluded_course_ids)`:
+    // the ids first, then the courses with Rails' own query shape and no
+    // ORDER BY, so Postgres returns them in the same (heap) order
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.course_id FROM public.enrollments e
+         WHERE e.user_id = $1
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state IN ('active', 'completed')",
+    )
+    .bind(student_id)
+    .fetch_all(pool)
+    .await?;
     sqlx::query_as(
-        "SELECT DISTINCT c.id, c.name, c.enrollment_term_id,
+        "SELECT c.id, c.name, c.enrollment_term_id,
                 COALESCE(
                     (SELECT gpg.id FROM public.grading_period_groups gpg
                      WHERE gpg.course_id = c.id AND gpg.workflow_state = 'active' LIMIT 1),
-                    et.grading_period_group_id
+                    (SELECT et.grading_period_group_id FROM public.enrollment_terms et
+                     WHERE et.id = c.enrollment_term_id)
                 ) AS grading_period_group_id
-         FROM public.enrollments e
-         JOIN public.courses c ON c.id = e.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
-         WHERE e.user_id = $1
-           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-           AND e.workflow_state IN ('active', 'completed')
-           AND c.workflow_state IN ('available', 'completed')
-         ORDER BY c.id ASC",
+         FROM public.courses c
+         WHERE c.id = ANY($1)
+           AND c.workflow_state IN ('available', 'completed')",
     )
-    .bind(student_id)
+    .bind(&ids)
     .fetch_all(pool)
     .await
 }

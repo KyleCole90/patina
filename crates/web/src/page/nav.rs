@@ -609,6 +609,12 @@ pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
     course_tabs_with(c, can, false, false, vec![])
 }
 
+/// `Course#tabs_available(user, for_reordering: true)`, as the settings
+/// page's `sortable_tabs` reads it: no access filters, so hidden tools stay.
+pub fn course_tabs_for_reordering(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    course_tabs_full(c, can, false, false, true, vec![])
+}
+
 /// [`course_tabs`] for the tabs API (`tabs_available(api: true)`): hidden
 /// external tools stay for a user who can `read_as_admin`.
 pub fn course_tabs_api(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
@@ -632,6 +638,11 @@ pub fn horizon_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> V
 }
 
 fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, links: Vec<Tab>) -> Vec<Tab> {
+    course_tabs_full(c, can, horizon, api, false, links)
+}
+
+/// `reorder`: `for_reordering: true` skips the access filters.
+fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, reorder: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
@@ -709,6 +720,19 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
         }
     }
 
+    if !reorder {
+        filter_course_tabs(&mut tabs, can, api);
+    }
+    available_section_tabs(c, &mut tabs);
+    tabs
+}
+
+/// `tabs_available`' "remove tabs that the user doesn't have access to"
+/// block (skipped `for_reordering`).
+fn filter_course_tabs(out: &mut Vec<Tab>, can: &dyn Fn(&str) -> bool, api: bool) {
+    use rights::*;
+    let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
+    let mut tabs = std::mem::take(out);
     let delete_unless = |tabs: &mut Vec<Tab>, ids: &[i64], rights: &[&[&str]]| {
         if tabs.iter().any(|t| ids.iter().any(|&i| t.is(i))) && !any(rights) {
             tabs.retain(|t| !ids.iter().any(|&i| t.is(i)));
@@ -762,8 +786,11 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
         };
         !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
     });
+    *out = tabs;
+}
 
-    // AvailableSectionTabs filter
+/// `AvailableSectionTabs`' filter.
+fn available_section_tabs(c: &CourseFacts, tabs: &mut Vec<Tab>) {
     tabs.retain(|t| match t.id {
         TabId::Builtin(TAB_COLLABORATIONS) => !c.new_collaborations && c.content.has_collaborations,
         TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin(),
@@ -771,7 +798,6 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
         TabId::Builtin(TAB_PEOPLE) => !c.template,
         _ => true,
     });
-    tabs
 }
 
 /// `Course#tabs_available(user, course_subject_tabs: true, api: true)` for a

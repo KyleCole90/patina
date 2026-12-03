@@ -3271,95 +3271,10 @@ pub async fn user_only_student_or_observer_in_root(
 pub async fn get_or_create_profile_pics_folder(
     pool: &PgPool,
     user_id: i64,
-    root_account_id: i64,
+    _root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
-         WHERE context_type = 'User'
-           AND context_id = $1
-           AND name = 'profile pictures'
-           AND workflow_state <> 'deleted'
-         ORDER BY id ASC
-         LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(id);
-    }
-
-    let root_folder_id: i64 = if let Some(id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM public.folders
-         WHERE context_type = 'User'
-           AND context_id = $1
-           AND parent_folder_id IS NULL
-           AND name = 'my files'
-           AND workflow_state <> 'deleted'
-         ORDER BY id ASC
-         LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        id
-    } else {
-        match sqlx::query_scalar::<_, i64>(
-            "INSERT INTO public.folders (
-                name, full_name, context_id, context_type, parent_folder_id,
-                workflow_state, root_account_id, created_at, updated_at
-             ) VALUES ('my files', 'my files', $1, 'User', NULL, 'visible', $2, $3, $3)
-             RETURNING id",
-        )
-        .bind(user_id)
-        .bind(root_account_id)
-        .bind(now)
-        .fetch_one(pool)
-        .await
-        {
-            Ok(id) => id,
-            Err(_) => {
-                sqlx::query_scalar(
-                    "SELECT id FROM public.folders
-                     WHERE context_type = 'User'
-                       AND context_id = $1
-                       AND parent_folder_id IS NULL
-                       AND workflow_state <> 'deleted'
-                     ORDER BY id ASC
-                     LIMIT 1",
-                )
-                .bind(user_id)
-                .fetch_one(pool)
-                .await?
-            }
-        }
-    };
-
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.folders (
-            name, full_name, context_id, context_type, parent_folder_id,
-            workflow_state, root_account_id, created_at, updated_at
-         ) VALUES (
-            'profile pictures', 'my files/profile pictures', $1, 'User', $2,
-            'visible', $3, $4, $4
-         )
-         RETURNING id",
-    )
-    .bind(user_id)
-    .bind(root_folder_id)
-    .bind(root_account_id)
-    .bind(now)
-    .fetch_one(pool)
-    .await?;
-    // `Folder#touch_context`
-    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
-        .bind(now)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(id)
+    crate::files_store::user_default_folder(pool, user_id, "profile pictures", now).await
 }
 
 pub async fn user_has_only_student_enrollments(
