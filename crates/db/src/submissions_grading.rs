@@ -1231,7 +1231,6 @@ async fn check_write_guards(
     pool: &PgPool,
     assignment_id: i64,
     user_ids: &[i64],
-    inline_module_action: bool,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     if crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
@@ -1272,9 +1271,7 @@ async fn check_write_guards(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    // a grade's module action is the `context_module_action` job
-    // `update_assignment` enqueues; submits and quizzes act inline
-    if has_module_tag && inline_module_action {
+    if has_module_tag {
         return Err(GradeError::Fallback("grade_student module completion"));
     }
 
@@ -2890,7 +2887,7 @@ async fn grade_student_full(
     };
 
     // Pre-write guards before mutating any row
-    check_write_guards(pool, asg.id, &students, false, now).await?;
+    check_write_guards(pool, asg.id, &students, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -3066,7 +3063,7 @@ pub async fn quiz_grade_guards(
     if asg.auditable() || asg.has_sub_assignments {
         return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
     }
-    check_write_guards(pool, asg.id, &[user_id], true, now).await
+    check_write_guards(pool, asg.id, &[user_id], now).await
 }
 
 /// The assignment submission save a classic quiz completion triggers
@@ -3088,7 +3085,7 @@ pub async fn save_quiz_submission_grade(
     if asg.auditable() || asg.has_sub_assignments {
         return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
     }
-    check_write_guards(pool, asg.id, &[user_id], true, now).await?;
+    check_write_guards(pool, asg.id, &[user_id], now).await?;
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let before =
@@ -3323,7 +3320,7 @@ pub async fn apply_status_and_sticker(
         target_subs.push(eff_sub);
     }
 
-    check_write_guards(pool, target_asg.id, &user_ids, false, now).await?;
+    check_write_guards(pool, target_asg.id, &user_ids, now).await?;
 
     for before in target_subs {
         let mut sub = before.clone();
@@ -4276,7 +4273,7 @@ pub async fn submit_homework_precheck(
         return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
     }
     let (_, students) = group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, true, now).await
+    check_write_guards(pool, asg.id, &students, now).await
 }
 
 pub async fn submit_homework(
@@ -4321,7 +4318,7 @@ pub async fn submit_homework(
 
     let (group_id, students) =
         group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, true, now).await?;
+    check_write_guards(pool, asg.id, &students, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
