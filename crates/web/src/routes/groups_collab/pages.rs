@@ -65,7 +65,7 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
         )
         .await;
     }

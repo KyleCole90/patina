@@ -923,7 +923,7 @@ async fn html_gate(req: &mut Req, raw: &str, headers: &HeaderMap, manage_only: b
         if h.shell.locale != "en" {
             return Err(Fallback("ai_experiences unauthorized in a locale"));
         }
-        let opts = CourseUnauthOpts { halted_before_action: true, ..CourseUnauthOpts::default() };
+        let opts = CourseUnauthOpts { halted_before_action: true, ..CourseUnauthOpts { js_env_from_view: true, ..Default::default() } };
         return Ok(Err(render_course_unauthorized(req, &h.shell, h.ctx, headers, opts).await?));
     }
     Ok(Ok(h))

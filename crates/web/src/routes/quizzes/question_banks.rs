@@ -841,8 +841,8 @@ async fn banks_index_html_inner(
     if !can_read {
         // `authorized_action(@context, @current_user, :read_question_banks)`
         let wrap: Box<dyn FnOnce(Page) -> Page + Send> = match (course_ctx, acct_ctx) {
-            (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, ..p })),
-            (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, ..p })),
+            (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, js_env_from_view: true, ..p })),
+            (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, js_env_from_view: true, ..p })),
             (None, None) => return Err(Fallback("question_banks#index unauthorized html")),
         };
         let public = match kind {
@@ -920,11 +920,15 @@ async fn banks_index_html_inner(
         origin,
         now,
     ));
-    let csrf = html_escape(&masked_csrf_token(&req));
+    let csrf = if req.ctx.csrf.protect {
+        format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", html_escape(&masked_csrf_token(&req)))
+    } else {
+        String::new()
+    };
     let _ = write!(
         body,
         r#"<form id="edit_bank_form" style="display: none;" action="" accept-charset="UTF-8" method="post">
-  <input type="hidden" name="authenticity_token" value="{csrf}" autocomplete="off" />
+  <input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf}
   <label for="assessment_question_bank_title">Bank Name:</label>
   <input class="bank_name_box" type="text" name="assessment_question_bank[title]" id="assessment_question_bank_title" />
 </form>
@@ -963,6 +967,8 @@ async fn banks_index_html_inner(
         )],
         active_tab: Some("question_banks"),
         context_in_env: true,
+        // nothing calls `js_env` before the layout's head
+        js_env_from_view: true,
         content: body,
         right_side: Some(right),
         ..Page::default()

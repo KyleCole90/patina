@@ -560,10 +560,7 @@ async fn quizzes_edit_inner(
         },
     )
     .await?;
-    env.insert(
-        "SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(),
-        json!("Download All Quiz File Upload Submissions"),
-    );
+    // (`set_download_submission_dialog_title` runs only for show and statistics)
     env.insert("ASSIGNMENT_ID".into(), json!(quiz.assignment_id));
     env.insert("ASSIGNMENT_OVERRIDES".into(), Value::Array(ovs_json));
     env.insert(
@@ -658,7 +655,8 @@ async fn quizzes_edit_inner(
         asg_groups.push(default_group);
     }
 
-    let csrf = masked_csrf_token(&req);
+    // `form_tag` adds a token only while forgery protection is on
+    let csrf = if req.ctx.csrf.protect { masked_csrf_token(&req) } else { String::new() };
     let current_group_id = asg_meta
         .and_then(|m| m.assignment_group_id)
         .or(quiz.assignment_group_id);
@@ -1045,9 +1043,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     let _ = write!(
         out,
         "<div id=\"options_tab\">\n\
-         <form id=\"quiz_options_form\" class=\"form-horizontal-quiz\" action=\"/courses/{cid}/quizzes/{}\" accept-charset=\"UTF-8\" method=\"post\">\n\
-         <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n\
-         <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\n\
+         <form id=\"quiz_options_form\" class=\"form-horizontal-quiz\" action=\"/courses/{cid}/quizzes/{}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />{}\n\
          <div style=\"position: relative;\">\n\
            <div class=\"form-control title\" id=\"quiz-title-container\">\n\
              {title_block}\
@@ -1061,7 +1057,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                <div class=\"controls\">\n\
                  <select name=\"quiz[quiz_type]\" id=\"quiz_assignment_id\">\n",
         q.id,
-        html_escape(a.csrf),
+        csrf_input(a.csrf),
     );
     for t in ["practice_quiz", "assignment", "graded_survey", "survey"] {
         let sel = if qtype == t { " selected" } else { "" };
@@ -1128,7 +1124,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     out.push_str(" Shuffle Answers\n        </label>\n");
 
     let tl_checked = if q.time_limit.is_some() { " checked" } else { "" };
-    let tl_val = q.time_limit.map(|v| v.to_string()).unwrap_or_default();
+    let tl_val = q.time_limit.map(|v| format!(" value=\"{v}\"")).unwrap_or_default();
     let _ = write!(
         out,
         "        <div class=\"inline-input\">\n\
@@ -1138,7 +1134,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                    </label>\n\
                    <div class=\"form-control time-limit\">\n\
                      <div class=\"form-control__wrapper\">\n\
-                       <input id=\"quiz_time_limit\" class=\"form-control__input\" style=\"width: 30px;\" aria-label=\"How many minutes?\" aria-describedby=\"time_limit__message\" type=\"text\" value=\"{tl_val}\" name=\"quiz[time_limit]\" />\n\
+                       <input id=\"quiz_time_limit\" class=\"form-control__input\" style=\"width: 30px;\" aria-label=\"How many minutes?\" aria-describedby=\"time_limit__message\" type=\"text\"{tl_val} name=\"quiz[time_limit]\" />\n\
                        <label class=\"time-limit__label\" for=\"quiz_time_limit\">Minutes</label>\n\
                      </div>\n\
                      <div class=\"form-control__message input-message__container hidden\">\n\
@@ -1239,11 +1235,11 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     };
     let show_ca_at = q
         .show_correct_answers_at
-        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .map(|t| format!(" value=\"{}\"", t.format("%Y-%m-%dT%H:%M:%SZ")))
         .unwrap_or_default();
     let hide_ca_at = q
         .hide_correct_answers_at
-        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .map(|t| format!(" value=\"{}\"", t.format("%Y-%m-%dT%H:%M:%SZ")))
         .unwrap_or_default();
     let _ = write!(
         out,
@@ -1303,7 +1299,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                              <label for=\"quiz_show_correct_answers_at\" class=\"inline form-control__label\">Show Correct Answers at</label>\n\
                              <label class=\"screenreader-only form-control__label\" id=\"show_correct_answers_accessible_label\">Show Correct Answers At Format Like YYYY-MM-DD hh:mm</label>\n\
                              <div class=\"form-control__inline-wrapper\">\n\
-                               <input class=\"input-medium date_field form-control__input\" type=\"text\" value=\"{show_ca_at}\" aria-labelledby=\"show_correct_answers_accessible_label\" data-tooltip=\"\" title=\"YYYY-MM-DD hh:mm\" aria-describedby=\"hide_correct_answers_at_message\" name=\"quiz[show_correct_answers_at]\" id=\"quiz_show_correct_answers_at\" />\n\
+                               <input class=\"input-medium date_field form-control__input\" type=\"text\"{show_ca_at} aria-labelledby=\"show_correct_answers_accessible_label\" data-tooltip=\"\" title=\"YYYY-MM-DD hh:mm\" aria-describedby=\"hide_correct_answers_at_message\" name=\"quiz[show_correct_answers_at]\" id=\"quiz_show_correct_answers_at\" />\n\
                              </div>\n\
                            </div>\n\
                          </div>\n\
@@ -1313,7 +1309,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                            <label for=\"quiz_hide_correct_answers_at\" class=\"inline form-control__label\">Hide Correct Answers at</label>\n\
                            <label class=\"screenreader-only form-control__label\" id=\"hide_correct_answers_accessible_label\">Hide Correct Answers At Format Like YYYY-MM-DD hh:mm</label>\n\
                            <div class=\"form-control__inline-wrapper\">\n\
-                             <input class=\"input-medium date_field\" type=\"text\" value=\"{hide_ca_at}\" aria-labelledby=\"hide_correct_answers_accessible_label\" data-tooltip=\"\" title=\"YYYY-MM-DD hh:mm\" aria-describedby=\"hide_correct_answers_at_message\" name=\"quiz[hide_correct_answers_at]\" id=\"quiz_hide_correct_answers_at\" />\n\
+                             <input class=\"input-medium date_field\" type=\"text\"{hide_ca_at} aria-labelledby=\"hide_correct_answers_accessible_label\" data-tooltip=\"\" title=\"YYYY-MM-DD hh:mm\" aria-describedby=\"hide_correct_answers_at_message\" name=\"quiz[hide_correct_answers_at]\" id=\"quiz_hide_correct_answers_at\" />\n\
                              <div class=\"form-control__message input-message__container hidden\">\n\
                                <i class=\"input-message__icon icon-warning icon-Solid\" aria-hidden=\"true\"></i>\n\
                                <span id=\"show_answers__message\" class=\"input-message__text\"></span>\n\
@@ -1685,6 +1681,8 @@ pub(super) fn render_display_question(
         .and_then(|(_, qd)| qd.get("question_type").and_then(Value::as_str))
         .unwrap_or("");
     let (entry_type, _disp_ans, ans_type) = question_type_info(qtype);
+    // `_display_question`'s `unanswered` with no user_answer
+    let unanswered = if matches!(qtype, "essay_question" | "file_upload_question") { " unanswered" } else { "" };
     let qname = question
         .and_then(|(_, qd)| qd.get("question_name").and_then(Value::as_str))
         .unwrap_or("");
@@ -1716,7 +1714,7 @@ pub(super) fn render_display_question(
         "<div role=\"region\" aria-label=\"Question\" class=\"quiz_sortable question_holder {group_cls}\" id=\"{holder_id}\" style=\"{holder_style}\" data-group-id=\"{gid_attr}\">\n\
            <div style=\"display: block; height: 1px; overflow: hidden;\">&nbsp;</div>\n\
            <a name=\"question_{anchor_id}\"></a>\n\
-           <div class=\"display_question question {qtype}\" id=\"question_{q_id_str}\">\n"
+           <div class=\"display_question question {qtype}{unanswered}\" id=\"question_{q_id_str}\">\n"
     );
     render_move_handle(out);
     // `unless content_is_locked` / `unless points_are_locked`
@@ -1729,7 +1727,7 @@ pub(super) fn render_display_question(
             "<a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><i class=\"icon-end standalone-icon\"><span class=\"screenreader-only\">Delete this Question</span></i></a>\n"
         };
         format!(
-            "<div class=\"links\">\n\
+            "<div class=\"links\" style=\"\">\n\
              <a href=\"#\" class=\"edit_question_link no-hover\" title=\"Edit this Question\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit this Question</span></i></a>\n\
              {delete}</div>\n"
         )
@@ -2119,6 +2117,8 @@ pub(super) fn render_display_question_for_bank(
         .and_then(|(_, qd)| qd.get("question_type").and_then(Value::as_str))
         .unwrap_or("");
     let (entry_type, _disp_ans, ans_type) = question_type_info(qtype);
+    // `_display_question`'s `unanswered` with no user_answer
+    let unanswered = if matches!(qtype, "essay_question" | "file_upload_question") { " unanswered" } else { "" };
     let qname = question
         .and_then(|(_, qd)| qd.get("question_name").and_then(Value::as_str))
         .unwrap_or("");
@@ -2148,7 +2148,7 @@ pub(super) fn render_display_question_for_bank(
         "<div role=\"region\" aria-label=\"Question\" class=\"quiz_sortable question_holder \" id=\"{holder_id}\" style=\"{holder_style}\" data-group-id=\"\">\n\
            <div style=\"display: block; height: 1px; overflow: hidden;\">&nbsp;</div>\n\
            <a name=\"question_{anchor_id}\"></a>\n\
-           <div class=\"display_question question {qtype}\" id=\"question_{q_id_str}\">\n"
+           <div class=\"display_question question {qtype}{unanswered}\" id=\"question_{q_id_str}\">\n"
     );
     render_move_handle(out);
     let _ = write!(
@@ -2159,7 +2159,7 @@ pub(super) fn render_display_question_for_bank(
                  <span class=\"points question_points\">{pts_str}</span> pts\n\
                </span>\n\
              </div>\n\
-             <div class=\"links\">\n\
+             <div class=\"links\" style=\"\">\n\
                <a href=\"#\" class=\"edit_question_link no-hover\" title=\"Edit this Question\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit this Question</span></i></a>\n\
                <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><i class=\"icon-end standalone-icon\"><span class=\"screenreader-only\">Delete this Question</span></i></a>\n\
              </div>\n\
@@ -2458,9 +2458,8 @@ pub(super) fn render_question_group(
     let _ = write!(
         out,
         "<div{role_attr} class=\"quiz_sortable group_top {bank_cls}\" style=\"{hide_style}\" id=\"group_top_{gid_attr}\"\n  {bank_count}\n>\n\
-         <form class=\"quiz_group_form\" action=\"/courses/{cid}/quizzes/{qid}/groups\" accept-charset=\"UTF-8\" method=\"post\">\n\
-         <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\n",
-        html_escape(csrf)
+         <form class=\"quiz_group_form\" action=\"/courses/{cid}/quizzes/{qid}/groups\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{}\n",
+        csrf_input(csrf)
     );
     render_move_handle(out);
     let _ = write!(
@@ -3020,4 +3019,12 @@ r##"<div id="help_with_equations_dialog" style="display: none;">
 </div>
 "##,
     );
+}
+
+/// `form_tag`'s authenticity token input, or nothing without a token.
+fn csrf_input(token: &str) -> String {
+    if token.is_empty() {
+        return String::new();
+    }
+    format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", html_escape(token))
 }

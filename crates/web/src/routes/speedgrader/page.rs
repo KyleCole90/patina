@@ -848,7 +848,26 @@ async fn speed_grader_page_action(
     // `@show_left_side = false`
     page.tabs = None;
 
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    // `log_asset_access(["speed_grader", @context], "grades", "other")`
+    let membership = canvas_db::assignments_store::context_enrollment_type(pool, course.id, me)
+        .await
+        .map_err(Fallback::after_write)?;
+    canvas_db::courses_rows::log_course_asset_access(
+        pool,
+        me,
+        course.id,
+        course.root_account_id,
+        &format!("speed_grader:course_{}", course.id),
+        "grades",
+        "other",
+        membership.as_deref(),
+        None,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    Ok(res)
 }
 
 fn format_speedgrader_due_date(due_at: Option<NaiveDateTime>, now: NaiveDateTime) -> String {

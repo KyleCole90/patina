@@ -2192,7 +2192,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if elementary_enabled {
         let _ = write!(
             content,
-            "      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_homeroom_course_header\">Homeroom Course:</label></div>\n        <div class=\"nobr\">{}<label for=\"course_homeroom_course\">Enable as homeroom course</label><a class=\"icon-question disabled-warning\" id=\"homeroom_disabled_tooltip\" data-tooltip title=\"Homeroom Course cannot be used with Course Pacing\"></a><br/></div>\n      </div>\n",
+            "      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_homeroom_course_header\">Homeroom Course:</label></div>\n        <div class=\"nobr\">{}<label for=\"course_homeroom_course\">Enable as homeroom course</label><a class=\"icon-question disabled-warning\" id=\"homeroom_disabled_tooltip\" data-tooltip title= \"Homeroom Course cannot be used with Course Pacing\"></a><br/></div>\n      </div>\n",
             render_checkbox(
                 "course_homeroom_course",
                 "course[homeroom_course]",

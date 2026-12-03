@@ -90,7 +90,8 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("assignments"), ..Default::default() },
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                js_env_from_view: true, active_tab: Some("assignments"), ..Default::default() },
         )
         .await;
     }

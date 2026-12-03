@@ -188,6 +188,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             ctx,
             &headers,
             super::pages::CourseUnauthOpts {
+                js_env_from_view: true,
                 halted_before_action: true,
                 ..Default::default()
             },
@@ -347,6 +348,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             ctx,
             &headers,
             super::pages::CourseUnauthOpts {
+                js_env_from_view: true,
                 env,
                 instui_topnav: true,
                 ..Default::default()

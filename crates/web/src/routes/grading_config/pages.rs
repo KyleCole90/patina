@@ -29,10 +29,12 @@ pub async fn account_grading_standards(mut req: Req, account: String) -> Result<
         return Err(Fallback("not authorized"));
     }
     let base = &shell.base_url;
+    // `@context.root_account`
+    let root = ctx.account.root_account_id.filter(|&r| r != 0).unwrap_or(account);
     let mut env = Map::new();
     env.insert("GRADING_STANDARDS_URL".into(), json!(format!("/accounts/{account}/grading_standards")));
     env.insert("GRADING_PERIOD_SETS_URL".into(), json!(format!("{base}/api/v1/accounts/{account}/grading_period_sets")));
-    env.insert("ENROLLMENT_TERMS_URL".into(), json!(format!("{base}/api/v1/accounts/{account}/terms")));
+    env.insert("ENROLLMENT_TERMS_URL".into(), json!(format!("{base}/api/v1/accounts/{root}/terms")));
     env.insert("HAS_GRADING_PERIODS".into(), json!(false));
     env.insert("DEFAULT_GRADING_STANDARD_DATA".into(), default_scheme_pairs());
     env.insert("CONTEXT_SETTINGS_URL".into(), json!(format!("/accounts/{account}/settings")));
@@ -40,8 +42,7 @@ pub async fn account_grading_standards(mut req: Req, account: String) -> Result<
         "GRADING_PERIODS_UPDATE_URL".into(),
         json!(format!("{base}/api/v1/grading_period_sets/%7B%7B%20set_id%20%7D%7D/grading_periods/batch_update")),
     );
-    // AccountShell only loads root accounts (sub-accounts fall back)
-    env.insert("GRADING_PERIODS_READ_ONLY".into(), json!(false));
+    env.insert("GRADING_PERIODS_READ_ONLY".into(), json!(root != account));
     env.insert(
         "GRADING_PERIOD_SET_UPDATE_URL".into(),
         json!(format!("{base}/api/v1/accounts/{account}/grading_period_sets/%7B%7B%20id%20%7D%7D")),
@@ -136,8 +137,9 @@ pub async fn account_grading_settings(mut req: Req, account: String) -> Result<R
     let mut env = Map::new();
     env.insert("CUSTOM_GRADEBOOK_STATUSES_ENABLED".into(), json!(custom_statuses));
     env.insert("ARCHIVED_GRADING_SCHEMES_ENABLED".into(), json!(archived));
-    env.insert("IS_ROOT_ACCOUNT".into(), json!(true));
-    env.insert("ROOT_ACCOUNT_ID".into(), json!(account.to_string()));
+    let root = ctx.account.root_account_id.filter(|&r| r != 0).unwrap_or(account);
+    env.insert("IS_ROOT_ACCOUNT".into(), json!(root == account));
+    env.insert("ROOT_ACCOUNT_ID".into(), json!(root.to_string()));
     env.insert("DEFAULT_ACCOUNT_GRADING_SCHEME_ENABLED".into(), json!(default_acct));
     let l = shell.locale.as_str();
     let page = ctx.page(Page {

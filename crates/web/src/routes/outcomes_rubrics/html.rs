@@ -637,7 +637,31 @@ async fn account_outcomes_page(mut req: Req, raw_account: String) -> Result<Resp
         content,
         ..Page::default()
     });
-    page::render(&req, &shell, page_spec).await
+    let res = page::render(&req, &shell, page_spec).await?;
+    // `log_asset_access(["outcomes", @context], "outcomes", "other")`;
+    // `@context_membership` is the user's own AccountUser on this account
+    if !shell.anonymous {
+        let me = shell.user.id;
+        let direct = canvas_db::files_store::user_is_direct_account_user(pool, account_id, me)
+            .await
+            .map_err(Fallback::after_write)?;
+        canvas_db::groups_collab_store::log_asset_access(
+            pool,
+            me,
+            "Account",
+            account_id,
+            root_acct_id,
+            &format!("outcomes:account_{account_id}"),
+            "outcomes",
+            "other",
+            None,
+            direct.then_some("AccountUser"),
+            req.ctx.clock.now_naive(),
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
+    Ok(res)
 }
 
 async fn course_rubrics_page(
@@ -1463,7 +1487,7 @@ fn render_legacy_rubric_partial(
                <span class=\"title\" tabindex=\"-1\">{}</span>\n\
              </div>\n\
              <div class=\"has-assessments-warning\" style=\"display: none;\">\n\
-               You've already rated students with this rubric.  Any major changes could affect their assessment results.\n\
+               You&#39;ve already rated students with this rubric.  Any major changes could affect their assessment results.\n\
              </div>\n\
              <div style=\"{links_style}\" class=\"links displaying pull-right\">\n\
                <a href=\"{ctx_prefix}/rubrics/{rubric_id_tpl}\"\n\
@@ -1487,8 +1511,8 @@ fn render_legacy_rubric_partial(
                  <a href=\"{delete_url_href}\" class=\"delete_rubric_url\">&nbsp;</a>\n\
                </div>\n\
              </div>\n\
-             <div style=\"font-size: 0.8em; display: none\" class=\"links displaying locked\">\n\
-               <span style=\"{locked_span_style}\">Can't change a rubric once you've started using it.</span>\n\
+             <div style=\"font-size: 0.8em; display: none\"class=\"links displaying locked\">\n\
+               <span style=\"{locked_span_style}\">Can&#39;t change a rubric once you&#39;ve started using it.</span>\n\
                <a href=\"{delete_url_href}\" class=\"delete_rubric_url\" style=\"display: none;\">&nbsp;</a>\n\
              </div>\n\
            </div>\n\
@@ -1553,7 +1577,7 @@ fn render_legacy_rubric_partial(
              <div class=\"rubric_custom_ratings\" style=\"display: none;\">\n\
                <label>\n\
                  <input type=\"checkbox\" id=\"rubric_custom_rating\" class=\"rubric_custom_rating\" {free_form_checked}/>\n\
-                 I'll write free-form comments when assessing students\n\
+                 I&#39;ll write free-form comments when assessing students\n\
                </label>\n\
              </div>\n"
     );
@@ -1568,7 +1592,7 @@ fn render_legacy_rubric_partial(
                  <div class=\"hide_outcome_results\" style=\"display: none;\">\n\
                    <label>\n\
                      <input type=\"checkbox\" id=\"hide_outcome_results\" class=\"hide_outcome_results_checkbox\" />\n\
-                     Don't post Outcomes results to Learning Mastery Gradebook\n\
+                     Don&#39;t post Outcomes results to Learning Mastery Gradebook\n\
                    </label>\n\
                  </div>\n",
         );
@@ -1603,7 +1627,7 @@ fn render_find_outcome_partial(out: &mut String, ctx_prefix: &str) {
         out,
         "<div id=\"find_outcome_criterion_dialog\" style=\"display: none;\" class=\"find_outcome\">\n\
            <div class=\"loading_message\" style=\"margin: 10px; text-align: center;\"></div>\n\
-           <table style=\"border-collapse: collapse;\" class=\"outcomes_holder side_tabs_table\">\n\
+           <table style=\"border-collapse: collapse;\" class=\"outcomes_holder side_tabs_table\" style=\"display: none;\">\n\
              <tr>\n\
                <td class=\"left\">\n\
                  <ul class=\"outcomes_selects unstyled_list side_tabs\" style=\"max-height: 350px; width: 200px;\">\n\
@@ -2304,8 +2328,8 @@ const RUBRIC_CRITERION_DIALOG_HTML: &str = r#"<div id="rubric_long_description_d
   <div class="editing">
     <form id="edit_rating_form" class="no-margin-bottom">
       <div class="toggle_for_hide_points">
-        <div><label id="rating_form_score_label" class="rating_form_label">Rating Score</label></div>
-        <span id="rating_form_max_score_label" hidden>Rating max score</span>
+        <div><label id='rating_form_score_label' class="rating_form_label">Rating Score</label></div>
+        <span id='rating_form_max_score_label' hidden>Rating max score</span>
         <input id="points" aria-labelledby="rating_form_score_label" type="text" size="2" name="points" class="no-margin-bottom span1" />
         <span class="range_rating">to > <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/></span>pts
       </div>

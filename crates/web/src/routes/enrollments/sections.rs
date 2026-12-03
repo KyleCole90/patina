@@ -1724,8 +1724,10 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
             label("sis_source_id", "SIS ID")
         ));
         if can_manage_sis {
+            // `f.text_field` leaves `value` out for a nil value
+            let value = section.sis_source_id.as_ref().map_or(String::new(), |_| format!(" value=\"{sis_esc}\""));
             content.push_str(&format!(
-                "<input style=\"width: 50px;\" title=\"SIS ID\" value=\"{sis_esc}\" type=\"text\" name=\"course_section[sis_source_id]\" id=\"course_section_sis_source_id\" />"
+                "<input style=\"width: 50px;\" title=\"SIS ID\"{value} type=\"text\" name=\"course_section[sis_source_id]\" id=\"course_section_sis_source_id\" />"
             ));
         } else {
             content.push_str(&sis_esc);

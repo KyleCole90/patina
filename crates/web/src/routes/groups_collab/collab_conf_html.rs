@@ -768,13 +768,17 @@ pub(crate) async fn render_collaborations_index(
             "collaborations.forms.buttons.delete_from_canvas",
             "Just Delete  \nfrom Canvas",
             &[],
-        );
+        )
+        // Rails renders these hard breaks as `<br/>`
+        .replace("<br />", "<br/>");
         let del_gdocs = crate::i18n::mt(
             l,
             "collaborations.forms.buttons.delete_from_google_docs",
             "Also Delete From  \nGoogle Docs",
             &[],
-        );
+        )
+        // Rails renders these hard breaks as `<br/>`
+        .replace("<br />", "<br/>");
         html.push_str(&format!(
             "</div>\n\
             <iframe class=\"tool_launch\" id=\"lti_new_collaboration_iframe\" allow=\"{FRAME_ALLOWANCES_JOINED}\" data-lti-launch=\"true\"></iframe>\n\
