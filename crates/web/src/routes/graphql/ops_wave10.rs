@@ -744,7 +744,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 }
 
 fn db_err<E: std::fmt::Debug + 'static>(e: E) -> Fallback {
-    Fallback::raised(e)
+    super::raised::db_err(e)
 }
 
 fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
@@ -1060,10 +1060,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     coursework_facts::load(pool, &mut facts, &CourseworkScope::default())
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -1175,13 +1175,13 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     // Check site_admin a11y_checker_additional_resources flag (rare, triggers scan job).
     if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         if env
             .feature_enabled(&sa_target, "a11y_checker_additional_resources")
             .await
@@ -1568,7 +1568,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             }
             let acct = Target::account(&env, course_meta.as_ref().map_or(0, |c| c.account_id))
                 .await
-                .map_err(Fallback::flags)?;
+                .map_err(super::raised::db_err)?;
             let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
             let api = super::ops_w12_writes::run_graded_create(
                 req,
@@ -1896,7 +1896,7 @@ async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
         };
         let facts = load_groups(pool, &scope)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let env = flag_env(&req.call).await?;
         let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
         let now = req.call.ctx.clock.now_naive();
@@ -1915,7 +1915,7 @@ async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
                     .collect()
             })
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         sis_allowed.extend(allowed);
     }
 
@@ -2056,7 +2056,7 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     scope.accounts.push(AccountId(ctx.root_account_id));
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut cw_topic_ids = vec![topic.id];
     cw_topic_ids.extend(topic.root_topic_id);
     let cw_scope = CourseworkScope {
@@ -2066,7 +2066,7 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2092,7 +2092,7 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return Err(Fallback("graphql: UpdateDiscussionEntry not found"));
@@ -2326,7 +2326,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     scope.accounts.push(AccountId(ctx.root_account_id));
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut cw_topic_ids = vec![topic.id];
     cw_topic_ids.extend(topic.root_topic_id);
     let cw_scope = CourseworkScope {
@@ -2336,7 +2336,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2360,7 +2360,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return Err(Fallback("graphql: DeleteDiscussionEntry not found"));
@@ -2453,18 +2453,18 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     let target = match topic.context_type.as_str() {
         "Course" => Target::load(&env, canvas_db::feature_flags::ContextRef::Course(topic.context_id))
             .await
-            .map_err(Fallback::flags)?
+            .map_err(super::raised::db_err)?
             .ok_or(Fallback("graphql: RestoreDeletedDiscussionEntry missing target"))?,
         "Group" => {
             if let Some(c) = &ctx.course {
                 Target::load(&env, canvas_db::feature_flags::ContextRef::Course(c.id))
                     .await
-                    .map_err(Fallback::flags)?
+                    .map_err(super::raised::db_err)?
                     .ok_or(Fallback("graphql: RestoreDeletedDiscussionEntry missing target"))?
             } else {
                 Target::account(&env, ctx.root_account_id)
                     .await
-                    .map_err(Fallback::flags)?
+                    .map_err(super::raised::db_err)?
             }
         }
         _ => return Err(Fallback("graphql: RestoreDeletedDiscussionEntry unsupported context")),
@@ -2497,7 +2497,7 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     scope.accounts.push(AccountId(ctx.root_account_id));
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut cw_topic_ids = vec![topic.id];
     cw_topic_ids.extend(topic.root_topic_id);
     let cw_scope = CourseworkScope {
@@ -2507,7 +2507,7 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
@@ -2530,7 +2530,7 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return Err(Fallback("graphql: RestoreDeletedDiscussionEntry not found"));
@@ -2779,14 +2779,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     coursework_facts::load(
         pool,
         &mut facts,
         &CourseworkScope { assignments: topic.assignment_id.into_iter().collect(), ..CourseworkScope::default() },
     )
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let ptopic = PolicyTopic {
@@ -2817,7 +2817,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             (p.grants(&ptopic, Some(UserId(req.user_id)), "update"), p.grants(&ptopic, Some(UserId(req.user_id)), "attach"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_update {
         return fb("graphql: UpdateDiscussionTopic insufficient permission");
     }
@@ -3036,7 +3036,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         if env.feature_enabled(&sa_target, "a11y_checker_additional_resources").await.unwrap_or(false) {
             return fb("graphql: UpdateDiscussionTopic a11y scan");
         }
@@ -3124,7 +3124,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             }
             let acct = Target::account(&env, course.account_id)
                 .await
-                .map_err(Fallback::flags)?;
+                .map_err(super::raised::db_err)?;
             let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
             let api = super::ops_w12_writes::run_graded_update(req, &plan, topic.id).await?;
             Some((plan, api, checkpoints))
@@ -3167,7 +3167,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             }
             let acct = Target::account(&env, course.account_id)
                 .await
-                .map_err(Fallback::flags)?;
+                .map_err(super::raised::db_err)?;
             let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
             let api = super::ops_w12_writes::run_graded_create(req, params, course.id, message.clone(), for_checkpoints).await?;
             let asg_id = api

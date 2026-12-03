@@ -2583,7 +2583,7 @@ fn grants_any(
 async fn course_feature_enabled(env: &Env<'_>, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     let Some(target) = Target::load(env, ContextRef::Course(course_id))
         .await
-        .map_err(Fallback::flags)?
+        .map_err(super::raised::db_err)?
     else {
         return Ok(false);
     };
@@ -2702,10 +2702,10 @@ fn parse_outcome_criterion(data: Option<&str>) -> Result<(Option<f64>, Option<f6
 
 async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_course_id) = var_id(&req.variables, "courseID") else {
-        return Err(Fallback("graphql: missing courseID variable"));
+        return super::variables::required_variable(req, "courseID");
     };
     let Some(raw_student_id) = var_id(&req.variables, "studentId") else {
-        return Err(Fallback("graphql: missing studentId variable"));
+        return super::variables::required_variable(req, "studentId");
     };
     let Some(course_id) = parse_legacy_id(&raw_course_id) else {
         return null_field(req, "legacyNode");
@@ -2731,7 +2731,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -2747,7 +2747,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2800,7 +2800,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
             (r, amg, mvg, rg, unpub, teacher)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read_course {
         return null_field(req, "legacyNode");
@@ -2809,7 +2809,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     if student_id != req.user_id
         && !ggdb::user_exists(pool, student_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: missing scoped user"));
     }
@@ -2817,7 +2817,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     let is_observer_of_student = if student_id != req.user_id && !can_admin_or_manage_grades {
         ggdb::observer_can_view_student(pool, course.id, req.user_id, student_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     } else {
         false
     };
@@ -2830,7 +2830,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         let hide_in_gb = if let Some(sa_id) = env.site_admin_id {
             let sa_target = Target::account(&env, sa_id)
                 .await
-                .map_err(Fallback::flags)?;
+                .map_err(super::raised::db_err)?;
             env.feature_enabled(&sa_target, "hide_zero_point_quizzes_option")
                 .await
                 .unwrap_or(false)
@@ -2846,17 +2846,17 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
             grading_period_id,
         )
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
         if !scoped_is_teacher_role
             && ggdb::course_includes_user(pool, course.id, student_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         {
             if list.iter().any(|a| a.only_visible_to_overrides)
                 || ggdb::course_has_module_or_cr_overrides(pool, course.id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
             {
                 let cw_scope = CourseworkScope {
                     assignments: list.iter().map(|a| a.id).collect(),
@@ -2864,7 +2864,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
                 };
                 coursework_facts::load(pool, &mut facts, &cw_scope)
                     .await
-                    .map_err(Fallback::raised)?;
+                    .map_err(super::raised::db_err)?;
                 let visible_ids: HashSet<i64> = flags
                     .settle(&env, |f| {
                         let p = Policy::new(&facts, f, now);
@@ -2881,7 +2881,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
                             .collect()
                     })
                     .await
-                    .map_err(Fallback::flags)?;
+                    .map_err(super::raised::db_err)?;
                 list.retain(|a| visible_ids.contains(&a.id));
             }
         }
@@ -2893,7 +2893,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
 
     let root_target = Target::account(&env, course.root_account_id)
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     let lti_enabled = env
         .feature_enabled(&root_target, "lti_asset_processor")
         .await
@@ -2909,7 +2909,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     if lti_enabled
         && ggdb::any_assignment_has_lti_asset_processors(pool, &page_asgn_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: active lti asset processors"));
     }
@@ -2919,7 +2919,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         let is_part_obs = if !can_manage_or_view_grades {
             ggdb::is_participating_observer(pool, course.id, req.user_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         } else {
             false
         };
@@ -2927,18 +2927,18 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         let can_see_student_subs = if can_manage_or_view_grades || is_part_obs {
             if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             {
                 return Err(Fallback("graphql: section-limited asset report submissions"));
             }
             if is_part_obs && !can_manage_or_view_grades {
                 ggdb::observer_can_view_student(pool, course.id, req.user_id, student_id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
             } else {
                 ggdb::user_is_current_course_user(pool, course.id, student_id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
             }
         } else if can_read_grades {
             student_id == req.user_id
@@ -2950,7 +2950,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
             let subs =
                 ggdb::submissions_for_assignments_and_user(pool, &page_asgn_ids, student_id)
                     .await
-                    .map_err(Fallback::raised)?;
+                    .map_err(super::raised::db_err)?;
             for s in subs {
                 subs_by_asgn.entry(s.assignment_id).or_default().push(s);
             }
@@ -3081,7 +3081,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
 
 async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
-        return Err(Fallback("graphql: missing submissionId variable"));
+        return super::variables::required_variable(req, "submissionId");
     };
     let Ok(sub_id) = parse_relay_or_legacy_id(&raw_sub_id, "Submission") else {
         return Err(Fallback("graphql: invalid submissionId"));
@@ -3090,7 +3090,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
     let pool = req.call.ctx.app.db.default_pool();
     let Some(row) = ggdb::find_submission_with_assignment_for_lti(pool, sub_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "submission");
     };
@@ -3105,7 +3105,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![row.submission_id],
         assignments: vec![row.assignment_id],
@@ -3113,7 +3113,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -3136,7 +3136,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
             (s_read, g)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read_sub {
         return null_field(req, "submission");
@@ -3144,7 +3144,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
 
     let root_target = Target::account(&env, row.assignment_root_account_id)
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     let lti_enabled = env
         .feature_enabled(&root_target, "lti_asset_processor")
         .await
@@ -3158,7 +3158,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
     if lti_enabled
         && gdb::assignment_has_lti_asset_processors(pool, row.assignment_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: active lti asset processors"));
     }
@@ -3228,7 +3228,7 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
 
 async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -3238,7 +3238,7 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "course");
     };
@@ -3250,7 +3250,7 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -3263,25 +3263,25 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
                 .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "course");
     }
 
     let rows = if let Some(root_group_id) = ggdb::find_course_root_outcome_group_id(pool, course.id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         ggdb::course_root_group_outcomes(pool, root_group_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     } else {
         Vec::new()
     };
 
     let root_target = Target::account(&env, course.root_account_id)
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     let account_mastery_scales = env
         .feature_enabled(&root_target, "account_level_mastery_scales")
         .await
@@ -3363,7 +3363,7 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
 
 async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -3373,7 +3373,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "course");
     };
@@ -3385,7 +3385,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -3405,7 +3405,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "course");
@@ -3415,13 +3415,13 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let allowed_user_ids = if can_manage_or_view {
         if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             return Err(Fallback("graphql: section-limited gradebook submissions"));
         }
         ggdb::course_all_student_user_ids(pool, course.id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     } else if can_read_grades {
         vec![req.user_id]
     } else {
@@ -3433,7 +3433,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
 
     let mut rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     rails_order_for_moderated(pool, course.id, &allowed_user_ids, include_pr, cursor.is_none(), &mut rows).await?;
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -3458,13 +3458,13 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     if !sub_parent_ids.is_empty() {
         let cps = ggdb::checkpoints_for_assignments(pool, &sub_parent_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for cp in &cps {
             *expected_cp_counts.entry(cp.parent_assignment_id).or_insert(0) += 1;
         }
         let srows = ggdb::sub_assignment_submissions_for_parents(pool, &sub_parent_ids, &sub_user_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for sr in srows {
             if sr.points_deducted.is_some_and(|d| d != 0.0) {
                 return Err(Fallback("graphql: gradebook sub-assignment points_deducted"));
@@ -3498,7 +3498,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let honor_anon = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         env.feature_enabled(&sa_target, "graphql_honor_anonymous_grading")
             .await
             .unwrap_or(false)
@@ -3527,14 +3527,14 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     };
     let unposted_anon: HashSet<i64> = ggdb::unposted_anonymous_assignment_ids(pool, &anon_check_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
 
     let (course_post_manually, asgn_post_manually) = if !can_manage_or_view && !page_asgn_ids.is_empty() {
         let pps = ggdb::course_post_policies(pool, course.id, &page_asgn_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let mut c_pm = false;
         let mut map = HashMap::new();
         for pp in pps {
@@ -3653,7 +3653,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
 
 async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -3663,7 +3663,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "course");
     };
@@ -3675,7 +3675,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -3717,7 +3717,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             (r, unpub, teacher)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "course");
@@ -3727,12 +3727,12 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     // only feed `inClosedGradingPeriod`.
     let has_grading_periods = ggdb::course_has_active_grading_periods(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let hide_in_gb = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         env.feature_enabled(&sa_target, "hide_zero_point_quizzes_option")
             .await
             .unwrap_or(false)
@@ -3742,17 +3742,17 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
 
     let mut rows = ggdb::gradebook_course_assignments(pool, course.id, !can_see_unpublished, hide_in_gb)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     if !is_teacher_role
         && ggdb::course_includes_user(pool, course.id, req.user_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         if rows.iter().any(|a| a.only_visible_to_overrides)
             || ggdb::course_has_module_or_cr_overrides(pool, course.id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         {
             let cw_scope = CourseworkScope {
                 assignments: rows.iter().map(|a| a.id).collect(),
@@ -3760,7 +3760,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             };
             coursework_facts::load(pool, &mut facts, &cw_scope)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             let visible_ids: HashSet<i64> = flags
                 .settle(&env, |f| {
                     let p = Policy::new(&facts, f, now);
@@ -3777,7 +3777,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
                         .collect()
                 })
                 .await
-                .map_err(Fallback::flags)?;
+                .map_err(super::raised::db_err)?;
             rows.retain(|a| visible_ids.contains(&a.id));
         }
     }
@@ -3792,7 +3792,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         };
         coursework_facts::load(pool, &mut facts, &cw_scope)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         flags
             .settle(&env, |f| {
                 let p = Policy::new(&facts, f, now);
@@ -3809,7 +3809,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
                     .collect()
             })
             .await
-            .map_err(Fallback::flags)?
+            .map_err(super::raised::db_err)?
     } else {
         HashSet::new()
     };
@@ -3818,7 +3818,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
     let acct_target = Target::account(&env, course.account_id)
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     let checkpoints_enabled = env
         .feature_enabled(&acct_target, "discussion_checkpoints")
         .await
@@ -3835,11 +3835,11 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     };
     let cp_rows = ggdb::checkpoints_for_assignments(pool, &cp_parent_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cp_ids: Vec<i64> = cp_rows.iter().map(|c| c.id).collect();
     let cp_with_ov: HashSet<i64> = ggdb::assignments_with_active_overrides(pool, &cp_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
     let cp_ov_dates: HashMap<i64, (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>)> =
@@ -3850,7 +3850,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             };
             coursework_facts::load(pool, &mut facts, &cw_scope)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             flags
                 .settle(&env, |f| {
                     let p = Policy::new(&facts, f, now);
@@ -3864,7 +3864,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
                     m
                 })
                 .await
-                .map_err(Fallback::flags)?
+                .map_err(super::raised::db_err)?
         } else {
             HashMap::new()
         };
@@ -3901,7 +3901,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     };
     let pr_subs = ggdb::peer_review_sub_assignments_for_parents(pool, &pr_parent_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let pr_sub_by_parent: HashMap<i64, &ggdb::GradebookAssignmentRow> = pr_subs
         .iter()
         .filter_map(|s| s.parent_assignment_id.map(|pid| (pid, s)))
@@ -3915,7 +3915,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     // Check overrides that could change `dueAt`.
     let with_overrides: HashSet<i64> = ggdb::assignments_with_active_overrides(pool, &all_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
     if !with_overrides.is_empty() {
@@ -3934,7 +3934,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
 
     let submitted_ids: HashSet<i64> = ggdb::assignments_with_submitted_submissions(pool, &all_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
 
@@ -3948,13 +3948,13 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         .collect();
     let unposted_anon: HashSet<i64> = ggdb::unposted_anonymous_assignment_ids(pool, &anon_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
 
     let pps = ggdb::course_post_policies(pool, course.id, &all_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut course_pm = false;
     let mut asgn_pm: HashMap<i64, bool> = HashMap::new();
     for pp in pps {
@@ -4098,10 +4098,10 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
 
 async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let Some(raw_course_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Some(raw_user_id) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: missing userId variable"));
+        return super::variables::required_variable(req, "userId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_course_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -4114,7 +4114,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "course");
     };
@@ -4126,7 +4126,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -4155,7 +4155,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "course");
@@ -4166,7 +4166,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     if (can_users_conn || can_manage_or_view)
         && gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: section-limited gradebook student"));
     }
@@ -4174,11 +4174,11 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     // `EnrollmentType#grades` defaults to the current grading period's score.
     let current_gp: Option<i64> = if ggdb::course_has_active_grading_periods(pool, course.id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         match canvas_db::dashboard_rows::current_grading_period_ids_for_courses(pool, &[course.id], now)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .get(&course.id)
             .copied()
             .flatten()
@@ -4193,14 +4193,14 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     // Resolve grading standard (`course.grading_standard_or_default`) and whether `grading_standard_enabled?`
     let gs_course_row = ggdb::course_grading_standard_row(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let restrict_qd = course_has_restrict_quantitative_data(pool, course.id, course.account_id).await?;
     let course_concluded = course.workflow_state == "completed";
     let mut effective_gs_id = gs_course_row.as_ref().and_then(|r| r.grading_standard_id);
     if effective_gs_id.is_none() && !course_concluded {
         let acct_chain = grading_config_rows::account_chain(pool, course.account_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for acct in acct_chain {
             if let Some(gsid) = acct.grading_standard_id {
                 effective_gs_id = Some(gsid);
@@ -4213,7 +4213,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         if let Some(gsid) = effective_gs_id.filter(|&id| id > 0) {
             let Some(std_row) = grading_config_rows::standard(pool, gsid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             else {
                 return Err(Fallback("graphql: missing grading standard row"));
             };
@@ -4250,18 +4250,18 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     } else if let Some(user_name) =
         ggdb::student_matches_gradebook_user_filter(pool, course.id, student_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         let enrollments = ggdb::gradebook_student_enrollments(pool, course.id, student_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let gp_scores: Option<HashMap<i64, (Option<f64>, Option<f64>)>> = match current_gp {
             Some(gp) => {
                 let ids: Vec<i64> = enrollments.iter().map(|e| e.enrollment_id).collect();
                 Some(
                     canvas_db::graphql_reads::grading_period_scores(pool, &ids, gp)
                         .await
-                        .map_err(Fallback::raised)?
+                        .map_err(super::raised::db_err)?
                         .into_iter()
                         .map(|(e, c, f)| (e, (c, f)))
                         .collect(),
@@ -4272,7 +4272,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         let login_id = if can_view_user_logins {
             ggdb::user_login_id_in_root_account(pool, student_id, course.root_account_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         } else {
             None
         };
@@ -4348,7 +4348,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let allowed_user_ids: Vec<i64> = if can_manage_or_view {
         let all_stu = ggdb::course_all_student_user_ids(pool, course.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         if all_stu.contains(&student_id) {
             vec![student_id]
         } else {
@@ -4365,7 +4365,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
 
     let mut rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     rails_order_for_moderated(pool, course.id, &allowed_user_ids, include_pr, cursor.is_none(), &mut rows).await?;
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -4382,13 +4382,13 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     if !sub_parent_ids.is_empty() {
         let cps = ggdb::checkpoints_for_assignments(pool, &sub_parent_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for cp in &cps {
             *expected_cp_counts.entry(cp.parent_assignment_id).or_insert(0) += 1;
         }
         let srows = ggdb::sub_assignment_submissions_for_parents(pool, &sub_parent_ids, &[student_id])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for sr in srows {
             if sr.points_deducted.is_some_and(|d| d != 0.0) {
                 return Err(Fallback("graphql: gradebook student sub-assignment points_deducted"));
@@ -4422,7 +4422,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let honor_anon = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         env.feature_enabled(&sa_target, "graphql_honor_anonymous_grading")
             .await
             .unwrap_or(false)
@@ -4450,14 +4450,14 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     };
     let unposted_anon: HashSet<i64> = ggdb::unposted_anonymous_assignment_ids(pool, &anon_check_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .collect();
 
     let (course_post_manually, asgn_post_manually) = if !can_manage_or_view && !page_asgn_ids.is_empty() {
         let pps = ggdb::course_post_policies(pool, course.id, &page_asgn_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let mut c_pm = false;
         let mut map = HashMap::new();
         for pp in pps {
@@ -4640,10 +4640,10 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
 
 async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let Some(raw_course_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
-        return Err(Fallback("graphql: missing submissionId variable"));
+        return super::variables::required_variable(req, "submissionId");
     };
     let Ok(course_id_var) = parse_relay_or_legacy_id(&raw_course_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -4655,7 +4655,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "submission");
     };
@@ -4670,7 +4670,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![sub.submission_id],
         assignments: vec![sub.assignment_id],
@@ -4678,7 +4678,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -4702,7 +4702,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
             (s_read, vag, a_upd, moderates)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read_sub {
         return null_field(req, "submission");
@@ -4720,7 +4720,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
         let (visible_to_graders, final_grader, published, grader) =
             canvas_db::graphql_reads::moderation_facts(pool, sub.submission_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .ok_or(Fallback("graphql: moderated submission comments"))?;
         if !visible_to_graders {
             grader_authors = Some(if published {
@@ -4734,7 +4734,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
 
     let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let target_attempt = sub.submission_attempt.unwrap_or(0);
     let mut visible: Vec<&ggdb::SubmissionCommentRow> = Vec::new();
@@ -4789,7 +4789,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let anonymize_students = if sub.anonymous_grading {
         let anon_ids = ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         !anon_ids.is_empty()
     } else {
         false
@@ -4866,7 +4866,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
 
 async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return super::variables::required_variable(req, "assignmentId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -4875,7 +4875,7 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_assignment_for_peer_review_config(pool, asgn_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "assignment");
     };
@@ -4890,14 +4890,14 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -4911,7 +4911,7 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
                 .is_some_and(|a| p.grants(a, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "assignment");
     }
@@ -4965,7 +4965,7 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
     let pr_sub_val = if pr_alloc_enabled && asgn.peer_reviews == Some(true) {
         if let Some(pts) = ggdb::find_peer_review_sub_assignment_points(pool, asgn.id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             let mut sm = Map::new();
             sm.insert("pointsPossible".into(), json_f64(pts));
@@ -5005,7 +5005,7 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
 
 async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return super::variables::required_variable(req, "assignmentId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -5021,7 +5021,7 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_assignment_for_peer_review_config(pool, asgn_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "assignment");
     };
@@ -5036,14 +5036,14 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -5057,7 +5057,7 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
             (p.grants(a, u, "read"), p.grants(a, u, "grade"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "assignment");
     }
@@ -5079,7 +5079,7 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     let alloc_rules_val = if can_grade && pr_alloc_enabled && asgn.peer_reviews == Some(true) {
         let rules = ggdb::active_allocation_rules(pool, asgn.id, search_term)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let total_count = rules.len() as i64;
         let page = paginate_connection(&rules, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -5096,13 +5096,13 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
         let must_map: HashMap<i64, i64> =
             ggdb::peer_review_must_review_counts(pool, asgn.id, &uid_vec)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .into_iter()
                 .collect();
         let comp_map: HashMap<i64, i64> =
             ggdb::peer_review_completed_counts(pool, asgn.id, &uid_vec)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .into_iter()
                 .collect();
 
@@ -5459,7 +5459,7 @@ pub(super) async fn course_has_restrict_quantitative_data(
 ) -> Result<bool, Fallback> {
     if let Some(gs_row) = ggdb::course_grading_standard_row(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         if let Some(ref raw_s) = gs_row.settings {
             if let Ok(doc) = yaml::decode(raw_s) {
@@ -5475,7 +5475,7 @@ pub(super) async fn course_has_restrict_quantitative_data(
     }
     let acct_settings = gradebook_rows::account_chain_settings(pool, account_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     for (_, raw_s) in acct_settings {
         if let Some(ref s) = raw_s {
             if let Ok(doc) = yaml::decode(s) {
@@ -5566,10 +5566,10 @@ fn score_to_grade_local(
 
 async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return super::variables::required_variable(req, "assignmentId");
     };
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: missing userId variable"));
+        return super::variables::required_variable(req, "userId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -5581,7 +5581,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_peer_review_assignment_detail(pool, asgn_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "assignment");
     };
@@ -5596,14 +5596,14 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -5631,7 +5631,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             (a_read, mv, vag, rg)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "assignment");
@@ -5642,7 +5642,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let pr_sub = if pr_alloc_enabled && asgn.peer_reviews == Some(true) {
         ggdb::find_peer_review_sub_assignment_dates(pool, asgn.id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     } else {
         None
     };
@@ -5653,7 +5653,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     }
     let with_overrides = ggdb::assignments_with_active_overrides(pool, &ov_check_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let (eff_asgn_due_at, eff_pr_dates) = if !with_overrides.is_empty() {
         if let Some(ref ps) = pr_sub {
             if with_overrides.contains(&ps.id) {
@@ -5663,7 +5663,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                 };
                 coursework_facts::load(pool, &mut facts, &extra_scope)
                     .await
-                    .map_err(Fallback::raised)?;
+                    .map_err(super::raised::db_err)?;
             }
         }
         let u = Some(UserId(req.user_id));
@@ -5695,7 +5695,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
                 (adue, prd)
             })
             .await
-            .map_err(Fallback::flags)?
+            .map_err(super::raised::db_err)?
     } else {
         (
             asgn.due_at,
@@ -5722,20 +5722,20 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         if can_manage_or_view
             && gdb::user_has_section_limit_in_course(pool, asgn.context_id, req.user_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         {
             return Err(Fallback("graphql: section-limited peer review submissions"));
         }
         if can_manage_or_view
             && !ggdb::user_is_current_course_user(pool, asgn.context_id, target_uid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         {
             Vec::new()
         } else {
             ggdb::assignment_user_submissions_brief(pool, asgn.id, target_uid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         }
     } else {
         Vec::new()
@@ -5767,13 +5767,13 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     // Rubric & RubricAssociation
     let rubric_row = ggdb::find_active_rubric_for_assignment(pool, asgn.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut criterion_ids: HashSet<String> = HashSet::new();
     let (rubric_val, rubric_assoc_val) = if let Some(ref rr) = rubric_row {
         if !rr.hide_points {
             let course_row = gdb::find_course(pool, asgn.context_id)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             if let Some(ref cr) = course_row {
                 if course_has_restrict_quantitative_data(pool, cr.id, cr.account_id).await? {
                     return Err(Fallback("graphql: restrict_quantitative_data rubric hide_points"));
@@ -5904,13 +5904,13 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         req.user_id,
     )
     .await
-    .map_err(Fallback::raised)?;
+    .map_err(super::raised::db_err)?;
 
     let ra_ids: Vec<i64> = ars.iter().filter_map(|a| a.rubric_assessment_id).collect();
     let ra_map: HashMap<i64, ggdb::RubricAssessmentRow> =
         ggdb::rubric_assessments_by_ids(pool, &ra_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
@@ -5918,7 +5918,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let honor_anon = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         env.feature_enabled(&sa_target, "graphql_honor_anonymous_grading")
             .await
             .unwrap_or(false)
@@ -5931,7 +5931,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         } else {
             !ggdb::unposted_anonymous_assignment_ids(pool, &[asgn.id])
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .is_empty()
         }
     } else {
@@ -6169,10 +6169,10 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
 
 async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return super::variables::required_variable(req, "assignmentId");
     };
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: missing userId variable"));
+        return super::variables::required_variable(req, "userId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -6184,7 +6184,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = ggdb::find_reviewer_submission(pool, asgn_id, target_uid)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "submission");
     };
@@ -6196,7 +6196,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![sub.id],
         assignments: vec![sub.assignment_id],
@@ -6204,7 +6204,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -6225,7 +6225,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
             (sr, vag)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read_sub {
         return null_field(req, "submission");
@@ -6236,7 +6236,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
         let honor_anon = if let Some(sa_id) = env.site_admin_id {
             let sa_target = Target::account(&env, sa_id)
                 .await
-                .map_err(Fallback::flags)?;
+                .map_err(super::raised::db_err)?;
             env.feature_enabled(&sa_target, "graphql_honor_anonymous_grading")
                 .await
                 .unwrap_or(false)
@@ -6250,7 +6250,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
                 } else {
                     !ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
                         .await
-                        .map_err(Fallback::raised)?
+                        .map_err(super::raised::db_err)?
                         .is_empty()
                 });
             if anon || (sub.anonymous_peer_reviews && !can_view_all_grades) {
@@ -6261,7 +6261,7 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let assigned = ggdb::assigned_assessments_for_submission(pool, sub.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let assigned_vals: Vec<Value> = assigned
         .into_iter()
         .map(|a| {
@@ -6283,13 +6283,13 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let ras = ggdb::rubric_assessments_for_submission(pool, sub.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let mut criterion_ids: HashSet<String> = HashSet::new();
     let has_active_ra = if !ras.is_empty() {
         if let Some(rr) = ggdb::find_active_rubric_for_assignment(pool, sub.assignment_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             for c in parse_rubric_criteria(rr.rubric_data.as_deref())? {
                 criterion_ids.insert(c.id);
@@ -6401,10 +6401,10 @@ async fn reviewer_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, "submissionId") else {
-        return Err(Fallback("graphql: missing submissionId variable"));
+        return super::variables::required_variable(req, "submissionId");
     };
     let Some(for_attempt) = var_i64(&req.variables, "submissionAttempt") else {
-        return Err(Fallback("graphql: missing submissionAttempt variable"));
+        return super::variables::required_variable(req, "submissionAttempt");
     };
     let cursor = var_str(&req.variables, "cursor");
     let peer_review = var_bool(&req.variables, "peerReview").unwrap_or(false);
@@ -6420,7 +6420,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "submissionComments");
     };
@@ -6433,7 +6433,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
 
     let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let mut scope_users: Vec<UserId> = vec![UserId(req.user_id)];
     for c in &raw_comments {
@@ -6451,7 +6451,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![sub.submission_id],
         assignments: vec![sub.assignment_id],
@@ -6459,7 +6459,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -6488,7 +6488,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
             (sr, vag, mg, amap)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read_sub {
         return null_field(req, "submissionComments");
@@ -6499,7 +6499,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let post_manually = if !is_teacher_grader && !posted {
         let pps = ggdb::course_post_policies(pool, sub.course_id, &[sub.assignment_id])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let mut c_pm = false;
         let mut a_pm = None;
         for pp in pps {
@@ -6579,7 +6579,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let att_map: HashMap<i64, ggdb::CommentAttachmentRow> = if !all_att_ids.is_empty() {
         let rows = ggdb::comment_attachments_for_assignment(pool, sub.assignment_id, &all_att_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for att in &rows {
             if att.locked == Some(true)
                 || att.file_state.as_deref() == Some("hidden")
@@ -6597,7 +6597,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let disable_verifier = if !att_map.is_empty() {
         let acct_target = Target::account(&env, sub.root_account_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         env.feature_enabled(&acct_target, "disable_adding_uuid_verifier_in_api")
             .await
             .unwrap_or(false)
@@ -6611,17 +6611,17 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     ) = if !all_media_ids.is_empty() {
         if ggdb::kaltura_plugin_enabled(pool)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             return Err(Fallback("graphql: student comment kaltura media"));
         }
         let mos = ggdb::media_objects_by_media_ids(pool, &all_media_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let mo_ids: Vec<i64> = mos.iter().map(|m| m.id).collect();
         let tracks = ggdb::media_tracks_for_objects(pool, &mo_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let mut tmap: HashMap<i64, Vec<ggdb::CommentMediaTrackRow>> = HashMap::new();
         for t in tracks {
             tmap.entry(t.media_object_id).or_default().push(t);
@@ -6635,7 +6635,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     // `Submission#read?(current_user)`
     let part_state = ggdb::submission_participation_state(pool, sub.submission_id, req.user_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let sub_is_read = if let Some(st) = part_state.filter(|s| !s.is_empty()) {
         st == "read"
     } else if sub.submission_posted_at.is_none() {
@@ -6655,7 +6655,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
         let cids: Vec<i64> = page.edges.iter().map(|(_, c)| c.id).collect();
         ggdb::viewed_submission_comment_ids(pool, req.user_id, &cids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .collect()
     } else {
@@ -6665,7 +6665,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let anonymize_students = sub.anonymous_grading
         && !ggdb::unposted_anonymous_assignment_ids(pool, &[sub.assignment_id])
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .is_empty();
 
     let mut nodes = Vec::with_capacity(page.edges.len());
@@ -6871,10 +6871,10 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
 
 async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_course_id) = var_id(&req.variables, "courseID") else {
-        return Err(Fallback("graphql: missing courseID variable"));
+        return super::variables::required_variable(req, "courseID");
     };
     let Some(raw_student_id) = var_id(&req.variables, "studentId") else {
-        return Err(Fallback("graphql: missing studentId variable"));
+        return super::variables::required_variable(req, "studentId");
     };
     let Some(course_id) = parse_legacy_id(&raw_course_id) else {
         return null_field(req, "legacyNode");
@@ -6886,7 +6886,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -6898,7 +6898,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -6918,7 +6918,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "legacyNode");
@@ -6926,28 +6926,28 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let rel_gpg = ggdb::course_relevant_grading_period_group(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let course_gps = ggdb::course_grading_periods(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     if (can_read_roster || can_manage_or_view)
         && gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: section-limited grade summary"));
     }
 
     let weighting_scheme = ggdb::course_group_weighting_scheme(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let apply_group_weights = weighting_scheme.as_deref() == Some("percent");
 
     // Resolve grading standard (`course.grading_standard_or_default`) and whether `grading_standard_enabled?`
     let gs_course_row = ggdb::course_grading_standard_row(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let restrict_qd = course_has_restrict_quantitative_data(pool, course.id, course.account_id).await?;
     let course_concluded = course.workflow_state == "completed";
 
@@ -6955,7 +6955,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     if effective_gs_id.is_none() && !course_concluded {
         let acct_chain = grading_config_rows::account_chain(pool, course.account_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for acct in acct_chain {
             if let Some(gsid) = acct.grading_standard_id {
                 effective_gs_id = Some(gsid);
@@ -6973,7 +6973,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     ) = if let Some(gsid) = effective_gs_id.filter(|&id| id > 0) {
         let Some(std_row) = grading_config_rows::standard(pool, gsid)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         else {
             return Err(Fallback("graphql: missing grading standard row"));
         };
@@ -7016,7 +7016,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     // AssignmentGroupsConnection
     let groups = ggdb::grade_summary_assignment_groups(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let ag_page = paginate_connection(&groups, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
     let ag_ids: Vec<i64> = ag_page.edges.iter().map(|(_, g)| g.id).collect();
 
@@ -7027,7 +7027,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let ag_scores = ggdb::assignment_group_scores_for_course(pool, course.id, &ag_ids, only_user)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut scores_by_ag: HashMap<i64, Vec<&ggdb::AssignmentGroupScoreRow>> = HashMap::new();
     for sc in &ag_scores {
         scores_by_ag.entry(sc.assignment_group_id).or_default().push(sc);
@@ -7063,7 +7063,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     let nd_titles: HashMap<i64, Option<String>> =
         ggdb::assignment_titles_by_ids(pool, &never_drop_all_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .collect();
 
@@ -7220,10 +7220,10 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         Some(ref gpg) => {
             let gpg_periods = ggdb::grading_periods_for_group(pool, gpg.id)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             let term_ids = ggdb::enrollment_term_ids_for_group(pool, gpg.id)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             let gpg_last_id = gpg_periods
                 .iter()
                 .max_by(|a, b| a.end_date.cmp(&b.end_date).then_with(|| b.id.cmp(&a.id)))
@@ -7299,12 +7299,12 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         Value::Null
     } else if ggdb::course_user_has_enrollment_for_users_conn(pool, course.id, student_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         let ov_scores =
             ggdb::user_course_override_scores_for_period(pool, course.id, student_id, current_gp_id)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
         let can_read_enr_grades = student_id == req.user_id || can_manage_or_view;
         let enrs: Vec<Value> = ov_scores
             .into_iter()
@@ -7384,7 +7384,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, "submissionID") else {
-        return Err(Fallback("graphql: missing submissionID variable"));
+        return super::variables::required_variable(req, "submissionID");
     };
     let sub_id = match decode_relay_id(&raw_sid) {
         Some((ref ty, ref id_s)) if ty == "Submission" => match id_s.parse::<i64>() {
@@ -7397,7 +7397,7 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = ggdb::find_submission_for_comments(pool, sub_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "node");
     };
@@ -7409,7 +7409,7 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         submissions: vec![sub.submission_id],
         assignments: vec![sub.assignment_id],
@@ -7417,7 +7417,7 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -7432,14 +7432,14 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
                 .is_some_and(|s| p.grants(s, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "node");
     }
 
     let ver_count = ggdb::submission_version_count(pool, sub.submission_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if ver_count > 1 {
         return Err(Fallback("graphql: multi-version submission history"));
     }
@@ -7469,7 +7469,7 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return super::variables::required_variable(req, "assignmentId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -7478,7 +7478,7 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_assignment_for_peer_review_config(pool, asgn_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "assignment");
     };
@@ -7493,14 +7493,14 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -7521,7 +7521,7 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
             (ar, mg)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "assignment");
@@ -7530,7 +7530,7 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
     let sp_val = if can_manage_grades {
         if let Some(sp) = ggdb::find_scheduled_post_for_assignment(pool, asgn.id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             let mut sm = Map::new();
             sm.insert(
@@ -7564,16 +7564,16 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
 
 async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentLid") else {
-        return Err(Fallback("graphql: missing assignmentLid variable"));
+        return super::variables::required_variable(req, "assignmentLid");
     };
     let Some(raw_sid) = var_id(&req.variables, "submissionID") else {
-        return Err(Fallback("graphql: missing submissionID variable"));
+        return super::variables::required_variable(req, "submissionID");
     };
     let Some(raw_cid) = var_id(&req.variables, "courseID") else {
-        return Err(Fallback("graphql: missing courseID variable"));
+        return super::variables::required_variable(req, "courseID");
     };
     let Some(sub_attempt) = var_i64(&req.variables, "submissionAttempt") else {
-        return Err(Fallback("graphql: missing submissionAttempt variable"));
+        return super::variables::required_variable(req, "submissionAttempt");
     };
     let Some(asgn_id) = parse_legacy_id(&raw_aid) else {
         return Err(Fallback("graphql: invalid assignmentLid"));
@@ -7588,10 +7588,10 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let asgn = ggdb::find_assignment_for_peer_review_config(pool, asgn_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let sub = ggdb::find_submission_for_comments(pool, sub_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let mut course_ids = Vec::new();
     if let Some(ref a) = asgn {
@@ -7612,7 +7612,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut cw_scope = CourseworkScope::default();
     if let Some(ref a) = asgn {
         cw_scope.assignments.push(a.id);
@@ -7625,7 +7625,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     }
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -7659,7 +7659,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
             (ar, sr, vag)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     let mut criterion_ids: HashSet<String> = HashSet::new();
     let mut active_rubric_assoc: Option<ggdb::RubricAssociationWithRubricRow> = None;
@@ -7667,12 +7667,12 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     let asgn_val = if let (true, Some(a)) = (can_read_asgn, asgn.as_ref()) {
         let rr_opt = ggdb::find_active_rubric_for_assignment(pool, a.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let (rubric_val, assoc_val) = if let Some(ref rr) = rr_opt {
             if !rr.hide_points {
                 if let Some(cr) = gdb::find_course(pool, a.context_id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
                 {
                     if course_has_restrict_quantitative_data(pool, cr.id, cr.account_id).await? {
                         return Err(Fallback("graphql: restrict_quantitative_data rubric hide_points"));
@@ -7834,16 +7834,16 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
             s.submission_attempt,
         )
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
         let ras = ggdb::rubric_assessments_for_submission(pool, s.submission_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
 
         if criterion_ids.is_empty() && !ras.is_empty() {
             if let Some(rr) = ggdb::find_active_rubric_for_assignment(pool, s.assignment_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             {
                 for c in parse_rubric_criteria(rr.rubric_data.as_deref())? {
                     criterion_ids.insert(c.id);
@@ -7879,7 +7879,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
         let enr_types_rows =
             ggdb::user_course_enrollment_types(pool, course_id_var, &assessor_ids)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
         let mut enr_by_user: HashMap<i64, Vec<String>> = HashMap::new();
         for (uid, ty) in enr_types_rows {
             enr_by_user.entry(uid).or_default().push(ty);
@@ -8021,7 +8021,7 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn comment_bank_items(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
-        return Err(Fallback("graphql: missing userId variable"));
+        return super::variables::required_variable(req, "userId");
     };
     let Some(uid) = parse_legacy_id(&raw_uid) else {
         return null_field(req, "legacyNode");
@@ -8037,7 +8037,7 @@ async fn comment_bank_items(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let items = ggdb::user_comment_bank_items(pool, uid, query)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let page = paginate_connection(&items, first, after, None, None, DEFAULT_MAX_PAGE_SIZE);
 
     let nodes: Vec<Value> = page
@@ -8094,7 +8094,7 @@ async fn comment_bank_items(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "accountId") else {
-        return Err(Fallback("graphql: missing accountId variable"));
+        return super::variables::required_variable(req, "accountId");
     };
     let Ok(acct_id) = parse_relay_or_legacy_id(&raw_aid, "Account") else {
         return Err(Fallback("graphql: invalid accountId"));
@@ -8103,7 +8103,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
     let pool = req.call.ctx.app.db.default_pool();
     let Some(acct) = grading_config_rows::account(pool, acct_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "account");
     };
@@ -8120,7 +8120,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -8140,7 +8140,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
             (r, m)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read_acct {
         return null_field(req, "account");
@@ -8149,7 +8149,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
     let flag_enabled = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         env.feature_enabled(&sa_target, "custom_gradebook_statuses")
             .await
             .unwrap_or(false)
@@ -8160,7 +8160,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
     let (custom_val, standard_val) = if flag_enabled && can_manage_root {
         let custom_rows = ggdb::account_custom_grade_statuses(pool, acct.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let c_page =
             paginate_connection(&custom_rows, Some(3), None, None, None, DEFAULT_MAX_PAGE_SIZE);
         let c_nodes: Vec<Value> = c_page
@@ -8195,7 +8195,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
 
         let std_rows = ggdb::account_standard_grade_statuses(pool, acct.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let s_page =
             paginate_connection(&std_rows, Some(6), None, None, None, DEFAULT_MAX_PAGE_SIZE);
         let s_nodes: Vec<Value> = s_page
@@ -8246,7 +8246,7 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
 
 async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
-        return Err(Fallback("graphql: missing assignmentId variable"));
+        return super::variables::required_variable(req, "assignmentId");
     };
     let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: invalid assignmentId"));
@@ -8267,7 +8267,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_peer_review_assignment_detail(pool, asgn_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "assignment");
     };
@@ -8282,14 +8282,14 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         assignments: vec![asgn.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -8310,7 +8310,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
             (ar, mg)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "assignment");
@@ -8321,33 +8321,33 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     } else {
         if gdb::user_has_section_limit_in_course(pool, asgn.context_id, req.user_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             return Err(Fallback("graphql: section-limited assigned students"));
         }
         if asgn.only_visible_to_overrides
             || ggdb::course_has_module_or_cr_overrides(pool, asgn.context_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         {
             return Err(Fallback("graphql: differentiated assigned students"));
         }
         let students =
             ggdb::assigned_students_for_course(pool, asgn.context_id, search_term.as_deref())
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
         let page = paginate_connection(&students, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
         let uids: Vec<i64> = page.edges.iter().map(|(_, (id, _))| *id).collect();
         let must_map: HashMap<i64, i64> =
             ggdb::peer_review_must_review_counts(pool, asgn.id, &uids)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .into_iter()
                 .collect();
         let comp_map: HashMap<i64, i64> =
             ggdb::peer_review_completed_counts(pool, asgn.id, &uids)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .into_iter()
                 .collect();
 
@@ -8423,7 +8423,7 @@ async fn rails_order_for_moderated(
     }
     let order = ggdb::rails_order_submission_ids(pool, course_id, user_ids, include_pr)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let ours: HashSet<i64> = rows.iter().map(|s| s.id).collect();
     if order.len() != rows.len() || order.iter().any(|id| !ours.contains(id)) {
         return Err(Fallback("graphql: gradebook moderated submission set"));

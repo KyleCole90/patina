@@ -559,7 +559,7 @@ async fn load_readable_course(
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return Ok(None);
     };
@@ -571,7 +571,7 @@ async fn load_readable_course(
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -584,7 +584,7 @@ async fn load_readable_course(
                 .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return Ok(None);
     }
@@ -658,7 +658,7 @@ fn sub_is_missing(s: &gdb::StudentSubmissionStatRow, now: chrono::NaiveDateTime)
 
 async fn get_course_student(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Some(course_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -670,20 +670,20 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     if gdb::has_observer_enrollments(pool, course.id, req.user_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: GetCourseStudentQuery observer path"));
     }
     if gdb::course_has_grading_periods(pool, course.id, course.root_account_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: GetCourseStudentQuery grading periods"));
     }
 
     let subs = gdb::student_course_submissions_for_stats(pool, course.id, req.user_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let now = req.call.ctx.clock.now_naive();
     let end_date = now + TimeDelta::days(7);
 
@@ -756,7 +756,7 @@ const PREFERRED_LANGUAGES: &[(&str, &str, &str)] = &[
 
 async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
-        return Err(Fallback("graphql: missing discussionTopicId variable"));
+        return super::variables::required_variable(req, "discussionTopicId");
     };
     let pool = req.call.ctx.app.db.default_pool();
 
@@ -765,7 +765,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
         Some(topic_id) => {
             let topic = gdb::find_discussion_topic_for_node(pool, topic_id)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             match topic {
                 None => Value::Null,
                 Some((id, ctx_type, ctx_id, ws))
@@ -780,7 +780,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                     } else {
                         let Some(grp) = gdb::find_group(pool, ctx_id)
                             .await
-                            .map_err(Fallback::raised)?
+                            .map_err(super::raised::db_err)?
                         else {
                             return Ok(req.call.json({
                                 let mut ty_obj = Map::new();
@@ -822,14 +822,14 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                     };
                     let mut facts = load_groups(pool, &scope)
                         .await
-                        .map_err(Fallback::raised)?;
+                        .map_err(super::raised::db_err)?;
                     let cw_scope = CourseworkScope {
                         discussion_topics: vec![id],
                         ..Default::default()
                     };
                     coursework_facts::load(pool, &mut facts, &cw_scope)
                         .await
-                        .map_err(Fallback::raised)?;
+                        .map_err(super::raised::db_err)?;
                     let env = flag_env(&req.call).await?;
                     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
                     let now = req.call.ctx.clock.now_naive();
@@ -843,7 +843,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                                 .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
                         })
                         .await
-                        .map_err(Fallback::flags)?;
+                        .map_err(super::raised::db_err)?;
                     if !can_read {
                         Value::Null
                     } else {
@@ -852,7 +852,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                         let Some(part) =
                             gdb::find_discussion_participant(pool, id, req.user_id)
                                 .await
-                                .map_err(Fallback::raised)?
+                                .map_err(super::raised::db_err)?
                         else {
                             return Err(Fallback(
                                 "graphql: GetPreferredLanguage create participant",
@@ -932,7 +932,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
 
 async fn gradebook_sections(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -944,7 +944,7 @@ async fn gradebook_sections(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let sections = gdb::active_course_sections(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(
         &sections,
@@ -1011,7 +1011,7 @@ fn parse_ag_rules(raw: Option<&str>) -> Result<(Option<i64>, Option<i64>), Fallb
 
 async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
@@ -1032,12 +1032,12 @@ async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
             })
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     let pool = req.call.ctx.app.db.default_pool();
     let groups = gdb::gradebook_assignment_groups(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(
         &groups,
@@ -1123,7 +1123,7 @@ async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
 
 async fn selective_release_students(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let legacy_val = match parse_legacy_id(&raw_id) {
         None => Value::Null,
@@ -1159,14 +1159,14 @@ async fn selective_release_students(req: &GqlRequest) -> Outcome {
                         (roster, acct_sis || course_sis)
                     })
                     .await
-                    .map_err(Fallback::flags)?;
+                    .map_err(super::raised::db_err)?;
 
                 let enrollments_conn = if !can_roster {
                     Value::Null
                 } else {
                     let rows = gdb::course_student_enrollments(pool, course.id)
                         .await
-                        .map_err(Fallback::raised)?;
+                        .map_err(super::raised::db_err)?;
                     let rows: Vec<_> = rows
                         .into_iter()
                         .filter(|r| visible_enrollments.as_ref().is_none_or(|v| v.contains(&r.enrollment_id)))
@@ -1184,7 +1184,7 @@ async fn selective_release_students(req: &GqlRequest) -> Outcome {
                         let uids: Vec<i64> = page.edges.iter().map(|(_, r)| r.user_id).collect();
                         gdb::users_sis_ids(pool, req.call.ctx.domain_root_account.id, &uids)
                             .await
-                            .map_err(Fallback::raised)?
+                            .map_err(super::raised::db_err)?
                             .into_iter()
                             .collect()
                     } else {
@@ -1249,7 +1249,7 @@ async fn selective_release_students(req: &GqlRequest) -> Outcome {
 
 async fn get_group_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "groupId") else {
-        return Err(Fallback("graphql: missing groupId variable"));
+        return super::variables::required_variable(req, "groupId");
     };
     let Some(group_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -1257,7 +1257,7 @@ async fn get_group_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(grp) = gdb::find_group(pool, group_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -1275,7 +1275,7 @@ async fn get_group_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1289,7 +1289,7 @@ async fn get_group_query(req: &GqlRequest, with_typename: bool) -> Outcome {
                 .is_some_and(|g| p.grants(g, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
@@ -1315,7 +1315,7 @@ async fn get_group_query(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn get_module_items(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
-        return Err(Fallback("graphql: missing moduleId variable"));
+        return super::variables::required_variable(req, "moduleId");
     };
     let Some(mod_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -1323,7 +1323,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return Err(Fallback("graphql: missing module"));
     };
@@ -1332,7 +1332,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     }
     let Some(course) = gdb::find_course(pool, cm.context_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -1343,14 +1343,14 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     }
     let user_tz = gdb::user_time_zone(pool, req.user_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if !is_utc(user_tz.as_deref()) {
         return Err(Fallback("graphql: GetModuleItemsQuery non-UTC user tz"));
     }
 
     let bp_status = canvas_db::master_courses::course_blueprint_status(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -1359,7 +1359,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     modules_facts::load_into(pool, &mut facts, &[cm.id], &[])
         .await
         .map_err(|_| Fallback("graphql: module policy load error"))?;
@@ -1382,7 +1382,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
             (r, a, mat)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
@@ -1392,7 +1392,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
 
     let tags = gdb::module_content_tags(pool, &[cm.id])
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let first = var_i64(&req.variables, "first");
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(&tags, first, cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -1439,26 +1439,26 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let asgns: HashMap<i64, gdb::ModuleItemAssignmentRow> =
         gdb::module_item_assignments(pool, &asgn_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
     let wpages: HashMap<i64, gdb::ModuleItemPageRow> = gdb::module_item_pages(pool, &page_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .map(|r| (r.id, r))
         .collect();
     let discs: HashMap<i64, gdb::ModuleItemDiscussionRow> =
         gdb::module_item_discussions(pool, &disc_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
     let quizzes: HashMap<i64, gdb::ModuleItemQuizRow> = gdb::module_item_quizzes(pool, &quiz_ids)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .into_iter()
         .map(|r| (r.id, r))
         .collect();
@@ -1467,7 +1467,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     // `assignedToDates` merges module overrides onto items -> fall back to Rails.
     let mod_overrides = gdb::modules_with_active_overrides(pool, &[cm.id])
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if !mod_overrides.is_empty() && (!asgn_ids.is_empty() || !disc_ids.is_empty() || !quiz_ids.is_empty()) {
         return Err(Fallback("graphql: GetModuleItemsQuery module overrides"));
     }
@@ -1523,7 +1523,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                             &valid_tag_ids,
                         )
                         .await
-                        .map_err(Fallback::raised)?
+                        .map_err(super::raised::db_err)?
                     }
                     canvas_db::master_courses::BlueprintStatus::Child => {
                         canvas_db::modules_rows::fetch_module_item_restrictions_for_child(
@@ -1531,7 +1531,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                             &valid_tag_ids,
                         )
                         .await
-                        .map_err(Fallback::raised)?
+                        .map_err(super::raised::db_err)?
                     }
                     canvas_db::master_courses::BlueprintStatus::None => Vec::new(),
                 };

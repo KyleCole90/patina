@@ -2379,13 +2379,13 @@ async fn ensure_utc_request(req: &GqlRequest) -> Result<(), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let user_tz = gdb::user_time_zone(pool, req.user_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if !is_utc_tz(user_tz.as_deref()) {
         return Err(Fallback("graphql: non-UTC user timezone"));
     }
     let root_tz = gio::account_default_time_zone(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if !is_utc_tz(root_tz.as_deref()) {
         return Err(Fallback("graphql: non-UTC account timezone"));
     }
@@ -2535,7 +2535,7 @@ async fn replies_locked_for(
     let (course_opt, group_opt) = if ct == "Course" {
         let Some(c) = inbox_store::find_course(pool, ctx_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         else {
             return Ok(true);
         };
@@ -2543,14 +2543,14 @@ async fn replies_locked_for(
     } else {
         let Some(g) = inbox_store::find_group(pool, ctx_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         else {
             return Ok(true);
         };
         let c = if g.context_type == "Course" {
             inbox_store::find_course(pool, g.context_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         } else {
             None
         };
@@ -2565,7 +2565,7 @@ async fn replies_locked_for(
         }
         let my_enrs = inbox_store::user_enrollments_with_course_state(pool, &[me])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let user_roles: Vec<String> = my_enrs
             .iter()
             .filter(|e| {
@@ -2579,11 +2579,11 @@ async fn replies_locked_for(
             .collect();
         let terms = inbox_store::find_enrollment_terms(pool, &[course.enrollment_term_id])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let term = terms.first();
         let overrides = inbox_store::term_date_overrides(pool, &[course.enrollment_term_id])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
 
         let soft_concluded = |role: &str| -> bool {
             if course.restrict_enrollments_to_course_dates == Some(true) {
@@ -2603,7 +2603,7 @@ async fn replies_locked_for(
 
         let sections = inbox_store::sections_for_courses(pool, &[course.id])
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let my_sec_ids: HashSet<i64> = my_enrs
             .iter()
             .filter(|e| {
@@ -2632,7 +2632,7 @@ async fn replies_locked_for(
 
         let admins = inbox_store::course_active_admin_user_ids(pool, course.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let admin_set: HashSet<i64> = admins.into_iter().collect();
         if audience_ids.iter().any(|uid| admin_set.contains(uid)) {
             return Ok(false);
@@ -2640,7 +2640,7 @@ async fn replies_locked_for(
 
         let observed = inbox_store::observed_student_ids_in_course(pool, me, course.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         if !observed.is_empty() {
             let obs_set: HashSet<i64> = observed.into_iter().collect();
             let all_observed = all_participant_ids
@@ -2670,7 +2670,7 @@ async fn replies_locked_for(
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let fenv = Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -2697,7 +2697,7 @@ async fn replies_locked_for(
             }
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     Ok(!can_send)
 }
 
@@ -2713,7 +2713,7 @@ async fn resolve_conversation_context(
         "Course" => {
             let row = inbox_store::find_course(pool, cid)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             match row {
                 Some(c) => (true, c.name, "course"),
                 None => (false, None, "course"),
@@ -2722,7 +2722,7 @@ async fn resolve_conversation_context(
         "Group" => {
             let row = inbox_store::find_group(pool, cid)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             match row {
                 Some(g) => (true, g.name, "group"),
                 None => (false, None, "group"),
@@ -2731,7 +2731,7 @@ async fn resolve_conversation_context(
         "Account" => {
             let row = inbox_store::find_account(pool, cid)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             match row {
                 Some(a) => (true, a.name, "account"),
                 None => (false, None, "account"),
@@ -2777,7 +2777,7 @@ impl<'a> GqlPerm<'a> {
         }
         let mut facts = load_groups(pool, &group_scope)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         load_or_facts(pool, &mut facts, or_scope)
             .await
             .map_err(|_| Fallback("graphql: policy or_facts load error"))?;
@@ -2831,7 +2831,7 @@ impl<'a> GqlPerm<'a> {
         self.env
             .feature_enabled(&target, flag)
             .await
-            .map_err(Fallback::flags)
+            .map_err(super::raised::db_err)
     }
 
     async fn site_admin_feature_enabled(&self, flag: &str) -> Result<bool, Fallback> {
@@ -2896,12 +2896,12 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
         None,
     )
     .await
-    .map_err(Fallback::raised)?;
+    .map_err(super::raised::db_err)?;
 
     if !show_horizon && !cps.is_empty() {
         let horizon_courses = gio::horizon_student_course_ids(pool, req.user_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         if !horizon_courses.is_empty() {
             let horizon_tags: HashSet<String> = horizon_courses
                 .into_iter()
@@ -2924,16 +2924,16 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let convs = inbox_store::find_conversations(pool, &page_conv_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let conv_map: HashMap<i64, ConversationRow> = convs.into_iter().map(|c| (c.id, c)).collect();
 
     let msg_counts = gio::conversation_messages_counts_for_user(pool, req.user_id, &page_conv_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let all_parts = gio::conversation_participants_by_conversation_ids(pool, &page_conv_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut parts_by_conv: HashMap<i64, Vec<gio::ConversationParticipantBriefRow>> = HashMap::new();
     for p in all_parts {
         parts_by_conv.entry(p.conversation_id).or_default().push(p);
@@ -2941,7 +2941,7 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let latest_msgs = gio::latest_visible_message_per_conversation(pool, req.user_id, &page_conv_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let latest_msg_map: HashMap<i64, gio::VisibleConversationMessageRow> = latest_msgs
         .into_iter()
         .map(|m| (m.conversation_id, m))
@@ -2962,7 +2962,7 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
     needed_user_ids.dedup();
     let users = inbox_store::users_by_ids(pool, &needed_user_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let user_map: HashMap<i64, UserBrief> = users.into_iter().map(|u| (u.id, u)).collect();
 
     let mut nodes: Vec<Value> = Vec::with_capacity(page.edges.len());
@@ -3126,14 +3126,14 @@ pub(super) async fn build_message_nodes(
     }
     let with_att = gio::messages_with_attachment_associations(pool, &msg_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if !with_att.is_empty() {
         return Err(Fallback("graphql: conversation message attachment_associations"));
     }
 
     let cmp_rows = gio::message_participant_user_ids(pool, &msg_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut cmp_by_msg: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut user_ids: Vec<i64> = Vec::new();
     for (mid, uid) in cmp_rows {
@@ -3149,7 +3149,7 @@ pub(super) async fn build_message_nodes(
     user_ids.dedup();
     let users = inbox_store::users_by_ids(pool, &user_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let user_map: HashMap<i64, UserBrief> = users.into_iter().map(|u| (u.id, u)).collect();
 
     let origin = &req.call.origin;
@@ -3213,7 +3213,7 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(conv) = inbox_store::find_conversation(pool, conv_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -3221,20 +3221,20 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     // `next nil unless conversation&.conversation_participants&.where(user: ctx[:current_user])&.first`
     let Some(_) = inbox_store::find_participant(pool, req.user_id, conv_id, false)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
 
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .ok_or(Fallback("graphql: root account missing"))?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
 
     let all_parts = gio::conversation_participants_by_conversation_ids(pool, &[conv_id])
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let all_p_ids: Vec<i64> = all_parts.iter().map(|p| p.user_id).collect();
     let audience_ids: Vec<i64> = all_p_ids
         .iter()
@@ -3252,7 +3252,7 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     p_user_ids.dedup();
     let p_users = inbox_store::users_by_ids(pool, &p_user_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let p_user_map: HashMap<i64, UserBrief> = p_users.into_iter().map(|u| (u.id, u)).collect();
 
     let mut part_nodes = Vec::with_capacity(p_page.edges.len());
@@ -3274,7 +3274,7 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let all_msgs = gio::visible_messages_for_conversation(pool, req.user_id, conv_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let after = var_str(&req.variables, "afterMessage");
     let m_page = paginate_connection(&all_msgs, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
     let page_msgs: Vec<&gio::VisibleConversationMessageRow> =
@@ -3340,13 +3340,13 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(conv) = inbox_store::find_conversation(pool, conv_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
     let Some(_) = inbox_store::find_participant(pool, req.user_id, conv_id, false)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -3383,21 +3383,21 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
         .ok_or(Fallback("graphql: root account missing"))?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
 
     let (context_name, context_asset_string) = resolve_conversation_context(pool, &conv).await?;
     let mut all_msgs = gio::visible_messages_for_conversation(pool, req.user_id, conv_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     if let Some(ref req_pids) = filter_participants {
         if !all_msgs.is_empty() && !req_pids.is_empty() {
             let mids: Vec<i64> = all_msgs.iter().map(|m| m.id).collect();
             let cmp_rows = gio::message_participant_user_ids(pool, &mids)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             let mut by_msg: HashMap<i64, HashSet<i64>> = HashMap::new();
             for (mid, uid) in cmp_rows {
                 by_msg.entry(mid).or_default().insert(uid);
@@ -3519,7 +3519,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
     let pool = req.call.ctx.app.db.default_pool();
     let found_convs = inbox_store::find_conversations(pool, &conv_ids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let conv_is_private: HashMap<i64, bool> = found_convs
         .iter()
         .map(|c| {
@@ -3554,7 +3554,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
     for &cid in &existing_ids {
         if let Some(cp) = inbox_store::find_participant(pool, req.user_id, cid, false)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             cps.push(cp);
         }
@@ -3687,7 +3687,7 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let prefs_raw = or_db::user_preferences(pool, req.user_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let mut labels: Vec<Value> = Vec::new();
     if let Some(raw) = prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
         let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: user preferences YAML decode"))?;
@@ -3734,7 +3734,7 @@ async fn find_or_create_root_outcome_group(
     let pool = req.call.ctx.app.db.default_pool();
     if let Some(g) = or_db::find_root_outcome_group(pool, context)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         return Ok(g);
     }
@@ -3770,7 +3770,7 @@ async fn child_groups_conn_json(
 ) -> Result<Value, Fallback> {
     let children = gio::active_child_outcome_groups(pool, group_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let page = paginate_connection(&children, None, cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
     let nodes: Vec<Value> = page
         .edges
@@ -3808,7 +3808,7 @@ pub(super) async fn authorize_outcome_group_read(
         (Some("Course"), Some(cid)) => {
             let Some(course) = or_db::find_course(pool, cid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             else {
                 return Ok(false);
             };
@@ -3854,7 +3854,7 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
         "Account" => {
             let Some(acct) = or_db::find_account(pool, id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             else {
                 return null_field(req, "context");
             };
@@ -3891,7 +3891,7 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
         "Course" => {
             let Some(course) = or_db::find_course(pool, id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             else {
                 return null_field(req, "context");
             };
@@ -3931,7 +3931,7 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
         "LearningOutcomeGroup" => {
             let Some(group) = gio::find_outcome_group_by_id(pool, id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             else {
                 return null_field(req, "context");
             };
@@ -3941,7 +3941,7 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
             let parent_val = match group.learning_outcome_group_id {
                 Some(pid) => match gio::find_outcome_group_by_id(pool, pid)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
                 {
                     Some(pg) => outcome_group_brief_json(pg.id, &pg.title, apollo),
                     None => Value::Null,
@@ -3978,7 +3978,7 @@ async fn parent_accounts_conn_json(
     let pool = req.call.ctx.app.db.default_pool();
     let chain = or_db::account_chain_ids(pool, account_id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     // `account.account_chain - [account]`
     let parent_ids: Vec<i64> = chain.into_iter().filter(|&id| id != account_id).collect();
     let page = paginate_connection(&parent_ids, None, cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
@@ -3986,7 +3986,7 @@ async fn parent_accounts_conn_json(
     for &(_, &pid) in &page.edges {
         let Some(pa) = or_db::find_account(pool, pid)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         else {
             continue;
         };
@@ -4047,7 +4047,7 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
         "Account" => {
             if let Some(acct) = or_db::find_account(pool, id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             {
                 let scope = GroupScope {
                     users: vec![me],
@@ -4073,7 +4073,7 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
         "Course" => {
             if let Some(course) = or_db::find_course(pool, id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             {
                 let scope = GroupScope {
                     users: vec![me],
@@ -4089,7 +4089,7 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
                 if perm.course_grants(course.id, me, "read").await? {
                     let acct = or_db::find_account(pool, course.account_id)
                         .await
-                        .map_err(Fallback::raised)?;
+                        .map_err(super::raised::db_err)?;
                     let acct_val = match acct {
                         Some(a) => {
                             let root_acct_id =
@@ -4147,7 +4147,7 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
         })?;
         let global_val = match gio::find_outcome_group_by_id(pool, rg_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             Some(g) if authorize_outcome_group_read(req, &g).await? => {
                 let mut gm = Map::new();
@@ -4260,7 +4260,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(group) = gio::find_outcome_group_by_id(pool, group_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "group");
     };
@@ -4270,32 +4270,32 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
 
     let group_ids = gio::recursive_outcome_group_ids(pool, group.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     // Compute tokens if `searchQuery` is provided (non-null)
     let tokens: Option<Vec<String>> = if let Some(q) = search_query {
         let root_account_id = match (group.context_type.as_deref(), group.context_id) {
             (Some("Course"), Some(cid)) => or_db::find_course(pool, cid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .map(|c| c.root_account_id)
                 .unwrap_or(req.call.ctx.domain_root_account.id),
             (Some("Account"), Some(aid)) => or_db::find_account(pool, aid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .map(|a| a.root_account_id.filter(|&r| r != 0).unwrap_or(a.id))
                 .unwrap_or(req.call.ctx.domain_root_account.id),
             _ => req.call.ctx.domain_root_account.id,
         };
         let default_locale = or_db::find_account(pool, root_account_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .and_then(|a| a.default_locale);
         let mapped_lang = map_canvas_pg_locale(default_locale.as_deref().unwrap_or("en"));
         let pg_lang = if let Some(lang) = mapped_lang {
             let supported = gio::supported_pg_ts_configs(pool)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             if supported.iter().any(|s| s == lang) {
                 Some(lang)
             } else {
@@ -4307,7 +4307,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
         Some(
             gio::tokenize_outcome_search(pool, pg_lang, q)
                 .await
-                .map_err(Fallback::raised)?,
+                .map_err(super::raised::db_err)?,
         )
     } else {
         None
@@ -4320,27 +4320,27 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
         tokens.as_deref(),
     )
     .await
-    .map_err(Fallback::raised)?;
+    .map_err(super::raised::db_err)?;
     let total_count = all_rows.len() as i64;
 
     // `notImportedOutcomesCount(targetGroupId: $targetGroupId)`
     let not_imported_count: Value = if let Some(tgid) = target_group_id {
         if gio::outcome_group_exists(pool, tgid)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             let source_oids: HashSet<i64> = gio::distinct_outcome_ids_in_groups(pool, &group_ids)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .into_iter()
                 .collect();
             let target_gids = gio::recursive_outcome_group_ids(pool, tgid)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             let target_oids: HashSet<i64> =
                 gio::distinct_outcome_ids_in_groups(pool, &target_gids)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
                     .into_iter()
                     .collect();
             let diff = source_oids.difference(&target_oids).count() as i64;
@@ -4387,7 +4387,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
     for &cid in &course_ids {
         if let Some(c) = or_db::find_course(pool, cid)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             course_root_map.insert(cid, c.root_account_id);
             account_ids.push(c.account_id);
@@ -4398,7 +4398,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
     for &aid in &account_ids {
         if let Some(a) = or_db::find_account(pool, aid)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             acct_root_map.insert(aid, a.root_account_id.filter(|&r| r != 0).unwrap_or(a.id));
         }
@@ -4447,13 +4447,13 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
             let ctx_info: Option<(Option<i64>, i64, i64)> = if outcomes_ctx_type == "Course" {
                 or_db::find_course(pool, outcomes_ctx_id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
                     .filter(|c| c.workflow_state != "deleted")
                     .map(|c| (Some(c.id), c.account_id, c.root_account_id))
             } else {
                 or_db::find_account(pool, outcomes_ctx_id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
                     .filter(|a| a.workflow_state != "deleted")
                     .map(|a| {
                         (
@@ -4470,10 +4470,10 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
                 {
                     let chain = or_db::account_chain_ids(pool, acct_id)
                         .await
-                        .map_err(Fallback::raised)?;
+                        .map_err(super::raised::db_err)?;
                     gio::friendly_descriptions_with_id(pool, &chain, c_opt, &page_outcome_ids)
                         .await
-                        .map_err(Fallback::raised)?
+                        .map_err(super::raised::db_err)?
                 } else {
                     HashMap::new()
                 }
@@ -4491,10 +4491,10 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
     let (link_counts, alignments) = if !is_detail_query && !page_outcome_ids.is_empty() {
         let lc = gio::active_outcome_link_counts(pool, &page_outcome_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let al = gio::active_outcome_alignments(pool, &page_outcome_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         (lc, al)
     } else {
         (HashMap::new(), vec![])
@@ -4511,7 +4511,7 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
         };
         gio::imported_outcome_ids(pool, norm_type, outcomes_ctx_id, &page_outcome_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
     } else {
         HashSet::new()
     };
@@ -4991,7 +4991,7 @@ async fn load_course_if_readable(req: &GqlRequest, raw_course_id: &str) -> Resul
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = or_db::find_course(pool, cid)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return Ok(None);
     };
@@ -5028,12 +5028,12 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let rubrics = gio::bookmarked_rubrics_for_context(pool, "Course", course.id, None)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let page = paginate_connection(&rubrics, Some(100), after, None, None, DEFAULT_MAX_PAGE_SIZE);
     let page_rids: Vec<i64> = page.edges.iter().map(|(_, r)| r.id).collect();
     let has_assoc_set = gio::rubric_ids_with_assignment_associations(pool, &page_rids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let mut nodes: Vec<Value> = Vec::with_capacity(page.edges.len());
     for (_, r) in &page.edges {
@@ -5104,7 +5104,7 @@ async fn load_criterion_outcomes(
     }
     let rows = or_db::outcomes_by_ids(pool, &oids)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     Ok(rows
         .into_iter()
         .map(|o| (o.id, (o.display_name, o.short_description)))
@@ -5122,7 +5122,7 @@ async fn check_rubric_update_right(
     let pool = req.call.ctx.app.db.default_pool();
     let grading_count = gio::rubric_for_grading_association_count(pool, r.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     if grading_count >= 2 {
         return Ok(false);
     }
@@ -5160,7 +5160,7 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let rubrics = gio::bookmarked_rubrics_for_context(pool, "Course", course.id, Some(rid))
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     // If `restrict_quantitative_data` is enabled on the course, `RubricAssociation#hide_points(user)`
     // checks extra student/observer rules; fall back in that rare case.
@@ -5188,11 +5188,11 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         }
         let has_assoc = gio::rubric_ids_with_assignment_associations(pool, &[r.id])
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .contains(&r.id);
         let ra_opt = gio::rubric_association_for_context(pool, r.id, &r.context_type, r.context_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let ra_val = match ra_opt {
             Some(ra) => {
                 // Check `restrict_quantitative_data` if hide_points is false
@@ -5239,7 +5239,7 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         } else {
             gio::rubric_is_unassessed(pool, r.id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
         };
         let can_update = check_rubric_update_right(req, r, &mut perm).await?;
         let criteria = parse_rubric_criteria(r.data.as_deref())?;
@@ -5297,7 +5297,7 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(r) = or_writes::find_rubric_full(pool, rid)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "rubric");
     };
@@ -5306,7 +5306,7 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
         "Course" => {
             let Some(c) = or_db::find_course(pool, r.context_id)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             else {
                 return null_field(req, "rubric");
             };
@@ -5395,24 +5395,24 @@ async fn get_course_proficiency_ratings(req: &GqlRequest, apollo: bool) -> Outco
     let mut resolved = None;
     if let Some(p) = or_db::find_outcome_proficiency(pool, "Course", course.id, true)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         let ratings = or_db::proficiency_ratings(pool, p.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         resolved = Some(ratings);
     } else {
         let chain = or_db::account_chain_ids(pool, course.account_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         for &aid in &chain {
             if let Some(p) = or_db::find_outcome_proficiency(pool, "Account", aid, true)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
             {
                 let ratings = or_db::proficiency_ratings(pool, p.id)
                     .await
-                    .map_err(Fallback::raised)?;
+                    .map_err(super::raised::db_err)?;
                 resolved = Some(ratings);
                 break;
             }
@@ -5570,13 +5570,13 @@ async fn get_address_book_recipients(
         let flag_on = fenv
             .feature_enabled(&sa_target, "inbox_sis_id_for_duplicates")
             .await
-            .map_err(Fallback::flags)?;
+            .map_err(super::raised::db_err)?;
         if !flag_on {
             HashMap::new()
         } else {
             let found = or_db::active_sis_user_ids(pool, res.root.id, &user_ids)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             if found.is_empty() {
                 HashMap::new()
             } else {
@@ -5618,7 +5618,7 @@ async fn get_address_book_recipients(
         if !all_course_ids.is_empty() {
             let rows = gio::enrollments_with_courses_for_users(pool, &user_ids, &all_course_ids)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             for row in rows {
                 enrs_by_user.entry(row.user_id).or_default().push(row);
             }
@@ -5633,12 +5633,12 @@ async fn get_address_book_recipients(
         Some(cid) => {
             if inbox_store::find_course(pool, cid)
                 .await
-                .map_err(Fallback::raised)?
+                .map_err(super::raised::db_err)?
                 .is_some()
             {
                 gio::user_is_course_instructor(pool, cid, req.user_id)
                     .await
-                    .map_err(Fallback::raised)?
+                    .map_err(super::raised::db_err)?
             } else {
                 false
             }
@@ -5650,7 +5650,7 @@ async fn get_address_book_recipients(
         if let Some(cid) = observer_course_id {
             let obs_rows = gio::course_observer_enrollments_for_users(pool, cid, &user_ids)
                 .await
-                .map_err(Fallback::raised)?;
+                .map_err(super::raised::db_err)?;
             for r in obs_rows {
                 obs_by_user.entry(r.user_id).or_default().push(r);
             }

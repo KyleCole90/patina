@@ -62,24 +62,6 @@ impl Fallback {
         crate::after_write::note_error(&e, &e);
         Fallback::AFTER_WRITE
     }
-
-    /// A failed statement Rails would raise on as well: answer its 500 and
-    /// `ErrorReport` here, as [`Fallback::after_write`] does, whether or not
-    /// anything was written yet. `.map_err(Fallback::raised)`.
-    pub fn raised(e: impl std::fmt::Debug + 'static) -> Fallback {
-        tracing::error!(error = ?e, "raised");
-        crate::after_write::note_error(&e, &e);
-        Fallback::AFTER_WRITE
-    }
-
-    /// A flag evaluation error: its database error as [`Fallback::raised`],
-    /// and code the port lacks as a named fallback.
-    pub fn flags(e: canvas_flags::EvalError) -> Fallback {
-        match e {
-            canvas_flags::EvalError::Unported(what) => Fallback(what),
-            canvas_flags::EvalError::Db(e) => Fallback::raised(e),
-        }
-    }
 }
 
 impl From<CtxError> for Fallback {

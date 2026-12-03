@@ -525,7 +525,7 @@ fn grants_any(
 
 async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Some(course_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -533,7 +533,7 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -544,7 +544,7 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -575,7 +575,7 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
             (read, mg, ru)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
@@ -588,19 +588,19 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let ags = gdb::gradebook_assignment_groups(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let sections = gdb::active_course_sections(pool, course.id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let group_sets_json: Vec<Value> = if can_manage_groups {
         let cats = gdb::course_collaborative_group_categories(pool, course.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let cat_ids: Vec<i64> = cats.iter().map(|c| c.id).collect();
         let groups = gdb::active_groups_for_categories(pool, &cat_ids)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let mut by_cat: HashMap<i64, Vec<Value>> = HashMap::new();
         for g in groups {
             let mut gm = Map::new();
@@ -685,7 +685,7 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     let users_conn_val = if can_read_users {
         let users = gdb::course_active_students_ordered(pool, course.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let users: Vec<_> = users
             .into_iter()
             .filter(|u| visible_users.as_ref().is_none_or(|v| v.contains(&u.id)))
@@ -799,13 +799,13 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
 
 async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionID") else {
-        return Err(Fallback("graphql: missing discussionID variable"));
+        return super::variables::required_variable(req, "discussionID");
     };
     let Some(per_page) = var_i64(&req.variables, "perPage") else {
-        return Err(Fallback("graphql: missing perPage variable"));
+        return super::variables::required_variable(req, "perPage");
     };
     let Some(page_amount) = var_i64(&req.variables, "discussionPageAmount") else {
-        return Err(Fallback("graphql: missing discussionPageAmount variable"));
+        return super::variables::required_variable(req, "discussionPageAmount");
     };
     if per_page <= 0 || page_amount <= 0 {
         return Err(Fallback("graphql: non-positive pagination size"));
@@ -825,7 +825,7 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gdb::find_discussion_topic_for_entries(pool, topic_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -840,14 +840,14 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![topic.id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -861,7 +861,7 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
                 .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
@@ -884,7 +884,7 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
     } else {
         let participant_sort = gdb::find_discussion_participant_sort(pool, topic.id, req.user_id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         match participant_sort.as_deref() {
             Some("asc") => true,
             Some("desc") => false,
@@ -895,7 +895,7 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
 
     let all_entries = gdb::discussion_entries_for_topic(pool, topic.id, sort_asc)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     // Root entries in the exact same order (for rootEntryPageNumber)
     let root_positions: HashMap<i64, usize> = all_entries
@@ -973,7 +973,7 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
 
 async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
-        return Err(Fallback("graphql: missing moduleId variable"));
+        return super::variables::required_variable(req, "moduleId");
     };
     let Some(mod_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -981,7 +981,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return Err(Fallback("graphql: missing module"));
     };
@@ -996,7 +996,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     modules_facts::load_into(pool, &mut facts, &[cm.id], &[])
         .await
         .map_err(|_| Fallback("graphql: modules policy load error"))?;
@@ -1030,7 +1030,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
             (mod_read, mc, vag, rg)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
 
     if !can_read {
         return null_field(req, "legacyNode");
@@ -1038,20 +1038,20 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
 
     if gdb::course_has_conditional_release_rules(pool, cm.context_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: module items with mastery paths"));
     }
     if gdb::has_observer_enrollments(pool, cm.context_id, req.user_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: observer student module items"));
     }
 
     let raw_tags = gdb::module_content_tags(pool, &[cm.id])
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     // Collect content IDs by type
     let mut assignment_ids = vec![];
@@ -1081,21 +1081,21 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let assignments_map: HashMap<i64, gdb::ModuleItemAssignmentRow> =
         gdb::module_item_assignments(pool, &assignment_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
     let pages_map: HashMap<i64, gdb::ModuleItemPageRow> =
         gdb::module_item_pages(pool, &page_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
     let discussions_map: HashMap<i64, gdb::ModuleItemDiscussionRow> =
         gdb::module_item_discussions(pool, &discussion_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
@@ -1108,7 +1108,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     } else {
         gdb::module_item_assignments(pool, &disc_asgn_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect()
@@ -1120,7 +1120,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
         canvas_db::feature_flags::ContextRef::Course(cm.context_id),
     )
     .await
-    .map_err(Fallback::flags)?
+    .map_err(super::raised::db_err)?
     {
         env.feature_enabled(&target, "discussion_checkpoints")
             .await
@@ -1131,7 +1131,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let quizzes_map: HashMap<i64, gdb::ModuleItemQuizRow> =
         gdb::module_item_quizzes(pool, &quiz_ids)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
@@ -1227,7 +1227,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
             &graded_assignment_ids,
         )
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
         for r in rows {
             subs_by_assignment.entry(r.assignment_id).or_default().push(r);
         }
@@ -1552,7 +1552,7 @@ fn build_student_module_item_content(
 
 async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Some(course_id) = parse_relay_or_legacy_id(&raw_id, "Course").ok() else {
         return null_field(req, "course");
@@ -1560,7 +1560,7 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "course");
     };
@@ -1571,7 +1571,7 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1598,7 +1598,7 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
             (r, rr, sv)
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "course");
     }
@@ -1611,14 +1611,14 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     }
     if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: section-limited gradebook enrollments"));
     }
 
     let rows = gdb::gradebook_enrollments(pool, course.id, can_see_student_view)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -1675,7 +1675,7 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
 
 async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
-        return Err(Fallback("graphql: missing discussionTopicId variable"));
+        return super::variables::required_variable(req, "discussionTopicId");
     };
     let Some(topic_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -1683,7 +1683,7 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
     let pool = req.call.ctx.app.db.default_pool();
     let Some((id, ctx_type, ctx_id, ws)) = gdb::find_discussion_topic_for_node(pool, topic_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -1698,14 +1698,14 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
     };
     let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let cw_scope = CourseworkScope {
         discussion_topics: vec![id],
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1719,14 +1719,14 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
                 .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
 
     let replies = gdb::discussion_topic_replies_count(pool, id)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
 
     let mut counts = Map::new();
     counts.insert("repliesCount".into(), json!(replies));
@@ -1753,7 +1753,7 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
 
 async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: missing courseId variable"));
+        return super::variables::required_variable(req, "courseId");
     };
     let Some(course_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
@@ -1761,7 +1761,7 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
         .await
-        .map_err(Fallback::raised)?
+        .map_err(super::raised::db_err)?
     else {
         return null_field(req, "legacyNode");
     };
@@ -1772,7 +1772,7 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(Fallback::raised)?;
+        .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -1794,7 +1794,7 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
             )
         })
         .await
-        .map_err(Fallback::flags)?;
+        .map_err(super::raised::db_err)?;
     if !can_read {
         return null_field(req, "legacyNode");
     }
@@ -1802,13 +1802,13 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     let users_conn = if can_read_roster {
         if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
             .await
-            .map_err(Fallback::raised)?
+            .map_err(super::raised::db_err)?
         {
             return Err(Fallback("graphql: section-limited course users"));
         }
         let rows = gdb::course_current_users_ordered(pool, course.id)
             .await
-            .map_err(Fallback::raised)?;
+            .map_err(super::raised::db_err)?;
         let page = paginate_connection(&rows, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
         let nodes: Vec<Value> = page
             .edges
