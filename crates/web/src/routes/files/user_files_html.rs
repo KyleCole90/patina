@@ -235,22 +235,6 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
         local: req.ctx.app.test_mode,
     };
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
-    // `log_asset_access(["files", @context], "files", "other")` for the user context
-    let now = req.ctx.clock.now_naive();
-    canvas_db::groups_collab_store::log_asset_access(
-        pool,
-        me,
-        "User",
-        me,
-        root_id,
-        &format!("files:user_{me}"),
-        "files",
-        "other",
-        None,
-        Some("User"),
-        now,
-    )
-    .await?;
     let page = Page {
         title: Some(crate::i18n::t(l, "files.files_page_title", "Files", &[])),
         js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
@@ -269,5 +253,26 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
         extra_features: vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))],
         ..Page::default()
     };
-    page::render(&req, &shell, page).await
+    // the layout can still fall back: log once it rendered
+    let res = page::render(&req, &shell, page).await?;
+    let now = req.ctx.clock.now_naive();
+    // `log_asset_access(["files", @context], "files", "other")` for the user context
+    canvas_db::groups_collab_store::log_asset_access(
+        pool,
+        me,
+        "User",
+        me,
+        // `infer_root_account_id`: a user asset in a user context is 0
+        0,
+        &format!("files:user_{me}"),
+        "files",
+        "other",
+        None,
+        // Rails logs no membership here (gate 1: null on a new row)
+        None,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    Ok(res)
 }

@@ -383,8 +383,16 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>) -> Outc
         } else {
             courses_for_planner_json = json!([]);
         }
-        // Shell::load already guarantees group_memberships is empty, so current_groups is [].
-        groups_for_planner_json = json!([]);
+        // `map_groups_for_planner(@current_user.current_groups)`
+        groups_for_planner_json = Value::Array(
+            db::user_current_groups_for_planner(pool, me)
+                .await?
+                .into_iter()
+                .map(|(id, name)| {
+                    json!({ "id": id, "assetString": format!("group_{id}"), "name": name, "url": format!("/groups/{id}") })
+                })
+                .collect(),
+        );
     }
 
     // `check_incomplete_registration` (`ApplicationController`):

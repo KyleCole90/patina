@@ -576,7 +576,12 @@ async fn course_index_inner(
         student_view_button,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    // `log_asset_access(["pages", @context], "pages", "other")`
+    if !shell.anonymous {
+        canvas_db::courses_rows::log_course_context_access(pool, me.0, cid, course.root_account_id, "pages", "other", now).await.map_err(Fallback::after_write)?;
+    }
+    Ok(res)
 }
 
 /// `GET /courses/:course_id/pages/:id` (`wiki_pages#show`).

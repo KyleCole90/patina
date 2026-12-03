@@ -832,11 +832,12 @@ async fn group_show_page(
     let mut content = String::with_capacity(2048);
     content.push_str("<div id=\"group_messages\">\n<div id='announcementWrapper'>\n</div>\n");
     if show_welcome {
-        let msg = if has_future {
+        // `users/_welcome` renders the message through ERB: escaped
+        let msg = esc(if has_future {
             "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
         } else {
             "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes."
-        };
+        });
         content.push_str(&format!(
             "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
         ));

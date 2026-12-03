@@ -403,6 +403,7 @@ async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Respon
         }),
     );
     let site_admin_t = load_account_target(&fenv, shell.site_admin).await?;
+    let ctx_root_account_id = ctx.course.root_account_id;
     let root_t = load_account_target(&fenv, ctx.course.root_account_id).await?;
     env.insert(
         "OUTCOMES_FRIENDLY_DESCRIPTION".into(),
@@ -466,7 +467,22 @@ async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Respon
         content,
         ..Page::default()
     });
-    page::render(&req, &shell, page_spec).await
+    let res = page::render(&req, &shell, page_spec).await?;
+    // `log_asset_access(["outcomes", @context], "outcomes", "other")`
+    if !shell.anonymous {
+    canvas_db::courses_rows::log_course_context_access(
+        pool,
+        shell.user.id,
+        course_id,
+        ctx_root_account_id,
+        "outcomes",
+        "other",
+        req.ctx.clock.now_naive(),
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    }
+    Ok(res)
 }
 
 async fn account_outcomes_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
