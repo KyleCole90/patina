@@ -401,7 +401,8 @@ impl CourseShell {
         // set_badge_counts_for, for a user: Rails creates the row on a first visit and
         // refreshes stale non-zero rows after the 30-minute TTL.
         let now = req.ctx.clock.now_naive();
-        let badge = if shell.anonymous {
+        // `@set_badge_counts` is set only for an HTML request
+        let badge = if shell.anonymous || !req.html_format {
             None
         } else {
             Some(match db::badge_count(pool, id, me).await? {

@@ -95,6 +95,12 @@ pub(crate) fn no_cache(mut res: Response) -> Response {
     res
 }
 
+/// `ApplicationController#cache_buster`: every non-XHR web request gets
+/// the no-cache headers before the action runs.
+pub(crate) fn cache_buster(xhr: bool, res: Response) -> Response {
+    if xhr { res } else { no_cache(res) }
+}
+
 fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Response, Fallback> {
     if req.ctx.login.is_some() {
         return Err(Fallback("redirect_to_login with a login"));
