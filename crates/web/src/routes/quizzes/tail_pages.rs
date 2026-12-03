@@ -449,7 +449,7 @@ async fn quiz_submissions_index_inner(
         None => None,
     };
     let Some(quiz) = quiz else {
-        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Submissions)).await;
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
     };
 
     let loc = format!("{}/courses/{course_id}/quizzes/{}", shell.base_url, quiz.id);

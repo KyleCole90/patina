@@ -20,8 +20,8 @@ pub(super) enum Before {
     Show,
     /// `quizzes#edit`: `rce_js_env`, and the legacy math handling
     Edit,
-    /// `QuizSubmissionsController`: no active tab
-    Submissions,
+    /// `QuizSubmissionsController` and `QuizSubmissionEventsController`: no active tab
+    NoTab,
 }
 
 /// `@context.quizzes.find(id)` missing, or a quiz id `find` can't cast: `rescue_action_in_public`
@@ -67,7 +67,7 @@ pub(super) async fn quiz_not_found(
         js_bundles: vec!["not_found_index"],
         css_bundles: vec!["not_found_index"],
         env,
-        active_tab: (before != Before::Submissions).then_some("quizzes"),
+        active_tab: (before != Before::NoTab).then_some("quizzes"),
         legacy_math: before == Before::Edit,
         student_view_button,
         content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
@@ -160,6 +160,19 @@ pub(super) async fn quiz_unauthorized(
     public_name: Option<String>,
     env: Map<String, serde_json::Value>,
 ) -> Result<Response, Fallback> {
+    quiz_unauthorized_on(req, shell, ctx, headers, public_name, env, Some("quizzes")).await
+}
+
+/// [`quiz_unauthorized`] for a controller that sets no active tab (or another one).
+pub(super) async fn quiz_unauthorized_on(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    headers: &HeaderMap,
+    public_name: Option<String>,
+    env: Map<String, serde_json::Value>,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
     Box::pin(crate::routes::groups_collab::pages::render_unauthorized_page(
         req,
         shell,
@@ -171,7 +184,7 @@ pub(super) async fn quiz_unauthorized(
             ctx.page(p)
         }),
         public_name.as_deref(),
-        Some("quizzes"),
+        active_tab,
         false,
     ))
     .await

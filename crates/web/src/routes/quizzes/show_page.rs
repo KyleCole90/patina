@@ -2736,7 +2736,8 @@ pub async fn submission_events_log(
     Path((course, quiz, sub)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| submission_events_log_inner(req, course, quiz, sub)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| submission_events_log_inner(req, course, quiz, sub, headers)).await
 }
 
 async fn submission_events_log_inner(
@@ -2744,27 +2745,41 @@ async fn submission_events_log_inner(
     raw_course: String,
     raw_quiz: String,
     raw_sub: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') || raw_sub.contains('.') {
         return Err(Fallback("quiz_submission_events#index format suffix"));
     }
-    let (Some(course_id), Some(quiz_id), Some(qs_id)) =
-        (parse_id(&raw_course)?, parse_id(&raw_quiz)?, parse_id(&raw_sub)?)
-    else {
-        return Err(Fallback("quiz_submission_events#index non-numeric id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quiz_submission_events#index non-numeric id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::NoTab)).await;
     };
+    // `require_quiz`, then `require_quiz_submission` (`self` is the caller's)
+    let (quiz_id, qs_id) = (parse_id(&raw_quiz)?, parse_id(&raw_sub)?);
+    if (quiz_id.is_none() && !uncastable_id(&raw_quiz)) || (qs_id.is_none() && (!uncastable_id(&raw_sub) || raw_sub == "self")) {
+        return Err(Fallback("quiz_submission_events#index non-numeric id"));
+    }
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quiz_submission_events#index quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
-    let Some(qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await? else {
-        return Err(Fallback("quiz_submission_events#index submission not found"));
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
+    };
+    let qs = match qs_id {
+        Some(id) => qdb::find_quiz_submission(pool, Some(quiz.id), id, false).await?,
+        None => None,
+    };
+    let Some(qs) = qs else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
     };
     // `can :view_log` is granted by the course's `manage_grades`.
     if !ctx.can("manage_grades") {
-        return Err(Fallback("quiz_submission_events#index unauthorized HTML"));
+        let course_env = penv::course_env(pool, course_id).await?.ok_or(Fallback("quiz_submission_events#index course env"))?;
+        let public = course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default());
+        return Box::pin(super::not_found::quiz_unauthorized_on(&req, &shell, ctx, &headers, public, Map::new(), None)).await;
     }
     let fenv = FlagEnv {
         pool,
@@ -2777,7 +2792,17 @@ async fn submission_events_log_inner(
         .await?
         .ok_or(Fallback("quiz_submission_events#index course flag target"))?;
     if !fenv.feature_enabled(&course_target, "quiz_log_auditing").await? {
-        return Err(Fallback("quiz_submission_events#index auditing disabled flash"));
+        let mut loc = format!("{}/courses/{course_id}/quizzes/{}/history", shell.base_url, quiz.id);
+        if let Some(uid) = qs.user_id {
+            loc.push_str(&format!("?user_id={uid}"));
+        }
+        return redirect_with_flash(
+            &req,
+            &headers,
+            &loc,
+            "error",
+            "The quiz log auditing feature needs to be enabled for this course.",
+        );
     }
 
     let me = shell.user.id;
@@ -2836,6 +2861,17 @@ pub(super) fn redirect_with_flash_error(
     loc: &str,
     msg: &str,
 ) -> Result<Response, Fallback> {
+    redirect_with_flash(req, headers, loc, "error", msg)
+}
+
+/// `flash[key] = msg` and `redirect_to loc`.
+pub(super) fn redirect_with_flash(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    loc: &str,
+    flash_key: &str,
+    msg: &str,
+) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
     let Some(key) = req.ctx.app.cookie_key.as_ref() else {
         return Err(Fallback("quizzes#show not visible to user"));
@@ -2847,7 +2883,7 @@ pub(super) fn redirect_with_flash_error(
         "flash",
         marshal_hash(vec![
             ("discard", SessionVal::Array(Vec::new())),
-            ("flashes", marshal_hash(vec![("error", val)])),
+            ("flashes", marshal_hash(vec![(flash_key, val)])),
         ]),
     );
     let mut res = crate::redirect::found(loc);

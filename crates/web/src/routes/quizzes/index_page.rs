@@ -17,6 +17,7 @@ use canvas_policy::facts::Settings;
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
+use super::not_found::{Before, course_not_found, find_active_course, quiz_unauthorized};
 use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
 };
@@ -75,15 +76,21 @@ pub async fn quizzes_index(
     req: Request,
 ) -> Response {
     let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    page::serve(app, req, move |req| quizzes_index_inner(req, course, cookie)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| quizzes_index_inner(req, course, cookie, headers)).await
 }
 
-async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<String>) -> Result<Response, Fallback> {
+async fn quizzes_index_inner(
+    mut req: Req,
+    raw_course: String,
+    cookie: Option<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("quizzes#index format suffix"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#index non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#index non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
     req.ctx.localized = true;
     let shell = if req.ctx.login.is_some() {
@@ -95,13 +102,6 @@ async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<St
         return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
     };
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, EXTRA_RIGHTS).await?;
-    if !ctx.can("read") {
-        return Err(Fallback("quizzes#index unauthorized HTML"));
-    }
-    if !ctx.tab_enabled(page::nav::TAB_QUIZZES) {
-        return Err(Fallback("quizzes#index tab disabled"));
-    }
-
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -136,6 +136,15 @@ async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<St
             .await?
     {
         return Err(Fallback("quizzes#index ams_integration_enabled"));
+    }
+    if !ctx.can("read") {
+        // `rce_js_env` ran before the action refused
+        let env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
+        let public = course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default());
+        return quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
+    }
+    if !ctx.tab_enabled(page::nav::TAB_QUIZZES) {
+        return Err(Fallback("quizzes#index tab disabled"));
     }
 
     // Master courses / grading periods / outstanding overdue quiz submissions -> fallback

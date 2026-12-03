@@ -19,7 +19,8 @@ use canvas_flags::{Env as FlagEnv, Target};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, uncastable_id};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
+use super::show_page::redirect_with_flash;
 use super::common::{
     decode_yaml_json, eval_quiz_rights, load_submitted_attempts, parse_id,
     quiz_submission_grants_right, quiz_visible_to_user,
@@ -1224,9 +1225,6 @@ async fn quizzes_history_page_inner(
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, HISTORY_RIGHTS).await?;
-    if !ctx.can("read") {
-        return Err(Fallback("quizzes#history unauthorized course"));
-    }
 
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
@@ -1245,9 +1243,13 @@ async fn quizzes_history_page_inner(
     let Some(quiz) = quiz else {
         return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
     };
-    if quiz.is_deleted() {
-        return Err(Fallback("quizzes#history deleted quiz redirect"));
+    // `authorized_action(@context, @current_user, :read)`, after `require_quiz`
+    if !ctx.can("read") {
+        let public = course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default());
+        return quiz_unauthorized(&req, &shell, ctx, &headers, public, Map::new()).await;
     }
+    let quizzes_url = format!("{}/courses/{course_id}/quizzes", shell.base_url);
+    let quiz_url = format!("{quizzes_url}/{}", quiz.id);
 
     let now = req.ctx.clock.now_naive();
     let me = shell.user.id;
@@ -1290,12 +1292,14 @@ async fn quizzes_history_page_inner(
         qdb::find_quiz_submission_for_user(pool, quiz.id, target_uid, false).await?
     };
 
-    let Some(current_sub) = sub_opt else {
-        return Err(Fallback("quizzes#history no submission redirect"));
+    // `@submission = nil if @submission&.settings_only?`; with none, nothing is graded
+    // before the deleted-quiz and no-submission redirects
+    let Some(current_sub) = sub_opt.filter(|s| !s.is_settings_only()) else {
+        if quiz.is_deleted() {
+            return redirect_with_flash(&req, &headers, &quizzes_url, "error", "That quiz has been deleted");
+        }
+        return redirect_with_flash(&req, &headers, &quiz_url, "notice", "There is no submission available for that user");
     };
-    if current_sub.is_settings_only() {
-        return Err(Fallback("quizzes#history settings_only redirect"));
-    }
     if current_sub.user_id.is_none() {
         return Err(Fallback("quizzes#history logged out submission"));
     }
@@ -1321,6 +1325,9 @@ async fn quizzes_history_page_inner(
     if submission_needs_grading(&current_sub, &quiz, now, timer_autosubmit_disabled, false) {
         return Err(Fallback("quizzes#history needs grading"));
     }
+    if quiz.is_deleted() {
+        return redirect_with_flash(&req, &headers, &quizzes_url, "error", "That quiz has been deleted");
+    }
 
     // Muted check (exact Rails `QuizSubmission#posted?` + `hide_quiz?`)
     let is_posted = if !quiz.is_graded() {
@@ -1331,7 +1338,13 @@ async fn quizzes_history_page_inner(
         false
     };
     if !is_posted && !rights.review_grades {
-        return Err(Fallback("quizzes#history muted redirect"));
+        return redirect_with_flash(
+            &req,
+            &headers,
+            &quiz_url,
+            "notice",
+            "You cannot view the quiz history while the quiz is muted.",
+        );
     }
 
     // Authorization on submission (`authorized_action(@submission, @current_user, :read)`)
