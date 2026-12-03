@@ -213,9 +213,22 @@ pub(crate) async fn save_entry(
             }
         }
     }
+    // `context_module_action_later` (inline outside production):
+    // `topic.context_module_action(user, :contributed)` on the topic's and its
+    // assignment's module items, after the entry's submit
+    let mut module_contents = vec![("DiscussionTopic", topic.id)];
+    module_contents.extend(topic.assignment_id.map(|a| ("Assignment", a)));
+    let module_tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents).await?;
     let mut tag_topics = vec![topic.id];
     tag_topics.extend(topic.root_topic_id);
-    if gw7::has_context_module_tags_for_topics(pool, &tag_topics).await? {
+    let module_course = match ctx {
+        ResolvedContext::Course(c) if topic.root_topic_id.is_none() && module_tags.len() <= 1 => Some(c.id),
+        _ => None,
+    };
+    if module_course.is_none() && gw7::has_context_module_tags_for_topics(pool, &tag_topics).await? {
+        return Err(Fallback("discussion_entry#add_entry module tag"));
+    }
+    if module_course.is_none() && !module_tags.is_empty() {
         return Err(Fallback("discussion_entry#add_entry module tag"));
     }
     if gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply"]).await? {
@@ -324,6 +337,17 @@ pub(crate) async fn save_entry(
     }
     if let Some(aid) = first_submission {
         submit_first_entry(call, topic.id, topic.context_id, aid, me, now).await?;
+    }
+    if let Some(course_id) = module_course.filter(|_| !module_tags.is_empty()) {
+        super::module_action::context_module_action(
+            &call.ctx,
+            course_id,
+            me,
+            &module_contents,
+            super::module_action::ModuleAction::Contributed,
+        )
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?;
     }
     if root_entry_id.is_some() && (topic.assignment_id.is_some() || topic.todo_date.is_some()) {
         gw7::touch_topic_participant_users(pool, topic.id, now).await?;
@@ -606,8 +630,8 @@ async fn submit_first_entry(
         encryption_key: &ek,
         request_id: "MISSING",
     };
-    let res = sg::submit_homework(pool, assignment_id, user_id, &opts, now)
-        .await
+    let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, assignment_id, user_id, &opts, now))
+        .await?
         .map_err(|_| Fallback("discussion_entry#add_entry submit_homework"))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }

@@ -591,15 +591,18 @@ pub(super) async fn upsert_course_action(
         let ignore_unposted_anonymous = perm
             .account_flag(course.root_account_id, "grade_calc_ignore_unposted_anonymous")
             .await?;
-        let graded_sub_ids = submissions_grading::grade_student_with_flags(
-            pool,
-            assignment.id,
-            target_user_id,
-            &opts,
-            ignore_unposted_anonymous,
-            now,
+        let graded_sub_ids = crate::routes::modules::module_action::with_module_actions(
+            &call.ctx,
+            submissions_grading::grade_student_with_flags(
+                pool,
+                assignment.id,
+                target_user_id,
+                &opts,
+                ignore_unposted_anonymous,
+                now,
+            ),
         )
-        .await
+        .await?
         // `can_grade_submission_in_rust` checked the grade before any write
         .map_err(Fallback::after_write)?;
         // Match `RubricAssessment#update_artifact`: passes `graded_anonymously: @graded_anonymously_set`
@@ -1030,8 +1033,8 @@ async fn submit_peer_review(
         encryption_key: &ek,
         request_id: "MISSING",
     };
-    let res = sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now)
-        .await
+    let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now))
+        .await?
         .map_err(|_| Fallback("rubric_assessments#create peer review submit_homework"))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }

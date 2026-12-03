@@ -24,6 +24,7 @@ cases = [
     ("submit b as s2", "POST", "/api/v1/courses/{course}/assignments/{b}/submissions",
      {"submission": {"submission_type": "online_text_entry", "body": "s2"}}, "st2"),
     ("graded discussion entry as s1", "POST", "/api/v1/courses/{course}/discussion_topics/{dt}/entries", {"message": "my entry"}, "st1"),
+    ("graded discussion entry, no module (control)", "POST", "/api/v1/courses/{course}/discussion_topics/{dt2}/entries", {"message": "ctl"}, "st1"),
     ("graded discussion entry as stranger", "POST", "/api/v1/courses/{course}/discussion_topics/{dt}/entries", {"message": "no"}, "xt"),
     ("grade s2 b", "PUT", "/api/v1/courses/{course}/assignments/{b}/submissions/{s2}", grade("9"), "tt"),
 ]

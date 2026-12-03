@@ -2591,8 +2591,10 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // partition, conditional release), checked before the entry is written
     let submit_ids = first_submission_assignment.into_iter().chain(checkpoint_submits.iter().map(|(aid, _)| *aid));
     for aid in submit_ids {
-        sg::submit_homework_precheck(pool, aid, req.user_id, now)
+        // (its submit runs the module actions: `submit_first_discussion_entry`)
+        canvas_db::module_events::collect(sg::submit_homework_precheck(pool, aid, req.user_id, now))
             .await
+            .0
             .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
     }
     if first_submission_assignment.is_some() || !checkpoint_submits.is_empty() {
@@ -2895,8 +2897,8 @@ async fn submit_first_discussion_entry(
         encryption_key: &ek,
         request_id: "MISSING",
     };
-    let res = sg::submit_homework(pool, assignment_id, req.user_id, &opts, now)
-        .await
+    let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, assignment_id, req.user_id, &opts, now))
+        .await?
         .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }

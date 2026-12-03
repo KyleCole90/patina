@@ -4483,8 +4483,8 @@ async fn submit_peer_review(
         encryption_key: &ek,
         request_id: "MISSING",
     };
-    let res = sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now)
-        .await
+    let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now))
+        .await?
         .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment peer review submit_homework"))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }
