@@ -178,7 +178,37 @@ mcc = root.manually_created_courses_account
 course3 = root.courses.create!(name: "Course Three", workflow_state: "created")
 course3.enroll_teacher(teacher, enrollment_state: "active")
 
+# write-safety: quiz and topic locks for courses#locks
+q_future = course.quizzes.create!(title: "Q Future", quiz_type: "survey", unlock_at: Time.utc(2030, 1, 1))
+q_past = course.quizzes.create!(title: "Q Past", quiz_type: "survey", lock_at: Time.utc(2020, 1, 1))
+q_open = course.quizzes.create!(title: "Q Open", quiz_type: "survey")
+q_graded = course.quizzes.create!(title: "Q Graded", quiz_type: "assignment")
+q_graded.publish!
+q_mod = course.quizzes.create!(title: "Q Module", quiz_type: "survey")
+course.context_modules.create!(name: "Lock Module").add_item(type: "quiz", id: q_mod.id)
+t_delayed = course.discussion_topics.create!(title: "Delayed", message: "x", user: teacher, delayed_post_at: Time.utc(2030, 1, 1))
+t_locked = course.discussion_topics.create!(title: "Locked", message: "x", user: teacher)
+t_locked.lock!
+
+# write-safety: pseudonyms#change_password nonces
+s2_cc = s2.communication_channels.first
+s2_cc.set_confirmation_code(reset: true)
+s2_cc.save!
+pre, pre_p = make_user(root, "Pre User", state: "pre_registered")
+pre_cc = pre.communication_channels.first
+pre_cc.update_columns(workflow_state: "unconfirmed")
+pre_cc.set_confirmation_code(reset: true)
+pre_cc.save!
+old_cc = outsider.communication_channels.first
+old_cc.set_confirmation_code(reset: true)
+old_cc.save!
+old_cc.update_columns(confirmation_code_expires_at: Time.utc(2020, 1, 1))
+
 puts({
+  s2_nonce: s2_cc.confirmation_code, pre_p: pre_p.id, pre_nonce: pre_cc.confirmation_code,
+  old_nonce: old_cc.confirmation_code,
+  q_future: q_future.id, q_past: q_past.id, q_open: q_open.id, q_graded: q_graded.id, q_mod: q_mod.id,
+  t_delayed: t_delayed.id, t_locked: t_locked.id,
   mcc: mcc.id, course3: course3.id,
   c_root: c_root.id, c_sub: c_sub.id, c_sub_file2: c_sub_file2.id, g_root: g_root.id, u_root: u_root.id,
   entry: entry.id, grp_entry: grp_entry.id, sa_p: sa_p.id, sa_id: sa_user.id, lonely_id: lonely.id, lonely_admin_id: lonely_admin.id, lonely_p: lonely_p.id,

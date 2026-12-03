@@ -264,7 +264,7 @@ def masked(cols, lines, table=""):
         if "data" in names:
             i = names.index("data")
             if i < len(f):
-                f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash): [^\\]*', r'\1: M', f[i])
+                f[i] = re.sub(r'(hostname|pid|request_id|session_id|REMOTE_ADDR|hash|lti_id): [^\\]*', r'\1: M', f[i])
         out.append("\t".join(f))
     return sorted(out)
 
@@ -303,6 +303,11 @@ if os.environ.get("ONLY"):
 read_idxs = [i for i, c in enumerate(initial_cases) if not c.write]
 write_idxs = [i for i, c in enumerate(initial_cases) if c.write]
 snap = snapshot_db() if write_idxs else None
+# FORCE_SQL: schema SQL run after the seed and snapshot (restores are
+# data-only, so a trigger here stays for every case), to force an error.
+if os.environ.get("FORCE_SQL"):
+    subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q",
+                    "-v", "ON_ERROR_STOP=1", "-c", os.environ["FORCE_SQL"]], check=True)
 
 # Run all read cases (and refused write cases) on the initial seed
 for idx in read_idxs:
@@ -313,6 +318,8 @@ for idx in read_idxs:
     da = rows(sql)
     ra2 = send(RAILS, s, c)
     rb = send(RUST, s, c)
+    if os.environ.get("DUMP"):
+        open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(rb[2])
     db = rows(sql)
     same = compare(c.name, ra, rb, ra2)
     if sql and da != db:
@@ -334,7 +341,7 @@ for idx in write_idxs:
     restore_db(snap)
     rb = send(RUST, s, c); db = rows(sql); fb = dump_tables()
     if os.environ.get("DUMP"):
-        open(f"{os.environ['DUMP']}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.rust", "w").write(rb[2])
+        open(f"{os.environ['DUMP']}.{idx}.rails", "w").write(ra[2]); open(f"{os.environ['DUMP']}.{idx}.rust", "w").write(rb[2])
     same = compare(c.name, ra, rb)
     for p in full_diff(fa, fb):
         print("   " + p[:1500], flush=True)

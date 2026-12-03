@@ -104,3 +104,77 @@ def update_profile(s):
 
 
 SETS["update_profile"] = update_profile
+
+
+def ws_entries(s):
+    """API add_entry/add_reply (shared stream-item builder) and the entry
+    `reply` policy on a side_comment topic with no threaded replies."""
+    c, g, t, gt, e, ge = s["course"], s["group"], s["topic"], s["grp_topic"], s["entry"], s["grp_entry"]
+    out = []
+    for who in ["s1", "teacher", "s2", "outsider", None]:
+        w = who is not None
+        out += [
+            Case(f"api add_entry course {who}", f"/api/v1/courses/{c}/discussion_topics/{t}/entries", who, "POST",
+                 form={"message": "<p>api reply</p>"}, write=w, rows=_prev._prev.ENTRY_ROWS),
+            Case(f"api add_reply course {who}", f"/api/v1/courses/{c}/discussion_topics/{t}/entries/{e}/replies", who, "POST",
+                 form={"message": "<p>api child</p>"}, write=w, rows=_prev._prev.ENTRY_ROWS),
+            Case(f"api add_entry group {who}", f"/api/v1/groups/{g}/discussion_topics/{gt}/entries", who, "POST",
+                 form={"message": "<p>grp api</p>"}, write=w, rows=_prev._prev.ENTRY_ROWS),
+            Case(f"api add_reply group {who}", f"/api/v1/groups/{g}/discussion_topics/{gt}/entries/{ge}/replies", who, "POST",
+                 form={"message": "<p>grp child</p>"}, write=w, rows=_prev._prev.ENTRY_ROWS),
+        ]
+    return out
+
+
+SETS["ws_entries"] = ws_entries
+
+
+def ws_locks(s):
+    """courses#locks for quizzes and discussion topics."""
+    c = s["course"]
+    quizzes = ",".join(f"quiz_{s[k]}" for k in ["q_future", "q_past", "q_open", "q_graded"])
+    topics = ",".join(f"discussion_topic_{s[k]}" for k in ["topic", "topic2", "topic_ann", "t_delayed", "t_locked"])
+    mixed = f"assignment_{s['asg_open']},quiz_{s['q_open']},discussion_topic_{s['t_delayed']},quiz_999999"
+    out = []
+    for who in ["s1", "teacher", "admin", "outsider", None]:
+        out += [
+            Case(f"locks quizzes {who}", f"/courses/{c}/locks?assets={quizzes}", who),
+            Case(f"locks topics {who}", f"/courses/{c}/locks?assets={topics}", who),
+            Case(f"locks mixed {who}", f"/courses/{c}/locks?assets={mixed}", who),
+            Case(f"locks module quiz {who}", f"/courses/{c}/locks?assets=quiz_{s['q_mod']}", who),
+        ]
+    return out
+
+
+SETS["ws_locks"] = ws_locks
+
+
+def ws_change_password(s):
+    """pseudonyms#change_password from a reset link."""
+    s2p, prep, outp = s["s2_p"], s["pre_p"], s["outsider_p"]
+    url = lambda pid, nonce: f"/pseudonyms/{pid}/change_password/{nonce}"
+    pw = lambda a, b: {"pseudonym[password]": a, "pseudonym[password_confirmation]": b}
+    out = []
+    for who in [None, "teacher"]:
+        out += [
+            Case(f"change_password ok {who}", url(s2p, s["s2_nonce"]), who, "POST",
+                 form=pw("newpass123", "newpass123"), write=True),
+            Case(f"change_password pre_registered {who}", url(prep, s["pre_nonce"]), who, "POST",
+                 form=pw("newpass123", "newpass123"), write=True),
+            Case(f"change_password mismatch {who}", url(s2p, s["s2_nonce"]), who, "POST",
+                 form=pw("newpass123", "other12345"), write=True),
+            Case(f"change_password short {who}", url(s2p, s["s2_nonce"]), who, "POST",
+                 form=pw("x", "x"), write=True),
+            Case(f"change_password expired {who}", url(outp, s["old_nonce"]), who, "POST",
+                 form=pw("newpass123", "newpass123"), write=True),
+            Case(f"change_password bad nonce {who}", url(s2p, "nope"), who, "POST",
+                 form=pw("newpass123", "newpass123"), write=True),
+            Case(f"change_password wrong user {who}", url(s2p, s["pre_nonce"]), who, "POST",
+                 form=pw("newpass123", "newpass123"), write=True),
+        ]
+    out.append(Case("change_password missing pseudonym", url(999999, s["s2_nonce"]), None, "POST",
+                    form=pw("newpass123", "newpass123"), write=True))
+    return out
+
+
+SETS["ws_change_password"] = ws_change_password
