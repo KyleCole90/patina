@@ -454,7 +454,7 @@ impl Files<'_> {
                     .collect()
             })
             .await
-            .map_err(|_| Fallback("policy flags"))?;
+            .map_err(crate::api::raised::db_err)?;
         Ok(allowed.into_iter().collect())
     }
 
@@ -928,7 +928,7 @@ async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str
                 .collect()
         })
         .await
-        .map_err(|_| Fallback("policy flags"))?;
+        .map_err(crate::api::raised::db_err)?;
     Ok(allowed.into_iter().collect())
 }
 

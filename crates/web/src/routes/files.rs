@@ -673,7 +673,7 @@ impl<'a> FilePerm<'a> {
         self.flags
             .settle(&self.env, |features| f(&Policy::new(facts, features, now)))
             .await
-            .map_err(|_| Fallback("policy flags"))
+            .map_err(crate::api::raised::db_err)
     }
 }
 
@@ -3413,12 +3413,12 @@ async fn file_show_action(
                 };
                 let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
                     .await
-                    .map_err(|_| Fallback("files api_show view=true"))?
+                    .map_err(crate::api::raised::db_err)?
                     .ok_or(Fallback("files api_show view=true"))?;
                 horizon_view = env
                     .feature_enabled(&target, "horizon_course_setting")
                     .await
-                    .map_err(|_| Fallback("files api_show view=true"))?;
+                    .map_err(crate::api::raised::db_err)?;
                 if horizon_view && call.ctx.login.is_some() && fdb::attachment_has_module_tags(pool, att.id).await? {
                     return Err(Fallback("files api_show view=true module progression"));
                 }

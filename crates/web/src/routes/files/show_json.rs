@@ -105,7 +105,7 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
             )
         })
         .await
-        .map_err(|_| Fallback("policy flags"))?
+        .map_err(crate::api::raised::db_err)?
         .map_err(|u| Fallback(u.0))?;
 
     let mut out = Map::new();

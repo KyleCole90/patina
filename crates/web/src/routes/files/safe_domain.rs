@@ -200,9 +200,9 @@ async fn safe_files_jti(call: &Call) -> Result<bool, Fallback> {
     };
     let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
         .await
-        .map_err(|_| Fallback("safe_files_jti flag"))?
+        .map_err(crate::api::raised::db_err)?
         .ok_or(Fallback("no site admin"))?;
-    env.feature_enabled(&target, "safe_files_jti").await.map_err(|_| Fallback("safe_files_jti flag"))
+    env.feature_enabled(&target, "safe_files_jti").await.map_err(crate::api::raised::db_err)
 }
 
 /// `Canvas::Security.create_jwt(claims, nil, key, :HS512)`, the body as

@@ -243,10 +243,10 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
     }
     let course = if owner == Owner::User { None } else { Some(canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
         .await
-        .map_err(|_| Fallback("files#show HTML flag target"))?
+        .map_err(crate::api::raised::db_err)?
         .ok_or(Fallback("files#show HTML 404 page"))?) };
     if let Some(course) = &course {
-        if perm.env.feature_enabled(course, "study_assist").await.map_err(|_| Fallback("files#show HTML flag"))? {
+        if perm.env.feature_enabled(course, "study_assist").await.map_err(crate::api::raised::db_err)? {
             return Err(Fallback("files#show HTML study_assist"));
         }
     }

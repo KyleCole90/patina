@@ -289,9 +289,9 @@ pub async fn preflight_with_url_opts(
                 };
                 let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
                     .await
-                    .map_err(|_| Fallback("estimated_duration_attributes"))?
+                    .map_err(crate::api::raised::db_err)?
                     .ok_or(Fallback("estimated_duration_attributes"))?;
-                env.feature_enabled(&target, "horizon_course_setting").await.map_err(|_| Fallback("estimated_duration_attributes"))?
+                env.feature_enabled(&target, "horizon_course_setting").await.map_err(crate::api::raised::db_err)?
             };
             if horizon {
                 let m = v.get("minutes").and_then(crate::api::Param::text).map(str::trim).unwrap_or("");
@@ -1201,7 +1201,7 @@ pub async fn complete_upload_finish(
             )
         })
         .await
-        .map_err(|_| Fallback("policy flags"))?
+        .map_err(crate::api::raised::db_err)?
         .map_err(|u| Fallback(u.0))?;
 
     if preview_url {
@@ -1982,7 +1982,7 @@ async fn check_folder_right(call: &Call, folder_id: i64, right: &str) -> Result<
                 .is_some_and(|f| p.grants(f, viewer.map(UserId), right))
         })
         .await
-        .map_err(|_| Fallback("policy flags"))?;
+        .map_err(crate::api::raised::db_err)?;
     Ok(ok)
 }
 
