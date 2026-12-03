@@ -77,10 +77,6 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
         return Err(Fallback("calendars#show only_contexts"));
     }
 
-    // LTI tools with post_grades or conference_selection placements need Lti::AppLaunchCollator
-    if !shell.tools.is_empty() {
-        return Err(Fallback("calendars#show LTI tools"));
-    }
     // `add_conference_types_to_js_env`: plugin types this port renders are
     // BigBlueButton and Wimba; LTI conference types need the site admin flag
     let conference_plugins = {
@@ -1310,9 +1306,12 @@ async fn calendar_event_form_page(
     let new_event_crumb = crate::i18n::t(l, "calendar_events.crumbs.new", "New Calendar Event", &[]);
     let new_event_title = crate::i18n::t(l, "calendar_events.new.page_title", "New Calendar Event", &[]);
     let pool = req.ctx.app.db.default_pool();
-    // add_conference_types_to_js_env: no conference plugin or LTI
-    // conference tool means an empty conference_types list.
-    if !shell.tools.is_empty() || cdb::any_enabled_web_conference_plugin(pool).await? {
+    // add_conference_types_to_js_env: no conference plugin, and no LTI
+    // conference tool under `conference_selection_lti_placement`, means an
+    // empty conference_types list.
+    let lti_conference = shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "conference_selection"))
+        && crate::routes::groups_collab::collab_conf_html::account_flag_enabled(&req, &shell, shell.site_admin, "conference_selection_lti_placement").await?;
+    if lti_conference || cdb::any_enabled_web_conference_plugin(pool).await? {
         return Err(Fallback("calendar_events form conference types"));
     }
 
