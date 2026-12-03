@@ -19,8 +19,16 @@ const ATTACHMENT_RIGHTS: [&str; 10] = [
 
 /// `files#reorder`: `update_order` on the folder's sub folders and files,
 /// then `@folder.subcontent` as JSON. A folder with sub folders makes Rails
-/// fail on `Folder#readable_size` after it writes, so it goes to Rails first.
-pub(super) async fn reorder(call: Call, ctx_type: &'static str, raw_cid: String, wants_json: bool, xhr: bool) -> Result<Response, Fallback> {
+/// fail on `Folder#readable_size` after it writes: the 500 Rails renders.
+pub(super) async fn reorder(
+    call: Call,
+    ctx_type: &'static str,
+    raw_cid: String,
+    wants_json: bool,
+    xhr: bool,
+    parts: axum::http::request::Parts,
+    facts: crate::rescue::RequestFacts,
+) -> Result<Response, Fallback> {
     if !wants_json {
         return Err(Fallback("files#reorder HTML"));
     }
@@ -58,12 +66,22 @@ pub(super) async fn reorder(call: Call, ctx_type: &'static str, raw_cid: String,
     if !perm.ask(|p| p.file_context_grants(fctx, Some(UserId(me)), "manage_files_edit")).await? {
         return super::web_refuse(&call, true, "files#reorder unauthorized");
     }
-    if rdb::has_active_sub_folders(pool, folder.id).await? {
-        return Err(Fallback("files#reorder folder with sub folders"));
+    let sub_folders = rdb::has_active_sub_folders(pool, folder.id).await?;
+    if sub_folders && !xhr && matches!(ctx_type, "User" | "Account") {
+        return Err(Fallback("files#reorder error page in a user or account"));
+    }
+    if sub_folders {
+        let order: Vec<String> = call.params.get("folder_order").unwrap_or("").split(',').map(str::to_string).collect();
+        canvas_db::fuc_tail3_rows::folders_update_order(pool, folder.id, &order).await?;
     }
     if rdb::has_file_attachments(pool, folder.id).await? {
         let order: Vec<String> = call.params.get("order").unwrap_or("").split(',').map(str::to_string).collect();
         rdb::attachments_update_order(pool, folder.id, &order).await?;
+    }
+    if sub_folders {
+        // `@folder.subcontent` starts with the sub folders, and
+        // `as_json(methods: :readable_size)` raises on the first one
+        return reorder_raise(call, ctx_type, cid, &raw_cid, xhr, parts, facts).await;
     }
 
     let ids = rdb::active_file_attachment_ids(pool, folder.id).await?;
@@ -100,4 +118,59 @@ pub(super) async fn reorder(call: Call, ctx_type: &'static str, raw_cid: String,
         res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     }
     Ok(res)
+}
+
+/// `rescue_action_in_public` for the `NoMethodError` `files#reorder` raises
+/// rendering a sub folder: its ErrorReport and the 500 (JSON for an XHR,
+/// else the error page in the context's layout).
+async fn reorder_raise(
+    call: Call,
+    ctx_type: &'static str,
+    cid: i64,
+    raw_cid: &str,
+    xhr: bool,
+    parts: axum::http::request::Parts,
+    facts: crate::rescue::RequestFacts,
+) -> Result<Response, Fallback> {
+    use crate::page::{CourseShell, GroupShell, Page, Req, Shell};
+    let params = call.params;
+    let mut req = Req::from_parts(call.ctx, &parts);
+    req.params = params;
+    let shell = Shell::load(&req).await?;
+    let key = match ctx_type {
+        "Course" => "course_id",
+        "Group" => "group_id",
+        "User" => "user_id",
+        _ => "account_id",
+    };
+    let act = crate::rescue::Action {
+        controller: "files",
+        action: "reorder",
+        path_params: &[(key, raw_cid)],
+        format_json: false,
+        context: Some((ctx_type, cid)),
+    };
+    let raised = crate::rescue::Raised {
+        class: "NoMethodError",
+        message: "undefined method 'readable_size' for an instance of Folder",
+    };
+    let p = if xhr {
+        Page::default()
+    } else {
+        let mut p = match ctx_type {
+            "Course" => CourseShell::load(&req, &shell, cid, &[]).await?.page(Page::default()),
+            "Group" => GroupShell::load(&req, &shell, cid, &[]).await?.page(Page::default()),
+            _ => return Err(Fallback("files#reorder error page in a user or account")),
+        };
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.context_crumbs = 0;
+        // `before_action { c.active_tab = "files" }`
+        p.active_tab = Some("files");
+        // a JSON request reached the action with a nil `@js_env`
+        p.js_env_from_view = !req.html_format;
+        req.html_format = true;
+        p
+    };
+    crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await
 }

@@ -197,6 +197,7 @@ pub(super) async fn web_folder_destroy(
     }
     let now = call.ctx.clock.now_naive();
     fdb::soft_delete_folder_tree(pool, folder.id, now).await?;
+    canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
     let prefix = match ctx_type {
         "Course" => format!("/courses/{cid}"),
         "Group" => format!("/groups/{cid}"),
@@ -205,7 +206,7 @@ pub(super) async fn web_folder_destroy(
         _ => return Err(Fallback("folders#destroy ctx")),
     };
     let mut res = if wants_json {
-        let updated = fdb::folder_by_id(pool, folder.id).await?.unwrap_or(folder);
+    let updated = fdb::folder_by_id(pool, folder.id).await?.unwrap_or(folder);
         let mut m = Map::new();
         m.insert("id".into(), json!(updated.id));
         m.insert("name".into(), json!(updated.name));
@@ -305,6 +306,7 @@ pub(super) async fn web_folder_create(
     let pos = fdb::next_folder_position(pool, parent.id).await?;
     let locked_opt = ptext("locked").map(|v| matches!(v, "1" | "true" | "t"));
     let new_id = fdb::insert_web_folder(pool, &dedup, &full_name, ctx_type, cid, parent.id, "visible", locked_opt, None, None, pos, root_account_id, now).await?;
+    canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
     let created = fdb::folder_by_id(pool, new_id).await?.ok_or(Fallback("folders#create reload"))?;
     let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![created.id], ..FilesScope::default() }).await?;
     let perms = fperm.ask(|p| folder_permissions_json(p, created.id, Some(UserId(me)))).await?;
@@ -395,6 +397,7 @@ pub(super) async fn web_folder_update(
     if folder.full_name.as_deref() != Some(full_name.as_str()) {
         fdb::update_subfolder_full_names(pool, folder.id, &full_name, now).await?;
     }
+    canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
     let updated = fdb::folder_by_id(pool, folder.id).await?.unwrap_or(folder);
     let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![updated.id], ..FilesScope::default() }).await?;
     let perms = fperm.ask(|p| folder_permissions_json(p, updated.id, Some(UserId(me)))).await?;

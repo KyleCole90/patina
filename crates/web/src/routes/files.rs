@@ -5258,7 +5258,14 @@ async fn bare_file_show(State(app): State<AppState>, Path(raw_id): Path<String>,
 async fn files_reorder(app: AppState, ctx_type: &'static str, cid: String, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve_json(app, req, move |call| fuc_tail::reorder(call, ctx_type, cid, wants_json, xhr)).await
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::response::IntoResponse::into_response(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let kept = parts.clone();
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    api::serve_json(app, req, move |call| fuc_tail::reorder(call, ctx_type, cid, wants_json, xhr, kept, facts)).await
 }
 async fn course_files_reorder(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     files_reorder(app, "Course", cid, req).await
