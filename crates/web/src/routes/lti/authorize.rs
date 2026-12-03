@@ -142,14 +142,9 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         };
     }
     if let Some((error, description)) = oidc_error {
-        // `redirect_uri`: one of the key's redirect URIs
         let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
-        if dk.redirect_uris.iter().any(|u| u.contains('?')) {
-            return Err(Fallback("authorize redirect_uri with a query"));
-        }
-        let base = redirect_uri.split('?').next().filter(|b| !b.is_empty());
-        if !dk.redirect_uris.iter().any(|u| Some(u.as_str()) == base) {
-            return Err(Fallback("authorize invalid redirect_uri"));
+        if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
+            return Ok(invalid_redirect_uri(&call));
         }
         let state = param("state").map(str::to_string);
         let req = page_req(call, &parts);
@@ -164,10 +159,9 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
     let Some(payload) = redis.get(&redis_key) else {
         // `InvalidLaunch`, captured at `:info` (no ErrorReport)
-        let redirect_uri = param("redirect_uri").unwrap_or_default().to_string();
-        let base = redirect_uri.split('?').next().filter(|b| !b.is_empty());
-        if dk.redirect_uris.iter().any(|u| u.contains('?')) || !dk.redirect_uris.iter().any(|u| Some(u.as_str()) == base) {
-            return Err(Fallback("authorize launch_no_longer_valid redirect_uri"));
+        let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();
+        if !redirect_uri_allowed(&dk.redirect_uris, &redirect_uri) {
+            return Ok(invalid_redirect_uri(&call));
         }
         let state = param("state").map(str::to_string);
         let req = page_req(call, &parts);
@@ -265,4 +259,113 @@ async fn error_page(req: &page::Req, status: StatusCode, title: &str, content: S
     let mut res = page::render(req, &shell, p).await?;
     *res.status_mut() = status;
     Ok(res)
+}
+
+/// `reject! "Invalid redirect_uri"`: a `RequestError`, rendered for the API.
+fn invalid_redirect_uri(call: &Call) -> Response {
+    call.enc.render(StatusCode::BAD_REQUEST, json!({ "status": "bad_request", "message": "Invalid redirect_uri" }))
+}
+
+/// Ruby's `String#split("?")`: trailing empty fields dropped.
+fn ruby_split_q(s: &str) -> Vec<&str> {
+    let mut v: Vec<&str> = s.split('?').collect();
+    while v.last() == Some(&"") {
+        v.pop();
+    }
+    v
+}
+
+/// `CGI.parse(query).to_a`: each key with its values, in first-seen order.
+fn cgi_parse(q: &str) -> Vec<(String, Vec<String>)> {
+    let un = |s: &str| urlencoding_decode(&s.replace('+', " "));
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for pair in q.split(['&', ';']) {
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (un(k), Some(un(v))),
+            None => (un(pair), None),
+        };
+        let i = match out.iter().position(|(n, _)| *n == k) {
+            Some(i) => i,
+            None => {
+                out.push((k, Vec::new()));
+                out.len() - 1
+            }
+        };
+        if let Some(v) = v {
+            out[i].1.push(v);
+        }
+    }
+    out
+}
+
+/// `%XX` unescaping (`CGI.unescape` after `+` became a space); invalid UTF-8 is kept lossy.
+fn urlencoding_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `redirect_uri`'s check: an exact match of the part before `?`, or for a
+/// registered URI with a query, every one of its params present.
+fn redirect_uri_allowed(registered: &[String], requested: &str) -> bool {
+    let parts = ruby_split_q(requested);
+    let (base, query) = (parts.first().copied(), parts.get(1).copied());
+    registered.iter().any(|uri| {
+        if uri.contains('?') {
+            let required = cgi_parse(ruby_split_q(uri).last().copied().unwrap_or_default());
+            match query {
+                None => required.is_empty(),
+                Some(q) => {
+                    let have = cgi_parse(q);
+                    required.iter().all(|r| have.contains(r))
+                }
+            }
+        } else {
+            Some(uri.as_str()) == base
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cgi_parse_matches_ruby() {
+        // CGI.parse("a&b=1&b=2;c=%20+x&=z&d=")
+        let got = cgi_parse("a&b=1&b=2;c=%20+x&=z&d=");
+        let want: Vec<(String, Vec<String>)> = vec![
+            ("a".into(), vec![]),
+            ("b".into(), vec!["1".into(), "2".into()]),
+            ("c".into(), vec!["  x".into()]),
+            ("".into(), vec!["z".into()]),
+            ("d".into(), vec!["".into()]),
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn redirect_uris() {
+        let reg = vec!["https://t.com/launch".to_string(), "https://t.com/q?x=1".to_string()];
+        assert!(redirect_uri_allowed(&reg, "https://t.com/launch"));
+        assert!(redirect_uri_allowed(&reg, "https://t.com/launch?z=2"));
+        assert!(redirect_uri_allowed(&reg, "https://t.com/q?x=1&y=2"));
+        assert!(!redirect_uri_allowed(&reg, "https://t.com/q?x=2"));
+        assert!(!redirect_uri_allowed(&reg, "https://evil.com/launch"));
+        assert!(!redirect_uri_allowed(&reg, "?"));
+        assert_eq!(ruby_split_q("a??b"), vec!["a", "", "b"]);
+    }
 }

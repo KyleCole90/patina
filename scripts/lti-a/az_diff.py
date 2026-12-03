@@ -56,6 +56,9 @@ cases = [
     ("logged out", "s", None, {}, [], False),
     ("logged out retried", "s", None, {"retried": "true"}, [], False),
     ("bad redirect_uri", "s", "s", {"login_hint": "nope", "redirect_uri": "https://evil.com/x"}, [], False),
+    ("redirect_uri with the registered query", "s", "s", {"login_hint": "nope", "redirect_uri": "https://www.tool.com/q?y=2&x=1"}, [], False),
+    ("redirect_uri missing the registered query", "s", "s", {"login_hint": "nope", "redirect_uri": "https://www.tool.com/q?x=2"}, [], False),
+    ("consumed launch, bad redirect_uri", "t", "t", {"redirect_uri": "https://evil.com/x"}, [], True),
     ("escaped state", "s", "s", {"login_hint": "nope", "state": "<b>\"&'"}, [], False),
 ]
 same = 0
@@ -80,6 +83,8 @@ for name, launcher, who, override, drop, twice in cases:
         row = sql(f"select concat_ws('|', message, category, email, user_agent, request_method, account_id is not null, user_id is not null, data) from error_reports where id > {before} order by id limit 1")
         gone = redis("EXISTS", key) == "0"
         res.append((st, norm(body, w), gone, norm(row, w)))
+        if os.environ.get("DUMP") == name:
+            print(side, st, dict(hdrs).get("Content-Type"), body[:600], row[:600])
     ok = res[0] == res[1]
     same += ok
     print("SAME" if ok else "DIFF", res[0][0], res[1][0], served[0], name, "consumed" if res[0][2] else "kept")
