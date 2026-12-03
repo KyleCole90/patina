@@ -2248,7 +2248,8 @@ async fn show_assignment_inner(
             &format!("assignment_{asg_id}"),
             "assignments",
             &ag_code,
-            None,
+            // `@context_membership`: get_context's enrollment
+            canvas_db::assignments_store::context_enrollment_type(pool, course_id, me).await?.as_deref(),
             Some(&title),
             now,
         )
@@ -2706,6 +2707,8 @@ async fn show_assignment_inner(
         .unwrap_or_else(|| "unknown".into());
     let asset_code = format!("assignment_{asg_id}");
     let log_title = title.clone();
+    // `@context_membership`: get_context's enrollment
+    let membership = canvas_db::assignments_store::context_enrollment_type(pool, course_id, me).await?;
     let log_access = || {
         canvas_db::courses_rows::log_course_asset_access(
             pool,
@@ -2715,7 +2718,7 @@ async fn show_assignment_inner(
             &asset_code,
             "assignments",
             &ag_code,
-            None,
+            membership.as_deref(),
             Some(&log_title),
             now,
         )
@@ -2909,9 +2912,9 @@ async fn show_assignment_inner(
         can_right,
     )
     .await?;
-    if !assignment_menu_tools.is_empty() {
-        return Err(Fallback("assignments#show assignment_menu external tools"));
-    }
+    // `external_tools_menu_items(@assignment_menu_tools, in_list: true,
+    // url_params: {assignments: [id]})`, rendered in the teacher's menu
+    let assignment_menu_html = assignment_menu_items(&assignment_menu_tools, asg_id)?;
     let hw_tools = if a_row
         .submission_types
         .as_deref()
@@ -3107,7 +3110,8 @@ async fn show_assignment_inner(
     let published = a_row.workflow_state == "published";
     let can_direct_share = ctx.can("direct_share");
     let can_link_to_sg = show_additional_sg && can_view_sg_link;
-    let show_more_menu = can_direct_share;
+    // `@assignment_menu_tools.present? || @can_direct_share`
+    let show_more_menu = can_direct_share || !assignment_menu_html.is_empty();
     let show_peer_review_widget = can_grade && pr_alloc && a_row.peer_reviews && has_pr_sub;
     let show_legacy_pr_link = can_grade && a_row.peer_reviews && (!pr_alloc || !has_pr_sub);
     let show_paces_notice =
@@ -3220,6 +3224,7 @@ async fn show_assignment_inner(
             show_more_menu => show_more_menu,
             can_link_to_speed_grader => can_link_to_sg,
             can_direct_share => can_direct_share,
+            assignment_menu_html => &assignment_menu_html,
             description_html => &description_html,
             restrict_quantitative_data => false,
             points_display => format_points_display(l, a_row.points_possible),
@@ -4116,7 +4121,8 @@ async fn show_classic_student_view(
         &format!("assignment_{asg_id}"),
         "assignments",
         &ag_code,
-        None,
+        // `@context_membership`: get_context's enrollment
+        canvas_db::assignments_store::context_enrollment_type(pool, course_id, me).await?.as_deref(),
         Some(&title),
         now,
     )
@@ -6493,4 +6499,43 @@ async fn mark_done_state(
         .as_deref()
         .is_some_and(|raw| yaml_list_has_item_type(raw, item_id, "must_mark_done"));
     Ok(Some((item_id, module_id, checked)))
+}
+
+/// `external_tools_menu_items(tools, link_class: "menu_tool_link", settings_key:
+/// :assignment_menu, in_list: true, url_params: {assignments: [id]})`: the
+/// display hash's URL takes the params through `parse_nested_query.merge.to_query`
+/// (keys sorted), and the icon partial renders before the escaped title.
+fn assignment_menu_items(tools: &[Value], asg_id: i64) -> Result<String, Fallback> {
+    use crate::page::nav::esc;
+    let mut out = String::new();
+    for t in tools {
+        let s = |k: &str| t.get(k).and_then(Value::as_str);
+        let id = t.get("id").and_then(Value::as_i64).ok_or(Fallback("assignment_menu tool id"))?;
+        let base = s("base_url").ok_or(Fallback("assignment_menu tool base_url"))?;
+        let (path, query) = base.split_once('?').unwrap_or((base, ""));
+        let launch_type = query
+            .strip_prefix("launch_type=")
+            .filter(|v| !v.contains('&'))
+            .ok_or(Fallback("assignment_menu tool url query"))?;
+        let href = format!("{path}?assignments%5B%5D={asg_id}&launch_type={launch_type}");
+        let launch_method = match t.get("launch_method") {
+            None => String::new(),
+            Some(Value::String(m)) => esc(m),
+            Some(_) => return Err(Fallback("assignment_menu tool launch_method")),
+        };
+        let icon = match (t.get("canvas_icon_class"), t.get("icon_url")) {
+            (Some(Value::String(c)), _) => format!("\n\n\n  <i class=\"{}\"></i>\n", esc(c)),
+            (Some(Value::Null) | None, Some(Value::String(u))) => {
+                format!("\n\n\n  <img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\" />\n", esc(u))
+            }
+            (Some(Value::Null) | None, Some(Value::Null) | None) => "\n\n\n".to_string(),
+            _ => return Err(Fallback("assignment_menu tool icon")),
+        };
+        out.push_str(&format!(
+            "<li role=\"presentation\" class=\"assignment_menu\"><a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"assignment_menu\" data-tool-launch-method=\"{launch_method}\" class=\"menu_tool_link\">{icon}{}</a></li>",
+            esc(&href),
+            esc(s("title").unwrap_or_default()),
+        ));
+    }
+    Ok(out)
 }

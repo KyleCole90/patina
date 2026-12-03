@@ -116,6 +116,17 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
             req.ctx.clock.now_naive(),
         )
         .await?;
+        // the new group's `group_weight` change runs `update_student_grades`:
+        // `recompute_student_scores`, inline outside production
+        let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await?;
+        canvas_db::grade_calculator::recompute_final_score(
+            pool,
+            &students,
+            course_id,
+            req.ctx.clock.now_naive(),
+            Default::default(),
+        )
+        .await?;
     }
     let (gp_group, gp_rows) =
         canvas_db::gradebook_rows::course_grading_periods(pool, course_id, index_meta.enrollment_term_id.unwrap_or(0)).await?;
