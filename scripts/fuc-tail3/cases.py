@@ -184,7 +184,7 @@ def ws_files_pages(s):
     """files#index for an account, and for a user with groups."""
     root = s["root"]
     out = []
-    for who in ["admin", "teacher", "s1", "outsider", None]:
+    for who in ["admin", "teacher", "s1", "s2", "outsider", None]:
         out += [
             Case(f"account files {who}", f"/accounts/{root}/files", who, accept="text/html"),
             Case(f"user files {who}", "/files", who, accept="text/html"),

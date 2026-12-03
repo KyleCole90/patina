@@ -351,5 +351,9 @@ for idx in write_idxs:
         print(f"   rows differ\n   R: {da[max(0, i - 200):i + 400]}\n   S: {db[max(0, i - 200):i + 400]}")
         same = False
     ok += same
+# FORCE_UNDO: schema SQL that removes FORCE_SQL's trigger (it outlives the run)
+if os.environ.get("FORCE_UNDO"):
+    subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q",
+                    "-c", os.environ["FORCE_UNDO"]], check=True)
 print(f"{ok} of {total} identical")
 sys.exit(0 if ok == total else 1)

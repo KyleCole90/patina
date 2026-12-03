@@ -2,8 +2,9 @@
 //! the user's own files plus every pertinent course.
 //!
 //! `get_all_pertinent_contexts` joins courses through enrollments with no
-//! `ORDER BY`, so Rust serves users with at most one enrollment row and no
-//! groups; the rest go to Rails.
+//! `ORDER BY`, so Rust serves users with at most one enrollment row; the
+//! rest go to Rails. Groups come from Rails' own `current_groups` query (no
+//! `ORDER BY` either), so both read them in the heap's order.
 
 use axum::extract::{Request, State};
 use axum::response::Response;
@@ -101,6 +102,7 @@ async fn root_folder(req: &Req, shell: &Shell, kind: &str, id: i64, root_account
     scope.folders.push(folder.id);
     match kind {
         "Course" => scope.courses.push(canvas_policy::ids::CourseId(id)),
+        "Group" => scope.groups.push(id),
         _ => scope.users.push(UserId(id)),
     }
     let facts = load_files(pool, &scope).await?;
@@ -131,9 +133,6 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    if fdb::user_has_group_memberships(pool, me).await? {
-        return Err(Fallback("files#index user groups order"));
-    }
     let shapes = fdb::user_enrollment_shapes(pool, me).await?;
     let course_id = match shapes.as_slice() {
         [] => None,
@@ -210,6 +209,98 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
             "root_folder_id": cf,
             "root_folder_right": cr,
         }));
+    }
+    // `current_groups`, then `filter_visible_groups_for_user`: a course's
+    // group shows while the user's enrollment there is current (the one
+    // active enrollment above, in an available course)
+    let groups: Vec<_> = canvas_db::files_groups_rows::current_groups(pool, me)
+        .await?
+        .into_iter()
+        .filter(|g| g.context_type != "Course" || Some(g.context_id) == course_id)
+        .collect();
+    if !groups.is_empty() {
+        let mut scope = FilesScope::default();
+        scope.users.push(UserId(me));
+        scope.groups.extend(groups.iter().map(|g| g.id));
+        let facts = load_files(pool, &scope).await?;
+        let fenv = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let now = req.ctx.clock.now_naive();
+        let ids: Vec<i64> = groups.iter().map(|g| g.id).collect();
+        let perms: Vec<[bool; 3]> = PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |f| {
+                let p = Policy::new(&facts, f, now);
+                let can = |gid: i64, r: &str| {
+                    p.file_context_grants(
+                        canvas_policy::files_facts::FileContext::Group(gid),
+                        Some(UserId(me)),
+                        r,
+                    )
+                };
+                ids.iter()
+                    .map(|&g| {
+                        [
+                            can(g, "manage_files_add"),
+                            can(g, "manage_files_edit"),
+                            can(g, "manage_files_delete"),
+                        ]
+                    })
+                    .collect()
+            })
+            .await?;
+        for (g, [add, edit, delete]) in groups.iter().zip(perms) {
+            // `tool_context.usage_rights_required?` for the group's course or account
+            let urr = match g.context_type.as_str() {
+                "Course" => {
+                    let env = canvas_db::page_env_store::course_env(pool, g.context_id)
+                        .await?
+                        .ok_or(Fallback("course env row"))?;
+                    let chain =
+                        canvas_db::page_env_store::account_chain_settings(pool, env.account_id)
+                            .await?;
+                    course_inherited_bool(
+                        env.settings.as_deref(),
+                        &chain,
+                        "usage_rights_required",
+                        false,
+                    )
+                }
+                "Account" => {
+                    let chain =
+                        canvas_db::page_env_store::account_chain_settings(pool, g.context_id)
+                            .await?;
+                    crate::page::env_helpers::account_inherited_bool(
+                        &chain,
+                        "usage_rights_required",
+                        false,
+                    )
+                }
+                _ => return Err(Fallback("files#index group context")),
+            };
+            let (gf, gr) = if files_v2 {
+                let (f, r) =
+                    root_folder(&req, &shell, "Group", g.id, g.root_account_id.unwrap_or(0))
+                        .await?;
+                (json!(f.to_string()), json!(r))
+            } else {
+                (Value::Null, Value::Null)
+            };
+            contexts.push(json!({
+                "asset_string": format!("group_{}", g.id),
+                "name": g.name,
+                "usage_rights_required": urr,
+                "permissions": {"manage_files_add": add, "manage_files_edit": edit, "manage_files_delete": delete},
+                "file_menu_tools": [],
+                "file_index_menu_tools": [],
+                "root_folder_id": gf,
+                "root_folder_right": gr,
+            }));
+        }
     }
     if files_v2 {
         contexts.retain(|c| c["root_folder_right"] == Value::Bool(true));
