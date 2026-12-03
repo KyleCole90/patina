@@ -19,6 +19,7 @@ use canvas_serializers::locked_for::{LockInfo, lock_explanation};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
 use super::common::{
     BaseDates, CoursePerms, QuizJsonOpts, ResolvedDate, eval_quiz_rights, fmt_time, parse_id,
     quiz_visible_to_user, resolve_dates_visible_to, serialize_quiz_json_parts,
@@ -554,12 +555,13 @@ pub(super) async fn quizzes_show_inner(
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#show format suffix"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#show non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#show non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#show non-numeric quiz_id"));
-    };
+    }
 
     // Query params that mutate session or render special views -> fallback.
     if req.params.get("persist_headless").is_some()
@@ -601,11 +603,17 @@ pub(super) async fn quizzes_show_inner(
         return Err(Fallback("quizzes#show ams_integration_enabled"));
     }
 
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#show quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Show)).await;
+    };
+    let quiz_id = quiz.id;
     if quiz.is_deleted() {
-        return Err(Fallback("quizzes#show deleted quiz redirect"));
+        let loc = format!("{}/courses/{course_id}/quizzes", shell.base_url);
+        return redirect_with_flash_error(&req, &headers, &loc, "That quiz has been deleted");
     }
 
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
@@ -631,7 +639,11 @@ pub(super) async fn quizzes_show_inner(
 
     // Authorization check BEFORE any fast path or data exposure.
     if !rights.read {
-        return Err(Fallback("quizzes#show unauthorized HTML"));
+        // `rce_js_env` and `set_download_submission_dialog_title` ran first
+        let mut env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
+        env.insert("SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(), json!("Download All Quiz File Upload Submissions"));
+        let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
+        return quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
     // `flash[:notice]`: the layout shows it here and consumes it
     let not_counting_notice = !visible && qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?.is_some();
@@ -2489,8 +2501,9 @@ pub async fn submission_versions(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        submission_versions_inner(req, course, id)
+        submission_versions_inner(req, course, id, headers)
     })
     .await
 }
@@ -2499,6 +2512,7 @@ async fn submission_versions_inner(
     req: Req,
     raw_course: String,
     raw_quiz: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("submission_versions format suffix"));
@@ -2506,20 +2520,26 @@ async fn submission_versions_inner(
     if req.params.get("preview").is_some() {
         return Err(Fallback("submission_versions preview"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("submission_versions non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "submission_versions non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("submission_versions non-numeric quiz_id"));
-    };
+    }
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("submission_versions quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
+    };
+    let quiz_id = quiz.id;
     let course_env = penv::course_env(pool, course_id)
         .await?
         .ok_or(Fallback("submission_versions course env"))?;
@@ -2543,7 +2563,8 @@ async fn submission_versions_inner(
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     if !rights.read {
-        return Err(Fallback("submission_versions unauthorized"));
+        let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
+        return quiz_unauthorized(&req, &shell, ctx, &headers, public, Map::new()).await;
     }
 
     let Some(sub) = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await? else {
@@ -2809,7 +2830,7 @@ async fn submission_events_log_inner(
     page::render(&req, &shell, page).await
 }
 
-fn redirect_with_flash_error(
+pub(super) fn redirect_with_flash_error(
     req: &Req,
     headers: &axum::http::HeaderMap,
     loc: &str,

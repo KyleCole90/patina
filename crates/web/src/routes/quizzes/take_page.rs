@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use axum::extract::{Path, Request, State};
 use axum::http::header;
 use crate::routes::auth::session_cookie::SessionHash;
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, uncastable_id};
 use super::common::{session_access_code, store_session_access_code};
 use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
@@ -765,12 +766,13 @@ async fn quizzes_take_get_inner(
         return Err(Fallback("quizzes#take special query param"));
     }
 
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#take non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#take non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#take non-numeric quiz_id"));
-    };
+    }
     let req_question_id = match raw_question_id {
         Some(ref s) => match parse_id(s)? {
             Some(id) => Some(id),
@@ -783,13 +785,19 @@ async fn quizzes_take_get_inner(
     let ctx = CourseShell::load(&req, &shell, course_id, TAKE_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#take quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Show)).await;
+    };
+    let quiz_id = quiz.id;
     // `authorized_action(@quiz, :read)` decides first for an unpublished quiz
     // (a deleted one redirects before that)
     if quiz.workflow_state == "deleted" {
-        return Err(Fallback("quizzes#take deleted quiz"));
+        let loc = format!("{}/courses/{course_id}/quizzes", shell.base_url);
+        return super::show_page::redirect_with_flash_error(&req, &headers, &loc, "That quiz has been deleted");
     }
     let unpublished = quiz.workflow_state != "available";
     if quiz.require_lockdown_browser
@@ -838,16 +846,10 @@ async fn quizzes_take_get_inner(
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
     if !rights.read {
         let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
-        return crate::routes::groups_collab::pages::render_unauthorized_page(
-            &req,
-            &shell,
-            &headers,
-            Box::new(move |p| ctx.page(p)),
-            public.as_deref(),
-            Some("quizzes"),
-            false,
-        )
-        .await;
+        // `take` is `quizzes#show`: `rce_js_env` and `set_download_submission_dialog_title` ran first
+        let mut env = Box::pin(super::not_found::course_rce_env(&req, &shell, &ctx)).await?;
+        env.insert("SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(), json!("Download All Quiz File Upload Submissions"));
+        return super::not_found::quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
     if unpublished {
         return Err(Fallback("quizzes#take quiz not available"));

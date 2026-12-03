@@ -7,13 +7,14 @@
 use std::fmt::Write as _;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_db::page_env_store as penv;
 use canvas_db::quizzes_store as qdb;
 use serde_json::{Map, Value, json};
 
 use super::common::{eval_quiz_rights, parse_id, quiz_visible_to_user};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
 use super::history_page::{
     render_quiz_submission_results_html, results_visible_for_user, show_correct_answers_for_user,
 };
@@ -109,28 +110,31 @@ pub async fn read_only(
     Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| read_only_page(r, course_id, quiz_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| read_only_page(r, course_id, quiz_id, headers)).await
 }
 
-async fn read_only_page(req: Req, raw_course: String, raw_quiz: String) -> Result<Response, Fallback> {
+async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers: HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#read_only format suffix"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#read_only non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#read_only non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#read_only non-numeric quiz_id"));
-    };
+    }
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#read_only quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
-    if quiz.is_deleted() {
-        return Err(Fallback("quizzes#read_only quiz deleted"));
-    }
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
+    };
     let course_env = penv::course_env(pool, course_id)
         .await?
         .ok_or(Fallback("quizzes#read_only course env"))?;
@@ -152,7 +156,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String) -> Resul
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
     if !rights.read_statistics {
-        return Err(Fallback("quizzes#read_only unauthorized"));
+        return quiz_unauthorized(&req, &shell, ctx, &headers, course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default()), Map::new()).await;
     }
     let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
     let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
@@ -296,13 +300,15 @@ pub async fn submission_html(
     Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| submission_html_inner(r, course_id, quiz_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| submission_html_inner(r, course_id, quiz_id, headers)).await
 }
 
 async fn submission_html_inner(
     req: Req,
     raw_course: String,
     raw_quiz: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#submission_html format suffix"));
@@ -310,21 +316,23 @@ async fn submission_html_inner(
     if req.params.get("preview").is_some() {
         return Err(Fallback("quizzes#submission_html preview"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#submission_html non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#submission_html non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#submission_html non-numeric quiz_id"));
-    };
+    }
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#submission_html quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
-    if quiz.is_deleted() {
-        return Err(Fallback("quizzes#submission_html quiz deleted"));
-    }
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
+    };
 
     let me = shell.user.id;
     let sub = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
@@ -410,13 +418,15 @@ pub async fn quiz_submissions_index(
     Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| quiz_submissions_index_inner(r, course_id, quiz_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| quiz_submissions_index_inner(r, course_id, quiz_id, headers)).await
 }
 
 async fn quiz_submissions_index_inner(
     req: Req,
     raw_course: String,
     raw_quiz: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quiz_submissions#index format suffix"));
@@ -424,21 +434,23 @@ async fn quiz_submissions_index_inner(
     if req.params.get("zip").is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("quiz_submissions#index zip download"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quiz_submissions#index non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quiz_submissions#index non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quiz_submissions#index non-numeric quiz_id"));
-    };
+    }
     let shell = Shell::load(&req).await?;
     let _ctx = CourseShell::load_any_root(&req, &shell, course_id, &["read"]).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quiz_submissions#index quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
-    if quiz.is_deleted() {
-        return Err(Fallback("quiz_submissions#index quiz deleted"));
-    }
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Submissions)).await;
+    };
 
     let loc = format!("{}/courses/{course_id}/quizzes/{}", shell.base_url, quiz.id);
     let mut res = crate::redirect::found(&loc);

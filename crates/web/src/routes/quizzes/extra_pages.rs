@@ -9,8 +9,9 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::page_env_store as penv;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
 use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
 };
@@ -146,8 +147,9 @@ pub async fn quizzes_statistics_page(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        quizzes_statistics_page_inner(req, course, id)
+        quizzes_statistics_page_inner(req, course, id, headers)
     })
     .await
 }
@@ -156,16 +158,18 @@ async fn quizzes_statistics_page_inner(
     req: Req,
     raw_course: String,
     raw_quiz: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#statistics format suffix"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#statistics non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#statistics non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#statistics non-numeric quiz_id"));
-    };
+    }
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_PAGE_RIGHTS).await?;
@@ -179,8 +183,12 @@ async fn quizzes_statistics_page_inner(
         .next()
         .ok_or(Fallback("quizzes#statistics course row"))?;
 
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#statistics quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
+    };
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
     };
     let me = shell.user.id;
     let cp =
@@ -191,7 +199,10 @@ async fn quizzes_statistics_page_inner(
     let rights =
         eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), true, has_gp, now).await?;
     if !rights.read_statistics {
-        return Err(Fallback("quizzes#statistics unauthorized"));
+        // `set_download_submission_dialog_title` ran first
+        let mut env = Map::new();
+        env.insert("SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(), json!("Download All Quiz File Upload Submissions"));
+        return quiz_unauthorized(&req, &shell, ctx, &headers, course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default()), env).await;
     }
 
     let title = quiz.title.clone().unwrap_or_default();
@@ -276,8 +287,9 @@ pub async fn quizzes_moderate(
         })
         .await
     } else {
+        let headers = req.headers().clone();
         page::serve(app, req, move |req| {
-            quizzes_moderate_html_inner(req, course_id, quiz_id)
+            quizzes_moderate_html_inner(req, course_id, quiz_id, headers)
         })
         .await
     }
@@ -366,6 +378,7 @@ async fn quizzes_moderate_html_inner(
     req: Req,
     raw_course_id: String,
     raw_quiz_id: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     use std::collections::HashMap;
     use std::fmt::Write as _;
@@ -377,18 +390,23 @@ async fn quizzes_moderate_html_inner(
     if req.params.get("search_term").is_some_and(|s| !s.trim().is_empty()) {
         return Err(Fallback("quizzes#moderate search_term"));
     }
-    let Some(course_id) = parse_id(&raw_course_id)? else {
-        return Err(Fallback("quizzes#moderate non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course_id, "quizzes#moderate non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+    let quiz_id = parse_id(&raw_quiz_id)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz_id) {
         return Err(Fallback("quizzes#moderate non-numeric quiz_id"));
-    };
+    }
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_PAGE_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#moderate quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
+    };
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
     };
     let me = shell.user.id;
     let course_env = penv::course_env(pool, course_id)
@@ -403,7 +421,7 @@ async fn quizzes_moderate_html_inner(
     )
     .await?;
     if !cp.manage_grades {
-        return Err(Fallback("quizzes#moderate unauthorized html"));
+        return quiz_unauthorized(&req, &shell, ctx, &headers, course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default()), Map::new()).await;
     }
     let mut vis = canvas_db::serializer_rows::visibilities(pool, course_id, me).await?;
     vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));

@@ -19,6 +19,7 @@ use canvas_flags::{Env as FlagEnv, Target};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, uncastable_id};
 use super::common::{
     decode_yaml_json, eval_quiz_rights, load_submitted_attempts, parse_id,
     quiz_submission_grants_right, quiz_visible_to_user,
@@ -1183,8 +1184,9 @@ pub async fn quizzes_history_page(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        quizzes_history_page_inner(req, course, id)
+        quizzes_history_page_inner(req, course, id, headers)
     })
     .await
 }
@@ -1204,16 +1206,18 @@ async fn quizzes_history_page_inner(
     req: Req,
     raw_course: String,
     raw_quiz: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#history format suffix"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#history non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#history non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#history non-numeric quiz_id"));
-    };
+    }
     if req.params.get("viewing").is_some() {
         return Err(Fallback("quizzes#history ldb viewing param"));
     }
@@ -1234,8 +1238,12 @@ async fn quizzes_history_page_inner(
         .next()
         .ok_or(Fallback("quizzes#history course row"))?;
 
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#history quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
+    };
+    let Some(quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Plain)).await;
     };
     if quiz.is_deleted() {
         return Err(Fallback("quizzes#history deleted quiz redirect"));

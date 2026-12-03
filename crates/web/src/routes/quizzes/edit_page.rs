@@ -25,6 +25,7 @@ use canvas_policy::facts::Settings;
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, uncastable_id};
 use super::common::{
     QuizJsonOpts, decode_yaml_json, eval_quiz_rights, fmt_time, parse_id, quiz_visible_to_user,
     serialize_quiz_json_parts,
@@ -149,28 +150,31 @@ async fn quizzes_edit_inner(
     {
         return Err(Fallback("quizzes#edit query override params"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("quizzes#edit non-numeric course_id"));
+    let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#edit non-numeric course_id").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::Edit)).await;
     };
-    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+    let quiz_id = parse_id(&raw_quiz)?;
+    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
         return Err(Fallback("quizzes#edit non-numeric quiz_id"));
-    };
+    }
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, EDIT_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
-    let Some(mut quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes#edit quiz not found"));
+    let quiz = match quiz_id {
+        Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,
+        None => None,
     };
+    let Some(mut quiz) = quiz else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::Edit)).await;
+    };
+    let quiz_id = quiz.id;
     if let Some(t) = req.params.get("title") {
         quiz.title = Some(t.to_string());
     }
     if req.params.get("due_at").is_some() {
         quiz.due_at = None;
-    }
-    if quiz.workflow_state == "deleted" {
-        return Err(Fallback("quizzes#edit deleted quiz"));
     }
 
     let course_env = penv::course_env(pool, course_id)
@@ -198,11 +202,36 @@ async fn quizzes_edit_inner(
     if !rights.update {
         // `render_unauthorized_action`
         let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
+        // `before_action :rce_js_env` ran before the action refused
+        let mut rce = Map::new();
+        Box::pin(insert_rce_js_env(
+            &mut rce,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: true,
+                context: RceContext::Course {
+                    account_id: course_env.account_id,
+                    can_upload_files: ctx.can("manage_files_add"),
+                    can_edit_files: ctx.can("manage_files_edit"),
+                    read_as_admin: cp.read_as_admin,
+                    files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+                },
+                account_chain: None,
+            },
+        ))
+        .await?;
         return crate::routes::groups_collab::pages::render_unauthorized_page(
             &req,
             &shell,
             &headers,
-            Box::new(move |p| ctx.page(p)),
+            // `use_new_math_equation_handling?` is false for `quizzes#edit`
+            Box::new(move |mut p| {
+                p.legacy_math = true;
+                p.env.extend(rce);
+                ctx.page(p)
+            }),
             public.as_deref(),
             Some("quizzes"),
             false,
