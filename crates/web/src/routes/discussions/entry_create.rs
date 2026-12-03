@@ -50,9 +50,10 @@ pub(crate) async fn create_entry(
         no_avatar_fallback: false,
     };
     let out = super::entries::serialize_entries(call, ctx, &[entry_id], eargs)
-        .await?
+        .await
+        .map_err(Fallback::after_write)?
         .pop()
-        .ok_or(Fallback("discussion_entry#add_entry serialize"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     Ok(call.enc.render(StatusCode::CREATED, out))
 }
 
@@ -317,8 +318,8 @@ pub(crate) async fn save_entry(
     )
     .await?;
     associations.apply(&ucreq, entry_id).await?;
-    enqueue_create_materialized_view(pool, topic.id, now).await?;
-    let hold = topic.is_announcement() || compute_subscription_hold(pool, &topic, me, false).await?;
+    let hold = topic.is_announcement()
+        || compute_subscription_hold(pool, &topic, me, false).await.map_err(crate::api::Fallback::after_write)?;
     let root_gcid = topic.is_root_topic().then_some(topic.group_category_id).flatten();
     gw7::create_entry_participants(
         pool,
@@ -336,7 +337,7 @@ pub(crate) async fn save_entry(
         gw7::sync_discussion_submission_attachments(pool, topic.id, me, sid, att.as_deref(), now).await?;
     }
     if let Some(aid) = first_submission {
-        submit_first_entry(call, topic.id, topic.context_id, aid, me, now).await?;
+        submit_first_entry(call, topic.id, topic.context_id, aid, me, now).await.map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(course_id) = module_course.filter(|_| !module_tags.is_empty()) {
         super::module_action::context_module_action(
@@ -355,7 +356,7 @@ pub(crate) async fn save_entry(
     if let Some(recips) = stream_recipients.filter(|r| !r.is_empty()) {
         // `context.short_name`: a course's `course_code`
         let course_code = match ctx {
-            ResolvedContext::Course(c) => canvas_db::discussions_store::course_code(pool, c.id).await?,
+            ResolvedContext::Course(c) => canvas_db::discussions_store::course_code(pool, c.id).await.map_err(crate::api::Fallback::after_write)?,
             ResolvedContext::Group(_) => None,
         };
         let short_name = match ctx {
@@ -402,6 +403,10 @@ pub(crate) async fn save_entry(
             .await?;
         }
     }
+
+    // `after_transaction_commit { update_materialized_view }`: after
+    // `@entry.save`'s transaction, so a failure here keeps the rows above
+    enqueue_create_materialized_view(pool, topic.id, now).await?;
 
     // `log_asset_access(@topic, "topics", "topics", "participate")`
     let (_, _, root_account, membership) = match ctx {
