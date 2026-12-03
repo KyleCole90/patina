@@ -328,9 +328,9 @@ fn json_yaml(text: &str) -> Option<Yaml> {
     yaml::decode(text).ok().filter(|v| matches!(v, Yaml::Hash(_)) && plain(v))
 }
 
-/// Load an assignment's attributes for its version yaml. Falls back on what
-/// the yaml can't be built for here: attachment associations (they are
-/// versioned too) and `settings` values.
+/// Load an assignment's attributes for its version yaml, with its
+/// `attachment_associations` (`versioned_associations`). Falls back on
+/// `settings` values that aren't plain JSON shapes.
 pub async fn load_attrs<'e, E>(exec: E, assignment_id: i64) -> Result<AssignmentAttrs, VersionError>
 where
     E: sqlx::Executor<'e, Database = Postgres> + Copy,
@@ -385,9 +385,6 @@ where
     let Some((values, has_associations)) = row else {
         return Err(VersionError::Unsupported("assignment version row"));
     };
-    if has_associations && is_assignment {
-        return Err(VersionError::Unsupported("assignment version attachment associations"));
-    }
     if values.len() != cols.len() {
         return Err(VersionError::Unsupported("assignment version row"));
     }
