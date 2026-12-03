@@ -3186,21 +3186,6 @@ pub async fn submission_user_ids_by_anonymous_ids(
     .await
 }
 
-pub async fn submission_has_active_lti_result(
-    pool: &PgPool,
-    submission_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.lti_results
-            WHERE submission_id = $1 AND workflow_state <> 'deleted'
-         )",
-    )
-    .bind(submission_id)
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn submission_version_yamls(
     pool: &PgPool,
     submission_id: i64,

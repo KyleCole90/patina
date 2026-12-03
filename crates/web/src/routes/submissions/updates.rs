@@ -1073,7 +1073,7 @@ async fn api_update_action(
             post_manually,
             discussion_checkpoints_enabled,
             grader_is_account_admin,
-            request_id: "MISSING",
+            request_id: &call.ctx.request_id(),
         };
         match sg::grade_student(pool, asg.id, target_uid, &opts, now).await {
             Ok(ids) => {
@@ -1132,7 +1132,7 @@ async fn api_update_action(
             graded_just_now,
             post_manually,
             discussion_checkpoints_enabled,
-            request_id: "MISSING",
+            request_id: &call.ctx.request_id(),
         };
         if let Err(e) =
             sg::apply_status_and_sticker(pool, asg.id, &all_sub_ids, &ss_opts, now).await
@@ -1264,7 +1264,7 @@ async fn api_update_action(
                         post_manually,
                         discussion_checkpoints_enabled,
                         grader_is_account_admin,
-                        request_id: "MISSING",
+                        request_id: &call.ctx.request_id(),
                     };
                     match sg::grade_student(pool, asg.id, target_uid, &opts, now).await {
                         Ok(ids) => {
@@ -2667,7 +2667,7 @@ async fn create_submission_action(
         post_manually,
         discussion_checkpoints_enabled,
         encryption_key: &ek,
-        request_id: "MISSING",
+        request_id: &call.ctx.request_id(),
     };
 
     let res = match sg::submit_homework(pool, asg.id, submission_uid, &submit_opts, now).await {

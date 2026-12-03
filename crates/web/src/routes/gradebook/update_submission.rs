@@ -399,11 +399,6 @@ async fn handle_update_submission(
             {
                 return Err(Fallback("gradebooks#update_submission submission attachments"));
             }
-            let has_lti_result =
-                canvas_db::gradebook_rows::submission_has_active_lti_result(pool, ex.id).await?;
-            if has_lti_result {
-                return Err(Fallback("gradebooks#update_submission lti result"));
-            }
         }
     }
 
@@ -599,7 +594,7 @@ async fn handle_update_submission(
                         e.user_id,
                         moderator.then_some(viewer),
                         post_manually_map[&e.assignment_id],
-                        "MISSING",
+                        &call.ctx.request_id(),
                         now,
                     )
                     .await
@@ -662,7 +657,7 @@ async fn handle_update_submission(
                     post_manually: post_manually_map[&e.assignment_id],
                     discussion_checkpoints_enabled,
                     grader_is_account_admin: is_account_admin,
-                    request_id: "MISSING",
+                    request_id: &call.ctx.request_id(),
                 };
                 match sg::grade_student_as(pool, e.assignment_id, e.user_id, &opts, (!no_grader).then_some(viewer), now).await {
                     Ok(ids) => {
@@ -705,7 +700,7 @@ async fn handle_update_submission(
                         graded_just_now,
                         post_manually: post_manually_map[&e.assignment_id],
                         discussion_checkpoints_enabled,
-                        request_id: "MISSING",
+                        request_id: &call.ctx.request_id(),
                     };
                     match sg::apply_status_and_sticker(
                         pool,

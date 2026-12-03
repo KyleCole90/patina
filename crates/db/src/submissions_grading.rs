@@ -1186,11 +1186,52 @@ impl SubmissionFullRow {
 // Pre-write guards (no DB side effects if any guard fires)
 // ---------------------------------------------------------------------------
 
+/// `Submission#update_line_item_result`: give the submission a result on the
+/// assignment's first line item, then `Lti::Result.update_score_for_submission`.
+async fn update_line_item_result(
+    pool: &PgPool,
+    assignment_id: i64,
+    sub: &SubmissionFullRow,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let has_result: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.lti_results WHERE submission_id = $1)")
+        .bind(sub.id)
+        .fetch_one(pool)
+        .await?;
+    if !has_result {
+        // `assignment.line_items.first&.results&.create!`; `set_root_account`
+        sqlx::query(
+            "INSERT INTO public.lti_results (lti_line_item_id, user_id, submission_id, root_account_id, created_at, updated_at)
+             SELECT li.id, $2, $3, COALESCE($4, li.root_account_id), $5, $5
+             FROM public.lti_line_items li WHERE li.assignment_id = $1 ORDER BY li.id LIMIT 1",
+        )
+        .bind(assignment_id)
+        .bind(sub.user_id)
+        .bind(sub.id)
+        .bind(sub.root_account_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE public.lti_results SET result_score = $2,
+           result_maximum = COALESCE(result_maximum,
+             (SELECT a.points_possible FROM public.assignments a, public.submissions s
+              WHERE a.id = s.assignment_id AND s.id = $1), 0)
+         WHERE submission_id = $1",
+    )
+    .bind(sub.id)
+    .bind(sub.score)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn check_write_guards(
     pool: &PgPool,
     assignment_id: i64,
     user_ids: &[i64],
-    autograded: bool,
+    inline_module_action: bool,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
     if crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
@@ -1231,22 +1272,10 @@ async fn check_write_guards(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    if has_module_tag {
+    // a grade's module action is the `context_module_action` job
+    // `update_assignment` enqueues; submits and quizzes act inline
+    if has_module_tag && inline_module_action {
         return Err(GradeError::Fallback("grade_student module completion"));
-    }
-
-    let has_line_items: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.lti_line_items
-            WHERE assignment_id = $1 AND workflow_state <> 'deleted'
-         )",
-    )
-    .bind(assignment_id)
-    .fetch_one(pool)
-    .await?;
-    // `update_line_item_result` skips `autograded?` saves (a tool's grade)
-    if has_line_items && !autograded {
-        return Err(GradeError::Fallback("grade_student lti line items"));
     }
 
     if !user_ids.is_empty() {
@@ -1982,6 +2011,9 @@ const MUTED_SAVE_LEADING: &[&str] = &[
 /// `find_or_create_submissions` assigns `assignment` and `user`, then
 /// `grade_student` the grade: the in-memory attribute order Rails versions.
 const GRADE_LEADING: &[&str] = &["assignment_id", "user_id", "grade", "grader_id", "excused", "score"];
+/// An excuse grades one student through `find_or_create_submission`, which
+/// assigns no user to a submission it finds.
+const EXCUSE_FOUND_LEADING: &[&str] = &["assignment_id", "grade", "grader_id", "excused", "score"];
 /// `submit_homework`'s assignments, in order.
 const SUBMIT_LEADING: &[&str] = &[
     "assignment_id",
@@ -2489,6 +2521,11 @@ async fn save_submission_with_callbacks(
         }
     }
 
+    // after_save :update_line_item_result (a tool's own grade sets its result)
+    if score_changed && !sub.grader_id.is_some_and(|g| g < 0) {
+        update_line_item_result(pool, asg.id, sub, now).await?;
+    }
+
     // 11. after_save :delete_ignores
     delete_ignores_after_save(pool, sub).await?;
 
@@ -2853,8 +2890,7 @@ async fn grade_student_full(
     };
 
     // Pre-write guards before mutating any row
-    let autograded = grader.is_some_and(|g| g < 0);
-    check_write_guards(pool, asg.id, &students, autograded, now).await?;
+    check_write_guards(pool, asg.id, &students, false, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -2866,15 +2902,6 @@ async fn grade_student_full(
         if let Some(ref s) = sub {
             if let Some(qs_id) = s.quiz_submission_id {
                 check_quiz_sync(pool, qs_id).await?;
-            }
-            let has_lti_result: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM public.lti_results WHERE submission_id = $1 AND workflow_state <> 'deleted')",
-            )
-            .bind(s.id)
-            .fetch_one(pool)
-            .await?;
-            if has_lti_result && !autograded {
-                return Err(GradeError::Fallback("grade_student lti result"));
             }
             if s.workflow_state == "deleted" {
                 return Err(GradeError::Forbidden(
@@ -2905,6 +2932,7 @@ async fn grade_student_full(
 
     let mut result_sub_ids = Vec::with_capacity(students.len());
     for (uid, maybe_sub) in existing_subs {
+        let leading = if maybe_sub.is_some() && !grade_group_students { EXCUSE_FOUND_LEADING } else { GRADE_LEADING };
         let before = match maybe_sub {
             Some(s) => s,
             None => {
@@ -2919,6 +2947,12 @@ async fn grade_student_full(
                 .await?
             }
         };
+
+        // `submission&.lti_result&.mark_reviewed!`
+        sqlx::query("UPDATE public.lti_results SET grading_progress = 'FullyGraded' WHERE submission_id = $1")
+            .bind(before.id)
+            .execute(pool)
+            .await?;
 
         // `return if submission.user != original_student && submission.excused?`
         if uid != original_student_id && before.excused_bool() {
@@ -2984,7 +3018,7 @@ async fn grade_student_full(
                 ignore_unposted_anonymous,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
-                loaded_version_leading: Some(GRADE_LEADING),
+                loaded_version_leading: Some(leading),
             },
             now,
         )
@@ -3032,7 +3066,7 @@ pub async fn quiz_grade_guards(
     if asg.auditable() || asg.has_sub_assignments {
         return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
     }
-    check_write_guards(pool, asg.id, &[user_id], false, now).await
+    check_write_guards(pool, asg.id, &[user_id], true, now).await
 }
 
 /// The assignment submission save a classic quiz completion triggers
@@ -3054,7 +3088,7 @@ pub async fn save_quiz_submission_grade(
     if asg.auditable() || asg.has_sub_assignments {
         return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
     }
-    check_write_guards(pool, asg.id, &[user_id], false, now).await?;
+    check_write_guards(pool, asg.id, &[user_id], true, now).await?;
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let before =
@@ -3535,6 +3569,8 @@ pub async fn post_submissions(
         .bind(now)
         .execute(pool)
         .await?;
+        // `touch_context` (after the save's transaction commits)
+        crate::assignments_store::touch_course(pool, course_id, now).await?;
     }
 
     if !skip_content_participation_refresh && !prev_unposted_ids.is_empty() {
@@ -4221,23 +4257,6 @@ pub struct SubmitHomeworkResult {
 /// The checks [`submit_homework`] makes before it writes, for a caller that
 /// writes something else first (a discussion entry) and must not fall back
 /// after that write.
-/// A submit can only change the score through the late policy, so
-/// `update_line_item_result` stays quiet when no submission has a score, or
-/// when each score is a tool's (`autograded?`).
-async fn submit_keeps_results(pool: &PgPool, assignment_id: i64, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS(
-            SELECT 1 FROM public.submissions
-            WHERE assignment_id = $1 AND user_id = ANY($2)
-              AND score IS NOT NULL AND (grader_id IS NULL OR grader_id >= 0)
-         )",
-    )
-    .bind(assignment_id)
-    .bind(user_ids)
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn submit_homework_precheck(
     pool: &PgPool,
     assignment_id: i64,
@@ -4257,7 +4276,7 @@ pub async fn submit_homework_precheck(
         return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
     }
     let (_, students) = group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, submit_keeps_results(pool, asg.id, &students).await?, now).await
+    check_write_guards(pool, asg.id, &students, true, now).await
 }
 
 pub async fn submit_homework(
@@ -4302,7 +4321,7 @@ pub async fn submit_homework(
 
     let (group_id, students) =
         group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
-    check_write_guards(pool, asg.id, &students, submit_keeps_results(pool, asg.id, &students).await?, now).await?;
+    check_write_guards(pool, asg.id, &students, true, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;

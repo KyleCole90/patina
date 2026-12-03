@@ -226,6 +226,12 @@ pub(crate) fn request_clock(app: &AppState, headers: &HeaderMap) -> Clock {
 }
 
 impl Ctx {
+    /// `RequestContextGenerator.request_id` (this request's page view id),
+    /// the way auditor records store it; "MISSING" outside the page view layer.
+    pub fn request_id(&self) -> String {
+        self.page_view.as_ref().map(|s| s.request_id()).unwrap_or_else(|| "MISSING".to_string())
+    }
+
     pub async fn build(app: &AppState, parts: &Parts) -> Result<Ctx, CtxError> {
         Ctx::build_with_params(app, parts, None).await
     }
