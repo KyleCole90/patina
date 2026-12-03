@@ -17,7 +17,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use canvas_db::courses_rows as cdb;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -57,7 +57,33 @@ pub async fn sis_publish_status(
     let lang = accept_language(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| {
-        sis_publish_action(call, course_id, xhr, lang, wants_json)
+        sis_publish_action(call, course_id, xhr, lang, wants_json, None)
+    })
+    .await
+}
+
+/// `POST /courses/:course_id/details/sis_publish` (`courses#publish_to_sis`):
+/// `sis_publish_status(publish_grades: true)`. `publish_final_grades` raises
+/// "final grade publishing disabled" unless the `grade_export` plugin is on,
+/// and `rescue_action_in_public` answers that with an ErrorReport and a 500.
+/// With any `grade_export` setting saved, Rails publishes: that goes to Rails.
+pub async fn publish_to_sis(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let lang = accept_language(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let kept = parts.clone();
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    api::serve(app, req, move |call| {
+        sis_publish_action(call, course_id, xhr, lang, wants_json, Some((kept, facts)))
     })
     .await
 }
@@ -92,6 +118,7 @@ async fn sis_publish_action(
     xhr: bool,
     lang: Option<String>,
     wants_json: bool,
+    publish: Option<(axum::http::request::Parts, crate::rescue::RequestFacts)>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let Some(me) = require_session_user(&call)? else {
@@ -115,6 +142,39 @@ async fn sis_publish_action(
         return crate::routes::files::web_refuse(&call, wants_json, "courses#sis_publish unauthorized HTML");
     }
     let pool = call.ctx.app.db.default_pool();
+    if let Some((parts, facts)) = publish {
+        if canvas_db::media_services_rows::plugin_setting_exists(pool, "grade_export").await? {
+            return Err(Fallback("courses#publish_to_sis grade_export plugin setting"));
+        }
+        let params = call.params;
+        let mut req = Req::from_parts(call.ctx, &parts);
+        req.params = params;
+        let shell = Shell::load(&req).await?;
+        let course_param = raw_course.clone();
+        let act = crate::rescue::Action {
+            controller: "courses",
+            action: "publish_to_sis",
+            path_params: &[("course_id", course_param.as_str())],
+            format_json: false,
+            context: Some(("Course", course.id)),
+        };
+        let raised = crate::rescue::Raised { class: "RuntimeError", message: "final grade publishing disabled" };
+        let p = if xhr {
+            Page::default()
+        } else {
+            // `render_rescue_action`: `request.format = :html`
+            let cs = CourseShell::load(&req, &shell, course.id, &[]).await?;
+            let mut p = cs.page(Page::default());
+            // a JSON request reached the action with a nil `@js_env`
+            p.js_env_from_view = !req.html_format;
+            req.html_format = true;
+            p.crumbs.clear();
+            p.crumb_ids.clear();
+            p.context_crumbs = 0;
+            p
+        };
+        return crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await;
+    }
     let rows = cdb::course_student_grade_publishing_rows(pool, course.id).await?;
     let mut found = std::collections::HashSet::<String>::new();
     let mut grouped: indexmap::IndexMap<String, Vec<Value>> = indexmap::IndexMap::new();
@@ -152,6 +212,9 @@ async fn sis_publish_action(
     Ok(res)
 }
 
+/// `AbstractController::DoubleRenderError::DEFAULT_MESSAGE`.
+const DOUBLE_RENDER: &str = "Render and/or redirect were called multiple times in this action. Please note that you may only call render OR redirect, and at most once per action. Also note that neither redirect nor render terminate execution of the action, so if you want to exit an action after redirecting, you need to do something like \"redirect_to(...); return\".";
+
 /// `POST /courses/:course_id/limit_user_grading/:id` (`courses#limit_user`).
 pub async fn limit_user(
     State(app): State<AppState>,
@@ -160,8 +223,14 @@ pub async fn limit_user(
 ) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     api::serve_json(app, req, move |call| {
-        limit_user_action(call, course_id, user_id, xhr, wants_json)
+        limit_user_action(call, course_id, user_id, xhr, wants_json, facts)
     })
     .await
 }
@@ -172,6 +241,7 @@ async fn limit_user_action(
     raw_user: String,
     xhr: bool,
     wants_json: bool,
+    facts: crate::rescue::RequestFacts,
 ) -> Outcome {
     let Some(me) = require_session_user(&call)? else {
         return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
@@ -204,7 +274,22 @@ async fn limit_user_action(
         })
         .await?;
     if !allowed {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#limit_user unauthorized");
+        let res = crate::routes::files::web_refuse(&call, wants_json, "courses#limit_user unauthorized")?;
+        // the `else` branch's second `authorized_action` renders again:
+        // `DoubleRenderError`, reported after the 403 went out
+        let act = crate::rescue::Action {
+            controller: "courses",
+            action: "limit_user",
+            path_params: &[("course_id", raw_course.as_str()), ("id", raw_user.as_str())],
+            format_json: false,
+            context: Some(("Course", course.id)),
+        };
+        let raised = crate::rescue::Raised {
+            class: "AbstractController::DoubleRenderError",
+            message: DOUBLE_RENDER,
+        };
+        crate::rescue::log_only(&call.ctx, &facts, &act, &raised).await?;
+        return Ok(res);
     }
     let limited = call.params.get("limit") == Some("1");
     cdb::set_user_enrollments_section_limit(pool, course.id, uid, limited, call.ctx.clock.now_naive()).await?;

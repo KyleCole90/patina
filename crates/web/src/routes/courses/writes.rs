@@ -50,7 +50,40 @@ pub async fn api_create(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| api_create_action(call, account_id, lang)).await
+    api::serve_json(app, req, move |call| api_create_action(call, account_id, lang, None)).await
+}
+
+/// `POST /courses` (`courses#create` from the web): the domain root's
+/// manually-created courses account, no SIS or `offer` params (API only),
+/// audit source `manual`, and a redirect to the course for HTML. Creating
+/// that sub-account on first use goes to Rails before any write.
+pub async fn web_create(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    let web = WebDestroy::from_req(&req, crate::routes::inbox::wants_json(&req));
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return crate::routes::files::web_refuse(&call, web.accept_json, "courses#create web logged out");
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let root = call.ctx.domain_root_account.id;
+        // `manually_created_courses_account_from_settings`
+        let settings = canvas_db::accounts::layout(pool, root).await?.and_then(|a| a.settings);
+        let mcc_id = Settings::parse(settings.as_deref()).int("manually_created_courses_account_id");
+        let mcc = match mcc_id {
+            Some(id) => cdb::account_chain(pool, id)
+                .await?
+                .into_iter()
+                .next()
+                .filter(|a| a.workflow_state != "deleted" && a.parent_account_id == Some(root) && a.root_account_id == Some(root))
+                .map(|a| a.id),
+            None => None,
+        };
+        let Some(mcc) = mcc else {
+            return Err(Fallback("courses#create manually created courses account missing"));
+        };
+        api_create_action(call, mcc.to_string(), lang, Some(web)).await
+    })
+    .await
 }
 
 pub async fn api_destroy(
@@ -59,7 +92,39 @@ pub async fn api_destroy(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| api_destroy_action(call, id, lang)).await
+    api::serve_json(app, req, move |call| api_destroy_action(call, id, lang, None)).await
+}
+
+/// The web form's `courses#destroy` (`DELETE /courses/:id`, or a POST with
+/// `_method=delete`): the same action without the API's event check, its
+/// audit source `manual`, and a flash notice with a dashboard redirect for HTML.
+pub(crate) struct WebDestroy {
+    pub accept_json: bool,
+    pub headers: HeaderMap,
+    /// `cache_buster` (an `after_action`) skips XHRs.
+    pub xhr: bool,
+}
+
+impl WebDestroy {
+    fn from_req(req: &Request, accept_json: bool) -> Self {
+        let xhr = req.headers().get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest"));
+        WebDestroy { accept_json, headers: req.headers().clone(), xhr }
+    }
+
+    /// The action finished: `cache_buster` adds the no-cache headers.
+    fn finish(&self, res: Response) -> Response {
+        crate::routes::auth::login_redirect::cache_buster(self.xhr, res)
+    }
+}
+
+pub async fn web_destroy(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let web = WebDestroy::from_req(&req, crate::routes::inbox::wants_json(&req) || id.ends_with(".json"));
+    api::serve_json(app, req, move |call| api_destroy_action(call, id, lang, Some(web))).await
 }
 
 pub async fn api_batch_update(
@@ -2290,7 +2355,8 @@ pub(super) async fn render_course_json(call: &Call, course_id: i64, me: i64, inc
 // `POST /api/v1/accounts/:account_id/courses` (`courses#create`)
 // ============================================================================
 
-async fn api_create_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+async fn api_create_action(call: Call, raw_account: String, lang: Option<String>, web: Option<WebDestroy>) -> Outcome {
+    let source = if web.is_some() { "manual" } else { "api" };
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -2333,6 +2399,8 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             )
         })
         .await?;
+    // `api_request? && ...`
+    let can_manage_sis = can_manage_sis && web.is_none();
     if !can_create {
         if flag_enabled(&call, ContextRef::Account(site_admin), "mcc_specific_error_message").await?
         {
@@ -2343,6 +2411,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             {
                 return Err(Fallback("mcc_specific_error_message check"));
             }
+        }
+        if let Some(w) = &web {
+            return crate::routes::files::web_refuse(&call, w.accept_json, "courses#create web unauthorized HTML");
         }
         return Ok(unauthorized(&call));
     }
@@ -2505,7 +2576,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     let skip_course_template =
         params.has("skip_course_template") && param_to_bool(params.value("skip_course_template"))?;
     let enroll_me = params.get("enroll_me") == Some("true");
-    let do_offer = params.has("offer") && param_to_bool(params.value("offer"))?;
+    let do_offer = web.is_none() && params.has("offer") && param_to_bool(params.value("offer"))?;
 
     let mut errors: Map<String, Value> = Map::new();
     let add_err = |errors: &mut Map<String, Value>, attr: &str, msg: &str| {
@@ -2576,10 +2647,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             new_gps = if gps.is_empty() { None } else { Some(gps) };
         }
         if !errors.is_empty() {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": errors }),
-            )));
+            return create_failed(&call, web.as_ref(), json!({ "errors": errors }));
         }
         audit_changes.insert("workflow_state".into(), json!([existing.workflow_state, "claimed"]));
         if new_account_id != existing.account_id {
@@ -2674,7 +2742,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                     account_id: new_account_id,
                     course_id: existing.id,
                     data_json: &audit_data,
-                    event_source: "api",
+                    event_source: source,
                     event_type: "created",
                     request_id: &req_id,
                     user_id: Some(me),
@@ -2707,6 +2775,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         if name.len() > 255 {
             return Err(Fallback("course name length validation"));
         }
+        // `changed_settings(@course.changes)` runs before the save, so a
+        // course code the save derives isn't in the audit record
+        let course_code_given = get_str("course_code").is_some_and(|c| !c.is_empty());
         let course_code = match get_str("course_code") {
             Some(c) if !c.is_empty() => {
                 if c.len() > 255 {
@@ -3093,10 +3164,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         }
 
         if !errors.is_empty() {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "errors": errors }),
-            )));
+            return create_failed(&call, web.as_ref(), json!({ "errors": errors }));
         }
 
         if new_syllabus.is_some() {
@@ -3109,14 +3177,16 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         } else {
             Some(yaml::encode(&YamlVal::Hash(yaml_entries)))
         };
-        let course_uuid = random_uuid();
+        let course_uuid = crate::file_store::generate_uuid();
 
         audit_changes.insert("name".into(), json!([Value::Null, name]));
         if let Some((processed, _)) = &new_syllabus {
             audit_changes.insert("syllabus_body".into(), json!([Value::Null, processed]));
         }
         audit_changes.insert("account_id".into(), json!([Value::Null, target_account_id]));
-        audit_changes.insert("workflow_state".into(), json!([Value::Null, "created"]));
+        if course_code_given {
+            audit_changes.insert("course_code".into(), json!([Value::Null, course_code]));
+        }
 
         // `LinkedAttachmentHandler` on `syllabus_body`, planned before any write
         let syllabus_associations = match &new_syllabus {
@@ -3189,6 +3259,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         )
         .await
         .map_err(|_| Fallback("insert_course"))?;
+        canvas_db::fuc_tail3_rows::set_new_course_stuck_fields(&mut tx, new_id)
+            .await
+            .map_err(|_| Fallback("course stuck_sis_fields"))?;
 
         if create_version {
             save_syllabus_versions(&mut tx, new_id, None, me, &[], now).await?;
@@ -3233,7 +3306,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 account_id: target_account_id,
                 course_id: new_id,
                 data_json: &audit_data,
-                event_source: "api",
+                event_source: source,
                 event_type: "created",
                 request_id: &req_id,
                 user_id: Some(me),
@@ -3399,6 +3472,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             cdb::set_course_workflow_state(&mut tx, course_id, "claimed", now)
                 .await
                 .map_err(|_| Fallback("claim course on enroll_me"))?;
+            canvas_db::fuc_tail3_rows::bump_course_enrollment_state_locks(&mut tx, course_id)
+                .await
+                .map_err(|_| Fallback("claim course enrollment states"))?;
             course_wf_state = "claimed".into();
         }
         cdb::touch_user(&mut tx, me, now)
@@ -3532,7 +3608,28 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         }
     }
 
+    if let Some(w) = &web {
+        if !w.accept_json {
+            return Ok(w.finish(crate::redirect::found(&format!("{}/courses/{course_id}", call.origin))));
+        }
+        return Ok(w.finish(render_created_course_json(&call, course_id, me, course_end_include).await?));
+    }
     render_created_course_json(&call, course_id, me, course_end_include).await
+}
+
+/// `flash[:error] = "Course creation failed"`, then the root redirect for
+/// HTML or the errors with a 400.
+fn create_failed(call: &Call, web: Option<&WebDestroy>, errors: Value) -> Outcome {
+    let Some(w) = web else {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, errors)));
+    };
+    let mut res = if w.accept_json {
+        call.error(ApiError::Json(StatusCode::BAD_REQUEST, errors))
+    } else {
+        crate::redirect::found(&format!("{}/", call.origin))
+    };
+    crate::routes::accounts::reports_misc::add_flash_cookie(call, &w.headers, &mut res, "error", "Course creation failed");
+    Ok(w.finish(res))
 }
 
 async fn render_created_course_json(
@@ -3650,19 +3747,31 @@ async fn generate_self_enrollment_code(pool: &canvas_db::PgPool) -> Result<Optio
 // `DELETE /api/v1/courses/:id` (`courses#destroy`)
 // ============================================================================
 
-async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, web: Option<WebDestroy>) -> Outcome {
     english(&call, lang.as_deref()).await?;
+    if let Some(w) = &web {
+        if call.ctx.login.is_none() {
+            return crate::routes::files::web_refuse(&call, w.accept_json, "courses#destroy web logged out");
+        }
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
     let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
         Ok(c) => c,
-        Err(res) => return Ok(res),
+        Err(res) => {
+            // a web request renders the HTML 404 page for any format
+            if web.is_some() {
+                return Err(Fallback("courses#destroy web missing course"));
+            }
+            return Ok(res);
+        }
     };
     english_context_full(&call, &course).await?;
 
     let event = call.params.get("event").unwrap_or("");
-    if event != "delete" && event != "conclude" {
+    let source = if web.is_some() { "manual" } else { "api" };
+    if web.is_none() && event != "delete" && event != "conclude" {
         return Ok(bad_request_msg(
             &call,
             "Only \"delete\" and \"conclude\" events are allowed.",
@@ -3670,10 +3779,11 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
     }
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
-    let right = if event == "delete" {
-        "delete"
-    } else {
-        "manage_courses_conclude"
+    // `permission_for_event`: no other event grants anything
+    let right = match event {
+        "delete" => "delete",
+        "conclude" => "manage_courses_conclude",
+        _ => "nothing",
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -3682,10 +3792,14 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let allowed = perm
-        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), right))
-        .await?;
-    if !allowed {
+    let allowed = right != "nothing"
+        && perm
+            .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), right))
+            .await?;
+    if !allowed || right == "nothing" {
+        if let Some(w) = &web {
+            return crate::routes::files::web_refuse(&call, w.accept_json, "courses#destroy web unauthorized HTML");
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -3694,6 +3808,9 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
 
     if event == "delete" {
         if course.template {
+            if let Some(w) = &web {
+                return web_destroy_answer(&call, w, "delete", false, "Course cannot be deleted");
+            }
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "delete": false }),
@@ -3721,7 +3838,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
                 account_id: course.account_id,
                 course_id: course.id,
                 data_json: "{}",
-                event_source: "api",
+                event_source: source,
                 event_type: "deleted",
                 request_id: &req_id,
                 user_id: Some(me),
@@ -3741,6 +3858,9 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
         if has_enrollments {
             // the after_commit enrollment and user touches
             cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
+        }
+        if let Some(w) = &web {
+            return web_destroy_answer(&call, w, "delete", true, "Course successfully deleted");
         }
         return Ok(call.json(json!({ "delete": true })));
     }
@@ -3799,7 +3919,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
             account_id: course.account_id,
             course_id: course.id,
             data_json: "{}",
-            event_source: "api",
+            event_source: source,
             event_type: "concluded",
             request_id: &req_id,
             user_id: Some(me),
@@ -3826,7 +3946,27 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
         cdb::complete_course_enrollments(pool, course.id, now).await?;
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
     }
+    if let Some(w) = &web {
+        return web_destroy_answer(&call, w, "conclude", true, "Course successfully concluded");
+    }
     Ok(call.json(json!({ "conclude": true })))
+}
+
+/// The web `courses#destroy`'s answer: `flash[:notice]`, then a dashboard
+/// redirect for HTML or `{ event => success }` (400 when it failed).
+fn web_destroy_answer(call: &Call, w: &WebDestroy, event: &str, success: bool, notice: &str) -> Outcome {
+    let mut res = if w.accept_json {
+        let mut body = Map::new();
+        body.insert(event.to_string(), Value::Bool(success));
+        let status = if success { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+        let mut r = call.json(Value::Object(body));
+        *r.status_mut() = status;
+        r
+    } else {
+        crate::redirect::found(&format!("{}/", call.origin))
+    };
+    crate::routes::accounts::reports_misc::add_flash_cookie(call, &w.headers, &mut res, "notice", notice);
+    Ok(w.finish(res))
 }
 
 // ============================================================================
@@ -4383,6 +4523,13 @@ async fn web_update_action(
             .params
             .get("_method")
             .map(|m| m.to_ascii_lowercase());
+        if method_override.as_deref() == Some("delete") {
+            return api_destroy_action(call, raw_id, lang, Some(WebDestroy {
+                xhr: headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest")),
+                accept_json,
+                headers,
+            })).await;
+        }
         if !matches!(method_override.as_deref(), Some("put" | "patch")) {
             return Err(Fallback("POST /courses/:id non-update _method"));
         }

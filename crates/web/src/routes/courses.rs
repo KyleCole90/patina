@@ -233,14 +233,15 @@ pub fn routes() -> Router<AppState> {
         )
         // HTML pages (`courses#show`, `courses#index`, `context#roster`, `courses#link_validator`,
         // `courses#confirm_action`, `context#prior_users`, `context#roster_user_services`)
-        .route("/courses", ported(get(home_html::courses_index)))
+        .route("/courses", ported(get(home_html::courses_index).post(writes::web_create)))
         .route(
             "/courses/{id}",
             ported(
                 get(home_html::course_show)
                     .post(writes::web_update)
                     .put(writes::web_update)
-                    .patch(writes::web_update),
+                    .patch(writes::web_update)
+                    .delete(writes::web_destroy),
             ),
         )
         .route("/courses/{id}/", ported(get(home_html::course_show)))
@@ -334,7 +335,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/re_send_invitations",
             ported(post(w16_routes::re_send_invitations)),
         )
-        .route("/courses/{course_id}/details/sis_publish", ported(get(w16_b2::sis_publish_status)))
+        .route("/courses/{course_id}/details/sis_publish", ported(get(w16_b2::sis_publish_status).post(w16_b2::publish_to_sis)))
         .route("/courses/{course_id}/limit_user_grading/{id}", ported(post(w16_b2::limit_user)))
         .route("/courses/{course_id}/offline_web_exports", ported(get(w16_b2::offline_web_exports)))
         .route("/courses/{course_id}/youtube_migration", ported(get(w16_b2::youtube_migration_page_handler)))
