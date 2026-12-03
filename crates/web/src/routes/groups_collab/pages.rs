@@ -1246,6 +1246,17 @@ pub(crate) async fn render_unauthorized_no_context(
     unauthorized_page_inner(req, shell, headers, Box::new(|p| p), None, None, false, false).await
 }
 
+/// [`render_unauthorized_no_context`] with `@unauthorized_message` set
+/// (`reject_student_view_student`'s message, say).
+pub(crate) async fn render_unauthorized_message(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    message: &str,
+) -> Result<Response, Fallback> {
+    unauthorized_page_body(req, shell, headers, Box::new(|p| p), None, None, false, false, Some(message)).await
+}
+
 /// The unauthorized page when `@context` is the current user (the implicit
 /// context of bare `/files/:id` routes, on the files tab).
 pub(crate) async fn render_unauthorized_user_context(
@@ -1310,6 +1321,21 @@ async fn unauthorized_page_inner(
     instui_topnav: bool,
     with_context: bool,
 ) -> Result<Response, Fallback> {
+    unauthorized_page_body(req, shell, headers, wrap, public_name, active_tab, instui_topnav, with_context, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn unauthorized_page_body(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    wrap: Box<dyn FnOnce(Page) -> Page + Send + '_>,
+    public_name: Option<&str>,
+    active_tab: Option<&'static str>,
+    instui_topnav: bool,
+    with_context: bool,
+    unauthorized_message: Option<&str>,
+) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
     use axum::http::{StatusCode, header};
     // `fix_ms_office_redirects` and `send_broken_content!` aren't modeled
@@ -1344,7 +1370,9 @@ async fn unauthorized_page_inner(
         );
         format!("          {line}\n")
     });
-    let message = if with_context {
+    let message = if let Some(m) = unauthorized_message {
+        format!("\n      <p>{}</p>", esc(m))
+    } else if with_context {
         let no_access = esc(&crate::i18n::t_inferred(
             l,
             "You don't have access to view this resource.",

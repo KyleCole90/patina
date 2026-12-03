@@ -142,7 +142,8 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if s.avatars_enabled {
         current_user["avatar_is_fallback"] = json!(s.avatar_is_fallback);
     }
-    if s.acting_as().is_some_and(|m| m.student_view_course.is_some()) {
+    // `hash[:fake_student] = true if user.fake_student?`
+    if s.acting_as().is_some_and(|m| m.student_view_course.is_some()) || s.fake_student() {
         current_user["fake_student"] = json!(true);
     }
     if let Some(email) = &s.email {
