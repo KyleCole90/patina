@@ -11,7 +11,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use super::a11y_rules;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
 use canvas_db::courses_rows::{self as cdb, ProgressRow, SyllabusA11yIssueRow, SyllabusA11yScanRow};
 use canvas_db::feature_flags::ContextRef;
@@ -402,16 +401,16 @@ async fn start_link_validation_action(call: Call, raw: String, lang: Option<Stri
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let mut prog = match progress::last(&mut conn, "link_validation", "Course", course.id)
         .await
-        .map_err(|_| Fallback("progress last"))?
+        .map_err(Fallback::after_write)?
     {
         Some(p) if p.pending() => return Ok(call.json(json!({ "success": true }))),
         Some(mut p) => {
             cdb::reset_progress_queued(&mut conn, p.id, now)
                 .await
-                .map_err(|_| Fallback("progress reset"))?;
+                .map_err(Fallback::after_write)?;
             p.results = None;
             p.workflow_state = "queued".into();
             p.completion = Some(0.0);
@@ -477,13 +476,12 @@ async fn single_user_action(
             _ => return Err(Fallback("courses#user ambiguous sis_user_id")),
         }
     } else {
-        let Some(uid_gid) = GlobalId::parse(clean_uid) else {
-            return Err(Fallback("courses#user non-numeric user id"));
-        };
-        if uid_gid.shard() != 0 {
-            return Err(Fallback("cross-shard user id"));
+        let pool = call.ctx.app.db.default_pool();
+        let me = call.ctx.login.as_ref().map(|l| l.user.id);
+        match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, me, clean_uid).await? {
+            Some(id) => id,
+            None => return Ok(call.error(ApiError::NotFound)),
         }
-        uid_gid.0
     };
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -752,9 +750,12 @@ async fn recent_students_action(call: Call, raw_course: String, lang: Option<Str
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let probe_page = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
-    let offset = i64::try_from((probe_page.current - 1) * i128::from(probe_page.per_page))
-        .map_err(|_| Fallback("page overflow"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(probe_page) = Page::from_params(&call.params, 0) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
+    // a page past any row reads none (Ruby's offset is a Bignum)
+    let offset = i64::try_from((probe_page.current - 1) * i128::from(probe_page.per_page)).unwrap_or(i64::MAX);
     let (items, total) = cdb::recent_students_page(
         pool,
         course.id,
@@ -763,7 +764,7 @@ async fn recent_students_action(call: Call, raw_course: String, lang: Option<Str
         offset,
     )
     .await?;
-    let page = Page::from_params(&call.params, total as usize).ok_or(Fallback("invalid page"))?;
+    let page = Page { total: total as i64, ..probe_page };
     let link = page.link_header(
         &format!("{}/api/v1/courses/{}/recent_students", call.origin, course.id),
         &call.params,
@@ -919,9 +920,12 @@ async fn content_share_users_action(
     let escaped = term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
     let pattern = format!("%{escaped}%");
     let pool = call.ctx.app.db.default_pool();
-    let probe = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
-    let offset = i64::try_from((probe.current - 1) * i128::from(probe.per_page))
-        .map_err(|_| Fallback("page overflow"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(probe) = Page::from_params(&call.params, 0) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
+    // a page past any row reads none (Ruby's offset is a Bignum)
+    let offset = i64::try_from((probe.current - 1) * i128::from(probe.per_page)).unwrap_or(i64::MAX);
     let (ids, total) = cdb::content_share_users_page(
         pool,
         course.root_account_id,
@@ -931,7 +935,7 @@ async fn content_share_users_action(
     )
     .await?;
 
-    let page = Page::from_params(&call.params, total as usize).ok_or(Fallback("invalid page"))?;
+    let page = Page { total: total as i64, ..probe };
     let link = page.link_header(
         &format!("{}/api/v1/courses/{}/content_share_users", call.origin, course.id),
         &call.params,
@@ -1182,13 +1186,11 @@ async fn user_progress_action(
     let target_uid = if raw_user == "self" {
         me
     } else {
-        let Some(gid) = GlobalId::parse(&raw_user) else {
-            return Err(Fallback("user_progress non-numeric user_id"));
-        };
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard user_id"));
+        let pool = call.ctx.app.db.default_pool();
+        match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &raw_user).await? {
+            Some(id) => id,
+            None => return Ok(call.error(ApiError::NotFound)),
         }
-        gid.0
     };
 
     let pool = call.ctx.app.db.default_pool();
@@ -1260,7 +1262,7 @@ async fn user_progress_action(
 /// syllabus attachment associations.
 async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Option<&str>, me: i64) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let row = cdb::course_version_row(&mut conn, course.id).await?;
     drop(conn);
     if row.has_attachment_associations || row.tab_configuration.is_some() || row.start_at.is_some() || row.conclude_at.is_some() {
@@ -1290,7 +1292,7 @@ async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Opt
         None => entries.push((YamlVal::Symbol("syllabus_updated_at".into()), stamp)),
     }
     let settings = yaml::encode(&YamlVal::Hash(entries));
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     cdb::update_course_syllabus_and_settings(&mut tx, course.id, body, &settings, now).await?;
     super::writes::save_syllabus_versions(
         &mut tx,
@@ -1385,9 +1387,12 @@ async fn bulk_user_progress_action(
         Visibility::Limited
     };
     let types = vec!["StudentEnrollment".to_string()];
-    let probe = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
-    let offset = i64::try_from((probe.current - 1) * i128::from(probe.per_page))
-        .map_err(|_| Fallback("page overflow"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(probe) = Page::from_params(&call.params, 0) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
+    // a page past any row reads none (Ruby's offset is a Bignum)
+    let offset = i64::try_from((probe.current - 1) * i128::from(probe.per_page)).unwrap_or(i64::MAX);
     let q = cdb::RosterSearchQuery {
         course_id: course.id,
         root_account_id: course.root_account_id,
@@ -1415,7 +1420,7 @@ async fn bulk_user_progress_action(
     let uids = cdb::roster_search_page(pool, &q).await?;
     // `CourseProgress#to_json`'s URL host: `HostUrl.context_host(course)`
     let context_origin = format!("http://{}", crate::routes::modules::default_host(&call.ctx).unwrap_or_default());
-    let page = Page::from_params(&call.params, total as usize).ok_or(Fallback("invalid page"))?;
+    let page = Page { total: total as i64, ..probe };
     let link = page.link_header(
         &format!("{}/api/v1/courses/{}/bulk_user_progress", call.origin, course.id),
         &call.params,
@@ -1841,7 +1846,7 @@ async fn convert_tag_overrides_action(
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let prog = progress::create(
         &mut conn,
         "convert_tag_overrides_to_adhoc_overrides",
@@ -1851,7 +1856,7 @@ async fn convert_tag_overrides_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("progress create"))?;
+    .map_err(Fallback::after_write)?;
 
     let mut opts = progress_job_options(shard_id);
     opts.max_attempts = 3;
@@ -1922,9 +1927,9 @@ async fn syllabus_a11y_scan_action(
         let default_shard = canvas_db::default_shard_id(pool).await?;
         let shard_id = shard_id_from_default(default_shard);
 
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         if let Some(existing) = cdb::find_queued_or_in_progress_syllabus_a11y_scan(&mut tx, course.id).await? {
-            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            tx.commit().await.map_err(Fallback::after_write)?;
             return Ok(call.json(syllabus_a11y_scan_json(&existing, &[])?));
         }
 

@@ -210,6 +210,82 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     run_course_update(call, course, me, true, None, true).await
 }
 
+/// `Course#storage_quota=`: `to_f`, nothing for zero or less or for the
+/// account's default (`Account#default_storage_quota`, inherited), then the
+/// bigint column's cast, which raises past its range.
+fn storage_quota_value(val: f64, account_default: i64) -> Result<Option<i64>, Fallback> {
+    if val.is_nan() || val <= 0.0 || val == account_default as f64 {
+        return Ok(None);
+    }
+    let v = val.trunc();
+    if v >= 9_223_372_036_854_775_808.0 {
+        return Err(Fallback::after_write("ActiveModel::RangeError storage_quota"));
+    }
+    Ok(Some(v as i64))
+}
+
+/// A `length: { maximum: 255 }` error, after the attribute's others.
+fn push_too_long(errors: &mut Map<String, Value>, attr: &str) {
+    let e = json!({ "attribute": attr, "message": "is too long (maximum is 255 characters)", "type": "too_long" });
+    match errors.get_mut(attr) {
+        Some(Value::Array(a)) => a.push(e),
+        _ => {
+            errors.insert(attr.to_string(), Value::Array(vec![e]));
+        }
+    }
+}
+
+/// An integer column's range check on save (`ActiveModel::RangeError`).
+fn integer_column(v: i64, name: &'static str) -> Result<i32, Fallback> {
+    i32::try_from(v).map_err(|_| Fallback::after_write(name))
+}
+
+/// `String#to_f`: the longest leading float (`1_000`, `1e6`, `.5`), else 0.
+fn ruby_to_f(s: &str) -> f64 {
+    let b = s.trim_start().as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    if matches!(b.first(), Some(b'+' | b'-')) {
+        out.push(b[0] as char);
+        i = 1;
+    }
+    let digits = |i: &mut usize, out: &mut String| {
+        let start = *i;
+        while *i < b.len() {
+            if b[*i].is_ascii_digit() {
+                out.push(b[*i] as char);
+                *i += 1;
+            } else if b[*i] == b'_' && *i > start && *i + 1 < b.len() && b[*i + 1].is_ascii_digit() {
+                *i += 1;
+            } else {
+                break;
+            }
+        }
+        *i > start
+    };
+    let int = digits(&mut i, &mut out);
+    if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+        out.push('.');
+        i += 1;
+        digits(&mut i, &mut out);
+    } else if !int {
+        return 0.0;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut exp = String::from("e");
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            exp.push(b[j] as char);
+            j += 1;
+        }
+        let mut k = j;
+        if digits(&mut k, &mut exp) {
+            out.push_str(&exp);
+        }
+    }
+    out.parse().unwrap_or(0.0)
+}
+
 async fn run_course_update(
     call: Call,
     course: cdb::CourseFull,
@@ -477,6 +553,9 @@ async fn run_course_update(
         settings_yaml: String::new(),
         updated_at: call.ctx.clock.now_naive(),
     };
+    // `save` writes nothing (not even `updated_at`) when no attribute changed
+    let mut unchanged_fields = fields.clone();
+    unchanged_fields.settings_yaml = course.settings.clone().unwrap_or_default();
 
     if cm.contains_key("locale") {
         // Non-English locale fell back above; blank sets nil, "en" sets Some("en").
@@ -541,10 +620,13 @@ async fn run_course_update(
         }
     }
 
+    // `validates :name, :course_code, length: { maximum: 255 }` run after
+    // the `validate` methods, so their errors come last
+    let mut too_long: Vec<&'static str> = Vec::new();
     if !prevent_rename {
         if let Some(name) = get_str("name") {
-            if name.len() > 255 {
-                return Err(Fallback("course name length validation"));
+            if name.chars().count() > 255 {
+                too_long.push("name");
             }
             if fields.name.as_deref() != Some(name.as_str()) {
                 audit_changes.insert("name".into(), json!([fields.name, name]));
@@ -552,8 +634,8 @@ async fn run_course_update(
             }
         }
         if let Some(code) = get_str("course_code") {
-            if code.len() > 255 {
-                return Err(Fallback("course_code length validation"));
+            if code.chars().count() > 255 {
+                too_long.push("course_code");
             }
             if fields.course_code.as_deref() != Some(code.as_str()) {
                 audit_changes.insert("course_code".into(), json!([fields.course_code, code]));
@@ -596,14 +678,12 @@ async fn run_course_update(
 
     if let Some(lic) = get_str("license") {
         let next = if lic.is_empty() { None } else { Some(lic) };
-        if let Some(ref l) = next {
-            if !VALID_LICENSES.contains(&l.as_str()) {
-                return Err(Fallback("course license validation"));
-            }
-        }
+        // `changes` is taken before `before_save :validate_license` turns an
+        // unknown license into "private"
+        let saved = next.clone().map(|l| if VALID_LICENSES.contains(&l.as_str()) { l } else { "private".to_string() });
         if fields.license != next {
             audit_changes.insert("license".into(), json!([fields.license, next]));
-            fields.license = next;
+            fields.license = saved;
         }
     }
 
@@ -1217,14 +1297,11 @@ async fn run_course_update(
     }
     if cm.contains_key("home_page_announcement_limit") {
         let raw_lim = get_str("home_page_announcement_limit").unwrap_or_default();
+        // the integer column casts with `String#to_i`; nothing checks the range
         let next: Option<i32> = if raw_lim.is_empty() {
             None
         } else {
-            let n: i32 = raw_lim.parse().map_err(|_| Fallback("non-int announcement limit"))?;
-            if !(1..=15).contains(&n) {
-                return Err(Fallback("announcement limit range validation"));
-            }
-            Some(n)
+            Some(integer_column(crate::api::paginate::ruby_to_i(&raw_lim), "home_page_announcement_limit")?)
         };
         if fields.home_page_announcement_limit != next {
             audit_changes.insert("home_page_announcement_limit".into(), json!([fields.home_page_announcement_limit, next]));
@@ -1232,21 +1309,18 @@ async fn run_course_update(
         }
     }
     if can_manage_storage {
-        if let Some(mb_s) = get_str("storage_quota_mb") {
-            let mb: i64 = mb_s.parse().map_err(|_| Fallback("non-int storage_quota_mb"))?;
-            if mb < 0 {
-                return Err(Fallback("negative storage_quota_mb"));
-            }
-            let bytes = mb.checked_mul(1_000_000).ok_or(Fallback("storage_quota overflow"))?;
-            if fields.storage_quota != Some(bytes) {
-                audit_changes.insert("storage_quota".into(), json!([fields.storage_quota, bytes]));
-                fields.storage_quota = Some(bytes);
-            }
-        } else if let Some(q_s) = get_str("storage_quota") {
-            let q: i64 = q_s.parse().map_err(|_| Fallback("non-int storage_quota"))?;
-            if fields.storage_quota != Some(q) {
-                audit_changes.insert("storage_quota".into(), json!([fields.storage_quota, q]));
-                fields.storage_quota = Some(q);
+        // `storage_quota_mb=` is `val.to_i.decimal_megabytes`; both go through `storage_quota=`
+        let raw = match (get_str("storage_quota_mb"), get_str("storage_quota")) {
+            (Some(mb), _) => Some(crate::api::paginate::ruby_to_i(&mb) as f64 * 1_000_000.0),
+            (None, Some(q)) => Some(ruby_to_f(&q)),
+            (None, None) => None,
+        };
+        if let Some(val) = raw {
+            let account_default = chain.iter().find_map(|a| a.default_storage_quota).unwrap_or(500_000_000);
+            let next = storage_quota_value(val, account_default)?;
+            if fields.storage_quota != next {
+                audit_changes.insert("storage_quota".into(), json!([fields.storage_quota, next]));
+                fields.storage_quota = next;
             }
         }
     }
@@ -1258,12 +1332,15 @@ async fn run_course_update(
         }
     }
     if cm.contains_key("course_format") {
-        let cf = get_str("course_format").filter(|s| !s.is_empty());
-        if let Some(ref v) = cf {
-            if !matches!(v.as_str(), "on_campus" | "online" | "blended") {
-                return Err(Fallback("course_format validation"));
-            }
+        // `changed_settings` sees the value given; `assert_defaults` then
+        // clears a format it doesn't know
+        let given = get_str("course_format").filter(|s| !s.is_empty());
+        let old_v = yaml_to_json(get_yaml_val(&old_entries, "course_format"));
+        let new_v = given.clone().map_or(Value::Null, Value::String);
+        if old_v != new_v {
+            audit_changes.insert("course_format".into(), json!([old_v, new_v]));
         }
+        let cf = given.filter(|v| matches!(v.as_str(), "on_campus" | "online" | "blended"));
         set_yaml("course_format", cf.map(YamlVal::Str));
     }
 
@@ -1389,6 +1466,9 @@ async fn run_course_update(
         }
     }
 
+    for attr in too_long {
+        push_too_long(&mut errors, attr);
+    }
     if !errors.is_empty() {
         if !api_req && !accept_json {
             return render_web_update_redirect(
@@ -1435,7 +1515,7 @@ async fn run_course_update(
     let event_source = if api_req { "api" } else { "manual" };
 
     if syllabus_changed && syllabus_versioning {
-        let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
         let row = cdb::course_version_row(&mut conn, course.id).await?;
         if row.has_attachment_associations
             || row.tab_configuration.is_some()
@@ -1466,11 +1546,11 @@ async fn run_course_update(
     } else {
         None
     };
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     if lock_announcements_now {
         cdb::lock_course_announcements(&mut tx, course.id, now)
             .await
-            .map_err(|_| Fallback("lock_course_announcements"))?;
+            .map_err(Fallback::after_write)?;
     }
     if let Some(ev_type) = mixed_event_audit {
         let audit_uuid = random_uuid();
@@ -1490,7 +1570,7 @@ async fn run_course_update(
             },
         )
         .await
-        .map_err(|_| Fallback("course audit insert"))?;
+        .map_err(Fallback::after_write)?;
         if !inserted {
             let _ = tx.rollback().await;
             return Err(Fallback::AFTER_WRITE);
@@ -1499,22 +1579,30 @@ async fn run_course_update(
     if let Some(pm) = post_manually_opt {
         cdb::upsert_course_post_policy(&mut tx, course.id, pm, now)
             .await
-            .map_err(|_| Fallback("upsert_course_post_policy"))?;
+            .map_err(Fallback::after_write)?;
     }
     if let Some(bp) = &blueprint {
         apply_blueprint(&mut tx, &course, bp, now).await?;
     }
 
-    cdb::update_course_full(&mut tx, course.id, &fields)
-        .await
-        .map_err(|_| Fallback("update_course_full"))?;
+    let nothing_changed = {
+        let mut f = fields.clone();
+        f.updated_at = unchanged_fields.updated_at;
+        f.allow_student_wiki_edits = unchanged_fields.allow_student_wiki_edits;
+        f == unchanged_fields
+    };
+    if !nothing_changed {
+        cdb::update_course_full(&mut tx, course.id, &fields)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     if syllabus_changed && syllabus_versioning {
         save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, version_leading, now).await?;
     }
     if public_visibility_changed {
         cdb::touch_course_public_content(&mut tx, course.id, course.wiki_id, now)
             .await
-            .map_err(|_| Fallback("touch_course_public_content"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     remove_empty_changes(&mut audit_changes);
@@ -1542,7 +1630,7 @@ async fn run_course_update(
             },
         )
         .await
-        .map_err(|_| Fallback("course audit insert"))?;
+        .map_err(Fallback::after_write)?;
         if !inserted {
             let _ = tx.rollback().await;
             return Err(Fallback::AFTER_WRITE);
@@ -1550,7 +1638,7 @@ async fn run_course_update(
     }
     cdb::touch_user(&mut tx, me, now)
         .await
-        .map_err(|_| Fallback("touch user"))?;
+        .map_err(Fallback::after_write)?;
     // `Course#update_enrollments_later` -> `update_enrolled_users` (after commit)
     let touch_enrolled = fields.name != course.name
         || fields.course_code != course.course_code
@@ -2046,9 +2134,9 @@ pub(crate) async fn recalculate_course_enrollment_states_of(
     let restrict_past = cs.truthy("restrict_student_past_view");
     let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     if cdb::invalidate_course_enrollment_states_of(&mut tx, course_id, kind).await? == 0 {
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        tx.commit().await.map_err(Fallback::after_write)?;
         return Ok(());
     }
     let rows = cdb::course_enrollments_needing_state_calc_of(&mut tx, course_id, kind).await?;
@@ -2363,12 +2451,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = GlobalId::parse(&raw_account) else {
-        return Err(Fallback("create course non-numeric account_id"));
+    let Some(gid) = crate::api::find::plain_id(&raw_account)?.map(GlobalId) else {
+        return Ok(call.error(ApiError::NotFound));
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account_id"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let chain = cdb::account_chain(pool, gid.0).await?;
     let Some(acct) = chain.first() else {
@@ -2656,7 +2741,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             audit_changes.insert("account_id".into(), json!([existing.account_id, new_account_id]));
         }
 
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         let mut fields = CourseUpdateFields {
             name: existing.name.clone(),
             course_code: existing.course_code.clone(),
@@ -2706,7 +2791,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         }
         cdb::update_course_full(&mut tx, existing.id, &fields)
             .await
-            .map_err(|_| Fallback("reactivate course update"))?;
+            .map_err(Fallback::after_write)?;
         if new_account_id != existing.account_id {
             cdb::insert_course_account_associations(
                 &mut tx,
@@ -2717,15 +2802,15 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 now,
             )
             .await
-            .map_err(|_| Fallback("reactivate course_account_associations"))?;
+            .map_err(Fallback::after_write)?;
         }
         cdb::ensure_default_assignment_group(&mut tx, existing.id, new_root_account_id, now)
             .await
-            .map_err(|_| Fallback("ensure_default_assignment_group"))?;
+            .map_err(Fallback::after_write)?;
         if let Some(pm) = post_manually_opt {
             cdb::upsert_course_post_policy_with_root(&mut tx, existing.id, new_root_account_id, pm, now)
                 .await
-                .map_err(|_| Fallback("upsert_course_post_policy"))?;
+                .map_err(Fallback::after_write)?;
         }
         remove_empty_changes(&mut audit_changes);
         if !audit_changes.is_empty() {
@@ -2752,7 +2837,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 },
             )
             .await
-            .map_err(|_| Fallback("course audit insert"))?;
+            .map_err(Fallback::after_write)?;
             if !inserted {
                 let _ = tx.rollback().await;
                 return Err(Fallback::AFTER_WRITE);
@@ -2775,19 +2860,16 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         } else {
             raw_name.replace('\r', "")
         };
-        if name.len() > 255 {
-            return Err(Fallback("course name length validation"));
+        // the length validations run after the `validate` methods
+        let mut too_long: Vec<&'static str> = Vec::new();
+        if name.chars().count() > 255 {
+            too_long.push("name");
         }
         // `changed_settings(@course.changes)` runs before the save, so a
         // course code the save derives isn't in the audit record
         let course_code_given = get_str("course_code").is_some_and(|c| !c.is_empty());
         let course_code = match get_str("course_code") {
-            Some(c) if !c.is_empty() => {
-                if c.len() > 255 {
-                    return Err(Fallback("course_code length validation"));
-                }
-                Some(c)
-            }
+            Some(c) if !c.is_empty() => Some(c),
             _ => Some(derive_course_code(&name)),
         };
 
@@ -2830,8 +2912,8 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             if sis.is_empty() {
                 return Err(Fallback("courses#create blank sis_source_id validation"));
             }
-            if sis.len() > 255 {
-                return Err(Fallback("courses#create sis_source_id length validation"));
+            if sis.chars().count() > 255 {
+                too_long.push("sis_source_id");
             }
             if cdb::sis_course_id_exists_any_state(pool, target_root_id, sis, 0).await? {
                 add_err(
@@ -2946,17 +3028,19 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
 
         // `storage_quota` / `storage_quota_mb` (only if `can_manage_storage`)
         let storage_quota = if can_manage_storage {
-            if let Some(mb_s) = get_str("storage_quota_mb").filter(|s| !s.is_empty()) {
-                let mb: i64 = mb_s.parse().map_err(|_| Fallback("non-int storage_quota_mb"))?;
-                if mb < 0 {
-                    return Err(Fallback("negative storage_quota_mb"));
+            // `storage_quota_mb=` is `val.to_i.decimal_megabytes`; both go through `storage_quota=`
+            let raw = match (get_str("storage_quota_mb"), get_str("storage_quota")) {
+                (Some(mb), _) => Some(crate::api::paginate::ruby_to_i(&mb) as f64 * 1_000_000.0),
+                (None, Some(q)) => Some(ruby_to_f(&q)),
+                (None, None) => None,
+            };
+            match raw {
+                Some(val) => {
+                    let account_default =
+                        target_chain.iter().find_map(|a| a.default_storage_quota).unwrap_or(500_000_000);
+                    storage_quota_value(val, account_default)?
                 }
-                Some(mb.checked_mul(1_000_000).ok_or(Fallback("storage_quota overflow"))?)
-            } else if let Some(q_s) = get_str("storage_quota").filter(|s| !s.is_empty()) {
-                let q: i64 = q_s.parse().map_err(|_| Fallback("non-int storage_quota"))?;
-                Some(q)
-            } else {
-                None
+                None => None,
             }
         } else {
             None
@@ -3065,11 +3149,8 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         let home_page_announcement_limit = if let Some(raw_lim) =
             get_str("home_page_announcement_limit").filter(|s| !s.is_empty())
         {
-            let n: i32 = raw_lim.parse().map_err(|_| Fallback("non-int announcement limit"))?;
-            if !(1..=15).contains(&n) {
-                return Err(Fallback("announcement limit range validation"));
-            }
-            Some(n)
+            // the integer column casts with `String#to_i`; nothing checks the range
+            Some(integer_column(crate::api::paginate::ruby_to_i(&raw_lim), "home_page_announcement_limit")?)
         } else {
             None
         };
@@ -3166,6 +3247,13 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             }
         }
 
+        if course_code.as_deref().is_some_and(|c| c.chars().count() > 255) {
+            too_long.push("course_code");
+        }
+        too_long.sort_by_key(|a| ["name", "sis_source_id", "course_code"].iter().position(|x| x == a));
+        for attr in too_long {
+            push_too_long(&mut errors, attr);
+        }
         if !errors.is_empty() {
             return create_failed(&call, web.as_ref(), json!({ "errors": errors }));
         }
@@ -3210,7 +3298,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             Some(id) => id,
             None => cdb::find_or_create_default_enrollment_term(&mut tx, target_root_id, now)
                 .await
-                .map_err(|_| Fallback("default enrollment term"))?,
+                .map_err(Fallback::after_write)?,
         };
         let new_id = cdb::insert_course(
             &mut tx,
@@ -3261,10 +3349,10 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             },
         )
         .await
-        .map_err(|_| Fallback("insert_course"))?;
+        .map_err(Fallback::after_write)?;
         canvas_db::fuc_tail3_rows::set_new_course_stuck_fields(&mut tx, new_id)
             .await
-            .map_err(|_| Fallback("course stuck_sis_fields"))?;
+            .map_err(Fallback::after_write)?;
 
         if create_version {
             save_syllabus_versions(&mut tx, new_id, None, me, &[], now).await?;
@@ -3278,7 +3366,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             now,
         )
         .await
-        .map_err(|_| Fallback("insert_course_account_associations"))?;
+        .map_err(Fallback::after_write)?;
 
         cdb::upsert_course_post_policy_with_root(
             &mut tx,
@@ -3288,11 +3376,11 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             now,
         )
         .await
-        .map_err(|_| Fallback("insert default post_policy"))?;
+        .map_err(Fallback::after_write)?;
 
         cdb::ensure_default_assignment_group(&mut tx, new_id, target_root_id, now)
             .await
-            .map_err(|_| Fallback("insert default assignment_group"))?;
+            .map_err(Fallback::after_write)?;
 
         // ActiveSupport JSON escapes HTML entities
         let audit_data = Value::Object(audit_changes)
@@ -3317,7 +3405,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             },
         )
         .await
-        .map_err(|_| Fallback("course audit insert"))?;
+        .map_err(Fallback::after_write)?;
         if !inserted {
             let _ = tx.rollback().await;
             return Err(Fallback::AFTER_WRITE);
@@ -3822,7 +3910,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
             )));
         }
         let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         if has_enrollments {
             // `update_enrolled_users` in the course's before_save
             let user_ids = cdb::delete_course_enrollments(&mut tx, course.id).await?;
@@ -3833,7 +3921,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         }
         cdb::delete_course_in_tx(&mut tx, course.id, now)
             .await
-            .map_err(|_| Fallback("delete_course_in_tx"))?;
+            .map_err(Fallback::after_write)?;
         let audit_uuid = random_uuid();
         let req_id = random_uuid();
         let inserted = cdb::insert_course_audit_record(
@@ -3851,14 +3939,14 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
             },
         )
         .await
-        .map_err(|_| Fallback("course audit insert"))?;
+        .map_err(Fallback::after_write)?;
         if !inserted {
             let _ = tx.rollback().await;
             return Err(Fallback::AFTER_WRITE);
         }
         cdb::touch_user(&mut tx, me, now)
             .await
-            .map_err(|_| Fallback("touch user"))?;
+            .map_err(Fallback::after_write)?;
         tx.commit().await.map_err(crate::api::Fallback::after_write)?;
         if has_enrollments {
             // the after_commit enrollment and user touches
@@ -3984,12 +4072,9 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = GlobalId::parse(&raw_account) else {
-        return Err(Fallback("batch_update non-numeric account_id"));
+    let Some(gid) = crate::api::find::plain_id(&raw_account)?.map(GlobalId) else {
+        return Ok(call.error(ApiError::NotFound));
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account_id"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let chain = cdb::account_chain(pool, gid.0).await?;
     if chain.first().is_none() {
@@ -4072,7 +4157,7 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let mut prog = progress::create(&mut conn, "course_batch_update", "Account", gid.0, None, now)
         .await
         .map_err(Fallback::after_write)?;
@@ -4265,12 +4350,12 @@ async fn reset_course(
     let fresh_uuid = crate::file_store::generate_uuid();
     let workflow_state = if src.has_admins { "claimed" } else { "created" };
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let (new_id, user_ids) = cdb::reset_course_content(
         &mut tx, course.id, course.root_account_id, &chain, workflow_state, reset_uuid, &fresh_uuid, now,
     )
     .await
-    .map_err(|_| Fallback("reset_course_content"))?;
+    .map_err(Fallback::after_write)?;
     let req_id = crate::routes::courses::settings::random_uuid();
     for (cid, event, data) in [
         (new_id, "reset_from", json!({ "reset_from": course.id })),
@@ -4293,7 +4378,7 @@ async fn reset_course(
             },
         )
         .await
-        .map_err(|_| Fallback("reset_content audit insert"))?;
+        .map_err(Fallback::after_write)?;
         if !inserted {
             let _ = tx.rollback().await;
             return Err(Fallback::AFTER_WRITE);
@@ -4404,10 +4489,10 @@ async fn handle_course_event_only(
             if !api_req {
                 return Err(Fallback("web course event response"));
             }
-            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
                 .await
-                .map_err(|_| Fallback("update workflow_state"))?;
+                .map_err(Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
             let inserted = cdb::insert_course_audit_record(
@@ -4425,7 +4510,7 @@ async fn handle_course_event_only(
                 },
             )
             .await
-            .map_err(|_| Fallback("course audit insert"))?;
+            .map_err(Fallback::after_write)?;
             if !inserted {
                 let _ = tx.rollback().await;
                 return Err(Fallback::AFTER_WRITE);

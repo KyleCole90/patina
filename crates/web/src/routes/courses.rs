@@ -610,6 +610,32 @@ pub(crate) async fn load_course_json_flags(
     Ok(())
 }
 
+/// A flag lookup that raised: a failed statement is Rails' 500 (and its
+/// `ErrorReport`); a flag the port can't decide yet goes to Rails.
+pub(crate) fn flag_error(e: canvas_flags::EvalError) -> Fallback {
+    match e {
+        canvas_flags::EvalError::Unported(what) => Fallback(what),
+        canvas_flags::EvalError::Db(e) => Fallback::after_write(e),
+    }
+}
+
+/// `get_context`'s `api_find(Course.active, params[:course_id])` for a page:
+/// the course's id, or the `RecordNotFound` 404 page.
+pub(crate) async fn page_course_id(
+    req: &crate::page::Req,
+    raw: &str,
+    headers: &axum::http::HeaderMap,
+    active_tab: Option<&'static str>,
+) -> Result<Result<i64, Response>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    if let Some(id) = crate::api::find::course_id_in(&req.ctx, raw).await?
+        && cdb::course_by_id(pool, id).await?.is_some_and(|c| c.workflow_state != "deleted")
+    {
+        return Ok(Ok(id));
+    }
+    crate::page::error_pages::not_found_page(req, headers, active_tab).await.map(Err)
+}
+
 impl From<Unported> for Fallback {
     fn from(Unported(why): Unported) -> Fallback {
         Fallback(why)

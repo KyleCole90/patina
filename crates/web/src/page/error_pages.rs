@@ -272,7 +272,7 @@ pub async fn exception_page(
 /// `ErrorReport` (404s write none), `session[:last_error_id] = nil`, and
 /// `shared/errors/404_message` in the application layout, or for an XHR
 /// `render_xhr_exception`'s JSON.
-pub async fn record_not_found(
+pub async fn not_found_page(
     req: &crate::page::Req,
     headers: &axum::http::HeaderMap,
     active_tab: Option<&'static str>,

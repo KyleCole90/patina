@@ -61,7 +61,8 @@ pub async fn course_statistics(
         })
         .await;
     }
-    page::serve(app, req, move |r| course_statistics_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| course_statistics_page(r, course_id, headers)).await
 }
 
 pub async fn course_copy_get(
@@ -69,7 +70,8 @@ pub async fn course_copy_get(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| course_copy_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| course_copy_page(r, course_id, headers)).await
 }
 
 pub async fn course_copy_post(
@@ -300,7 +302,8 @@ pub async fn group_user_services(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| group_user_services_page(r, group_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| group_user_services_page(r, group_id, headers)).await
 }
 
 // ============================================================================
@@ -338,15 +341,16 @@ async fn course_statistics_json_action(
     Ok(call.json(Value::Null))
 }
 
-async fn course_statistics_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("statistics format suffix"));
     }
-    let cid: i64 = raw_course
-        .parse()
-        .map_err(|_| Fallback("non-numeric course_id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let l = shell.locale.as_str();
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -356,9 +360,7 @@ async fn course_statistics_page(mut req: Req, raw_course: String) -> Result<Resp
         return Err(Fallback("statistics not authorized"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
+    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     let stats = cdb::course_statistics_counts(pool, cid).await?;
     if stats.media_file_count > 0 || stats.has_quizzes {
         // Quiz question count deserializes YAML quiz_data; let Rails compute when quizzes exist.
@@ -544,24 +546,23 @@ fn format_size_mb(bytes: i64) -> String {
 // GET / POST /courses/:course_id/copy (`courses#copy` & `courses#copy_course`)
 // ============================================================================
 
-async fn course_copy_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("courses#copy format suffix"));
     }
-    let cid: i64 = raw_course
-        .parse()
-        .map_err(|_| Fallback("non-numeric course_id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = CourseShell::load_any_root(&req, &shell, cid, COPY_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("courses#copy not authorized"));
     }
 
     let pool = req.ctx.app.db.default_pool();
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
+    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     let me = shell.user.id;
     let domain_root_id = req.ctx.domain_root_account.id;
     let mcc_id = sdb::manually_created_courses_account_id(pool, domain_root_id).await?;
@@ -582,7 +583,7 @@ async fn course_copy_page(mut req: Req, raw_course: String) -> Result<Response, 
     };
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("courses#copy policy load"))?;
+        .map_err(Fallback::after_write)?;
     let fenv = FlagEnv {
         pool,
         registry: &req.ctx.app.flags,
@@ -618,49 +619,49 @@ async fn course_copy_page(mut req: Req, raw_course: String) -> Result<Response, 
 
     let site_target = FlagTarget::load(&fenv, ContextRef::Account(shell.site_admin))
         .await
-        .map_err(|_| Fallback("courses#copy site flag target"))?
-        .ok_or(Fallback("courses#copy site flag target"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("courses#copy site flag target"))?;
     let root_target = FlagTarget::load(&fenv, ContextRef::Account(course.root_account_id))
         .await
-        .map_err(|_| Fallback("courses#copy root flag target"))?
-        .ok_or(Fallback("courses#copy root flag target"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("courses#copy root flag target"))?;
     let course_target = FlagTarget::load(&fenv, ContextRef::Course(cid))
         .await
-        .map_err(|_| Fallback("courses#copy course flag target"))?
-        .ok_or(Fallback("courses#copy course flag target"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("courses#copy course flag target"))?;
 
     let instui_copy = fenv
         .feature_enabled(&site_target, "instui_for_course_copy_page")
         .await
-        .map_err(|_| Fallback("courses#copy instui_for_course_copy_page flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let quizzes_next_enabled_flag = fenv
         .feature_enabled(&course_target, "quizzes_next")
         .await
-        .map_err(|_| Fallback("courses#copy quizzes_next flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let quizzes_next_allowed_root = fenv
         .feature_allowed(&root_target, "quizzes_next")
         .await
-        .map_err(|_| Fallback("courses#copy quizzes_next allowed"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let new_quizzes_migration_flag = fenv
         .feature_enabled(&root_target, "new_quizzes_migration")
         .await
-        .map_err(|_| Fallback("courses#copy new_quizzes_migration flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let migrate_by_default_flag = fenv
         .feature_enabled(&root_target, "migrate_to_new_quizzes_by_default")
         .await
-        .map_err(|_| Fallback("courses#copy migrate_by_default flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let require_migration_flag = fenv
         .feature_enabled(&root_target, "require_migration_to_new_quizzes")
         .await
-        .map_err(|_| Fallback("courses#copy require_migration flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let bank_migrations_flag = fenv
         .feature_enabled(&site_target, "new_quizzes_bank_migrations")
         .await
-        .map_err(|_| Fallback("courses#copy bank_migrations flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
     let unattached_bank_flag = fenv
         .feature_enabled(&site_target, "new_quizzes_unattached_bank_migrations")
         .await
-        .map_err(|_| Fallback("courses#copy unattached_bank flag"))?;
+        .map_err(crate::routes::courses::flag_error)?;
 
     let has_quiz_lti_tool = if quizzes_next_enabled_flag {
         let chain = cdb::account_chain(pool, course.account_id).await?;
@@ -1073,7 +1074,7 @@ async fn course_copy_post_action(
     let src_abstract_id = sdb::course_abstract_course_id(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();
     let course_uuid = random_uuid();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let new_course_id = cdb::insert_course(
         &mut tx,
         &NewCourseRow {
@@ -1123,23 +1124,23 @@ async fn course_copy_post_action(
         },
     )
     .await
-    .map_err(|_| Fallback("copy_course insert_course"))?;
+    .map_err(Fallback::after_write)?;
 
     if let Some(abs_id) = src_abstract_id {
         sdb::set_course_abstract_course_id(&mut tx, new_course_id, abs_id)
             .await
-            .map_err(|_| Fallback("copy_course set abstract_course_id"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     cdb::insert_course_account_associations(&mut tx, new_course_id, None, target_root_id, &chain_ids, now)
         .await
-        .map_err(|_| Fallback("copy_course account associations"))?;
+        .map_err(Fallback::after_write)?;
     cdb::upsert_course_post_policy_with_root(&mut tx, new_course_id, target_root_id, false, now)
         .await
-        .map_err(|_| Fallback("copy_course post policy"))?;
+        .map_err(Fallback::after_write)?;
     cdb::ensure_default_assignment_group(&mut tx, new_course_id, target_root_id, now)
         .await
-        .map_err(|_| Fallback("copy_course default assignment group"))?;
+        .map_err(Fallback::after_write)?;
 
     let audit_uuid = random_uuid();
     let req_id = random_uuid();
@@ -1158,7 +1159,7 @@ async fn course_copy_post_action(
         },
     )
     .await
-    .map_err(|_| Fallback("copy_course audit insert"))?;
+    .map_err(Fallback::after_write)?;
     if !audit_inserted {
         let _ = tx.rollback().await;
         return Err(Fallback("copy_course auditor partition missing"));
@@ -1166,7 +1167,7 @@ async fn course_copy_post_action(
 
     let sec_id = cdb::find_or_create_default_section(&mut tx, new_course_id, target_root_id, &name, now)
         .await
-        .map_err(|_| Fallback("copy_course default section"))?;
+        .map_err(Fallback::after_write)?;
     cdb::insert_course_account_associations(
         &mut tx,
         new_course_id,
@@ -1176,7 +1177,7 @@ async fn course_copy_post_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("copy_course section associations"))?;
+    .map_err(Fallback::after_write)?;
     let enr_uuid = random_uuid();
     cdb::enroll_teacher_in_new_course(
         &mut tx,
@@ -1190,10 +1191,10 @@ async fn course_copy_post_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("copy_course enroll teacher"))?;
+    .map_err(Fallback::after_write)?;
     cdb::touch_user(&mut tx, me, now)
         .await
-        .map_err(|_| Fallback("copy_course touch user"))?;
+        .map_err(Fallback::after_write)?;
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
     let selective = call.params.get("selective_import").is_some_and(param_truthy);
@@ -1301,13 +1302,14 @@ async fn roster_user_page(
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("roster_user format suffix"));
     }
-    let cid: i64 = raw_course
-        .parse()
-        .map_err(|_| Fallback("non-numeric course_id"))?;
     let uid: i64 = raw_id
         .parse()
         .map_err(|_| Fallback("non-numeric user_id"))?;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = CourseShell::load(&req, &shell, cid, super::roster_user::RIGHTS).await?;
     if !ctx.can("read_roster") {
         // `authorized_action(@context, @current_user, :read_roster)`
@@ -1408,7 +1410,7 @@ async fn unenroll_user_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "deleted", None, now).await?;
     estore::upsert_enrollment_state(&mut *tx, e_row.id, e_row.root_account_id, "deleted", None, None, false, now)
         .await?;
@@ -1484,7 +1486,7 @@ async fn conclude_user_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     if is_conclude {
         estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "completed", Some(Some(now)), now).await?;
         estore::upsert_enrollment_state(
@@ -2179,19 +2181,19 @@ async fn enrollment_invitation_action(
 // ============================================================================
 
 
-async fn group_user_services_page(mut req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_group.contains('.') {
         return Err(Fallback("group user_services format suffix"));
     }
-    let gid: i64 = raw_group
-        .parse()
-        .map_err(|_| Fallback("non-numeric group_id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    if cdb::group_by_id(pool, gid).await?.is_none() {
-        return Err(Fallback("group not found"));
-    }
+    // `get_context`: `api_find(Group.active, params[:group_id])`
+    let gid = match crate::api::find::plain_id(&raw_group)? {
+        Some(id) if cdb::group_by_id(pool, id).await?.is_some_and(|g| g.workflow_state != "deleted") => id,
+        _ => return crate::page::error_pages::not_found_page(&req, &headers, None).await,
+    };
+    // write-safety-reset: the 404 above renders a page and writes no rows
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }

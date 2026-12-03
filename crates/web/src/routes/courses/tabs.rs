@@ -104,13 +104,10 @@ async fn user_tabs_action(
     let target_uid = if raw_user == "self" {
         me
     } else {
-        let Some(gid) = GlobalId::parse(&raw_user) else {
-            return Err(Fallback("tabs user non-numeric id"));
-        };
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard user id"));
+        match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &raw_user).await? {
+            Some(id) => id,
+            None => return Ok(call.error(ApiError::NotFound)),
         }
-        gid.0
     };
 
     let facts = cdb::load_user_tabs_facts(pool, target_uid, call.ctx.domain_root_account.id).await?;
@@ -434,12 +431,9 @@ async fn account_tabs_action(
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = GlobalId::parse(&raw_account) else {
-        return Err(Fallback("tabs account non-numeric id"));
+    let Some(gid) = crate::api::find::plain_id(&raw_account)?.map(GlobalId) else {
+        return Ok(call.error(ApiError::NotFound));
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account id"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let Some(account) = ndb::account(pool, gid.0).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -564,12 +558,9 @@ async fn group_tabs_action(
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = GlobalId::parse(&raw_group) else {
-        return Err(Fallback("tabs group non-numeric id"));
+    let Some(gid) = crate::api::find::plain_id(&raw_group)?.map(GlobalId) else {
+        return Ok(call.error(ApiError::NotFound));
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard group id"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let Some(group) = cdb::group_by_id(pool, gid.0).await? else {
         return Ok(call.error(ApiError::NotFound));

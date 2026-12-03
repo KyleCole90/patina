@@ -36,7 +36,7 @@ async fn start_scan_action(call: Call, raw_course: String, lang: Option<String>)
     let render = |id: i64, state: &str| {
         call.json(json!({ "id": id, "workflow_state": state, "resources": [], "total_count": 0 }))
     };
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let last = canvas_jobs::progress::last(&mut conn, SCAN_TAG, "Course", course_id).await?;
     drop(conn);
     // `progress.pending? || progress.running?`
@@ -46,7 +46,7 @@ async fn start_scan_action(call: Call, raw_course: String, lang: Option<String>)
     let now = call.ctx.clock.now_naive();
     let shard = canvas_db::default_shard_id(pool).await?;
     let global = shard * 10_000_000_000_000 + course_id;
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let progress = canvas_jobs::progress::create(&mut tx, SCAN_TAG, "Course", course_id, None, now).await?;
     let mut opts = canvas_jobs::ruby::progress_job_options(canvas_jobs::ruby::shard_id_from_default(shard));
     opts.strand = Strand::N(format!("{SCAN_TAG}_{global}"), None);

@@ -350,7 +350,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     let new_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
     let now = call.ctx.clock.now_naive();
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let upd = CourseSettingsUpdate {
         allow_student_forum_attachments: course.allow_student_forum_attachments,
         allow_student_organized_groups,
@@ -365,7 +365,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     };
     cdb::save_course_settings(&mut tx, course.id, &upd)
         .await
-        .map_err(|_| Fallback("save_course_settings"))?;
+        .map_err(Fallback::after_write)?;
 
     super::writes::remove_empty_changes(&mut audit_changes);
     if !audit_changes.is_empty() {
@@ -387,7 +387,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             },
         )
         .await
-        .map_err(|_| Fallback("course audit insert"))?;
+        .map_err(Fallback::after_write)?;
         if !inserted {
             // Month partition doesn't exist; let Rails create it
             let _ = tx.rollback().await;
@@ -523,7 +523,7 @@ async fn new_quizzes_selection_update_action(call: Call, raw: String, lang: Opti
     }
     let encoded = yaml::encode(&YamlVal::Hash(new_entries));
     let pool = call.ctx.app.db.default_pool();
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     cdb::save_course_settings_yaml_only(&mut conn, course.id, &encoded, now)
         .await
         .map_err(crate::api::Fallback::after_write)?;
@@ -735,11 +735,11 @@ pub(crate) async fn flag_enabled(call: &Call, ctx: ContextRef, name: &str) -> Re
     };
     let target = Target::load(&env, ctx)
         .await
-        .map_err(|_| Fallback("feature flag target load"))?
-        .ok_or(Fallback("feature flag target missing"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("feature flag target missing"))?;
     env.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::routes::courses::flag_error)
 }
 
 pub(crate) fn bool_setting(s: &Settings, key: &str, default: bool) -> Result<bool, Fallback> {

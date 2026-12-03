@@ -6,7 +6,6 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::courses_rows as cdb;
 use canvas_db::enrollments_store as estore;
 use canvas_db::feature_flags::ContextRef;
@@ -119,7 +118,8 @@ pub async fn link_validator(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| link_validator_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| link_validator_page(req, course_id, headers)).await
 }
 
 pub async fn course_roster(
@@ -129,16 +129,6 @@ pub async fn course_roster(
 ) -> Response {
     let headers = req.headers().clone();
     page::serve(app, req, move |req| course_roster_page(req, course_id, headers)).await
-}
-
-fn parse_course_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(gid) = GlobalId::parse(raw) else {
-        return Err(Fallback("non-numeric course_id"));
-    };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard course_id"));
-    }
-    Ok(gid.0)
 }
 
 async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool, Fallback> {
@@ -155,18 +145,21 @@ async fn account_flag_enabled(req: &Req, shell: &Shell, account_id: i64, name: &
     };
     let target = FlagTarget::load(&fenv, ContextRef::Account(account_id))
         .await
-        .map_err(|_| Fallback("feature flag target load"))?
-        .ok_or(Fallback("feature flag target missing"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("feature flag target missing"))?;
     fenv.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::routes::courses::flag_error)
 }
 
-async fn link_validator_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let cid = parse_course_id(&raw_course)?;
+async fn link_validator_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     // the page shows no times and reads only the domain root
     let shell = Shell::load_tz(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -226,17 +219,18 @@ async fn link_validator_page(mut req: Req, raw_course: String) -> Result<Respons
 }
 
 async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let cid = parse_course_id(&raw_course)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     // `get_context` finds a course under any root; below, `@context.root_account`
     // is the course's root, `@domain_root_account` the shell's
     let ctx = CourseShell::load_any_root(&req, &shell, cid, ROSTER_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
+    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     if !ctx.can("read_roster") {
         // `render_unauthorized_action`, before `page_has_instui_topnav`
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());

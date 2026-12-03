@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::accounts_ext_rows as aedb;
 use canvas_db::courses_rows as cdb;
@@ -336,7 +335,8 @@ pub async fn course_settings(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| course_settings_page(r, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| course_settings_page(r, id, headers)).await
 }
 
 fn html_escape(s: &str) -> String {
@@ -459,11 +459,11 @@ async fn flag_on(
     };
     let target = FlagTarget::load(&fenv, ctx_ref)
         .await
-        .map_err(|_| Fallback("feature flag target load"))?
-        .ok_or(Fallback("feature flag target missing"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("feature flag target missing"))?;
     fenv.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::routes::courses::flag_error)
 }
 
 /// `Account#self_enrollment_allowed?`: the nearest account with a non-blank
@@ -576,19 +576,15 @@ fn parse_blueprint_restrictions_by_type_json(raw: Option<&str>) -> Value {
     }
 }
 
-async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_id.contains('.') {
         return Err(Fallback("courses#settings format suffix"));
     }
-    let Some(gid) = GlobalId::parse(&raw_id) else {
-        return Err(Fallback("non-numeric course_id"));
-    };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard course_id"));
-    }
-    let cid = gid.0;
-
     let shell = Shell::load_k5_csp(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -605,9 +601,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         return Err(Fallback("courses#settings not authorized"));
     }
 
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
+    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     let elementary_enabled = ctx.elementary_enabled();
     let elementary_subject = ctx.elementary_subject();
     let elementary_homeroom = ctx.elementary_homeroom();
@@ -648,7 +642,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
 
     let turnitin_enabled = aedb::find_plugin_setting(pool, "turnitin")
         .await
-        .map_err(|_| Fallback("turnitin plugin lookup"))?
+        .map_err(Fallback::after_write)?
         .is_some_and(|r| !r.disabled.unwrap_or(false));
     if turnitin_enabled {
         return Err(Fallback("courses#settings turnitin enabled"));
@@ -831,7 +825,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
 
     let grade_export_enabled = aedb::find_plugin_setting(pool, "grade_export")
         .await
-        .map_err(|_| Fallback("grade_export lookup"))?
+        .map_err(Fallback::after_write)?
         .is_some_and(|r| !r.disabled.unwrap_or(false));
     let sis_syncing = account_inherited_bool(&account_chain, "sis_syncing", false);
     let publishing_enabled =
@@ -948,7 +942,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
 
     let app_center_enabled = aedb::find_plugin_setting(pool, "app_center")
         .await
-        .map_err(|_| Fallback("app_center lookup"))?
+        .map_err(Fallback::after_write)?
         .is_some_and(|r| !r.disabled.unwrap_or(false));
 
     let course_gs = if let Some(gs_id) = course.grading_standard_id {

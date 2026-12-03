@@ -80,12 +80,9 @@ async fn api_show_action(
 
     // If account_id is given, validate Account.active first
     let account_id = if let Some(raw_acct) = raw_account {
-        let Some(gid) = GlobalId::parse(&raw_acct) else {
-            return Err(Fallback("api_find account with non-numeric id"));
+        let Some(gid) = crate::api::find::plain_id(&raw_acct)?.map(GlobalId) else {
+            return Ok(call.error(ApiError::NotFound));
         };
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard account id"));
-        }
         let chain = cdb::account_chain(pool, gid.0).await?;
         let Some(acct) = chain.first() else {
             return Ok(call.error(ApiError::NotFound));
@@ -232,16 +229,10 @@ async fn api_user_index_action(call: Call, raw_user: String, lang: Option<String
     let target_uid = if raw_user == "self" {
         me
     } else {
-        let Some(gid) = GlobalId::parse(&raw_user) else {
-            return Err(Fallback("api_find user with non-numeric id"));
-        };
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard user id"));
+        match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &raw_user).await? {
+            Some(id) if cdb::user_exists(pool, id).await? => id,
+            _ => return Ok(call.error(ApiError::NotFound)),
         }
-        if !cdb::user_exists(pool, gid.0).await? {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        gid.0
     };
 
     if target_uid != me {
@@ -571,15 +562,12 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
 
     // Paginate
     let total = groups.len();
-    let page = Page::from_params(params, total).ok_or(Fallback("courses_for_user invalid page"))?;
-    let link = page.link_header(&format!("{}{paginate_path}", call.origin), params);
-    let start = ((page.current - 1) * i128::from(page.per_page)) as usize;
-    let end = (start + page.per_page as usize).min(groups.len());
-    let page_slice = if start < groups.len() {
-        &groups[start..end]
-    } else {
-        &[]
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(page) = Page::from_params(params, total) else {
+        return Ok(call.error(api::ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
     };
+    let link = page.link_header(&format!("{}{paginate_path}", call.origin), params);
+    let page_slice = page.slice(&groups);
 
     if page_slice.is_empty() {
         return Ok(api::with_link(call.json(Value::Array(vec![])), &link));

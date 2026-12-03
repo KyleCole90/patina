@@ -388,11 +388,11 @@ async fn course_flag_enabled(
     };
     let target = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Course(course_id))
         .await
-        .map_err(|_| Fallback("feature flag target load"))?
-        .ok_or(Fallback("feature flag target missing"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("feature flag target missing"))?;
     fenv.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::routes::courses::flag_error)
 }
 
 async fn youtube_migration_page(req: Req, raw_course: String) -> Result<Response, Fallback> {

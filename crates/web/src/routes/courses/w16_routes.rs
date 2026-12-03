@@ -173,7 +173,7 @@ async fn self_unenrollment_action(
         return Err(Fallback("courses#self_unenrollment callbacks"));
     }
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     estore::update_enrollment_workflow_state(&mut *tx, e_row.id, "completed", Some(Some(now)), now).await?;
     estore::upsert_enrollment_state(
         &mut *tx,

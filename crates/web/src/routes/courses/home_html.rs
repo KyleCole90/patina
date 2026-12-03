@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::accounts_ext_rows as aedb;
 use canvas_db::assignments_store as astore;
@@ -175,18 +174,10 @@ pub async fn course_user_services(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| course_user_services_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| course_user_services_page(r, course_id, headers)).await
 }
 
-fn parse_course_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(gid) = GlobalId::parse(raw) else {
-        return Err(Fallback("non-numeric course_id"));
-    };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard course_id"));
-    }
-    Ok(gid.0)
-}
 
 fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -323,11 +314,11 @@ async fn flag_enabled_on(
     };
     let target = FlagTarget::load(&fenv, ctx_ref)
         .await
-        .map_err(|_| Fallback("feature flag target load"))?
-        .ok_or(Fallback("feature flag target missing"))?;
+        .map_err(crate::routes::courses::flag_error)?
+        .ok_or_else(|| Fallback::after_write("feature flag target missing"))?;
     fenv.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::routes::courses::flag_error)
 }
 
 // ============================================================================
@@ -343,7 +334,10 @@ async fn course_show_page(
     if raw_id.contains('.') {
         return Err(Fallback("courses#show format suffix"));
     }
-    let cid = parse_course_id(&raw_id)?;
+    let cid = match super::page_course_id(&req, &raw_id, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let has_reg_success = req.params.get("registration_success").is_some();
     // `embed` only changes the K-5 dashboard (`in_mobile_webview?` has no
     // callers); `invitation` and `verification` are read in `check_invitation`
@@ -368,12 +362,7 @@ async fn course_show_page(
     }
     let shell = Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        if shell.k5_user {
-            return Err(Fallback("k5 user"));
-        }
-        return Err(Fallback("course not found"));
-    };
+    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     if !course.horizon_course {
         let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
@@ -409,7 +398,7 @@ async fn course_show_page(
     // the save's `update_enrolled_users` touches enrollments and users
     let course = if course.workflow_state == "created" {
         let now = req.ctx.clock.now_naive();
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         // write-safety: Rails' rerun finds the course claimed
         cdb::set_course_workflow_state(&mut tx, cid, "claimed", now).await?;
         tx.commit().await.map_err(crate::api::Fallback::after_write)?;
@@ -1208,7 +1197,7 @@ async fn course_show_page(
         let post_to_sis = crate::page::sis_grade_export_enabled(&req, &shell, Some(cid), course.account_id).await?;
         let publish_final_grade = aedb::find_plugin_setting(pool, "grade_export")
             .await
-            .map_err(|_| Fallback("grade_export plugin lookup"))?
+            .map_err(Fallback::after_write)?
             .is_some_and(|r| !r.disabled.unwrap_or(false));
         let discussion_checkpoints = flag_enabled_on(
             &req,
@@ -3219,18 +3208,19 @@ fn instructor_change_course_dates_url(locale: &str) -> &'static str {
 }
 
 async fn confirm_action_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let cid = parse_course_id(&raw_course)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let l = shell.locale.as_str();
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
     let ctx = CourseShell::load(&req, &shell, cid, CONFIRM_ACTION_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
+    let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     let default_ev = if matches!(course.workflow_state.as_str(), "claimed" | "created" | "completed") {
         "delete"
     } else {
@@ -3316,9 +3306,12 @@ async fn confirm_action_page(mut req: Req, raw_course: String, headers: axum::ht
 // ============================================================================
 
 async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let cid = parse_course_id(&raw_course)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let l = shell.locale.as_str();
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -3327,7 +3320,7 @@ async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http:
     // `authorized_action` with a list grants on any of them
     if !(ctx.can("manage_students") || ctx.can("allow_course_admin_actions") || ctx.can("read_prior_roster")) {
         let pool = req.ctx.app.db.default_pool();
-        let course = cdb::course_by_id(pool, cid).await?.ok_or(Fallback("course not found"))?;
+        let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
         // `page_has_instui_topnav`
         return crate::routes::groups_collab::pages::render_unauthorized_page(
@@ -3414,10 +3407,13 @@ fn ruby_float(f: f64) -> String {
 // GET /courses/:course_id/user_services (`context#roster_user_services`, 1 req)
 // ============================================================================
 
-async fn course_user_services_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let cid = parse_course_id(&raw_course)?;
+async fn course_user_services_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }

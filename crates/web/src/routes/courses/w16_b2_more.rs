@@ -229,10 +229,10 @@ async fn unconclude_action(
         return Err(Fallback("courses#unconclude course with enrollments"));
     }
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     cdb::unconclude_course_in_tx(&mut tx, course.id, now)
         .await
-        .map_err(|_| Fallback("unconclude_course_in_tx"))?;
+        .map_err(Fallback::after_write)?;
     let audit_uuid = super::settings::random_uuid();
     let req_id = super::settings::random_uuid();
     let inserted = cdb::insert_course_audit_record(
@@ -250,7 +250,7 @@ async fn unconclude_action(
         },
     )
     .await
-    .map_err(|_| Fallback("course audit insert"))?;
+    .map_err(Fallback::after_write)?;
     if !inserted {
         let _ = tx.rollback().await;
         return Err(Fallback("auditor_course_records partition missing"));
