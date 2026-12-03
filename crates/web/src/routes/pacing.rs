@@ -13,6 +13,7 @@ mod compress;
 mod index_page;
 mod presenter;
 mod writes;
+pub(crate) use writes::enqueue_course_pace_publish;
 
 pub(crate) use writes::update_course_pace_module_items;
 

@@ -818,7 +818,7 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     Ok(call.json(json!({ "course_pace": pace_json })))
 }
 
-async fn enqueue_course_pace_publish(
+pub(crate) async fn enqueue_course_pace_publish(
     pool: &canvas_db::PgPool,
     pace_id: i64,
     enrollment_ids: Option<Vec<i64>>,

@@ -11,7 +11,7 @@
 
 mod doc;
 mod helpers;
-mod raised;
+pub(crate) mod raised;
 mod variables;
 mod introspection;
 mod ops_batch2;
