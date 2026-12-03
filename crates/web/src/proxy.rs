@@ -45,9 +45,26 @@ pub async fn forward(State(app): State<AppState>, req: Request) -> Response {
 }
 
 /// Forwards a request a ported handler gave back (`api::Fallback`).
+/// Never for [`crate::api::Fallback::AFTER_WRITE`]: that answers 500 here.
 pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
+    if why == crate::api::Fallback::AFTER_WRITE.0 {
+        return after_write_error(&parts);
+    }
     tracing::info!(fallback = why, method = %parts.method, path = parts.uri.path());
     send(&app.upstream, Request::from_parts(parts, body)).await
+}
+
+/// `rescue_action_in_api` / `rescue_action_in_public` for an error the
+/// database raised: Rails' 500, without the ErrorReport (the database that
+/// failed is the one it would go to).
+fn after_write_error(parts: &Parts) -> Response {
+    tracing::error!(method = %parts.method, path = parts.uri.path(), "500 after a write");
+    if parts.uri.path().starts_with("/api/") {
+        let body = r#"{"errors":[{"message":"An error occurred.","error_code":"internal_server_error"}]}"#;
+        (StatusCode::INTERNAL_SERVER_ERROR, [(header::CONTENT_TYPE, "application/json; charset=utf-8")], body).into_response()
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "Internal Server Error").into_response()
+    }
 }
 
 async fn send(upstream: &Upstream, mut req: Request) -> Response {

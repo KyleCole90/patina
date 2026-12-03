@@ -50,6 +50,19 @@ impl Call {
 #[derive(Debug)]
 pub struct Fallback(pub &'static str);
 
+impl Fallback {
+    /// An error after the handler already wrote rows. Proxying would make
+    /// Rails redo those writes, so `proxy::forward_parts` answers 500
+    /// instead, as Rails does when the same statement raises.
+    pub const AFTER_WRITE: Fallback = Fallback("error after a write");
+
+    /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
+    pub fn after_write(e: impl std::fmt::Debug) -> Fallback {
+        tracing::error!(error = ?e, "error after a write");
+        Fallback::AFTER_WRITE
+    }
+}
+
 impl From<CtxError> for Fallback {
     fn from(e: CtxError) -> Fallback {
         match e {
