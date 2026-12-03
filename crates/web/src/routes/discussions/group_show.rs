@@ -136,10 +136,11 @@ pub(crate) async fn group_topic_show_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, false).await? else {
-        return Err(Fallback("discussion_topics#show topic not found"));
+        return super::pages::group_topic_not_found(&req, &shell, ctx, &headers).await;
     };
     if topic.workflow_state == "deleted" {
-        return Err(Fallback("discussion_topics#show deleted topic redirect"));
+        let loc = format!("{}/groups/{group_id}/discussion_topics", shell.base_url);
+        return super::pages::redirect_with_notice(&req, &headers, &loc, "That topic has been deleted");
     }
     // a graded child topic shares its root's assignment
     let asg = match topic.assignment_id {

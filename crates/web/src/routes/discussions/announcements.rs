@@ -183,8 +183,10 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
     }
 
     // 6. Query announcements + paginate
-    let pre_page = Page::from_params(&call.params, usize::MAX / 4)
-        .ok_or(Fallback("invalid pagination"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(pre_page) = Page::from_params(&call.params, usize::MAX / 4) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
     let (rows_page, total) = ddb::list_announcements(
         pool,
         &AnnouncementsQuery {
@@ -207,8 +209,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
     )
     .await?;
 
-    let page = Page::from_params(&call.params, total as usize)
-        .ok_or(Fallback("invalid pagination"))?;
+    let page = Page { total: total as i64, ..pre_page };
 
     let includes = include_list(&call.params);
     let include_sections = includes.iter().any(|s| s == "sections");

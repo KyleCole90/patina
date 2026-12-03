@@ -212,7 +212,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     let existing_topic = match topic_id {
         Some(tid) => {
             let Some(t) = ddb::find_topic(pool, "Course", course_id, tid, false).await? else {
-                return Err(Fallback("discussion_topics#edit topic not found"));
+                return super::pages::course_topic_not_found(&req, &shell, ctx, &headers, false).await;
             };
             if t.workflow_state == "deleted" {
                 return Err(Fallback("discussion_topics#edit deleted topic"));

@@ -466,6 +466,129 @@ pub(crate) fn redirect_course_tab_disabled(
     Ok(res)
 }
 
+/// `@context.all_discussion_topics.find` raising `RecordNotFound` on a topic
+/// page: `rescue_action_in_public` renders `shared/errors/404_message` in the
+/// context's layout (`in_layout`), with the `js_env` `rce_js_env` set first
+/// (`env`). No `ErrorReport`; `clear_crumbs`; no active tab.
+pub(crate) async fn topic_not_found(
+    req: &Req,
+    shell: &Shell,
+    headers: &header::HeaderMap,
+    mut env: Map<String, Value>,
+    in_layout: impl FnOnce(Page) -> Page,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::SessionHash;
+    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    // `send_broken_content!` reads the referer
+    if hv(header::REFERER).is_some() {
+        return Err(Fallback("discussion 404 page with a referer"));
+    }
+    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("discussion 404 page session state"));
+    }
+    let accept = hv(header::ACCEPT).unwrap_or("*/*");
+    if headers.contains_key("x-requested-with")
+        || !(accept.contains("text/html") || accept.starts_with("*/*"))
+        || req.params.get("embed") == Some("true")
+    {
+        return Err(Fallback("discussion 404 page format"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
+    let l = shell.locale.as_str();
+    let mut p = in_layout(Page {
+        title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        env,
+        content: format!(
+            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
+            html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
+        ),
+        ..Page::default()
+    });
+    p.crumbs.clear();
+    p.crumb_ids.clear();
+    p.context_crumbs = 0;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
+    let mut res = page::render(req, shell, p).await?;
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    sess.delete("flash");
+    let h = res.headers_mut();
+    // the rescue renders outside the action's caching headers
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.remove(header::PRAGMA);
+    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
+}
+
+/// [`topic_not_found`] on a course topic page. `show` is `discussion_topics#show`,
+/// which `STUDENT_VIEW_PAGES` lists with no tab.
+pub(crate) async fn course_topic_not_found(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    headers: &header::HeaderMap,
+    show: bool,
+) -> Result<Response, Fallback> {
+    let env = rce_env_for_course(req, shell, &ctx, ctx.course.id).await?;
+    let student_view = if show { student_view_button(&ctx, None) } else { None };
+    topic_not_found(req, shell, headers, env, move |mut p| {
+        p.student_view_button = student_view;
+        ctx.page(p)
+    })
+    .await
+}
+
+/// [`topic_not_found`] on a group topic page (`ctx` loaded with
+/// `manage_files_add` and `manage_files_edit`).
+pub(crate) async fn group_topic_not_found(
+    req: &Req,
+    shell: &Shell,
+    ctx: page::GroupShell,
+    headers: &header::HeaderMap,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
+    let mut env = Map::new();
+    let base = &shell.base_url;
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: base.split("://").nth(1).unwrap_or(base),
+            has_user: true,
+            context: ctx.rce_context(),
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    topic_not_found(req, shell, headers, env, move |p| ctx.page(p)).await
+}
+
+/// `flash[:notice] = msg; redirect_to loc` from an HTML action.
+pub(crate) fn redirect_with_notice(
+    req: &Req,
+    headers: &header::HeaderMap,
+    loc: &str,
+    msg: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::SessionHash;
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    if !sess.flash_keep_set("notice", msg) {
+        return Err(Fallback("flash redirect flash shape"));
+    }
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::routes::modules::redirect_302(loc, true)?;
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.extensions_mut().insert(page::FlashSwept);
+    Ok(res)
+}
+
 // ============================================================================
 // AnnouncementsController#index
 // ============================================================================
@@ -1768,14 +1891,15 @@ async fn course_topic_show_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
-        return Err(Fallback("discussion_topics#show topic not found"));
+        return course_topic_not_found(&req, &shell, ctx, &headers, true).await;
     };
     // `show`: a horizon course sends non-announcements to its modules
     if ctx.horizon_course() && !topic.is_announcement() {
         return Ok(crate::redirect::found(&format!("{}/courses/{course_id}/modules", shell.base_url)));
     }
     if topic.workflow_state == "deleted" {
-        return Err(Fallback("discussion_topics#show deleted topic redirect"));
+        let loc = format!("{}/courses/{course_id}/discussion_topics", shell.base_url);
+        return redirect_with_notice(&req, &headers, &loc, "That topic has been deleted");
     }
 
     let fenv = flag_env(&req, &shell);
@@ -2458,9 +2582,13 @@ async fn course_topic_insights_inner(
     }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, true).await? else {
-        return Err(Fallback("discussion_topics#insights topic not found"));
+    // `all_discussion_topics.find` finds deleted topics too
+    let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
+        return course_topic_not_found(&req, &shell, ctx, &headers, false).await;
     };
+    if topic.workflow_state == "deleted" {
+        return Err(Fallback("discussion_topics#insights deleted topic"));
+    }
     let fenv = flag_env(&req, &shell);
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
         .await?
@@ -2618,9 +2746,13 @@ async fn group_topic_insights_inner(
     }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, true).await? else {
-        return Err(Fallback("discussion_topics#insights topic not found"));
+    // `all_discussion_topics.find` finds deleted topics too
+    let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, false).await? else {
+        return group_topic_not_found(&req, &shell, ctx, &headers).await;
     };
+    if topic.workflow_state == "deleted" {
+        return Err(Fallback("discussion_topics#insights deleted topic"));
+    }
     let parent_course_id = ctx.parent_course.as_ref().map(|c| c.id);
     let allowed = if topic.is_announcement() {
         false

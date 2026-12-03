@@ -85,8 +85,10 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let pre_page = Page::from_params(&call.params, usize::MAX / 4)
-        .ok_or(Fallback("invalid pagination"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(pre_page) = Page::from_params(&call.params, usize::MAX / 4) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
     let (feeds, total) = ddb::list_external_feeds(
         pool,
         ctx.context_type(),
@@ -95,8 +97,7 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
         page_offset(&pre_page),
     )
     .await?;
-    let page = Page::from_params(&call.params, total as usize)
-        .ok_or(Fallback("invalid pagination"))?;
+    let page = Page { total: total as i64, ..pre_page };
     let ids: Vec<i64> = feeds.iter().map(|f| f.id).collect();
     let counts = ddb::external_feed_entries_counts(pool, &ids).await?;
     let out: Vec<Value> = feeds

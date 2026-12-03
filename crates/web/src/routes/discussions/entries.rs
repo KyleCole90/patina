@@ -318,12 +318,13 @@ pub(crate) async fn entries(
 
     let pool = call.ctx.app.db.default_pool();
     let vids = visible_topic_ids(&call, &ctx, &topic, me).await?;
-    let pre_page = Page::from_params(&call.params, usize::MAX / 4)
-        .ok_or(Fallback("invalid pagination"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(pre_page) = Page::from_params(&call.params, usize::MAX / 4) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
     let (rows, total) =
         ddb::list_root_entries(pool, &vids, pre_page.per_page, page_offset(&pre_page)).await?;
-    let page = Page::from_params(&call.params, total as usize)
-        .ok_or(Fallback("invalid pagination"))?;
+    let page = Page { total: total as i64, ..pre_page };
     let eids: Vec<i64> = rows.iter().map(|e| e.id).collect();
     let mut eargs = EntryArgs::default_for(ctx.kind());
     eargs.no_avatar_fallback = call.params.boolean("no_avatar_fallback");
@@ -369,13 +370,14 @@ pub(crate) async fn replies(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let pre_page = Page::from_params(&call.params, usize::MAX / 4)
-        .ok_or(Fallback("invalid pagination"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(pre_page) = Page::from_params(&call.params, usize::MAX / 4) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
     let (rows, total) =
         ddb::list_reply_entries(pool, parent.id, pre_page.per_page, page_offset(&pre_page))
             .await?;
-    let page = Page::from_params(&call.params, total as usize)
-        .ok_or(Fallback("invalid pagination"))?;
+    let page = Page { total: total as i64, ..pre_page };
     let eids: Vec<i64> = rows.iter().map(|e| e.id).collect();
     let mut eargs = EntryArgs::default_for(ctx.kind());
     eargs.no_avatar_fallback = call.params.boolean("no_avatar_fallback");
@@ -432,8 +434,9 @@ pub(crate) async fn entry_list(
         return Ok(call.error(ApiError::NotFound));
     }
 
-    let page = Page::from_params(&call.params, rows.len())
-        .ok_or(Fallback("invalid pagination"))?;
+    let Some(page) = Page::from_params(&call.params, rows.len()) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
     let slice: Vec<i64> = page.slice(&rows).iter().map(|e| e.id).collect();
 
     let eargs = EntryArgs {

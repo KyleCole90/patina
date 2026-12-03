@@ -100,7 +100,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     let existing_topic = match topic_id {
         Some(tid) => {
             let Some(t) = ddb::find_topic(pool, "Group", group_id, tid, false).await? else {
-                return Err(Fallback("discussion_topics#edit topic not found"));
+                return super::pages::group_topic_not_found(&req, &shell, ctx, &headers).await;
             };
             if t.workflow_state == "deleted" {
                 return Err(Fallback("discussion_topics#edit deleted topic"));

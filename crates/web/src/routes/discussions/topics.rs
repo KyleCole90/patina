@@ -261,8 +261,10 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
         };
 
     // Per-page defaults to 100 in `DiscussionTopicsController#index`!
-    let pre_page = page_with_default_per_page(&call.params, usize::MAX / 4, 100)
-        .ok_or(Fallback("invalid pagination"))?;
+    // `Folio::InvalidPage` for a page below 1 is the API's 404
+    let Some(pre_page) = page_with_default_per_page(&call.params, usize::MAX / 4, 100) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
 
     let (rows_page, total) = ddb::list_context_topics(
         pool,
@@ -284,8 +286,7 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
     )
     .await?;
 
-    let page = page_with_default_per_page(&call.params, total as usize, 100)
-        .ok_or(Fallback("invalid pagination"))?;
+    let page = api::Page { total: total as i64, ..pre_page };
 
     let exclude_cm_locked = call.params.boolean("exclude_context_module_locked_topics");
     let topic_ids: Vec<i64> = rows_page.iter().map(|t| t.id).collect();
