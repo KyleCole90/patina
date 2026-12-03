@@ -1,10 +1,9 @@
 //! `GET /files` (`files#index` -> `react_files` with `@context = @current_user`):
 //! the user's own files plus every pertinent course.
 //!
-//! `get_all_pertinent_contexts` joins courses through enrollments with no
-//! `ORDER BY`, so Rust serves users with at most one enrollment row; the
-//! rest go to Rails. Groups come from Rails' own `current_groups` query (no
-//! `ORDER BY` either), so both read them in the heap's order.
+//! `get_all_pertinent_contexts` joins courses through enrollments, and
+//! `current_groups` reads groups, both with no `ORDER BY`: Rust issues the
+//! same SQL, so both servers read the heap's order.
 
 use axum::extract::{Request, State};
 use axum::response::Response;
@@ -133,12 +132,10 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    let shapes = fdb::user_enrollment_shapes(pool, me).await?;
-    let course_id = match shapes.as_slice() {
-        [] => None,
-        [(cid, ews, cws, es)] if ews == "active" && cws == "available" && es.as_deref() == Some("active") => Some(*cid),
-        _ => return Err(Fallback("files#index user enrollments order")),
-    };
+    // Rails lists a course with two matching enrollments once, where it first appears
+    let mut course_ids = fdb::pertinent_course_ids(pool, me).await?;
+    let mut seen = std::collections::HashSet::new();
+    course_ids.retain(|id| seen.insert(*id));
     let files_v2 = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite")
         && (!shell.flag(Owner::SiteAdmin, "files_a11y_rewrite_toggle")
             || shell.prefs.get("files_ui_version").and_then(|v| v.as_str()) != Some("v1"));
@@ -178,7 +175,7 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
         "root_folder_id": ufolder,
         "root_folder_right": uright,
     }));
-    if let Some(cid) = course_id {
+    for cid in course_ids {
         let extra = &["manage_files_add", "manage_files_edit", "manage_files_delete"];
         let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
         let course_env = canvas_db::page_env_store::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
@@ -211,13 +208,24 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
         }));
     }
     // `current_groups`, then `filter_visible_groups_for_user`: a course's
-    // group shows while the user's enrollment there is current (the one
-    // active enrollment above, in an available course)
-    let groups: Vec<_> = canvas_db::files_groups_rows::current_groups(pool, me)
-        .await?
-        .into_iter()
-        .filter(|g| g.context_type != "Course" || Some(g.context_id) == course_id)
-        .collect();
+    // group shows while one of the user's currentish enrollments there is
+    // neither inactive nor completed, and is an admin's or the course is available
+    let mut groups = canvas_db::files_groups_rows::current_groups(pool, me).await?;
+    if groups.iter().any(|g| g.context_type == "Course") {
+        let ens = fdb::currentish_enrollments(pool, me, req.ctx.clock.now_naive()).await?;
+        if ens.iter().any(|e| !e.state_current) {
+            return Err(Fallback("files#index stale enrollment state"));
+        }
+        groups.retain(|g| {
+            g.context_type != "Course"
+                || ens.iter().any(|e| {
+                    e.course_id == g.context_id
+                        && !matches!(e.state.as_deref(), Some("inactive" | "completed"))
+                        && (matches!(e.enrollment_type.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment")
+                            || e.course_available)
+                })
+        });
+    }
     if !groups.is_empty() {
         let mut scope = FilesScope::default();
         scope.users.push(UserId(me));

@@ -2788,18 +2788,52 @@ pub async fn user_in_limited_access_account(pool: &PgPool, user_id: i64) -> Resu
     Ok(Some(any))
 }
 
-/// The user's enrollments as `get_all_pertinent_contexts` sees them: `(course_id,
-/// enrollment workflow_state, course workflow_state, enrollment_states.state)`.
-pub async fn user_enrollment_shapes(
-    pool: &PgPool,
-    user_id: i64,
-) -> Result<Vec<(i64, String, String, Option<String>)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT e.course_id, e.workflow_state, c.workflow_state, es.state FROM public.enrollments e \
-         JOIN public.courses c ON c.id = e.course_id \
-         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id WHERE e.user_id = $1",
+/// `get_all_pertinent_contexts`' courses for a user: Rails' own `Course Load`
+/// (`.current.active_by_date` through `enrollments` and `enrollment_states`),
+/// with no `ORDER BY`, so both servers read the heap's order. A course
+/// repeats once per matching enrollment.
+pub async fn pertinent_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT \"courses\".id FROM \"public\".\"courses\" INNER JOIN \"public\".\"enrollments\" ON \"enrollments\".\"course_id\" = \"courses\".\"id\" \
+         AND (enrollments.workflow_state<>'deleted') INNER JOIN \"public\".\"enrollment_states\" ON \"enrollment_states\".\"enrollment_id\" = \"enrollments\".\"id\" \
+         WHERE \"enrollments\".\"user_id\" = $1 AND (enrollments.workflow_state='active' AND (courses.workflow_state='available' \
+         OR courses.workflow_state IN ('created', 'claimed') AND enrollments.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment'))) \
+         AND (enrollment_states.state = 'active')",
     )
     .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// One of `cached_currentish_enrollments` (`current_and_invited`) as
+/// `filter_visible_groups_for_user` reads it.
+#[derive(Debug, sqlx::FromRow)]
+pub struct CurrentishEnrollment {
+    pub course_id: i64,
+    pub enrollment_type: String,
+    pub course_available: bool,
+    pub state: Option<String>,
+    /// The stored state is still valid, so Rails' `ensure_current_state` keeps it.
+    pub state_current: bool,
+}
+
+pub async fn currentish_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<CurrentishEnrollment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.course_id, e.type AS enrollment_type, c.workflow_state = 'available' AS course_available, es.state, \
+         COALESCE(es.state_is_current AND es.access_is_current AND (es.state_valid_until IS NULL OR es.state_valid_until > $2), false) AS state_current \
+         FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.user_id = $1 AND (e.workflow_state='active' AND (c.workflow_state='available' OR c.workflow_state IN ('created', 'claimed') \
+         AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')) \
+         OR e.workflow_state='invited' AND (c.workflow_state='available' OR c.workflow_state<>'deleted' \
+         AND e.type IN ('TeacherEnrollment','TaEnrollment','DesignerEnrollment','StudentViewEnrollment')))",
+    )
+    .bind(user_id)
+    .bind(now)
     .fetch_all(pool)
     .await
 }
