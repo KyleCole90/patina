@@ -44,6 +44,7 @@ async fn communication_page(mut req: Req) -> Result<Response, Fallback> {
         features.push("cc_prefs");
         let list = features.join(",");
         let now = req.ctx.clock.now_naive();
+        // write-safety: nothing written when false; Rails' rerun finds it set
         if !canvas_db::users::set_features_used(pool, shell.user.id, &list, now).await? {
             return Err(Fallback("used_feature save with callbacks"));
         }

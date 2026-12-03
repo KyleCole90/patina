@@ -270,7 +270,7 @@ async fn handle_create(
 
     store
         .write(att.id, &sanitized, &file.bytes)
-        .map_err(|_| Fallback("gradebook_uploads local store write"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let pm = PerformableMethod::new(Target::Class("GradebookImporter".into()), "create_from").args(
         vec![
@@ -299,7 +299,7 @@ async fn handle_create(
     let opts = ruby::progress_job_options(shard_id);
     let enqueued = ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("gradebook_uploads enqueue job"))?;
+        .map_err(Fallback::after_write)?;
     if let Some(job_id) = enqueued.id() {
         db::set_progress_delayed_job_id(&mut conn, progress.id, &job_id.to_string(), now).await?;
     }

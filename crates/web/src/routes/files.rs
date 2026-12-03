@@ -3830,7 +3830,7 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 }
                 let stored = store
                     .write(root_att.id, "file_removed.pdf", &placeholder_bytes)
-                    .map_err(|_| Fallback("file_removed local write failed"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
                 // Rails updates `root_attachment` and reloads children separately via
                 // `att.children.find_each`, leaving `@attachment` un-reloaded when it is a copy.
                 let pre_resp = if att.root_attachment_id.is_some() {

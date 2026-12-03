@@ -280,7 +280,7 @@ async fn upload_dispatch(
 
         store
             .write(att.id, &sanitized, &file.bytes)
-            .map_err(|_| Fallback("rubric_upload local store write"))?;
+            .map_err(crate::api::Fallback::after_write)?;
 
         let import = rdb::finalize_rubric_import(pool, import.id, att.id, now).await?;
 
@@ -298,7 +298,7 @@ async fn upload_dispatch(
         let mut conn = pool.acquire().await?;
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("rubric_upload enqueue_ruby_job"))?;
+            .map_err(Fallback::after_write)?;
         drop(conn);
 
         let error_data: Value = match &import.error_data_text {

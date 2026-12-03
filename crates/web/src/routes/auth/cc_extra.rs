@@ -667,7 +667,7 @@ sender_is_class: false\n"
                 now,
             )
             .await
-            .map_err(|_| Fallback("db bulk_reset enqueue error"))?;
+            .map_err(Fallback::after_write)?;
             Ok(call.json(json!({ "scheduled_reset_approximate_count": count })))
         }
     }

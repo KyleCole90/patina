@@ -47,6 +47,7 @@ pub(crate) async fn item_method_override_action(
         Some("put" | "patch") => {
             super::update_item::update_item_action(call, raw_course, raw_id, lang, accept).await
         }
+        // write-safety: the write is in the other arm
         _ => Err(Fallback("POST /modules/items/:id without _method override")),
     }
 }
@@ -937,9 +938,9 @@ pub(crate) async fn update_module_action(
             .await?
             .into_iter()
             .next()
-            .ok_or(Fallback("module vanished after write"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         for prog in mdb::stale_module_progressions(pool, cm.id).await? {
-            let uid = prog.user_id.ok_or(Fallback("progression without user"))?;
+            let uid = prog.user_id.ok_or(crate::api::Fallback::AFTER_WRITE)?;
             if mdb::concluded_enrollment_user(pool, course.id, uid).await? {
                 if prog.current != Some(true) {
                     mdb::mark_progression_current(pool, prog.id).await?;

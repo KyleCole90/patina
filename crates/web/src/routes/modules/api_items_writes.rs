@@ -1060,7 +1060,7 @@ pub(super) async fn update_action(
         render_module_items_json(&call, &course, target_cm_id, &[tag.id], me, now).await?;
     let obj = items
         .pop()
-        .ok_or(Fallback("module_items_api update render missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.json(obj))
 }
 

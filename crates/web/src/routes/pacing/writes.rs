@@ -497,7 +497,7 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     let model = PaceModel::from_row(&created, created_items);
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let pace_json = course_pace_json(
         pool,
@@ -698,7 +698,7 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     let model = PaceModel::from_row(&updated, updated_items);
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let pace_json = course_pace_json(
         pool,
@@ -772,7 +772,7 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     } else {
         let row = db::soft_delete_course_pace(pool, existing.id, now)
             .await?
-            .ok_or(Fallback("deleted course_pace row"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         crate::master_courses::mark_downstream_if_child(
             pool,
             "CoursePace",
@@ -796,7 +796,7 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     let flags = course_flags(&call, &course).await?;
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let model = PaceModel::from_row(&deleted, vec![]);
     let pace_json = course_pace_json(
         pool,
@@ -827,7 +827,7 @@ async fn enqueue_course_pace_publish(
 
     let shard = canvas_db::default_shard_id(pool).await?;
     let global_id = shard * 10_000_000_000_000 + pace_id;
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let progress = canvas_jobs::progress::create(
         &mut tx,
         "course_pace_publish",
@@ -860,7 +860,7 @@ async fn enqueue_course_pace_publish(
         now,
     )
     .await
-    .map_err(|_| Fallback("enqueue course_pace_publish"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(progress)
 }

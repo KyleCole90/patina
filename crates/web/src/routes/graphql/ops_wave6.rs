@@ -2684,8 +2684,9 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
         }
         gw6::update_custom_grade_status(pool, id, name, color, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
     } else {
+        // write-safety-reset: the write is in the other branch
         if active_statuses.len() > 2 {
             return Err(Fallback("graphql: UpsertCustomGradingStatus limit reached"));
         }
@@ -2701,7 +2702,7 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
         };
         gw6::insert_custom_grade_status(pool, root_account_id, req.user_id, name, color, icon, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
     };
 
     let mut status_obj = Map::new();
@@ -2785,7 +2786,7 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
 
     gw6::soft_delete_custom_grade_status(pool, status.id, req.user_id, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let mut payload = Map::new();
     payload.insert("customGradeStatusId".into(), Value::String(status.id.to_string()));
@@ -2847,7 +2848,7 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     let mut item_obj = Map::new();
     item_obj.insert("id".into(), Value::String(row.id.to_string()));
@@ -2891,7 +2892,7 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
     let now = req.call.ctx.clock.now_naive();
     let row = gw6::update_comment_bank_item(pool, existing.id, comment, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let mut item_obj = Map::new();
     item_obj.insert("id".into(), Value::String(row.id.to_string()));
@@ -2929,7 +2930,7 @@ async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: boo
     let now = req.call.ctx.clock.now_naive();
     gw6::soft_delete_comment_bank_item(pool, existing.id, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let mut payload = Map::new();
     payload.insert("commentBankItemId".into(), Value::String(existing.id.to_string()));
@@ -3053,17 +3054,17 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
     let existing = gw6::scheduled_post_for_policy(pool, pp_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     // after_update :remove_scheduled_post when post_manually turns false.
     if !post_manually && prior_manual == Some(true) {
         if let Some(sp) = &existing {
             gw6::delete_scheduled_post(pool, sp.id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
         }
     }
     if sched_on {
@@ -3071,19 +3072,19 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
             (Some((pc, pg)), None) => {
                 gw6::insert_scheduled_post(pool, asgn.id, pp_id, asgn.root_account_id, pc, pg, now)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
             }
             (Some((pc, pg)), Some(sp)) => {
                 if sp.post_comments_at != pc || sp.post_grades_at != pg {
                     gw6::update_scheduled_post(pool, sp.id, pc, pg, now)
                         .await
-                        .map_err(|_| Fallback("graphql: db error"))?;
+                        .map_err(crate::api::Fallback::after_write)?;
                 }
             }
             (None, Some(sp)) => {
                 gw6::delete_scheduled_post(pool, sp.id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
             }
             (None, None) => {}
         }
@@ -3205,15 +3206,16 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
         }
         let updated = gw6::update_rubric_workflow_state(pool, rubric.id, "archived", now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         updated.workflow_state
     } else {
+        // write-safety-reset: the write is in the other branch
         if rubric.workflow_state != "archived" {
             return Err(Fallback("graphql: UpdateRubricArchivedState invalid state transition"));
         }
         let updated = gw6::update_rubric_workflow_state(pool, rubric.id, "active", now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         updated.workflow_state
     };
 
@@ -3266,14 +3268,14 @@ async fn handle_update_learner_dashboard_tab_selection(
     let key = "learner_dashboard_tab_selection";
     ddb::upsert_pref_value(pool, req.user_id, key, None, &yaml::encode(&YVal::Str(tab.to_string())))
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     if !matches!(get_pref_raw_entry(&prefs_pairs, key), Some(YVal::Symbol(s)) if s == "external") {
         set_yaml_pref_key(&mut prefs_pairs, key, YVal::Symbol("external".into()));
         let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
         let now = req.call.ctx.clock.now_naive();
         ddb::update_user_preferences(pool, req.user_id, &dumped, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let mut payload = Map::new();
@@ -3433,7 +3435,7 @@ async fn handle_update_widget_dashboard_layout(
     let encoded = yaml::encode(&YVal::Hash(config_pairs));
     ddb::upsert_pref_value(pool, req.user_id, pref_key, None, &encoded)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let already_ext = matches!(
         get_pref_raw_entry(&prefs_pairs, pref_key),
         Some(YVal::Symbol(s)) if s == "external"
@@ -3443,7 +3445,7 @@ async fn handle_update_widget_dashboard_layout(
         let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
         ddb::update_user_preferences(pool, req.user_id, &dumped, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let out_layout = match &layout_val {
@@ -3558,7 +3560,7 @@ async fn handle_update_announcement_read_state(
 
     dstore::update_stream_item_read_state(pool, "DiscussionTopic", topic.id, req.user_id, new_state)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     dstore::bulk_mark_topic_entries_read_state(
         pool,
         topic.id,
@@ -3569,13 +3571,13 @@ async fn handle_update_announcement_read_state(
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
     let unread_count = if read {
         0
     } else {
         gw6::count_active_discussion_entries(pool, topic.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))? as i32
+            .map_err(crate::api::Fallback::after_write)? as i32
     };
     let upsert = TopicParticipantUpsert {
         topic_id: topic.id,
@@ -3592,7 +3594,7 @@ async fn handle_update_announcement_read_state(
     };
     dstore::upsert_topic_participant(pool, &upsert)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let mut dt_obj = Map::new();
     dt_obj.insert("_id".into(), Value::String(topic.id.to_string()));
@@ -3822,7 +3824,7 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
     let now = req.call.ctx.clock.now_naive();
     gw6::update_score_custom_grade_status(pool, score.id, custom_status_id, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let mut payload = Map::new();
     payload.insert("errors".into(), Value::Null);
@@ -4050,7 +4052,7 @@ async fn handle_create_student_submission_comment(
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: db error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     if let (Some((pr_sub_id, facts)), Some(ar)) = (&pr_submission, &peer_ar) {
         submit_peer_review(req, sub.assignment_id, sub.course_id, *pr_sub_id, facts, ar.assessor_id.unwrap_or(req.user_id), now)
@@ -4071,13 +4073,13 @@ async fn handle_create_student_submission_comment(
             now,
         )
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     }
 
     if inbox {
         let node = super::ops_reads::inbox_comment_node(req, sub.submission_id, Some(cid))
             .await?
-            .ok_or(Fallback("graphql: CreateInboxSubmissionComment comment not visible"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let mut payload = Map::new();
         payload.insert("submissionComment".into(), node);
         payload.insert("errors".into(), Value::Null);

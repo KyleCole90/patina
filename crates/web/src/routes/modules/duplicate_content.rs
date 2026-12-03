@@ -373,7 +373,7 @@ pub(crate) async fn copy_checkpoints(
         let tag = match c.tag.as_str() {
             "reply_to_topic" => cp::REPLY_TO_TOPIC,
             "reply_to_entry" => cp::REPLY_TO_ENTRY,
-            _ => return Err(Fallback("checkpoint duplicate tag")),
+            _ => return Err(crate::api::Fallback::AFTER_WRITE),
         };
         // `dates:` is one "everyone" date when the checkpoint has a due date
         let (due_at, unlock_at, lock_at) = if c.due_at.is_some() { (c.due_at, c.unlock_at, c.lock_at) } else { (None, None, None) };

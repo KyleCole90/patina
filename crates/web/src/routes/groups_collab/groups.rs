@@ -2087,7 +2087,7 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     for uid in user_ids {
         match super::memberships::add_user(&call, &group, &mut perm, uid, Some("invited")).await? {
             Ok((m, _)) => memberships.push(m),
-            Err(_) => return Err(Fallback("group invite membership validation")),
+            Err(_) => return Err(crate::api::Fallback::AFTER_WRITE),
         }
     }
     let rendered = render_memberships_json(&call, &group, &memberships, &[], false).await?;

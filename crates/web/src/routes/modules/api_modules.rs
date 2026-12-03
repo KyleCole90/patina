@@ -179,7 +179,7 @@ async fn relock_action(
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
 
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     for &mid in &to_relock {
         let affected = mdb::relock_module_progressions(&mut conn, mid).await?;
         if affected > 0 && !call.ctx.app.test_mode {
@@ -201,7 +201,7 @@ async fn relock_action(
             };
             canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("relock_progressions enqueue"))?;
+                .map_err(Fallback::after_write)?;
         }
     }
 
@@ -646,7 +646,7 @@ pub(crate) async fn destroy_module_db(
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let deleted = mdb::soft_delete_context_module(&mut tx, cm.id, course.id, now).await?;
 
     if call.ctx.app.test_mode {
@@ -677,7 +677,7 @@ pub(crate) async fn destroy_module_db(
         };
         canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("context_module destroy update_downstreams enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     if !asg_ids.is_empty() && !call.ctx.app.test_mode {
@@ -694,7 +694,7 @@ pub(crate) async fn destroy_module_db(
         );
         canvas_jobs::ruby::enqueue(&mut tx, &slm_job, &slm_opts, now)
             .await
-            .map_err(|_| Fallback("context_module destroy SLM enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     tx.commit().await?;
@@ -771,7 +771,7 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     if call.params.boolean("async") {
         let default_shard = canvas_db::default_shard_id(pool).await?;
         let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         let mut prog = canvas_jobs::progress::create(
             &mut tx,
             "context_module_batch_update",
@@ -820,7 +820,7 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
             now,
         )
         .await
-        .map_err(|_| Fallback("batch_update progress_process_job"))?;
+        .map_err(Fallback::after_write)?;
         prog.delayed_job_id = enqueued.id().map(|id| id.to_string());
         tx.commit().await?;
 
@@ -848,6 +848,7 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
         })));
     }
 
+    // write-safety-reset: the background branch above returns
     if super::course_has_course_paces_setting(&course) {
         return Err(Fallback("batch_update_context_modules with course_paces"));
     }
@@ -924,7 +925,7 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
         }
     }
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     for cm in &found_mods {
         if cm.workflow_state != target_state {
             mdb::update_module_workflow_state(&mut tx, cm.id, target_state, now).await?;

@@ -121,7 +121,7 @@ async fn subscribe(req: &GqlRequest) -> Outcome {
     }
     let after = discussion_fragment(req, topic_id)
         .await?
-        .ok_or(Fallback("graphql: subscribeToDiscussionTopic not found"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut payload = Map::new();
     payload.insert("discussionTopic".into(), Value::Object(after));
     payload.insert("__typename".into(), json!("SubscribeToDiscussionTopicPayload"));

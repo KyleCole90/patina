@@ -181,7 +181,7 @@ async fn set_account_csp_inner(call: Call, account_id: String, al: Option<String
 
     let updated = adb::find_account(pool, account.id)
         .await?
-        .ok_or(Fallback("updated account missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = build_account_csp_json(&call, &updated).await?;
     Ok(call.json(Value::Object(body)))
 }
@@ -236,7 +236,7 @@ async fn set_account_csp_lock_inner(call: Call, account_id: String, al: Option<S
 
     let updated = adb::find_account(pool, account.id)
         .await?
-        .ok_or(Fallback("updated account missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = build_account_csp_json(&call, &updated).await?;
     Ok(call.json(Value::Object(body)))
 }
@@ -551,7 +551,7 @@ async fn set_course_csp_inner(call: Call, course_id: String, al: Option<String>)
     .await?;
     let updated = edb::find_course_csp(pool, course.id)
         .await?
-        .ok_or(Fallback("updated course missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = build_course_csp_json(&call, &updated).await?;
     Ok(call.json(Value::Object(body)))
 }

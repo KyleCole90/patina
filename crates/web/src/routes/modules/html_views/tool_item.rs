@@ -70,6 +70,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     let now = req.ctx.clock.now_naive();
     if let Some(p) = super::super::progression::evaluate_for(pool, &mut perm, &course, &cm, me, now).await? {
         if p.collapsed == Some(true) {
+            // write-safety: Rails' uncollapse! finds it uncollapsed
             mdb::update_progression_collapsed(pool, p.id, false, now).await?;
         }
     }

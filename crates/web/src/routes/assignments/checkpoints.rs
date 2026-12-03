@@ -98,7 +98,7 @@ pub(crate) async fn create_discussion_checkpoint(
         },
     )
     .await?;
-    let attrs = av::load_attrs(pool, id).await.map_err(|_| Fallback("checkpoint version yaml"))?;
+    let attrs = av::load_attrs(pool, id).await.map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, id, &attrs.new_record_version_yaml(), now).await?;
     tx.commit().await?;
@@ -126,7 +126,7 @@ pub(crate) async fn create_discussion_checkpoint(
     }
     if !lead.is_empty() {
         cdb::update_checkpoint_parent(pool, parent_id, input.only_visible, all_day, all_day_date, now).await?;
-        let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
+        let attrs = av::load_attrs(pool, parent_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&lead), now).await?;
         tx.commit().await?;
@@ -224,7 +224,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
     }
     let c = cdb::checkpoint_pair(pool, parent_id, input.tag)
         .await?
-        .ok_or(Fallback("checkpoint update missing checkpoint"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     // `attribute_changed?`: blank equals blank
     let blank_s = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
     let differs_s = |a: &Option<String>, b: &Option<String>| a != b && !(blank_s(a) && blank_s(b));
@@ -307,7 +307,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
     let parent_visibility_changed = ov_was != Some(input.only_visible);
     if parent_visibility_changed {
         cdb::update_checkpoint_parent(pool, parent_id, input.only_visible, all_day_was, all_day_date_was, now).await?;
-        let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
+        let attrs = av::load_attrs(pool, parent_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&["only_visible_to_overrides", "has_sub_assignments", "due_at"]), now).await?;
         tx.commit().await?;
@@ -327,7 +327,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
     }
     if changed {
         cdb::update_checkpoint(pool, c.id, &ch, now).await?;
-        let attrs = av::load_attrs(pool, c.id).await.map_err(|_| Fallback("checkpoint version yaml"))?;
+        let attrs = av::load_attrs(pool, c.id).await.map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, c.id, &attrs.version_yaml(&lead), now).await?;
         tx.commit().await?;
@@ -339,10 +339,10 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
         for sid in store::assignment_submission_ids(pool, c.id).await? {
             canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, true, "MISSING", now)
                 .await
-                .map_err(|_| Fallback("checkpoint submission re-save"))?;
+                .map_err(crate::api::Fallback::after_write)?;
         }
     } else if points_changed {
-        return Err(Fallback("checkpoint points re-save job"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     }
     let workflow = ch.workflow_state.clone().unwrap_or_else(|| c.c_workflow_state.clone());
     if due_changed {
@@ -575,7 +575,7 @@ async fn insert_override(
     if let Some(ids) = students {
         cdb::insert_override_students(pool, assignment_id, id, ids, root_account_id, now).await?;
     }
-    let attrs = av::load_override_attrs(pool, id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
+    let attrs = av::load_override_attrs(pool, id).await.map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_typed_version(&mut tx, "AssignmentOverride", id, &attrs.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
     tx.commit().await?;
@@ -634,7 +634,7 @@ async fn destroy_override(pool: &canvas_db::PgPool, override_id: i64, via: Optio
         return Ok(());
     }
     cdb::soft_delete_override(pool, override_id, assignment_id, version, now).await?;
-    let attrs = av::load_override_attrs(pool, override_id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
+    let attrs = av::load_override_attrs(pool, override_id).await.map_err(crate::api::Fallback::after_write)?;
     let mut lead: Vec<&str> = via.into_iter().collect();
     lead.extend(["workflow_state", "assignment_version", "quiz_id"]);
     // `set_title_if_needed` reads a set's name
@@ -806,7 +806,7 @@ async fn save_override_dates(
     let before = av::load_override_attrs(pool, row.id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
     if dates_changed || row.assignment_version != Some(version) {
         cdb::update_override_dates(pool, row.id, overridden, due_at, all_day, all_day_date, unlock_at, lock_at, version, now).await?;
-        let after = av::load_override_attrs(pool, row.id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
+        let after = av::load_override_attrs(pool, row.id).await.map_err(crate::api::Fallback::after_write)?;
         if !before.same_except_updated_at(&after) {
             let mut tx = pool.begin().await?;
             let lead = override_update_lead(o.set_type, shell, o.absent);

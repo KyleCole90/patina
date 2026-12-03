@@ -561,7 +561,7 @@ async fn gradebook_csv_enqueue(
         now,
     )
     .await
-    .map_err(|_| Fallback("gradebook_csvs#create enqueue"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(json!({ "attachment_id": att.id, "progress_id": progress.id, "filename": filename })))
 }

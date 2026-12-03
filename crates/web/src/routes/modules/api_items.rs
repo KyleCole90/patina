@@ -1094,7 +1094,7 @@ pub(crate) async fn destroy_tag_db(
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
     let course_gid = default_shard * 10_000_000_000_000 + course.id;
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     mdb::update_module_completion_requirements(&mut tx, cm_id, new_reqs_yaml.as_deref(), now)
         .await?;
     let deleted = mdb::soft_delete_content_tag(&mut tx, tag.id, now).await?;
@@ -1121,7 +1121,7 @@ pub(crate) async fn destroy_tag_db(
             let _ = &mut slm_job;
             canvas_jobs::ruby::enqueue(&mut tx, &slm_job, &slm_opts, now)
                 .await
-                .map_err(|_| Fallback("content_tag destroy SLM enqueue"))?;
+                .map_err(Fallback::after_write)?;
         }
     }
 
@@ -1637,7 +1637,7 @@ async fn duplicate_action(
             // `quiz_lti` is false without a selected `content_type`
             .map(|(id, pos)| json!({ "content_tag": { "id": id, "position": pos, "quiz_lti": false } }))
             .collect();
-        body.as_object_mut().ok_or(Fallback("tag json"))?.insert("new_positions".into(), Value::Array(positions));
+        body.as_object_mut().ok_or(crate::api::Fallback::AFTER_WRITE)?.insert("new_positions".into(), Value::Array(positions));
         Ok::<Value, Fallback>(body)
     }
     .await;

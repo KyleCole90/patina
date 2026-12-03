@@ -1347,7 +1347,7 @@ async fn api_update_action(
             } else {
                 let s = sg::load_submission_by_id(pool, target_sub_id)
                     .await?
-                    .ok_or(Fallback("submissions_api#update reload target sub"))?;
+                    .ok_or(crate::api::Fallback::AFTER_WRITE)?;
                 (None, vec![s])
             };
 
@@ -1563,7 +1563,7 @@ pub(crate) async fn enqueue_submission_save_jobs(
     };
     enqueue(&mut conn, &clear_job, &clear_opts, now)
         .await
-        .map_err(|_| Fallback("submissions_api#update enqueue clear_todo_list_cache"))?;
+        .map_err(Fallback::after_write)?;
 
     let mut seen = std::collections::HashSet::with_capacity(sub_ids.len());
     for &sub_id in sub_ids {
@@ -1582,7 +1582,7 @@ pub(crate) async fn enqueue_submission_save_jobs(
         };
         enqueue(&mut conn, &mod_job, &mod_opts, now)
             .await
-            .map_err(|_| Fallback("submissions_api#update enqueue context_module_action"))?;
+            .map_err(Fallback::after_write)?;
     }
     Ok(())
 }
@@ -1634,12 +1634,14 @@ pub(crate) async fn ensure_provisional_grade(
             }
             if let Some(g) = graders.iter().find(|g| g.user_id == scorer_id) {
                 if !g.slot_taken {
+                    // write-safety: Rails' rerun finds the slot taken
                     sgdb::update_moderation_grader_slot(pool, g.id, true, now).await?;
                 }
             } else {
                 let existing_ids: Vec<String> =
                     graders.iter().map(|g| g.anonymous_id.clone()).collect();
                 let anon = sgc::generate_anonymous_id(&existing_ids);
+                // write-safety: Rails' rerun finds the grader
                 sgdb::create_moderation_grader(pool, sga.id, scorer_id, &anon, true, now).await?;
             }
         }
@@ -3191,7 +3193,7 @@ async fn web_comment(
         // `infer_details`: `cached_attachments = attachments.map(&:attributes)`
         let cached = canvas_db::submission_comment_files::attributes_yaml(pool, &[fid])
             .await?
-            .ok_or(Fallback("submissions#update web comment file yaml"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         canvas_db::submission_comment_files::attach(pool, comment_id, &[fid], &cached).await?;
     }
     if attempt.is_some() {
@@ -3423,7 +3425,7 @@ async fn store_comment_file(
             let mut conn = pool.acquire().await?;
             canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("submissions#update web comment file job"))?;
+                .map_err(Fallback::after_write)?;
         }
     }
     Ok(id)

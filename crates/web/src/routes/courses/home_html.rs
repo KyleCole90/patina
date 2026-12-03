@@ -410,10 +410,12 @@ async fn course_show_page(
     let course = if course.workflow_state == "created" {
         let now = req.ctx.clock.now_naive();
         let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        // write-safety: Rails' rerun finds the course claimed
         cdb::set_course_workflow_state(&mut tx, cid, "claimed", now).await?;
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+        // write-safety: the claim above did it; Rails' rerun finds the course claimed
         cdb::touch_course_enrollments_and_users(pool, cid, now).await?;
-        cdb::course_by_id(pool, cid).await?.ok_or(Fallback("course row"))?
+        cdb::course_by_id(pool, cid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?
     } else {
         course
     };
@@ -2638,6 +2640,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
             let p = Policy::new(&facts, f, now);
             let u = UserId(me);
             let acct_u = facts.account_users.iter().any(|au| au.active && au.user == u);
+            // write-safety: a rights check, not a write
             let root_perm = crate::routes::dashboard::page_views::create_courses_right(
                 &p,
                 shell.root.id,
@@ -2646,6 +2649,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
                 true,
                 shell.fake_student(),
             );
+            // write-safety: a rights check, not a write
             let mcc_perm = crate::routes::dashboard::page_views::create_courses_right(
                 &p,
                 mcc_id,

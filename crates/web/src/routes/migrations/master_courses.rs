@@ -1123,7 +1123,7 @@ async fn queue_migration_action(call: Call, cid: String, tid: String) -> Outcome
     let mut conn = pool.acquire().await?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("delayed_jobs enqueue error"))?;
+        .map_err(Fallback::after_write)?;
 
     let users = user_display_map(&call, &mut perm, vec![me_id]).await?;
     let val = serialize_master_migration(pool, &mut mm, now, &users, None, None).await?;

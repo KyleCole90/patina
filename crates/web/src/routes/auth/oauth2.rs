@@ -1002,7 +1002,7 @@ async fn token_action(
                     now,
                 )
                 .await
-                .map_err(|_| Fallback("db error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
                 (Some(plain), None, new_exp)
             }
         } else {
@@ -1057,7 +1057,7 @@ async fn token_action(
                 },
             )
             .await
-            .map_err(|_| Fallback("db insert oauth access_token error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
 
             if is_userinfo_only {
                 (None, None, expires_at)
@@ -1096,7 +1096,7 @@ async fn token_action(
             .collect();
         let Some(tok) = db::find_access_token_by_crypted_refresh(pool, &hashes)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::Fallback::after_write)?
         else {
             return Ok(oauth_error_response(
                 "invalid_grant",
@@ -1128,12 +1128,12 @@ async fn token_action(
         };
         let user = db::find_user(pool, user_id)
             .await
-            .map_err(|_| Fallback("db error"))?
-            .ok_or(Fallback("oauth2 refresh user not found"))?;
+            .map_err(crate::api::Fallback::after_write)?
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let real_user = if let Some(rid) = tok.real_user_id {
             db::find_user(pool, rid)
                 .await
-                .map_err(|_| Fallback("db error"))?
+                .map_err(crate::api::Fallback::after_write)?
         } else {
             None
         };
@@ -1180,7 +1180,7 @@ async fn token_action(
             now,
         )
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
         let body = oauth_token_response_json(
             pool,
@@ -1254,7 +1254,7 @@ async fn destroy_action(
     let now = ctx.clock.now_naive();
     let _ = db::soft_delete_access_token(pool, tok.id, uid, now)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(api_json::Encoding::default().render(StatusCode::OK, json!({})))
 }
 

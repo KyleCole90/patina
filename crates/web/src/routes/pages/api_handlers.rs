@@ -2029,7 +2029,7 @@ pub(crate) async fn revert(
     )
     .await?;
 
-    let raw = new_ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
+    let raw = new_ver.yaml.as_deref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let model = decode_version_yaml(raw)?;
     let user_ids = model.user_id.into_iter().collect();
     let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
@@ -2346,7 +2346,7 @@ pub(crate) async fn accessibility_queue_scan(
         now,
     )
     .await
-    .map_err(|_| Fallback("accessibility_queue_scan enqueue"))?;
+    .map_err(Fallback::after_write)?;
 
     Ok(call.json(a11y_scan_json(&scan, &page, &[])?))
 }

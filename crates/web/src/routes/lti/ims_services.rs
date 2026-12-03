@@ -388,6 +388,7 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
     };
 
     let invalid_grant = |cat: &'static str, msg: &'static str| async {
+        // write-safety: inside a closure that answers right away
         let _ = db::insert_error_report(&call.pool, cat, msg, msg, call.now_naive()).await;
         Ok(call.json(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" })))
     };

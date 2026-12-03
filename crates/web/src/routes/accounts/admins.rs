@@ -757,7 +757,7 @@ async fn remove_account_user_action(
     }
     let row = canvas_db::accounts_ext_rows::account_user_record(pool, admin.id)
         .await?
-        .ok_or(Fallback("account_user vanished"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let t = |d: chrono::NaiveDateTime| d.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     Ok(call.json(json!({ "account_user": {
         "id": row.id,
@@ -939,7 +939,7 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
     }
     let user = canvas_db::users_rows::find_user(pool, target_uid)
         .await?
-        .ok_or(Fallback("add_account_user missing user"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let now = call.ctx.clock.now_naive();
     let au_id = rdb::create_or_reactivate_account_user(
         pool,

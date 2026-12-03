@@ -395,6 +395,7 @@ pub(crate) async fn check_english(
         return Err(Fallback("user locale"));
     }
     if english_only(accept_language, user.browser_locale.as_deref())?
+        // write-safety: Rails' rerun finds browser_locale already set
         && !canvas_db::users::set_browser_locale(pool, id, "en", call.ctx.clock.now_naive())
             .await?
     {

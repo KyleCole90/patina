@@ -371,7 +371,7 @@ async fn llm_criteria_inner(call: Call, raw_course_id: String) -> Outcome {
         now,
     )
     .await
-    .map_err(|_| Fallback("llm_criteria enqueue"))?;
+    .map_err(Fallback::after_write)?;
     drop(conn);
 
     Ok(call.json(progress.json(None, &call.origin)))
@@ -529,7 +529,7 @@ async fn llm_regenerate_criteria_inner(call: Call, raw_course_id: String) -> Out
         now,
     )
     .await
-    .map_err(|_| Fallback("llm_regenerate_criteria enqueue"))?;
+    .map_err(Fallback::after_write)?;
     drop(conn);
 
     Ok(call.json(progress.json(None, &call.origin)))

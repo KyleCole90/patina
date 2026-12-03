@@ -291,7 +291,7 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
         let mut conn = pool.acquire().await?;
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("outcome_proficiency enqueue update_associated_rubrics"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     Ok(call.json(ratings_json(&final_ratings)))

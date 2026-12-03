@@ -1348,7 +1348,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     // Reload rows so serializer sees updated values
     let updated_user = db::find_user(pool, target_id)
         .await?
-        .ok_or(Fallback("updated user vanished"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let rows2 = Rows::load(pool, &need, root_id).await?;
     let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
     extra.avatar_location_plain = location_plain;
@@ -2927,7 +2927,7 @@ async fn expire_mobile_sessions_action(call: Call, path_id: Option<String>) -> O
         let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("expire_mobile_sessions job enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
     Ok(call.json(json!({ "message": "All mobile sessions terminated" })))
 }

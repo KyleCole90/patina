@@ -443,12 +443,14 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
         let can_delete = if sis { ps_manage_sis } else { ps_update };
         if can_delete && (ps_manage_sis || !sdb::has_active_sis_login_in(pool, me, root_id).await?) {
             links.push(format!(
+                // write-safety: a link, not a write
                 "<a href=\"{base}/accounts/{root_id}/users/{target_id}/delete\">Delete from {}</a>",
                 esc(shell.root.name.as_deref().unwrap_or(""))
             ));
         }
     }
     if acct.can("manage_site_settings") {
+        // write-safety: a link, not a write
         links.push(format!("<a class=\"destroy_user_link\" href=\"{base}/api/v1/users/{target_id}\">Delete from ALL accounts</a>"));
         // "Clear User Cache" needs `Canvas::CacheRegister.enabled?`, false
         // under the test config's null cache store

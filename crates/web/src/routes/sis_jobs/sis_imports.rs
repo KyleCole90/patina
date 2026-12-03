@@ -221,7 +221,7 @@ pub(crate) async fn enqueue_sis_batch_job(
     };
     ruby_jobs::enqueue(conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("sis_batch enqueue error"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -606,7 +606,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             .await?;
             store
                 .write(att.id, &sanitized, &payload.bytes)
-                .map_err(|_| Fallback("sis_import local store write"))?;
+                .map_err(crate::api::Fallback::after_write)?;
 
             let batch = db::update_sis_batch(
                 pool,
@@ -644,6 +644,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             return Ok(Some(call.json(items.remove(0))));
         }
 
+        // write-safety-reset: the upload branch above returns
         // Pre-attachment workflow: `initializing` SisBatch + local preflight.
         let Some(Param::Hash(pre_hash)) = call.params.value("pre_attachment") else {
             return Err(Fallback("sis_import non-hash pre_attachment"));
@@ -694,9 +695,9 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
         }
         let pre_bytes = to_bytes(outcome.response.into_body(), 1 << 20)
             .await
-            .map_err(|_| Fallback("sis_import preflight body"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let pre_json: Value = serde_json::from_slice(&pre_bytes)
-            .map_err(|_| Fallback("sis_import preflight json"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         if !api_request {
             db::set_account_current_sis_batch(pool, account.id, batch.id, now).await?;
         }
@@ -1196,7 +1197,7 @@ async fn restore_states_action(call: Call, account_id: String, raw_id: String) -
         now,
     )
     .await
-    .map_err(|_| Fallback("sis_batch restore_states enqueue error"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(p.json(None, &call.origin)))
 }

@@ -1492,7 +1492,7 @@ async fn run_course_update(
         .map_err(|_| Fallback("course audit insert"))?;
         if !inserted {
             let _ = tx.rollback().await;
-            return Err(Fallback("auditor_course_records partition missing"));
+            return Err(Fallback::AFTER_WRITE);
         }
     }
     if let Some(pm) = post_manually_opt {
@@ -1544,7 +1544,7 @@ async fn run_course_update(
         .map_err(|_| Fallback("course audit insert"))?;
         if !inserted {
             let _ = tx.rollback().await;
-            return Err(Fallback("auditor_course_records partition missing"));
+            return Err(Fallback::AFTER_WRITE);
         }
     }
     cdb::touch_user(&mut tx, me, now)
@@ -1557,7 +1557,7 @@ async fn run_course_update(
         || fields.conclude_at != course.conclude_at
         || fields.enrollment_term_id != course.enrollment_term_id
         || fields.workflow_state != course.workflow_state;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     if let Some(bp) = &blueprint {
         if let Some(ref tpl) = bp.existing {
             if bp.destroy_subscriptions {
@@ -2107,7 +2107,7 @@ pub(crate) async fn recalculate_course_enrollment_states_of(
         touch.dedup();
         cdb::touch_users(&mut tx, &touch, now).await?;
     }
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     Ok(())
 }
 
@@ -2753,10 +2753,10 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             .map_err(|_| Fallback("course audit insert"))?;
             if !inserted {
                 let _ = tx.rollback().await;
-                return Err(Fallback("auditor_course_records partition missing"));
+                return Err(Fallback::AFTER_WRITE);
             }
         }
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
         course_id = existing.id;
         course_name_for_section = existing.name.unwrap_or_default();
         course_wf_state = "claimed".into();
@@ -2765,6 +2765,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         effective_homeroom_id = existing.homeroom_course_id;
         effective_sis_batch_id = existing.sis_batch_id;
     } else {
+        // write-safety-reset: the reactivation writes are in the other branch
         // Brand-new course build + validate + callbacks
         let raw_name = get_str("name").unwrap_or_default();
         let name = if raw_name.trim().is_empty() {
@@ -3202,7 +3203,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             }
             None => None,
         };
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         let term_id = match explicit_term_id {
             Some(id) => id,
             None => cdb::find_or_create_default_enrollment_term(&mut tx, target_root_id, now)
@@ -3317,9 +3318,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         .map_err(|_| Fallback("course audit insert"))?;
         if !inserted {
             let _ = tx.rollback().await;
-            return Err(Fallback("auditor_course_records partition missing"));
+            return Err(Fallback::AFTER_WRITE);
         }
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
         if let Some(a) = &syllabus_associations {
             a.apply(&crate::user_content::Req::from(&call), new_id).await?;
         }
@@ -3379,7 +3380,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                     },
                 )
                 .await
-                .map_err(|_| Fallback("insert template content_migration"))?;
+                .map_err(crate::api::Fallback::after_write)?;
                 if let Some(plugin) =
                     crate::routes::migrations::find_migration_plugin("course_copy_importer")
                 {
@@ -3423,18 +3424,18 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             shard_id,
             ..RubyOptions::default()
         };
-        let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+        let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("horizon ingest job enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     // `enroll_me == "true"`
     if enroll_me {
         let role_id = cdb::built_in_role_id(pool, "TeacherEnrollment", target_root_id)
             .await?
-            .ok_or(Fallback("TeacherEnrollment role missing"))?;
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+        let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         let sec_id = cdb::find_or_create_default_section(
             &mut tx,
             course_id,
@@ -3443,7 +3444,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             now,
         )
         .await
-        .map_err(|_| Fallback("create default section"))?;
+        .map_err(crate::api::Fallback::after_write)?;
         cdb::insert_course_account_associations(
             &mut tx,
             course_id,
@@ -3453,7 +3454,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             now,
         )
         .await
-        .map_err(|_| Fallback("section course_account_associations"))?;
+        .map_err(crate::api::Fallback::after_write)?;
         let e_uuid = random_uuid();
         cdb::enroll_teacher_in_new_course(
             &mut tx,
@@ -3467,20 +3468,20 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             now,
         )
         .await
-        .map_err(|_| Fallback("enroll_me teacher enrollment"))?;
+        .map_err(crate::api::Fallback::after_write)?;
         if course_wf_state == "created" {
             cdb::set_course_workflow_state(&mut tx, course_id, "claimed", now)
                 .await
-                .map_err(|_| Fallback("claim course on enroll_me"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             canvas_db::fuc_tail3_rows::bump_course_enrollment_state_locks(&mut tx, course_id)
                 .await
-                .map_err(|_| Fallback("claim course enrollment states"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             course_wf_state = "claimed".into();
         }
         cdb::touch_user(&mut tx, me, now)
             .await
-            .map_err(|_| Fallback("touch user"))?;
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            .map_err(crate::api::Fallback::after_write)?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     }
 
     // `offer` (`api_request? && value_to_boolean(params[:offer])`)
@@ -3502,10 +3503,10 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             )));
         }
         if matches!(course_wf_state.as_str(), "created" | "claimed") {
-            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course_id, "available", now)
                 .await
-                .map_err(|_| Fallback("offer course update"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
             let inserted = cdb::insert_course_audit_record(
@@ -3523,12 +3524,12 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 },
             )
             .await
-            .map_err(|_| Fallback("course publish audit insert"))?;
+            .map_err(crate::api::Fallback::after_write)?;
             if !inserted {
                 let _ = tx.rollback().await;
-                return Err(Fallback("auditor_course_records partition missing"));
+                return Err(crate::api::Fallback::AFTER_WRITE);
             }
-            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            tx.commit().await.map_err(crate::api::Fallback::after_write)?;
         }
     }
 
@@ -3540,7 +3541,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         if let Some(hcid) = effective_homeroom_id {
             let default_shard = canvas_db::default_shard_id(pool).await?;
             let shard_id = shard_id_from_default(default_shard);
-            let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+            let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
             let prog = progress::create(
                 &mut conn,
                 "sync_homeroom_enrollments",
@@ -3550,7 +3551,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 now,
             )
             .await
-            .map_err(|_| Fallback("homeroom progress create"))?;
+            .map_err(crate::api::Fallback::after_write)?;
             let job = RubyJob::PerformableMethod(
                 PerformableMethod::on_record("Course", course_id, "sync_homeroom_enrollments")
                     .arg(RubyValue::ActiveRecord {
@@ -3565,11 +3566,11 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             };
             let enqueued = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("sync_homeroom_enrollments enqueue"))?;
+                .map_err(Fallback::after_write)?;
             let job_id_str = enqueued.id().map(|id| id.to_string());
             cdb::set_progress_user_and_job(&mut conn, prog.id, me, job_id_str.as_deref(), now)
                 .await
-                .map_err(|_| Fallback("homeroom progress update"))?;
+                .map_err(Fallback::after_write)?;
 
             if !effective_homeroom_course {
                 if let Some(linked) = cdb::course_by_id(pool, hcid).await? {
@@ -3600,7 +3601,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                                 &mut conn, course_id, r, s, e, tid, now,
                             )
                             .await
-                            .map_err(|_| Fallback("sync_homeroom_participation"))?;
+                            .map_err(crate::api::Fallback::after_write)?;
                         }
                     }
                 }
@@ -3849,12 +3850,12 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         .map_err(|_| Fallback("course audit insert"))?;
         if !inserted {
             let _ = tx.rollback().await;
-            return Err(Fallback("auditor_course_records partition missing"));
+            return Err(Fallback::AFTER_WRITE);
         }
         cdb::touch_user(&mut tx, me, now)
             .await
             .map_err(|_| Fallback("touch user"))?;
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
         if has_enrollments {
             // the after_commit enrollment and user touches
             cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
@@ -3865,6 +3866,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         return Ok(call.json(json!({ "delete": true })));
     }
 
+    // write-safety-reset: the delete branch above returns
     // `event == "conclude"`
     if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "available") {
         return Err(Fallback("courses#destroy conclude from unexpected state"));
@@ -3900,14 +3902,14 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
             snapshot_assignments = true;
         }
     }
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     cdb::conclude_course_in_tx(&mut tx, course.id, set_gs, now)
         .await
-        .map_err(|_| Fallback("conclude_course_in_tx"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     if snapshot_assignments {
         cdb::set_concluded_assignments_grading_standard(&mut tx, course.id, now)
             .await
-            .map_err(|_| Fallback("set_concluded_assignments_grading_standard"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     let audit_uuid = random_uuid();
@@ -3927,15 +3929,15 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         },
     )
     .await
-    .map_err(|_| Fallback("course audit insert"))?;
+    .map_err(crate::api::Fallback::after_write)?;
     if !inserted {
         let _ = tx.rollback().await;
-        return Err(Fallback("auditor_course_records partition missing"));
+        return Err(Fallback::AFTER_WRITE);
     }
     cdb::touch_user(&mut tx, me, now)
         .await
-        .map_err(|_| Fallback("touch user"))?;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        .map_err(crate::api::Fallback::after_write)?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     if has_enrollments {
         // As Rails runs it: `update_enrollment_states_if_necessary` recalculates
         // every state against the completed course first; `update_enrolled_users`
@@ -4069,10 +4071,10 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
     let mut prog = progress::create(&mut conn, "course_batch_update", "Account", gid.0, None, now)
         .await
-        .map_err(|_| Fallback("progress create"))?;
+        .map_err(Fallback::after_write)?;
     cdb::set_progress_completion(&mut conn, prog.id, 0.0)
         .await
-        .map_err(|_| Fallback("progress completion"))?;
+        .map_err(Fallback::after_write)?;
     prog.completion = Some(0.0);
 
     let job = RubyJob::PerformableMethod(
@@ -4094,11 +4096,11 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     };
     let enqueued = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("batch_update job enqueue"))?;
+        .map_err(Fallback::after_write)?;
     let job_id_str = enqueued.id().map(|id| id.to_string());
     cdb::set_progress_user_and_job(&mut conn, prog.id, me, job_id_str.as_deref(), now)
         .await
-        .map_err(|_| Fallback("progress update"))?;
+        .map_err(Fallback::after_write)?;
     prog.user_id = Some(me);
     prog.delayed_job_id = job_id_str;
 
@@ -4290,12 +4292,12 @@ async fn reset_course(
         .map_err(|_| Fallback("reset_content audit insert"))?;
         if !inserted {
             let _ = tx.rollback().await;
-            return Err(Fallback("auditor_course_records partition missing"));
+            return Err(Fallback::AFTER_WRITE);
         }
     }
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     // after commit: `User.touch_and_clear_cache_keys(user_ids, :enrollments)`
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
     cdb::touch_users(&mut conn, &user_ids, now).await?;
     Ok(Ok(new_id))
 }
@@ -4395,6 +4397,9 @@ async fn handle_course_event_only(
             if course.workflow_state != "available" {
                 return Err(Fallback("claim from non-available state"));
             }
+            if !api_req {
+                return Err(Fallback("web course event response"));
+            }
             let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
             cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
                 .await
@@ -4419,23 +4424,24 @@ async fn handle_course_event_only(
             .map_err(|_| Fallback("course audit insert"))?;
             if !inserted {
                 let _ = tx.rollback().await;
-                return Err(Fallback("auditor_course_records partition missing"));
+                return Err(Fallback::AFTER_WRITE);
             }
-            tx.commit().await.map_err(|_| Fallback("db commit"))?;
-            if api_req {
-                return render_updated_course_json(call, course.id, me).await;
-            }
-            Err(Fallback("web course event response"))
+            tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+            render_updated_course_json(call, course.id, me).await
         }
+        // write-safety-reset: the writes above are in the other arms
         "offer" => {
             if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
                 return Err(Fallback("offer from non-unpublished state"));
             }
+            if !api_req {
+                return Err(Fallback("web course event response"));
+            }
             invite_uninvited_students(&call, course.id).await?;
-            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "available", now)
                 .await
-                .map_err(|_| Fallback("update workflow_state"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
             let inserted = cdb::insert_course_audit_record(
@@ -4453,27 +4459,28 @@ async fn handle_course_event_only(
                 },
             )
             .await
-            .map_err(|_| Fallback("course audit insert"))?;
+            .map_err(crate::api::Fallback::after_write)?;
             if !inserted {
                 let _ = tx.rollback().await;
-                return Err(Fallback("auditor_course_records partition missing"));
+                return Err(Fallback::AFTER_WRITE);
             }
-            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            tx.commit().await.map_err(crate::api::Fallback::after_write)?;
             // `update_enrolled_users`' after_commit touches (a `workflow_state` change)
             cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
-            if api_req {
-                return render_updated_course_json(call, course.id, me).await;
-            }
-            Err(Fallback("web course event response"))
+            render_updated_course_json(call, course.id, me).await
         }
+        // write-safety-reset: the writes above are in the other arms
         "undelete" => {
             if course.workflow_state != "deleted" {
                 return Err(Fallback("undelete non-deleted course"));
             }
-            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            if !api_req {
+                return Err(Fallback("web course event response"));
+            }
+            let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
                 .await
-                .map_err(|_| Fallback("update workflow_state"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
             let inserted = cdb::insert_course_audit_record(
@@ -4491,17 +4498,15 @@ async fn handle_course_event_only(
                 },
             )
             .await
-            .map_err(|_| Fallback("course audit insert"))?;
+            .map_err(crate::api::Fallback::after_write)?;
             if !inserted {
                 let _ = tx.rollback().await;
-                return Err(Fallback("auditor_course_records partition missing"));
+                return Err(Fallback::AFTER_WRITE);
             }
-            tx.commit().await.map_err(|_| Fallback("db commit"))?;
-            if api_req {
-                return render_updated_course_json(call, course.id, me).await;
-            }
-            Err(Fallback("web course event response"))
+            tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+            render_updated_course_json(call, course.id, me).await
         }
+        // write-safety-reset: the writes above are in the other arms
         _ => Err(Fallback("course update state event")),
     }
 }
@@ -4666,7 +4671,7 @@ async fn update_nav_action(
     let now = call.ctx.clock.now_naive();
     cdb::update_course_tab_configuration(pool, course.id, &encoded, now)
         .await
-        .map_err(|_| Fallback("update_course_tab_configuration"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     if accept_json {
         Ok(call.json(json!({ "update_nav": true })))

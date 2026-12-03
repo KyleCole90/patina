@@ -394,12 +394,12 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
         now,
     )
     .await
-    .map_err(|_| Fallback("brand_configs enqueue"))?;
+    .map_err(Fallback::after_write)?;
     Ok(call.json(json!({ "brand_config": json_cfg, "progress": progress_json(&progress, &call.origin) })))
 }
 
 async fn progress_row(conn: &mut canvas_db::PgConnection, id: i64) -> Result<canvas_jobs::progress::Progress, Fallback> {
-    canvas_jobs::progress::find(conn, id).await.map_err(|_| Fallback("database error"))?.ok_or(Fallback("progress row"))
+    canvas_jobs::progress::find(conn, id).await.map_err(Fallback::after_write)?.ok_or(Fallback("progress row"))
 }
 
 fn progress_json(p: &canvas_jobs::progress::Progress, origin: &str) -> Value {
@@ -437,14 +437,15 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
     match action {
         Action::Destroy => {
             english(&call, lang.as_deref()).await?;
-            if let Some(md5) = &old_md5 {
-                bdb::destroy_if_unused(pool, md5).await?;
-            }
             if !session.flash_keep_set("notice", "Theme editor changes have been cancelled.") {
                 return Err(Fallback("brand_configs session flash"));
             }
+            if let Some(md5) = &old_md5 {
+                bdb::destroy_if_unused(pool, md5).await?;
+            }
             redirect(&call, session, before, &format!("{}/accounts/{}/brand_configs", call.origin, account.id))
         }
+        // write-safety-reset: the writes above are in the other arms
         Action::SaveToUserSession => {
             let new = match call.params.value("brand_config_md5") {
                 Some(Param::Str(s)) if s.is_empty() => {
@@ -472,16 +473,17 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
                 ),
                 None => session.set("brand_config", SessionVal::Nil),
             }
+            if session.get("flash").is_some() {
+                return Err(Fallback("brand_configs session flash"));
+            }
             if let Some(md5) = &old_md5
                 && Some(md5) != new_md5.as_ref()
             {
                 bdb::destroy_if_unused(pool, md5).await?;
             }
-            if session.get("flash").is_some() {
-                return Err(Fallback("brand_configs session flash"));
-            }
             redirect(&call, session, before, &format!("{}/accounts/{}/theme_editor", call.origin, account.id))
         }
+        // write-safety-reset: the writes above are in the other arms
         Action::SaveToAccount => {
             english(&call, lang.as_deref()).await?;
             let new_md5 = match (&old, &old_type) {
@@ -499,7 +501,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             let shard = canvas_db::default_shard_id(pool).await?;
             let root_gid = shard * IDS_PER_SHARD + account.resolved_root_account_id();
             let tag = format!("brand_config_regenerate_for_{root_gid}");
-            let mut conn = pool.acquire().await.map_err(|_| Fallback("database error"))?;
+            let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
             let id = bdb::create_progress(&mut conn, account.id, "Account", me, &tag, Some("Regenerating themes..."), now).await?;
             let progress = progress_row(&mut conn, id).await?;
             let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
@@ -518,7 +520,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
                 now,
             )
             .await
-            .map_err(|_| Fallback("brand_configs enqueue"))?;
+            .map_err(Fallback::after_write)?;
             let progress = progress_row(&mut conn, progress.id).await?;
             if let Some(md5) = &account.brand_config_md5 {
                 bdb::destroy_if_unused(pool, md5).await?;

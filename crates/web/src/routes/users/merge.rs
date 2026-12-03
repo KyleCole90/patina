@@ -37,7 +37,7 @@ async fn enqueue(call: &Call, job: PerformableMethod, max_attempts: i32) -> Resu
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &RubyJob::PerformableMethod(job), &opts, call.ctx.clock.now_naive())
         .await
-        .map_err(|_| Fallback("user merge job"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -245,7 +245,7 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
             },
         }
     };
-    let source = db::merge_user(pool, uid).await?.ok_or(Fallback("users#split user"))?;
+    let source = db::merge_user(pool, uid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let restored_row = db::merge_user(pool, restored).await?.ok_or(Fallback("users#split restored user"))?;
 
     // `restore_source_user`: its name and its own `accepted_terms`
@@ -306,7 +306,7 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
     // `users.sort_by(&:short_name).map { |u| user_json(u, @current_user, session) }`
     let mut out = Vec::new();
     for id in [restored, uid] {
-        let u = db::user_basics(pool, id).await?.ok_or(Fallback("users#split user"))?;
+        let u = db::user_basics(pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let short = u.short_name.clone().or(u.name.clone()).unwrap_or_default();
         out.push((
             short.clone(),
@@ -319,9 +319,7 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
             }),
         ));
     }
-    if out[0].0 == out[1].0 {
-        return Err(Fallback("users#split short_name ties"));
-    }
+    // string keys: Ruby's sort is stable here (`core::ruby_sort`), as is this
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Value::Array(out.into_iter().map(|(_, v)| v).collect()))
 }

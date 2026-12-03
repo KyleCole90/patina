@@ -188,7 +188,7 @@ async fn self_unenrollment_action(
     .await?;
     estore::delete_student_allocation_rules(&mut *tx, me, cid).await?;
     estore::touch_user(&mut *tx, me, now).await?;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
     Ok(empty_json_response(StatusCode::OK, xhr))
 }
@@ -262,11 +262,11 @@ async fn re_send_invitations_action(
         shard_id: shard_opt,
         ..canvas_jobs::ruby::RubyOptions::default()
     };
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("courses#re_send_invitations enqueue"))?;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        .map_err(Fallback::after_write)?;
+    tx.commit().await.map_err(Fallback::after_write)?;
 
     let mut res = if wants_json {
         call.json(json!({ "re_sent": true }))

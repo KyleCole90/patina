@@ -358,7 +358,7 @@ pub(crate) async fn accessibility_scan(
     let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
 
     if queued {
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         if let Some(existing) = ddb::find_pending_announcement_a11y_scan(&mut tx, topic.id).await? {
             tx.commit().await?;
             return Ok(call.json(a11y_scan_json(&existing, topic.id, &[])?));
@@ -408,7 +408,7 @@ pub(crate) async fn accessibility_scan(
         };
         canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("a11y queue_scan enqueue"))?;
+            .map_err(Fallback::after_write)?;
         tx.commit().await?;
         return Ok(call.json(a11y_scan_json(&scan, topic.id, &[])?));
     }
@@ -416,10 +416,10 @@ pub(crate) async fn accessibility_scan(
     // Synchronous scan (`call_sync`)
     let site_admin_id = env
         .site_admin_id
-        .ok_or(Fallback("a11y site_admin missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let site_admin_target = Target::load(env, ContextRef::Account(site_admin_id))
         .await?
-        .ok_or(Fallback("a11y site_admin target missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let ga2 = env
         .feature_enabled(&site_admin_target, "a11y_checker_ga2_features")
         .await?;
@@ -429,7 +429,7 @@ pub(crate) async fn accessibility_scan(
         && (acct_a11y || ga2);
 
     let body_html = topic.message.as_deref().unwrap_or("");
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = ddb::upsert_announcement_a11y_scan(
         &mut tx,
         ctx.id(),
@@ -528,7 +528,7 @@ pub(crate) async fn accessibility_scan(
                 };
                 canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("a11y course statistics enqueue"))?;
+                    .map_err(Fallback::after_write)?;
             }
         }
         let active_issues = ddb::list_active_a11y_scan_issues(&mut tx, scan.id).await?;
@@ -731,17 +731,17 @@ pub(crate) async fn topic_accessibility_scan(
         };
         canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("a11y queue_scan enqueue"))?;
+            .map_err(Fallback::after_write)?;
         tx.commit().await?;
         return Ok(call.json(a11y_scan_json_for(&scan, topic.id, is_ann, &[])?));
     }
 
     let site_admin_id = env
         .site_admin_id
-        .ok_or(Fallback("a11y site_admin missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let site_admin_target = Target::load(env, ContextRef::Account(site_admin_id))
         .await?
-        .ok_or(Fallback("a11y site_admin target missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let ga2 = env
         .feature_enabled(&site_admin_target, "a11y_checker_ga2_features")
         .await?;
@@ -751,7 +751,7 @@ pub(crate) async fn topic_accessibility_scan(
         && (acct_a11y || ga2);
 
     let body_html = topic.message.as_deref().unwrap_or("");
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = ddb::upsert_topic_a11y_scan(&mut tx, course_id, root_account_id, &topic, "in_progress", now).await?;
 
     let (final_scan, issues) = if body_html.len() > MAX_A11Y_HTML_SIZE {
@@ -842,7 +842,7 @@ pub(crate) async fn topic_accessibility_scan(
                 };
                 canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("a11y course statistics enqueue"))?;
+                    .map_err(Fallback::after_write)?;
             }
         }
         let active_issues = ddb::list_active_a11y_scan_issues(&mut tx, scan.id).await?;

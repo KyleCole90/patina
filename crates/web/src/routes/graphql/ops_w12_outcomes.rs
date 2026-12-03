@@ -1171,7 +1171,7 @@ async fn import_outcomes(req: &GqlRequest) -> Outcome {
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: ImportOutcomes enqueue"))?;
+    .map_err(Fallback::after_write)?;
 
     let mut body = Map::new();
     body.insert("errors".into(), Value::Null);

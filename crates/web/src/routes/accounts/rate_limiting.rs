@@ -456,7 +456,7 @@ async fn create_action(call: Call, account_id_raw: String, lang: Option<String>)
 
     let row = find_config(pool, account_id, id)
         .await?
-        .ok_or(Fallback("rate_limiting reload created"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.enc.render(StatusCode::CREATED, serialize_config(&row)))
 }
 
@@ -547,7 +547,7 @@ async fn update_action(
 
     let row = find_config(pool, account_id, id)
         .await?
-        .ok_or(Fallback("rate_limiting reload updated"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.json(serialize_config(&row)))
 }
 

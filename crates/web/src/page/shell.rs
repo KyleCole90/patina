@@ -431,6 +431,7 @@ impl Shell {
         let locale = page_locale(req, inferred.locale)?;
         let crumb_locale = page_locale(req, inferred.crumb_locale)?;
         if let Some(l) = inferred.save_browser_locale {
+            // write-safety: Rails' rerun finds browser_locale already set
             if !users::set_browser_locale(pool, locale_user, &l, ctx.clock.now_naive()).await? {
                 return Err(Fallback("browser_locale save with callbacks"));
             }

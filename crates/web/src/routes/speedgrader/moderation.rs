@@ -873,7 +873,7 @@ async fn publish_action(
             let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
             canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("provisional_grades#publish enqueue recompute"))?;
+                .map_err(Fallback::after_write)?;
         }
     }
 

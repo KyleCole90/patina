@@ -111,8 +111,8 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     }
     // after_save :clear_cache (MultiCache); test and development have no cache store
     // `developer_key_json(developer_key, nil, session, Account.site_admin)`
-    let key = store::find(pool, key.id).await?.ok_or(Fallback("developer key vanished"))?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id).ok_or(Fallback("site admin account"))?;
+    let key = store::find(pool, key.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id).ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let binding = store::binding_for(pool, &key, site_admin, &[site_admin]).await?;
     let checks = canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?;
     let opts = Opts {
@@ -126,7 +126,7 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
     let registration_workflow_state = if key.is_lti_key && advantage::root_flag(call, site_admin, "lti_deactivate_registrations").await? {
         match key.lti_registration_id {
             Some(id) => {
-                let r = canvas_db::dev_keys_lti::registration(pool, id).await?.ok_or(Fallback("LTI developer key registration row"))?;
+                let r = canvas_db::dev_keys_lti::registration(pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
                 Some(serde_json::json!(r.workflow_state))
             }
             None => Some(Value::Null),

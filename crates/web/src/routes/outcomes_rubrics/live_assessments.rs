@@ -425,7 +425,7 @@ async fn create_results(
                 let mut conn = pool.acquire().await?;
                 enqueue_ruby_job(&mut conn, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("live_assessments enqueue generate_submissions_for"))?;
+                    .map_err(Fallback::after_write)?;
             } else {
                 for &uid in &grouped_order {
                     let user_results =

@@ -1858,6 +1858,13 @@ async fn classic_quizzes_update_action(
         ));
     }
 
+    // `Assignment#due_at=`'s `all_day_interpretation`, checked before the save
+    if due_changed && quiz.assignment_id.is_some() {
+        let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
+        if tz.as_deref().is_some_and(|z| z != "UTC") {
+            return Err(Fallback("classic quizzes#update all_day in a non-UTC course"));
+        }
+    }
     // `with_versioning(enabled: auto_publish) { @quiz.save! }`
     let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     qdb::update_quiz_full_fields(
@@ -1945,10 +1952,6 @@ async fn classic_quizzes_update_action(
         .await?;
         // `Assignment#due_at=`: `all_day_interpretation` against the dates it had
         if due_changed {
-            let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
-            if tz.as_deref().is_some_and(|z| z != "UTC") {
-                return Err(Fallback("classic quizzes#update all_day in a non-UTC course"));
-            }
             if let Some(a) = &asg_before {
                 let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(
                     new_due_at,
@@ -2004,7 +2007,7 @@ async fn classic_quizzes_update_action(
                 let mut conn = pool.acquire().await?;
                 canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("classic quizzes#update SLM enqueue"))?;
+                    .map_err(Fallback::after_write)?;
             }
         }
     }

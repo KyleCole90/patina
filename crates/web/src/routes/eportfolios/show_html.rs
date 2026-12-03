@@ -168,8 +168,10 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
         }
         let now = e.now();
         let pos = store::next_entry_position(e.pool, cat.id).await?;
+        // write-safety: Rails' rerun finds the new page
         store::create_entry(e.pool, ep.id, cat.id, pos, "New Page", Some(true), Some(true), "new-page", None, now)
             .await?;
+        // write-safety: Rails' rerun finds the new page
         store::touch_eportfolio(e.pool, ep.id, now).await?;
     }
     let mut structure = Vec::with_capacity(cats.len());

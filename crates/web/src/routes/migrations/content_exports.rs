@@ -361,7 +361,7 @@ async fn enqueue_content_export_job_from(
     let mut conn = pool.acquire().await?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("content_export enqueue error"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -1419,6 +1419,6 @@ async fn web_user_create_action(call: Call) -> Outcome {
     let mut conn = pool.acquire().await?;
     ruby_jobs::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
         .await
-        .map_err(|_| Fallback("content_export enqueue error"))?;
+        .map_err(Fallback::after_write)?;
     render_web_export(&call, &perm, &export).await
 }

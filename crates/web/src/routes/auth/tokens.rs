@@ -379,7 +379,7 @@ async fn create_action(call: Call, raw_user_id: String) -> Outcome {
         },
     )
     .await
-    .map_err(|_| Fallback("db insert access_token error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     Ok(call.json(token_json(&row, default_key.id, Some(&full_token), now)))
 }
@@ -487,7 +487,7 @@ async fn update_action(call: Call, raw_user_id: String, raw_id: String) -> Outco
         now,
     )
     .await
-    .map_err(|_| Fallback("db update access_token error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     Ok(call.json(token_json(
         &updated,
@@ -525,7 +525,7 @@ async fn destroy_action(call: Call, raw_user_id: String, raw_id: String) -> Outc
     let now = call.ctx.clock.now_naive();
     let deleted = db::soft_delete_access_token(pool, token.id, target_user_id, now)
         .await
-        .map_err(|_| Fallback("db delete access_token error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     Ok(call.json(token_json(&deleted, default_key_id, None, now)))
 }

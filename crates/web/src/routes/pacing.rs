@@ -364,6 +364,7 @@ pub(crate) async fn resolve_load_and_run_progress(
                 if db::delayed_job_exists(pool, job_id).await? {
                     db::touch_delayed_job_run_at(pool, job_id, now).await?;
                 } else {
+                    // write-safety: the write is in the other branch
                     return Err(Fallback("queued progress with missing delayed_job"));
                 }
             }

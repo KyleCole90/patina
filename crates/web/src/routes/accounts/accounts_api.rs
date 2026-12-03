@@ -761,7 +761,7 @@ async fn manually_created_courses_account_action(call: Call, lang: Option<String
             .await?;
             adb::find_account(pool, new_id)
                 .await?
-                .ok_or(Fallback("created mcc missing"))?
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?
         };
         if setting_id != Some(acct.id) {
             set_setting(
@@ -1663,6 +1663,9 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
+    if new_parent_id.is_some() && k5_changed.is_some() {
+        return Err(Fallback("update_api reparenting with k5 changes"));
+    }
     let now = call.ctx.clock.now_naive();
     if let Some((enable_k5, use_classic)) = k5_changed {
         let desc_ids = adb::all_sub_accounts_recursive_ids(pool, account.id).await?;
@@ -1690,9 +1693,6 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
     } else {
         account.settings.clone()
     };
-    if new_parent_id.is_some() && k5_changed.is_some() {
-        return Err(Fallback("update_api reparenting with k5 changes"));
-    }
 
     adb::update_account_row(
         pool,

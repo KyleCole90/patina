@@ -560,12 +560,12 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         },
     )
     .await
-    .map_err(|_| Fallback("db insert pseudonym error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     // `after_save :update_account_associations_if_account_changed`
     if let Some(u) = db::find_user(pool, target_user_id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::Fallback::after_write)?
         && u.workflow_state != "creation_pending"
         && u.workflow_state != "deleted"
     {
@@ -945,7 +945,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
         now,
     )
     .await
-    .map_err(|_| Fallback("db update pseudonym error"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     let sis_allowed = can_read_or_manage_sis(&call.ctx, updated.account_id, actor_id).await?;
     Ok(call.json(pseudonym_json(&updated, sis_allowed)))
@@ -1042,17 +1042,17 @@ async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api:
 
     let deleted = db::soft_delete_pseudonym(pool, ps.id, now)
         .await
-        .map_err(|_| Fallback("db delete pseudonym error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     if !is_api {
         let raw = canvas_db::users_rows::row_json(pool, "pseudonyms", deleted.id)
             .await
-            .map_err(|_| Fallback("pseudonyms#destroy model json"))?
-            .ok_or(Fallback("pseudonyms#destroy missing row"))?;
+            .map_err(crate::api::Fallback::after_write)?
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let Value::Object(mut m) = serde_json::from_str::<Value>(&raw)
-            .map_err(|_| Fallback("pseudonyms#destroy parse json"))?
+            .map_err(crate::api::Fallback::after_write)?
         else {
-            return Err(Fallback("pseudonyms#destroy non-object"));
+            return Err(crate::api::Fallback::AFTER_WRITE);
         };
         for k in ["crypted_password", "password_salt", "persistence_token", "single_access_token", "perishable_token", "reset_password_token", "sis_ssha"] {
             m.shift_remove(k);

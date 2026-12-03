@@ -259,6 +259,7 @@ async fn speed_grader_page_action(
             mod_graders.iter().map(|mg| mg.anonymous_id.clone()).collect();
         let new_anon = generate_anonymous_id(&existing_anon);
         let created =
+            // write-safety: Rails' rerun finds the grader
             db::create_moderation_grader(pool, assignment.id, me, &new_anon, false, now).await?;
         mod_graders.push(created);
     }

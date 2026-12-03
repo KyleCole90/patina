@@ -3379,6 +3379,39 @@ pub async fn apply_status_and_sticker(
     Ok(())
 }
 
+/// The checks [`post_submissions`] makes before its first write, for a
+/// caller that writes before posting every submission of `assignment_id`.
+pub async fn post_submissions_guard(pool: &PgPool, assignment_id: i64) -> Result<(), GradeError> {
+    let user_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.submissions
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    if sdb::any_notifications_exist(pool).await? {
+        return Err(GradeError::Fallback("post_submissions notifications exist"));
+    }
+    let has_alerts: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.observer_alert_thresholds
+            WHERE user_id = ANY($1)
+              AND workflow_state = 'active'
+              AND alert_type IN ('assignment_grade_high', 'assignment_grade_low')
+         )",
+    )
+    .bind(&user_ids)
+    .fetch_one(pool)
+    .await?;
+    if has_alerts {
+        return Err(GradeError::Fallback("post_submissions observer alerts"));
+    }
+    Ok(())
+}
+
 /// Port of `AbstractAssignment#post_submissions` (`app/models/abstract_assignment.rb:4367`).
 #[allow(clippy::too_many_arguments)]
 pub async fn post_submissions(

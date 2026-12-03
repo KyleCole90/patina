@@ -2267,7 +2267,7 @@ async fn enqueue_delayed_post_job(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("discussion_topic delayed_post job enqueue"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -2480,7 +2480,7 @@ async fn enqueue_stream_items_delete(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("discussion_topic stream_item job enqueue"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -2699,7 +2699,7 @@ pub(crate) async fn duplicate(
         if canvas_db::discussions_dup_rows::assignment_insert_at(pool, new_aid, target, now).await? {
             let attrs = canvas_db::assignment_versions::load_attrs(pool, new_aid)
                 .await
-                .map_err(|_| Fallback("duplicate version yaml"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let mut tx = pool.begin().await?;
             canvas_db::assignment_versions::insert_version(&mut tx, new_aid, &attrs.version_yaml(&[]), now).await?;
             tx.commit().await?;
@@ -3143,6 +3143,7 @@ async fn run_graded_topic_update(
     };
     let res = crate::routes::assignments::update_for_rest_topic(inner, course_id, asg_id, topic_id, message.map(str::to_string)).await?;
     if res.status() != StatusCode::OK {
+        // write-safety: a refused update wrote nothing
         return Err(Fallback("discussion_topic#update assignment validation"));
     }
     Ok(())
@@ -3181,13 +3182,14 @@ async fn run_graded_topic_create(
     };
     let res = crate::routes::assignments::create_bare_for_rest_topic(inner, course_id, message.map(str::to_string)).await?;
     if !matches!(res.status(), StatusCode::OK | StatusCode::CREATED) {
+        // write-safety: a refused create wrote nothing
         return Err(Fallback("discussion_topic#update add assignment validation"));
     }
     let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024)
         .await
-        .map_err(|_| Fallback("discussion_topic#update add assignment body"))?;
-    let asg: Value = serde_json::from_slice(&bytes).map_err(|_| Fallback("discussion_topic#update add assignment body"))?;
-    let asg_id = asg.get("id").and_then(Value::as_i64).ok_or(Fallback("discussion_topic#update add assignment id"))?;
+        .map_err(crate::api::Fallback::after_write)?;
+    let asg: Value = serde_json::from_slice(&bytes).map_err(crate::api::Fallback::after_write)?;
+    let asg_id = asg.get("id").and_then(Value::as_i64).ok_or(crate::api::Fallback::AFTER_WRITE)?;
     // a new topic is inserted (and linked) by the caller once this succeeds
     if let Some(tid) = topic_id {
         ddb::link_topic_assignment(pool, tid, asg_id, now).await?;

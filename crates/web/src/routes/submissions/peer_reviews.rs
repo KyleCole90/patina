@@ -422,7 +422,7 @@ async fn assign_peer_review_with_jobs(
         let mut conn = pool.acquire().await?;
         canvas_jobs::ruby::enqueue(&mut conn, &stream_job, &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue peer_review create_stream_items"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     if course_workflow_state == "available"
@@ -472,7 +472,7 @@ async fn assign_peer_review_with_jobs(
                 let mut conn = pool.acquire().await?;
                 canvas_jobs::ruby::enqueue(&mut conn, &notif_job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("enqueue peer_review DelayedNotification"))?;
+                    .map_err(Fallback::after_write)?;
             }
         }
     }

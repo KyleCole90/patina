@@ -330,6 +330,7 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
                 return Err(Fallback("user locale"));
             }
             if english_only(accept_language, user.browser_locale.as_deref())?
+                // write-safety: Rails' rerun finds browser_locale already set
                 && !canvas_db::users::set_browser_locale(pool, id, "en", ctx.clock.now_naive()).await?
             {
                 return Err(Fallback("browser_locale save with callbacks"));
@@ -908,10 +909,10 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
         id,
         canvas_jobs::ruby::shard_id_from_default(default_shard),
     );
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue error_report job"))?;
+        .map_err(Fallback::after_write)?;
     let enc = Encoding::from_headers(&parts.headers);
     Ok(enc.render(StatusCode::OK, json!({ "logged": true, "id": id })))
 }

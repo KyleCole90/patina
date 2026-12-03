@@ -2720,7 +2720,7 @@ pub async fn bulk_enrollment(call: Call, raw_account: String, lang: Option<Strin
     };
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let progress = canvas_jobs::progress::create(
         &mut tx,
         "bulk_enrollment",
@@ -2786,7 +2786,7 @@ pub async fn bulk_enrollment(call: Call, raw_account: String, lang: Option<Strin
         now,
     )
     .await
-    .map_err(|_| Fallback("enqueue bulk_enrollment"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(progress.json(None, &call.origin)))
 }
@@ -2816,7 +2816,7 @@ pub(crate) async fn self_enroll_student(
     };
     let Some(role) = store::built_in_role(pool, "StudentEnrollment", course.root_account_id).await?
     else {
-        return Err(Fallback("missing built-in StudentEnrollment role"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;

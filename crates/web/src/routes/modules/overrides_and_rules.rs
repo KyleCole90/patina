@@ -132,7 +132,7 @@ async fn convert_tag_overrides_action(
         .await?;
         tx.commit().await?;
         let attrs = av::load_override_attrs(pool, oid).await.map_err(version_err)?;
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         av::insert_typed_version(&mut tx, "AssignmentOverride", oid, &attrs.new_record_version_yaml(), av::OVERRIDE_KEEP, now)
             .await?;
         tx.commit().await?;
@@ -141,12 +141,12 @@ async fn convert_tag_overrides_action(
     // `tag_overrides.destroy_all`: each `destroy` saves `workflow_state` and
     // the title `default_values` sets, after the scope's `context_module_id`
     for (oid, _) in &tag_overrides {
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         mdb::delete_module_overrides(&mut tx, module_id, &[*oid], now).await?;
         tx.commit().await?;
         let attrs = av::load_override_attrs(pool, *oid).await.map_err(version_err)?;
         let yaml = attrs.version_yaml(&["context_module_id", "workflow_state", "title"]);
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         av::insert_typed_version(&mut tx, "AssignmentOverride", *oid, &yaml, av::OVERRIDE_KEEP, now).await?;
         tx.commit().await?;
     }
@@ -638,7 +638,7 @@ async fn overrides_bulk_update_action(
         );
         canvas_jobs::ruby::enqueue(&mut tx, &slm_job, &slm_opts, now)
             .await
-            .map_err(|_| Fallback("module_assignment_overrides SLM enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
     tx.commit().await?;
     if call.ctx.app.test_mode && !slm_asg_ids.is_empty() {

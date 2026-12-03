@@ -73,6 +73,7 @@ async fn destroy_action(call: Call, raw: String) -> Outcome {
     // channels and filters, student enrollments and group memberships;
     // observers, eportfolios and enrollment callbacks with further side
     // effects are left to Rails before the first write
+    // write-safety: reads the scope; writes nothing
     let scope = ddb::destroy_scope(pool, target).await?;
     if scope.cascades {
         if let Some(reason) = canvas_db::fuc_tail3_rows::user_destroy_unported(pool, target).await? {

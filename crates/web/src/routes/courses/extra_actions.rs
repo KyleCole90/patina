@@ -1194,7 +1194,7 @@ async fn course_copy_post_action(
     cdb::touch_user(&mut tx, me, now)
         .await
         .map_err(|_| Fallback("copy_course touch user"))?;
-    tx.commit().await.map_err(|_| Fallback("copy_course commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
     let selective = call.params.get("selective_import").is_some_and(param_truthy);
     let mut ms_entries = vec![
@@ -1267,11 +1267,11 @@ async fn course_copy_post_action(
         },
     )
     .await
-    .map_err(|_| Fallback("copy_course insert content_migration"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     if !selective {
         let Some(plugin) = crate::routes::migrations::find_migration_plugin("course_copy_importer") else {
-            return Err(Fallback("copy_course missing plugin"));
+            return Err(crate::api::Fallback::AFTER_WRITE);
         };
         crate::routes::migrations::queue_content_migration(
             &call,
@@ -1415,7 +1415,7 @@ async fn unenroll_user_action(
     estore::delete_student_allocation_rules(&mut *tx, e_row.user_id, course.id).await?;
     estore::soft_delete_enrollment_scores(&mut *tx, e_row.id, now).await?;
     estore::touch_user(&mut *tx, e_row.user_id, now).await?;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
     let full = sdb::load_ar_enrollment(pool, eid).await?;
     Ok(call.json(ar_enrollment_json(&full)))
@@ -1514,7 +1514,7 @@ async fn conclude_user_action(
         .await?;
     }
     estore::touch_user(&mut *tx, e_row.user_id, now).await?;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
     let full = sdb::load_ar_enrollment(pool, eid).await?;
     Ok(call.json(ar_enrollment_json(&full)))
@@ -1866,7 +1866,7 @@ pub(crate) async fn ensure_test_student(
                 now,
             )
             .await
-            .map_err(|_| Fallback("create test student db"))?;
+            .map_err(crate::api::Fallback::after_write)?;
             // the new enrollment's `update_cached_due_dates` (after_commit)
             let ids = cdb::course_active_assignment_ids(pool, course.id).await?;
             canvas_db::modules_rows::recompute_slm_for_users(pool, course.id, course.root_account_id, &ids, &[new_id], now)

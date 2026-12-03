@@ -300,6 +300,7 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
             if shell.locale != "en" {
                 return Err(Fallback("calendars#show default assignment group in locale"));
             }
+            // write-safety: Rails' rerun finds the group
             cdb::create_default_assignment_group(pool, c.id, c.root_account_id, now).await?;
         }
     }

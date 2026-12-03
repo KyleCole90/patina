@@ -119,6 +119,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         let new_anon = generate_anonymous_id(&existing_anon);
         let now = call.ctx.clock.now_naive();
         let created =
+            // write-safety: Rails' rerun finds the grader
             db::create_moderation_grader(pool, assignment.id, me, &new_anon, false, now).await?;
         mod_graders.push(created);
     }
@@ -360,7 +361,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         // tool-lookup assignments keep Rails.
         if s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(s.turnitin_data.as_deref())
-                .map_err(|_| Fallback("speed_grader.json turnitin_data"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             if !td.entries.is_empty()
                 && (td.provider_vericite
                     || assignment.vericite_enabled.unwrap_or(false)

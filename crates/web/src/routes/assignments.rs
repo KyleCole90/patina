@@ -841,7 +841,7 @@ pub(super) async fn enqueue_course_score_recompute(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue course score recompute job"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -863,7 +863,7 @@ pub(super) async fn refresh_participation_counts(
     for _ in 0..times {
         let progress = canvas_jobs::progress::create(&mut conn, "refresh_content_participation_counts", "Course", course_id, None, now)
             .await
-            .map_err(|_| Fallback("refresh_content_participation_counts progress"))?;
+            .map_err(Fallback::after_write)?;
         let mut opts = canvas_jobs::ruby::progress_job_options(canvas_jobs::ruby::shard_id_from_default(default_shard));
         opts.singleton = Some(format!("refresh_content_participation_counts:{gid}"));
         canvas_jobs::ruby::progress_process_job(
@@ -878,7 +878,7 @@ pub(super) async fn refresh_participation_counts(
             now,
         )
         .await
-        .map_err(|_| Fallback("refresh_content_participation_counts job"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     }
     Ok(())
 }
@@ -911,7 +911,7 @@ pub(crate) async fn enqueue_slm_recompute(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue submission lifecycle manager job"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 

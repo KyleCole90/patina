@@ -3010,7 +3010,7 @@ async fn update_action_as(
         for sid in store::assignment_submission_ids(pool, asg_id).await? {
             canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now)
                 .await
-                .map_err(|_| Fallback("assignment update submission re-save"))?;
+                .map_err(crate::api::Fallback::after_write)?;
         }
     }
     if let Some(sub_id) = pr_slm_id {
@@ -3091,7 +3091,7 @@ async fn write_create_versions_in(
         store::set_override_assignment_version(pool, id, override_version).await?;
         let o = av::load_override_attrs(pool, id)
             .await
-            .map_err(|_| Fallback("assignment create override version yaml"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_typed_version(&mut tx, "AssignmentOverride", id, &o.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
         tx.commit().await?;
@@ -3179,7 +3179,7 @@ pub(super) async fn write_update_versions(
         store::set_override_assignment_version(pool, id, version).await?;
         let attrs = av::load_override_attrs(pool, id)
             .await
-            .map_err(|_| Fallback("assignment update override version yaml"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let body = if before.is_none() {
             attrs.new_record_version_yaml()
         } else {
@@ -3400,7 +3400,7 @@ pub(crate) async fn destroy_assignment_saves(
             .await?;
         }
     }
-    let post = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assignment destroy version yaml"))?;
+    let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, asg_id, &post.version_yaml(version_lead), now).await?;
     tx.commit().await?;
@@ -3794,6 +3794,6 @@ pub(crate) async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_i
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue auto peer review job"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }

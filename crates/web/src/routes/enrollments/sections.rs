@@ -433,6 +433,7 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
         }
         Some(n) => {
             if n.chars().count() > 255 {
+                // write-safety: the write is in the other branch
                 return Err(Fallback("section name exceeds 255 chars"));
             }
             n

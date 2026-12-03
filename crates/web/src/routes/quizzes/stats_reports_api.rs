@@ -576,7 +576,7 @@ async fn reports_create_action(
             now,
         )
         .await
-        .map_err(|_| Fallback("quiz_report enqueue progress_process_job"))?;
+        .map_err(Fallback::after_write)?;
         tx.commit().await?;
     }
 
@@ -1502,6 +1502,6 @@ async fn submission_users_message_action(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue conversation_batch deliver"))?;
+        .map_err(Fallback::after_write)?;
     Ok(call.enc.render(StatusCode::CREATED, json!({ "status": "created" })))
 }

@@ -302,6 +302,7 @@ pub(crate) async fn group_topic_show_inner(
     let cur_state = existing_part.as_ref().map(|p| p.workflow_state.as_str()).unwrap_or("unread");
     if cur_state != "read" && !locked_no_view {
         let asset_type = if topic.is_announcement() { "Announcement" } else { "DiscussionTopic" };
+        // write-safety: Rails' rerun finds it read
         ddb::update_stream_item_read_state(pool, asset_type, topic.id, me, "read").await?;
         let default_unread = ddb::subentry_counts_by_topic(pool, &[topic.id])
             .await?
@@ -309,6 +310,7 @@ pub(crate) async fn group_topic_show_inner(
             .next()
             .map(|(_, c)| c as i32)
             .unwrap_or(0);
+        // write-safety: Rails' rerun finds the participant
         ddb::upsert_topic_participant(
             pool,
             &TopicParticipantUpsert {

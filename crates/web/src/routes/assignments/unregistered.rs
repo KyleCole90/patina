@@ -495,7 +495,7 @@ async fn duplicate_action(
     store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;
     let attrs1 = av::load_attrs(pool, new_id)
         .await
-        .map_err(|_| Fallback("assignments_api#duplicate version yaml"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, new_id, &attrs1.new_record_version_yaml(), now).await?;
     tx.commit().await?;
@@ -503,7 +503,7 @@ async fn duplicate_action(
     store::set_assignment_lti_context_id_uuid(pool, new_id, now).await?;
     let attrs2 = av::load_attrs(pool, new_id)
         .await
-        .map_err(|_| Fallback("assignments_api#duplicate version yaml"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, new_id, &attrs2.version_yaml(&[]), now).await?;
     tx.commit().await?;
@@ -605,7 +605,7 @@ async fn retry_alignment_clone_action(
     store::set_assignment_outcome_alignment_cloning(pool, asg_id, now).await?;
     let attrs = av::load_attrs(pool, asg_id)
         .await
-        .map_err(|_| Fallback("retry_alignment_clone version yaml"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, asg_id, &attrs.version_yaml(&["workflow_state", "duplication_started_at"]), now)
         .await?;
@@ -784,7 +784,7 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
         now,
     )
     .await
-    .map_err(|_| Fallback("bulk_update progress create"))?;
+    .map_err(crate::api::Fallback::after_write)?;
     let mut opts = canvas_jobs::ruby::progress_job_options(
         canvas_jobs::ruby::shard_id_from_default(default_shard),
     );
@@ -819,7 +819,7 @@ async fn bulk_update_action(call: Call, raw_course: String, lang: Option<String>
         now,
     )
     .await
-    .map_err(|_| Fallback("bulk_update job enqueue"))?;
+    .map_err(Fallback::after_write)?;
 
     let t = |dt: NaiveDateTime| crate::api::json::time(dt.and_utc());
     Ok(call.json(json!({
@@ -932,7 +932,7 @@ async fn accessibility_scan_action(
     let asg_updated_at = store::assignment_updated_at(pool, asg.id).await?;
 
     if queued {
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
         if let Some(existing) = store::find_pending_assignment_a11y_scan(&mut tx, asg.id).await? {
             tx.commit().await?;
             return Ok(call.json(a11y_assignment_scan_json(&existing, asg.id, &[])?));
@@ -985,17 +985,17 @@ async fn accessibility_scan_action(
         };
         canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("a11y assignment queue_scan enqueue"))?;
+            .map_err(Fallback::after_write)?;
         tx.commit().await?;
         return Ok(call.json(a11y_assignment_scan_json(&scan, asg.id, &[])?));
     }
 
     let site_admin_id = env
         .site_admin_id
-        .ok_or(Fallback("a11y site_admin missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let site_admin_target = Target::load(env, ContextRef::Account(site_admin_id))
         .await?
-        .ok_or(Fallback("a11y site_admin target missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let ga2 = env
         .feature_enabled(&site_admin_target, "a11y_checker_ga2_features")
         .await?;
@@ -1014,7 +1014,7 @@ async fn accessibility_scan_action(
         None
     };
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = store::upsert_assignment_a11y_scan(
         &mut tx,
         course.id,
@@ -1118,7 +1118,7 @@ async fn accessibility_scan_action(
                     };
                     canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
                         .await
-                        .map_err(|_| Fallback("a11y course statistics enqueue"))?;
+                        .map_err(Fallback::after_write)?;
                 }
             }
             let active_issues = ddb::list_active_a11y_scan_issues(&mut tx, scan.id).await?;
@@ -1614,7 +1614,7 @@ async fn assign_peer_review_action(
     if wants_json {
         let raw = store::assessment_request_row_json(pool, ar.id)
             .await?
-            .ok_or(Fallback("assign_peer_review request row"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let mut row = super::web_actions::ar_row_as_json(&raw)?;
         row.remove("uuid");
         row.insert("asset_user_name".into(), json!(reviewee.name));
@@ -1882,7 +1882,7 @@ async fn publish_or_unpublish_quizzes_action(
         store::set_assignment_workflow_state(pool, a.id, target_state, now).await?;
         let attrs = av::load_attrs(pool, a.id)
             .await
-            .map_err(|_| Fallback("assignments quiz publish version yaml"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, a.id, &attrs.version_yaml(&["workflow_state"]), now).await?;
         tx.commit().await?;

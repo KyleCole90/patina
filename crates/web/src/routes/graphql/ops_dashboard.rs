@@ -1554,14 +1554,14 @@ async fn save_closed_notification_ids(
         let ext_yaml = yaml::encode(&seq);
         edb::upsert_user_preference_value(pool, user_id, "closed_notifications", &ext_yaml)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         YVal::Symbol("external".into())
     };
     set_yaml_pref_key(&mut pairs, "closed_notifications", pref_val);
     let dumped = yaml::encode(&YVal::Hash(pairs));
     edb::update_user_preferences_yaml(pool, user_id, &dumped, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(())
 }
 
@@ -3482,13 +3482,13 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
             let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
             ddb::update_user_preferences(pool, req.user_id, &dumped, now)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
         }
     } else {
         let encoded = yaml::encode(&YVal::Hash(config_pairs));
         ddb::upsert_pref_value(pool, req.user_id, pref_key, None, &encoded)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let already_ext = matches!(
             get_pref_raw_entry(&prefs_pairs, pref_key),
             Some(YVal::Symbol(s)) if s == "external"
@@ -3498,7 +3498,7 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
             let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
             ddb::update_user_preferences(pool, req.user_id, &dumped, now)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
         }
     }
 

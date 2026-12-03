@@ -2162,7 +2162,7 @@ async fn submissions_create_action(
 
     let Some(created_qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await?
     else {
-        return Err(Fallback("quiz_submissions create reload"));
+        return Err(crate::api::Fallback::AFTER_WRITE);
     };
 
     let body = render_quiz_submissions_payload(

@@ -455,7 +455,7 @@ async fn bulk_update_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("bulk_update enqueue error"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
 
     Ok(call.json(prog.json(None, &call.origin)))
@@ -521,7 +521,7 @@ async fn enqueue_delayed_notification(
     let mut conn = pool.acquire().await?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue annotation DelayedNotification"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 
@@ -680,7 +680,7 @@ async fn annotation_notification_action(
 
     let course_meta = sdb::course_broadcast_meta(pool, ctx.course.id)
         .await?
-        .ok_or(Fallback("annotation_notification missing course meta"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
 
     if author_is_instructor {
         if post_manually && sub.posted_at.is_none() {
@@ -836,14 +836,12 @@ async fn web_submissions_index_action(
 
         let mut atts = sdb::find_submission_zip_attachments(pool, asg.id, viewer).await?;
         let mut attachment = atts.pop();
-        if !atts.is_empty() {
-            if atts.iter().any(|a| a.filename.is_some()) {
-                return Err(Fallback("submissions#index zip destroy stored file"));
-            }
-            let old_ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
-            sdb::delete_attachments_permanently(pool, &old_ids).await?;
+        if atts.iter().any(|a| a.filename.is_some()) {
+            return Err(Fallback("submissions#index zip destroy stored file"));
         }
 
+        // whether the kept zip is stale, decided before anything is destroyed
+        let mut stale_att = None;
         if let Some(ref att) = attachment {
             let mut stale = att.locked.unwrap_or(false) != anonymous;
             if let Some(created) = att.created_at {
@@ -874,9 +872,16 @@ async fn web_submissions_index_action(
                 if att.filename.is_some() {
                     return Err(Fallback("submissions#index zip destroy stale stored file"));
                 }
-                sdb::delete_attachments_permanently(pool, &[att.id]).await?;
-                attachment = None;
+                stale_att = Some(att.id);
             }
+        }
+        if !atts.is_empty() {
+            let old_ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
+            sdb::delete_attachments_permanently(pool, &old_ids).await?;
+        }
+        if let Some(id) = stale_att {
+            sdb::delete_attachments_permanently(pool, &[id]).await?;
+            attachment = None;
         }
 
         let att = match attachment {
@@ -900,7 +905,7 @@ async fn web_submissions_index_action(
                 let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
                 ruby_jobs::enqueue(&mut conn, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("submissions#index enqueue ContentZipper"))?;
+                    .map_err(Fallback::after_write)?;
                 created
             }
         };
@@ -1919,7 +1924,7 @@ async fn web_comment_update_action(
                         pool, asg.id, course_id, sub_id, now,
                     )
                     .await
-                    .map_err(|_| Fallback("submission_comments#update post submission error"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
                 }
             }
         }

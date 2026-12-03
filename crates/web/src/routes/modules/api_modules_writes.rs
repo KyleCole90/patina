@@ -630,7 +630,7 @@ pub(super) async fn update_action(
             .next()
         {
             for prog in mdb::stale_module_progressions(pool, cm.id).await? {
-                let uid = prog.user_id.ok_or(Fallback("progression without user"))?;
+                let uid = prog.user_id.ok_or(crate::api::Fallback::AFTER_WRITE)?;
                 if mdb::concluded_enrollment_user(pool, course.id, uid).await? {
                     if prog.current != Some(true) {
                         mdb::mark_progression_current(pool, prog.id).await?;
@@ -675,9 +675,9 @@ pub(super) async fn update_action(
     let (parts, body) = res.into_parts();
     let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
         .await
-        .map_err(|_| Fallback("module json body read"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let mut val: Value =
-        serde_json::from_slice(&bytes).map_err(|_| Fallback("module json parse"))?;
+        serde_json::from_slice(&bytes).map_err(crate::api::Fallback::after_write)?;
     if let Some(obj) = val.as_object_mut() {
         if relock_warning {
             obj.insert("relock_warning".into(), Value::Bool(true));

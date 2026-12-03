@@ -1111,7 +1111,7 @@ async fn update_action(
     if json_req {
         let updated = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id)
             .await?
-            .ok_or(Fallback("conference vanished"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &updated).await?;
         let recs_out: Vec<Value> = recs
             .into_iter()

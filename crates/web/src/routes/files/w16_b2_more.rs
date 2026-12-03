@@ -243,8 +243,8 @@ pub(super) async fn web_file_destroy(
     let mut res = if wants_json {
         let raw = fdb::attachment_row_json(pool, att.id)
             .await?
-            .ok_or(Fallback("files#destroy row"))?;
-        let mut val: Value = serde_json::from_str(&raw).map_err(|_| Fallback("att json"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+        let mut val: Value = serde_json::from_str(&raw).map_err(crate::api::Fallback::after_write)?;
         fix_pg_timestamps(&mut val);
         if let Some(obj) = val.as_object_mut() {
             let currently_locked = att.locked.unwrap_or(false)
@@ -261,8 +261,8 @@ pub(super) async fn web_file_destroy(
         let (ct, cid) = match ctx_spec {
             Some((k, ref raw_c)) => (k, parse_numeric_id(raw_c)?),
             None => (
-                att.context_type.as_deref().ok_or(Fallback("files#destroy bare no ctx"))?,
-                att.context_id.ok_or(Fallback("files#destroy bare no cid"))?,
+                att.context_type.as_deref().ok_or(crate::api::Fallback::AFTER_WRITE)?,
+                att.context_id.ok_or(crate::api::Fallback::AFTER_WRITE)?,
             ),
         };
         let prefix = match ct {
@@ -270,7 +270,7 @@ pub(super) async fn web_file_destroy(
             "Group" => format!("/groups/{cid}"),
             "User" => format!("/users/{cid}"),
             "Account" => format!("/accounts/{cid}"),
-            _ => return Err(Fallback("files#destroy redirect ctx")),
+            _ => return Err(crate::api::Fallback::AFTER_WRITE),
         };
         crate::redirect::found(&format!("{}{prefix}/files", call.origin))
     };
@@ -370,8 +370,8 @@ pub(super) async fn web_file_update(
     let mut res = if wants_json {
         let raw = fdb::attachment_row_json(pool, att.id)
             .await?
-            .ok_or(Fallback("files#update row"))?;
-        let mut val: Value = serde_json::from_str(&raw).map_err(|_| Fallback("att json"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+        let mut val: Value = serde_json::from_str(&raw).map_err(crate::api::Fallback::after_write)?;
         fix_pg_timestamps(&mut val);
         let rights = [
             "read", "update", "delete", "create", "download", "read_as_admin",
@@ -407,7 +407,7 @@ pub(super) async fn web_file_update(
             "Group" => format!("/groups/{cid}"),
             "User" => format!("/users/{cid}"),
             "Account" => format!("/accounts/{cid}"),
-            _ => return Err(Fallback("files#update redirect ctx")),
+            _ => return Err(crate::api::Fallback::AFTER_WRITE),
         };
         crate::redirect::found(&format!("{}{prefix}/files", call.origin))
     };

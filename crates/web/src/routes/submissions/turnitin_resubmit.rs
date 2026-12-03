@@ -271,7 +271,7 @@ pub(super) async fn resubmit(
                     shard_id,
                     ..RubyOptions::default()
                 };
-                enqueue(&mut conn, &job, &opts, now).await.map_err(|_| Fallback("enqueue update_originality_data"))?;
+                enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
             }
         }
     } else if let Some(svc) = service {
@@ -314,7 +314,7 @@ async fn enqueue_plagiarism_job(
         shard_id,
         ..RubyOptions::default()
     };
-    enqueue(&mut conn, &job, &opts, now).await.map_err(|_| Fallback("enqueue plagiarism job"))?;
+    enqueue(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
     Ok(())
 }
 

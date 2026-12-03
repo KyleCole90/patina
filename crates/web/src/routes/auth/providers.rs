@@ -1431,7 +1431,7 @@ async fn apply_deprecated_account_settings(
         let new_yaml = update_account_yaml_settings(account, &updates);
         db::update_account_settings(pool, account.id, &new_yaml, now)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         account.settings = Some(new_yaml);
     }
     Ok(())
@@ -1769,7 +1769,7 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
 
     let mut inserted = db::insert_auth_provider(pool, &ap, now)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     if is_delegated(&auth_type)
         && account_setting_bool(account.settings.as_deref(), "open_registration", false)
@@ -1780,14 +1780,14 @@ async fn create_action(call: Call, account_id_raw: String, api_req: bool) -> Out
         );
         db::update_account_settings(pool, account.id, &new_yaml, now)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         account.settings = Some(new_yaml);
     }
 
     if let Some(pos) = position {
         inserted = db::move_auth_provider_to_position(pool, account.id, inserted.id, pos, now)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     if api_req {
@@ -1869,12 +1869,12 @@ async fn update_action(
 
     let mut updated = db::update_auth_provider(pool, &ap, now)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     if let Some(pos) = position {
         updated = db::move_auth_provider_to_position(pool, account.id, updated.id, pos, now)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     if api_req {
@@ -1921,12 +1921,12 @@ async fn destroy_action(
     let now = call.ctx.clock.now_naive();
     let deleted = db::soft_delete_auth_provider(pool, account.id, ap.id, now)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     if ap.auth_type.as_deref() == Some("saml")
         && db::find_active_auth_provider_by_type(pool, account.id, "saml")
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::Fallback::after_write)?
             .is_none()
         && account_setting_str(account.settings.as_deref(), "saml_entity_id").is_some()
     {
@@ -2099,7 +2099,7 @@ async fn update_sso_settings_action(
         let new_yaml = update_account_yaml_settings(&account, &updates);
         db::update_account_settings(pool, account.id, &new_yaml, now)
             .await
-            .map_err(|_| Fallback("db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         account.settings = Some(new_yaml);
     }
 

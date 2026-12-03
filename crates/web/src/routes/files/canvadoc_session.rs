@@ -76,6 +76,7 @@ async fn action(call: Call) -> Result<Response, Fallback> {
                 let mut b = [0u8; 20];
                 getrandom::fill(&mut b).expect("OS randomness");
                 let launch: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                // write-safety: Rails' rerun finds the context
                 db::insert_draft_annotation_context(pool, sub.id, attachment_id, root, &launch, call.ctx.clock.now_naive())
                     .await?;
                 Some(launch)

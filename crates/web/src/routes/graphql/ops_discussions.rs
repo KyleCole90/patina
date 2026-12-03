@@ -3354,7 +3354,7 @@ pub(super) async fn discussion_node(
                 topic.summary_enabled,
             )
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
         }
     };
 
@@ -3362,14 +3362,14 @@ pub(super) async fn discussion_node(
     let child_topic_rows = if topic.is_root_topic() {
         ddb::child_topics_for_root(pool, topic.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
     } else {
         Vec::new()
     };
     let child_topic_ids: Vec<i64> = child_topic_rows.iter().map(|c| c.id).collect();
     let child_counts = ddb::entry_counts_for_topics(pool, &child_topic_ids, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let serialize_child_topics =
         |rows: &[ddb::ChildTopicRow], counts: &HashMap<i64, (i64, i64)>| -> Vec<Value> {
             rows.iter()
@@ -3404,7 +3404,7 @@ pub(super) async fn discussion_node(
         let child_part_opt = if topic.is_root_topic() {
             ddb::find_child_topic_participant(pool, &child_topic_ids, req.user_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(crate::api::Fallback::after_write)?
         } else {
             None
         };
@@ -3416,7 +3416,7 @@ pub(super) async fn discussion_node(
                 let is_poster = topic.user_id == Some(req.user_id)
                     || ddb::user_has_active_entry_in_topic(pool, topic.id, &[req.user_id])
                         .await
-                        .map_err(|_| Fallback("graphql: db error"))?;
+                        .map_err(crate::api::Fallback::after_write)?;
                 is_poster && !sub_hold
             }
         }
@@ -3426,7 +3426,7 @@ pub(super) async fn discussion_node(
     let can_unpublish = if let Some(asgn) = &assignment {
         !ddb::assignment_has_any_submissions(pool, asgn.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
     } else {
         !ddb::topic_has_student_entries(
             pool,
@@ -3435,7 +3435,7 @@ pub(super) async fn discussion_node(
             ctx.group.as_ref().map(|g| g.id),
         )
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
+        .map_err(crate::api::Fallback::after_write)?
     };
 
     // `canReplyAnonymously`
@@ -3449,7 +3449,7 @@ pub(super) async fn discussion_node(
     let user_count = if let Some(c) = &ctx.course {
         ddb::course_user_count(pool, c.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
     } else {
         0
     };
@@ -3463,11 +3463,11 @@ pub(super) async fn discussion_node(
     };
     let section_rows = ddb::topic_course_sections(pool, topic.id, section_filter_uid)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let sec_ids: Vec<i64> = section_rows.iter().map(|s| s.id).collect();
     let sec_counts = ddb::section_user_counts(pool, &sec_ids)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let course_sections_val = Value::Array(
         section_rows
             .iter()
@@ -3485,15 +3485,15 @@ pub(super) async fn discussion_node(
     let group_set_val = if let Some(gc_id) = topic.group_category_id {
         if let Some(cat) = ddb::find_group_category(pool, gc_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
         {
             let groups = ddb::active_groups_in_category(pool, gc_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
             let user_gids: HashSet<i64> =
                 ddb::user_accepted_group_ids_in_category(pool, gc_id, req.user_id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?
+                    .map_err(crate::api::Fallback::after_write)?
                     .into_iter()
                     .collect();
             serialize_post_group_set(
@@ -3515,23 +3515,23 @@ pub(super) async fn discussion_node(
     let root_topic_val = if let Some(rt) = &root_topic {
         let rt_children = ddb::child_topics_for_root(pool, rt.id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let rt_cids: Vec<i64> = rt_children.iter().map(|c| c.id).collect();
         let rt_ccounts = ddb::entry_counts_for_topics(pool, &rt_cids, req.user_id)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let rt_gs = if let Some(gc_id) = rt.group_category_id {
             if let Some(cat) = ddb::find_group_category(pool, gc_id)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?
+                .map_err(crate::api::Fallback::after_write)?
             {
                 let groups = ddb::active_groups_in_category(pool, gc_id)
                     .await
-                    .map_err(|_| Fallback("graphql: db error"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
                 let user_gids: HashSet<i64> =
                     ddb::user_accepted_group_ids_in_category(pool, gc_id, req.user_id)
                         .await
-                        .map_err(|_| Fallback("graphql: db error"))?
+                        .map_err(crate::api::Fallback::after_write)?
                         .into_iter()
                         .collect();
                 serialize_post_group_set(
@@ -3569,7 +3569,7 @@ pub(super) async fn discussion_node(
     // `participant`
     let posted = ddb::user_has_top_level_entry_in_topic(pool, topic.id, req.user_id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let eff_sort_order = if topic.sort_order_locked {
         topic.sort_order.as_str()
     } else {
@@ -5605,7 +5605,7 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                                     topic.summary_enabled,
                                 )
                                 .await
-                                .map_err(|_| Fallback("graphql: db error"))?
+                                .map_err(crate::api::Fallback::after_write)?
                             }
                         };
                         let mut pm = Map::new();

@@ -400,7 +400,7 @@ async fn create_action(
             now,
         )
         .await
-        .map_err(|_| Fallback("db update communication_channel error"))?,
+        .map_err(crate::api::Fallback::after_write)?,
         None => db::insert_comm_channel(
             pool,
             target_user_id,
@@ -413,14 +413,14 @@ async fn create_action(
             now,
         )
         .await
-        .map_err(|_| Fallback("db insert communication_channel error"))?,
+        .map_err(crate::api::Fallback::after_write)?,
     };
 
     if skip_confirmation {
         // `@user.register if skip_confirmation`
         if let Some(u) = db::find_user(pool, target_user_id)
             .await
-            .map_err(|_| Fallback("db error"))?
+            .map_err(crate::api::Fallback::after_write)?
             && u.workflow_state != "registered"
         {
             let _ = db::register_user_and_set_tz(pool, target_user_id, Some("registered"), None, now).await;
@@ -718,6 +718,7 @@ async fn push_endpoint(
                     canvas_db::auth_push::insert_endpoint(pool, tok.id, token, &arn, call.ctx.clock.now_naive()).await?;
                     return Ok(None);
                 }
+                // write-safety-reset: the write above is in the other arm
                 // `Canvas::Errors.capture_exception`, then taking over the
                 // endpoint with `set_endpoint_attributes`: Rails does that
                 super::sns::SnsResult::Error { code, .. } if code == "InvalidParameter" => {

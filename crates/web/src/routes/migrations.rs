@@ -1081,7 +1081,7 @@ pub(crate) async fn queue_content_migration(
                 let mut conn = pool.acquire().await?;
                 let enq = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
                     .await
-                    .map_err(|_| Fallback("content_migration requeue enqueue error"))?;
+                    .map_err(Fallback::after_write)?;
                 if let (Some(p), Some(jid)) = (progress_row, enq.id()) {
                     db::set_progress_delayed_job_id(pool, p.id, jid, now).await?;
                 }
@@ -1185,7 +1185,7 @@ pub(crate) async fn queue_content_migration(
         let mut conn = pool.acquire().await?;
         ruby_jobs::enqueue(&mut conn, &job, &queue_opts, now)
             .await
-            .map_err(|_| Fallback("content_migration import_content enqueue error"))?;
+            .map_err(Fallback::after_write)?;
     } else {
         cm.workflow_state = "exporting".into();
         if cm.started_at.is_none() {
@@ -1211,7 +1211,7 @@ pub(crate) async fn queue_content_migration(
         let mut conn = pool.acquire().await?;
         ruby_jobs::enqueue(&mut conn, &job, &queue_opts, now)
             .await
-            .map_err(|_| Fallback("content_migration worker enqueue error"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     Ok(())

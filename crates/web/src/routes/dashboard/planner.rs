@@ -3145,6 +3145,7 @@ async fn overrides_create_action(call: Call) -> Outcome {
             StatusCode::CREATED,
             planner_override_json(&ov, meta.json_type_override.as_deref(), meta.associated_assignment_id),
         )),
+        // write-safety: the failed insert wrote nothing
         Err(canvas_db::Error::Database(e)) if e.is_unique_violation() => Err(Fallback("planner_override duplicate")),
         Err(e) => Err(e.into()),
     }

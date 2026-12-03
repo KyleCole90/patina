@@ -1318,7 +1318,7 @@ async fn remove_users_action(call: Call, raw_account: String, lang: Option<Strin
     };
     progress_process_job(&mut tx, &prog, target, "remove_users", vec![], kwargs, opts, false, now)
         .await
-        .map_err(|_| Fallback("remove_users enqueue"))?;
+        .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(prog.json(None, &call.origin)))
 }
@@ -1418,7 +1418,7 @@ async fn update_users_action(call: Call, raw_account: String, lang: Option<Strin
     };
     progress_process_job(&mut tx, &prog, target, "update_users", vec![], kwargs, opts, false, now)
         .await
-        .map_err(|_| Fallback("update_users enqueue"))?;
+        .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(prog.json(None, &call.origin)))
 }

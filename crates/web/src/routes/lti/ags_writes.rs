@@ -196,7 +196,7 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
     if after != before {
         rows::update_line_item(&call.pool, li.id, &after, call.clock.now().naive_utc()).await?;
     }
-    let li = rows::active(&call.pool, li.id).await?.ok_or(Fallback("AGS line item row"))?;
+    let li = rows::active(&call.pool, li.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = serialize(call, &li, host, raw_course_id, false).await?;
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
 }
@@ -237,7 +237,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> R
     let asg = create_assignment(call, &adv, &attrs).await?;
     let now = call.clock.now().naive_utc();
     let id = rows::insert_line_item(&call.pool, asg, adv.course.root_account_id, adv.dk_global, &attrs, now).await?;
-    let li = rows::active(&call.pool, id).await?.ok_or(Fallback("AGS line item row"))?;
+    let li = rows::active(&call.pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = serialize(call, &li, host, raw_course_id, false).await?;
     Ok(json_with(StatusCode::CREATED, &body, MIME_TYPE))
 }
@@ -359,7 +359,7 @@ async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttr
     // `touch_context`
     canvas_db::lti_ags::touch_course(pool, course.id, now).await?;
     store::mark_course_progressions_outdated(pool, course.id).await?;
-    let attrs = av::load_attrs(pool, id).await.map_err(|_| Fallback("AGS assignment version yaml"))?;
+    let attrs = av::load_attrs(pool, id).await.map_err(crate::api::Fallback::after_write)?;
     av::insert_version_now(pool, id, &attrs.new_record_version_yaml(), now).await?;
     store::create_default_post_policy(pool, course.id, id, course.root_account_id, now).await?;
     if canvas_db::quizzes_store::course_active_now(pool, course.id, now).await? {

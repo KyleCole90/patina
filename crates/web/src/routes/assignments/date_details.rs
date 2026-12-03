@@ -1865,7 +1865,7 @@ async fn update_page_action(
     if new_unlock != page.unlock_at || new_lock != page.lock_at || new_ov != page.only_visible_to_overrides {
         let saved = canvas_db::pages_store::find_page_by_id(pool, page.wiki_id, page.id, true)
             .await?
-            .ok_or(Fallback("date_details page version row"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let yaml = crate::routes::pages::json::encode_version_yaml(&saved);
         let mut tx = pool.begin().await?;
         canvas_db::pages_store::insert_version(&mut tx, page.id, &yaml, now).await?;
@@ -1937,6 +1937,7 @@ async fn update_discussion_action(
 
     if let Some(asg_id) = topic.assignment_id {
         if !canvas_db::checkpoint_writes::active_checkpoints(pool, asg_id).await?.is_empty() {
+            // write-safety: returns: no later code runs
             return super::checkpoint_dates::update_checkpointed_topic(&call, &course, topic.id, asg_id).await;
         }
         let (res, new_unlock, new_lock) = update_assignment_inner(&call, &course, asg_id, false).await?;

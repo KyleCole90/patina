@@ -203,7 +203,7 @@ pub(super) async fn web_folder_destroy(
         "Group" => format!("/groups/{cid}"),
         "User" => format!("/users/{cid}"),
         "Account" => format!("/accounts/{cid}"),
-        _ => return Err(Fallback("folders#destroy ctx")),
+        _ => return Err(crate::api::Fallback::AFTER_WRITE),
     };
     let mut res = if wants_json {
     let updated = fdb::folder_by_id(pool, folder.id).await?.unwrap_or(folder);
@@ -307,7 +307,7 @@ pub(super) async fn web_folder_create(
     let locked_opt = ptext("locked").map(|v| matches!(v, "1" | "true" | "t"));
     let new_id = fdb::insert_web_folder(pool, &dedup, &full_name, ctx_type, cid, parent.id, "visible", locked_opt, None, None, pos, root_account_id, now).await?;
     canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
-    let created = fdb::folder_by_id(pool, new_id).await?.ok_or(Fallback("folders#create reload"))?;
+    let created = fdb::folder_by_id(pool, new_id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![created.id], ..FilesScope::default() }).await?;
     let perms = fperm.ask(|p| folder_permissions_json(p, created.id, Some(UserId(me)))).await?;
     let prefix = match ctx_type {
@@ -315,7 +315,7 @@ pub(super) async fn web_folder_create(
         "Group" => format!("/groups/{cid}"),
         "User" => format!("/users/{cid}"),
         "Account" => format!("/accounts/{cid}"),
-        _ => return Err(Fallback("folders#create ctx")),
+        _ => return Err(crate::api::Fallback::AFTER_WRITE),
     };
     let mut res = if wants_json {
         call.json(folder_as_json(&created, perms))
@@ -406,7 +406,7 @@ pub(super) async fn web_folder_update(
         "Group" => format!("/groups/{cid}"),
         "User" => format!("/users/{cid}"),
         "Account" => format!("/accounts/{cid}"),
-        _ => return Err(Fallback("folders#update ctx")),
+        _ => return Err(crate::api::Fallback::AFTER_WRITE),
     };
     let mut res = if wants_json {
         let mut body = folder_as_json(&updated, perms);

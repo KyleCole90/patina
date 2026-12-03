@@ -1106,7 +1106,7 @@ pub(crate) async fn insight_generation(
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let insight_id = ddb::create_insight(&mut tx, topic.id, me, topic.root_account_id, now).await?;
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
         canvas_jobs::ruby::PerformableMethod::on_record("DiscussionTopicInsight", insight_id, "generate"),
@@ -1123,7 +1123,7 @@ pub(crate) async fn insight_generation(
     };
     canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("insight_generation enqueue"))?;
+        .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(json!({})))
 }

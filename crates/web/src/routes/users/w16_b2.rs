@@ -145,6 +145,7 @@ pub async fn delete_user_service(
             return Err(Fallback("users#delete_user_service non-numeric id"));
         };
         let Some(service_name) = db::delete_user_service_for_user(pool, me, sid).await? else {
+            // write-safety: nothing deleted when not found
             return Err(Fallback("users#delete_user_service not found"));
         };
         if service_name == "google_drive" {
@@ -241,6 +242,7 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
             }
             let encoded = canvas_core::yaml::encode(&Yaml::Hash(prefs));
             db::update_user_preferences(pool, me, &encoded, call.ctx.clock.now_naive()).await?;
+        // write-safety-reset: the preferences write is in the other branch
         } else {
             let Some(channel_raw) = call.params.get("channel_id") else {
                 return Err(Fallback("profile#communication_update missing channel_id"));

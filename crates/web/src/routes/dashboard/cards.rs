@@ -948,7 +948,7 @@ async fn nicknames_update_action(call: Call, raw_cid: String) -> Outcome {
     let encoded_val = yaml::encode(&Yaml::Str(nick.clone()));
     db::upsert_pref_value(pool, me, "course_nicknames", Some(&sub_key), &encoded_val).await?;
 
-    let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user = db::user_prefs(pool, me).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
     let is_ext = matches!(
         pref_hash_get(&prefs, "course_nicknames"),
@@ -1034,7 +1034,7 @@ async fn nicknames_clear_action(call: Call) -> Outcome {
     }
     let pool = call.ctx.app.db.default_pool();
     db::delete_all_pref_values(pool, me, "course_nicknames").await?;
-    let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user = db::user_prefs(pool, me).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
     pref_hash_set(&mut prefs, "course_nicknames", Yaml::Hash(vec![]));
     db::update_user_preferences(

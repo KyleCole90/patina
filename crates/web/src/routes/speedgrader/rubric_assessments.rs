@@ -367,10 +367,12 @@ pub(super) async fn upsert_course_action(
                 let existing_anon: Vec<String> =
                     mod_graders.iter().map(|mg| mg.anonymous_id.clone()).collect();
                 let new_anon = generate_anonymous_id(&existing_anon);
+                // write-safety: Rails' rerun finds the grader
                 db::create_moderation_grader(pool, assignment.id, me, &new_anon, true, now)
                     .await?;
             }
             Some(mg) if !mg.slot_taken => {
+                // write-safety: Rails' rerun finds the slot taken
                 db::update_moderation_grader_slot(pool, mg.id, true, now).await?;
             }
             _ => {}
@@ -598,14 +600,8 @@ pub(super) async fn upsert_course_action(
             now,
         )
         .await
-        .map_err(|e| match e {
-            submissions_grading::GradeError::Db(err) => {
-                tracing::warn!(%err, "rubric_assessments#create grade_student db error");
-                Fallback("database error")
-            }
-            submissions_grading::GradeError::Fallback(reason) => Fallback(reason),
-            _ => Fallback("rubric_assessments#create grade_student error"),
-        })?;
+        // `can_grade_submission_in_rust` checked the grade before any write
+        .map_err(Fallback::after_write)?;
         // Match `RubricAssessment#update_artifact`: passes `graded_anonymously: @graded_anonymously_set`
         // (nil when false/unset), so `Submission#graded_anonymously=` stores NULL instead of resetting to false.
         db::clear_submissions_graded_anonymously(pool, &graded_sub_ids).await?;

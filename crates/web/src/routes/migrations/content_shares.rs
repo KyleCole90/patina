@@ -132,6 +132,7 @@ async fn write_action(call: Call, uid: String, id: String, delete: bool) -> Outc
         return Ok(call.json(json!({"message": "content share deleted"})));
     }
     let mut share = share;
+    // write-safety-reset: the delete branch above returns
     if let Some(p) = call.params.value("read_state") {
         let Some(state) = super::param_as_str(p) else {
             return Err(Fallback("content_share read_state not a string"));
@@ -376,7 +377,7 @@ async fn create_action(mut call: Call, uid: String) -> Outcome {
     let root = db::context_root_account_id(pool, &cctx, cid).await?;
     let now = call.ctx.clock.now_naive();
     let sent = db::create_content_shares(pool, me, export.id, &name, root, &receivers, now).await?;
-    let share = db::content_share_for_user(pool, me, sent).await?.ok_or(Fallback("content_share create reload"))?;
+    let share = db::content_share_for_user(pool, me, sent).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut list = shares_json(&call, &[share]).await?;
     Ok(call.enc.render(StatusCode::CREATED, list.pop().unwrap_or(Value::Null)))
 }

@@ -409,7 +409,7 @@ pub async fn show(
     };
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
 
     let msgs_wt = inbox_store::participant_messages(pool, conv_id, me).await?;
     let msgs: Vec<ConversationMessageRow> = msgs_wt.iter().map(msg_from_with_tags).collect();
@@ -793,7 +793,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
             let mut conn = pool.acquire().await?;
             canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("enqueue conversation_batch deliver"))?;
+                .map_err(Fallback::after_write)?;
             let mut resp = call.enc.render(StatusCode::ACCEPTED, json!([]));
             if let Ok(hv) = HeaderValue::from_str(&batch.id.to_string()) {
                 resp.headers_mut().insert(
@@ -972,10 +972,10 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
 
     let conv = inbox_store::find_conversation(pool, conv.id)
         .await?
-        .ok_or(Fallback("reloaded conversation missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let cp = inbox_store::find_participant(pool, me, conv.id, true)
         .await?
-        .ok_or(Fallback("reloaded participant missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let parts = inbox_store::preload_participants(pool, &[conv.id]).await?;
     let latest_vec = if cp.last_message_at.is_some() {
         inbox_store::preload_latest_messages(pool, me, &[conv.id], None).await?
@@ -1653,7 +1653,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
 
     let conv = inbox_store::find_conversation(pool, conv_id)
         .await?
-        .ok_or(Fallback("reloaded conversation missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let cp = inbox_store::find_participant(pool, me, conv_id, true)
         .await?
         .unwrap_or(cp);
@@ -1818,7 +1818,7 @@ pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
     }
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let mut progress = canvas_jobs::progress::create(
         &mut tx,
         "conversation_batch_update",
@@ -1856,7 +1856,7 @@ pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
     };
     let enq = canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue conversation_batch_update"))?;
+        .map_err(Fallback::after_write)?;
     let dj_id = enq.id().map(|id| id.to_string());
     inbox_store::update_progress_completion_and_job(
         &mut tx,

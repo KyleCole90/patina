@@ -83,6 +83,7 @@ async fn crumb_pass(call: &super::Call) -> Result<(), super::Fallback> {
     if user.browser_locale.as_deref() == Some(l) {
         return Ok(());
     }
+    // write-safety: Rails' rerun finds browser_locale already set
     if !canvas_db::users::set_browser_locale(pool, locale_user_id, l, call.ctx.clock.now_naive()).await? {
         return Err(Fallback("browser_locale save with callbacks"));
     }

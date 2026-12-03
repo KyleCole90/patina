@@ -441,7 +441,7 @@ async fn create_dispatch(
 
         store
             .write(att.id, &sanitized, &payload.bytes)
-            .map_err(|_| Fallback("outcome_import local store write"))?;
+            .map_err(crate::api::Fallback::after_write)?;
 
         let import = writes::finalize_outcome_import(pool, import.id, att.id, now).await?;
 
@@ -459,7 +459,7 @@ async fn create_dispatch(
         let mut conn = pool.acquire().await?;
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("outcome_import enqueue_ruby_job"))?;
+            .map_err(Fallback::after_write)?;
         drop(conn);
 
         let body = serialize_outcome_import(&call, &context, &import).await?;

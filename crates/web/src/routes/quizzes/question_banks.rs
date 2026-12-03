@@ -1294,6 +1294,7 @@ async fn bank_show_html_inner(
         match ordb::find_root_outcome_group(pool, Some((kind.db_type(), ctx_id))).await? {
             Some(g) => g,
             None => {
+                // write-safety: Rails' rerun finds the root outcome group
                 orw::create_outcome_group(
                     pool,
                     Some((kind.db_type(), ctx_id)),

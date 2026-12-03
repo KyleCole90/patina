@@ -354,6 +354,7 @@ async fn delete_data_action(call: Call, user_id_raw: String, scope: Option<Strin
     if root.as_object().is_some_and(Map::is_empty) {
         db::delete_custom_data(pool, cd.id).await?;
     } else {
+        // write-safety: the delete is in the other branch
         let encoded = serde_json::to_string(&root).map_err(|_| Fallback("custom_data encode"))?;
         db::update_custom_data(pool, cd.id, &encoded, call.ctx.clock.now_naive()).await?;
     }

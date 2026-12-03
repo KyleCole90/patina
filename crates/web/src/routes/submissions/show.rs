@@ -787,6 +787,7 @@ async fn submission_show_action(
             } else {
                 true
             };
+            // write-safety: Rails' rerun finds them read
             sdb::update_stream_item_instances_read_state(pool, sub.id, viewer, "read").await?;
             sdb::participate_submission(
                 pool,
@@ -823,6 +824,7 @@ async fn submission_show_action(
                 SubmissionExtrasRows::load(pool, &cp_need, &rows.submissions, domain_root).await?;
             if compute_read_state(&cp_extras, cp_sub_row, cp_row, Some(viewer)) != "read" {
                 let content_posted = !cp_post_manually || cp_sub.posted_at.is_some();
+                // write-safety: Rails' rerun finds them read
                 sdb::update_stream_item_instances_read_state(pool, cp_sub.id, viewer, "read").await?;
                 sdb::participate_submission(
                     pool,
@@ -1321,17 +1323,17 @@ async fn submission_show_action(
     let assets_ref = assets::get().map_err(Fallback)?;
     let delete_circle_png = assets_ref
         .url_for("images/delete_circle.png")
-        .ok_or(Fallback("delete_circle.png asset"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
 
     let (rubric_full_html, rubric_dialog_html) = if let Some(ref assoc) = rubric_assoc {
         let dialog = render_rubric_dialog()?;
         let full = if let Some(ref r) = rubric {
             let find_png = assets_ref
                 .url_for("images/find.png")
-                .ok_or(Fallback("find.png asset"))?;
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             let rubric_comment_png = assets_ref
                 .url_for("images/rubric_comment.png")
-                .ok_or(Fallback("rubric_comment.png asset"))?;
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             let assessments_count =
                 sgdb::rubric_assessment_count_for_association(pool, assoc.id).await?;
             let range_rating_enabled = shell.flag(Owner::Root, "rubric_criterion_range");

@@ -226,7 +226,7 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
     let render = |p: &canvas_jobs::progress::Progress| {
         call.json(json!({ "id": p.id, "workflow_state": p.workflow_state, "created_at": iso8601(p.created_at) }))
     };
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     let last = canvas_jobs::progress::last(&mut conn, SCAN_TAG, "Course", c.course).await?;
     if let Some(p) = last.filter(|p| p.pending()) {
         return Ok(render(&p));
@@ -235,7 +235,7 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
     let env = canvas_jobs::worker::Env { pool, flags: c.env.registry, local: c.env.local, now: &now };
     let unsupported_reason = scan::unsupported(&env, c.course)
         .await
-        .map_err(|_| Fallback("course scan precheck"))?;
+        .map_err(Fallback::after_write)?;
     let use_ruby_job = match unsupported_reason {
         None => false,
         Some("course scan of assignments or topics") => true,
@@ -263,7 +263,7 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
             now(),
         )
         .await
-        .map_err(|_| Fallback("enqueue ruby course scan"))?;
+        .map_err(Fallback::after_write)?;
     } else {
         let opts = Options {
             strand: Strand::N(SCAN_TAG.into(), Some(global.to_string())),
@@ -273,7 +273,7 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
         let job = canvas_jobs::Job::AccessibilityCourseScan { progress_id: progress.id };
         canvas_jobs::progress::process_job(&mut tx, &progress, &job, opts, now(), shard)
             .await
-            .map_err(|_| Fallback("enqueue course scan"))?;
+            .map_err(Fallback::after_write)?;
     }
     tx.commit().await?;
     Ok(render(&progress))
@@ -797,7 +797,7 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
             .await?;
         tx.commit().await?;
     } else {
-        let mut tx = c.env.pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+        let mut tx = c.env.pool.begin().await.map_err(crate::api::Fallback::after_write)?;
         db::update_issue_and_scan_count(&mut tx, issue.id, issue.accessibility_resource_scan_id, state, me, now)
             .await?;
         tx.commit().await?;

@@ -482,6 +482,31 @@ pub async fn preflight_with_url_opts(
         .filter(|s| !s.is_empty())
         .unwrap_or("uncategorized");
 
+    // The URL upload's Progress context, checked before the row is written.
+    let url_progress = match params.get("url").filter(|s| !s.is_empty()) {
+        None => None,
+        Some(_) => {
+            let current_user_id = call.ctx.login.as_ref().map(|l| l.user.id).or(opts.user_id);
+            let (t, id) = if let Some(asg_id) = url_opts.assignment_id {
+                ("Assignment", asg_id)
+            } else if opts.context_type == "Assignment" {
+                ("Assignment", opts.context_id)
+            } else if let Some(raw_asg_id) = params.get("assignment_id").filter(|s| !s.is_empty()) {
+                let asg_id = raw_asg_id
+                    .parse::<i64>()
+                    .map_err(|_| Fallback("upload via url non-numeric assignment_id"))?;
+                if !canvas_db::submissions_grading::assignment_exists(pool, asg_id).await? {
+                    return Err(Fallback("upload via url missing assignment"));
+                }
+                ("Assignment", asg_id)
+            } else {
+                let uid = current_user_id.ok_or(Fallback("upload via url missing user"))?;
+                ("User", uid)
+            };
+            Some((current_user_id, t, id))
+        }
+    };
+
     let att = fdb::insert_attachment(
         pool,
         &NewAttachment {
@@ -517,23 +542,7 @@ pub async fn preflight_with_url_opts(
             self as ruby_jobs, RubyJob, RubyOptions, RubyValue, shard_id_from_default,
         };
 
-        let current_user_id = call.ctx.login.as_ref().map(|l| l.user.id).or(opts.user_id);
-        let (prog_ctx_type, prog_ctx_id) = if let Some(asg_id) = url_opts.assignment_id {
-            ("Assignment", asg_id)
-        } else if opts.context_type == "Assignment" {
-            ("Assignment", opts.context_id)
-        } else if let Some(raw_asg_id) = params.get("assignment_id").filter(|s| !s.is_empty()) {
-            let asg_id = raw_asg_id
-                .parse::<i64>()
-                .map_err(|_| Fallback("upload via url non-numeric assignment_id"))?;
-            if !canvas_db::submissions_grading::assignment_exists(pool, asg_id).await? {
-                return Err(Fallback("upload via url missing assignment"));
-            }
-            ("Assignment", asg_id)
-        } else {
-            let uid = current_user_id.ok_or(Fallback("upload via url missing user"))?;
-            ("User", uid)
-        };
+        let (current_user_id, prog_ctx_type, prog_ctx_id) = url_progress.expect("set with params[:url]");
 
         let default_shard = canvas_db::default_shard_id(pool).await?;
         let shard_id = shard_id_from_default(default_shard);
@@ -621,7 +630,7 @@ pub async fn preflight_with_url_opts(
         let mut conn = pool.acquire().await?;
         ruby_jobs::enqueue(&mut conn, &job, &job_opts, now)
             .await
-            .map_err(|_| Fallback("upload via url job enqueue"))?;
+            .map_err(Fallback::after_write)?;
 
         let body_val = json!({ "progress": prog.json(None, &call.origin) });
         return Ok(PreflightOutcome {
@@ -641,7 +650,7 @@ pub async fn preflight_with_url_opts(
         .app
         .encryption_keys
         .first()
-        .ok_or(Fallback("no encryption key"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let quota_exemption = if !opts.check_quota {
         Some(quota_exemption_key(&uuid, encryption_key))
     } else {

@@ -907,7 +907,7 @@ async fn enqueue_notification_jobs(
         };
         rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue AccountNotification#create_alert"))?;
+            .map_err(Fallback::after_write)?;
     }
     if need_broadcast_job {
         let pm =
@@ -921,7 +921,7 @@ async fn enqueue_notification_jobs(
         };
         rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue AccountNotification#broadcast_messages"))?;
+            .map_err(Fallback::after_write)?;
     }
     Ok(())
 }

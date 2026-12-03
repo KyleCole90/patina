@@ -454,7 +454,7 @@ async fn redirect(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>) -> O
     let h = res.headers_mut();
     h.insert(
         header::LOCATION,
-        HeaderValue::from_str(&loc).map_err(|_| Fallback("invalid redirect location"))?,
+        HeaderValue::from_str(&loc).map_err(crate::api::Fallback::after_write)?,
     );
     h.insert(
         header::CONTENT_TYPE,
@@ -1068,6 +1068,7 @@ async fn link(
         return Ok(call.json(out.into_iter().next().unwrap_or(Value::Null)));
     }
 
+    // write-safety-reset: the link branch above returns
     // Create new outcome & link into group
     let description_owned: Option<String> = match call.params.get("description") {
         Some(d) if ctx.context_pair().is_none() && (d.contains("/files/") || d.contains("instructure_file_link")) => {
@@ -1494,7 +1495,7 @@ async fn import_group(
             now,
         )
         .await
-        .map_err(|_| Fallback("async outcome_group progress_process_job"))?;
+        .map_err(Fallback::after_write)?;
         return Ok(call.json(progress.json(None, &call.origin)));
     }
 

@@ -1824,7 +1824,7 @@ async fn questions_update_action(
     if !qq_locked {
         if let Some(option) = regrade_option(&incoming) {
             // `update_question_regrade`: the quiz version's regrade, then this question's option
-            let uid = me.ok_or(Fallback("quiz_questions regrade without a user"))?;
+            let uid = me.ok_or(crate::api::Fallback::AFTER_WRITE)?;
             let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
             qdb::record_question_regrade(pool, quiz.id, ver as i32, uid, existing.id, option, now).await?;
         }

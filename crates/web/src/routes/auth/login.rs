@@ -856,7 +856,7 @@ async fn canvas_create_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("db update pseudonym login stats"))?;
+    .map_err(crate::api::Fallback::after_write)?;
 
     let new_ws = if user.workflow_state != "registered" {
         Some("registered")
@@ -880,11 +880,11 @@ async fn canvas_create_action(
         let token = crate::routes::auth::crypto::random_hex(32);
         // `Authlogic::CryptoProviders::BCrypt.encrypt(salt, token)`: cost 10, `$2a$`
         let crypted = bcrypt::hash_with_result(format!("{salt}{token}"), 10)
-            .map_err(|_| Fallback("bcrypt"))?
+            .map_err(crate::api::Fallback::after_write)?
             .format_for_version(bcrypt::Version::TwoA);
         let id = canvas_db::auth_remember::insert_session_persistence_token(pool, ps.id, &crypted, &salt, now)
             .await
-            .map_err(|_| Fallback("db insert session_persistence_token"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         let value = format!("{id}::{}::{token}", ps.persistence_token);
         let expires = (now_dt + chrono::Duration::weeks(2)).format("%a, %d %b %Y %H:%M:%S GMT");
         let enc: String = form_urlencoded::byte_serialize(value.as_bytes()).collect();

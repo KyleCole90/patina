@@ -420,10 +420,10 @@ async fn start_link_validation_action(call: Call, raw: String, lang: Option<Stri
         None => {
             let mut p = progress::create(&mut conn, "link_validation", "Course", course.id, None, now)
                 .await
-                .map_err(|_| Fallback("progress create"))?;
+                .map_err(Fallback::after_write)?;
             cdb::set_progress_completion(&mut conn, p.id, 0.0)
                 .await
-                .map_err(|_| Fallback("progress completion"))?;
+                .map_err(Fallback::after_write)?;
             p.completion = Some(0.0);
             p
         }
@@ -441,7 +441,7 @@ async fn start_link_validation_action(call: Call, raw: String, lang: Option<Stri
         now,
     )
     .await
-    .map_err(|_| Fallback("link_validation job enqueue"))?;
+    .map_err(Fallback::after_write)?;
     let _ = &mut prog;
     Ok(call.json(json!({ "success": true })))
 }
@@ -1301,7 +1301,7 @@ async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Opt
         now,
     )
     .await?;
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     assoc.apply(&crate::user_content::Req::from(call), course.id).await?;
     Ok(())
 }
@@ -1867,7 +1867,7 @@ async fn convert_tag_overrides_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("tag override converter job enqueue"))?;
+    .map_err(Fallback::after_write)?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -1972,16 +1972,16 @@ async fn syllabus_a11y_scan_action(
         };
         ruby_jobs::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("syllabus a11y queue_scan job enqueue"))?;
+            .map_err(Fallback::after_write)?;
 
-        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        tx.commit().await.map_err(Fallback::after_write)?;
         return Ok(call.json(syllabus_a11y_scan_json(&scan, &[])?));
     }
 
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
-        .ok_or(Fallback("no site admin"))?
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?
         .id;
     let ga2 = flag_enabled(&call, ContextRef::Account(site_admin), "a11y_checker_ga2_features").await?;
 
@@ -1989,7 +1989,7 @@ async fn syllabus_a11y_scan_action(
     let now = call.ctx.clock.now_naive();
     let published = matches!(course.workflow_state.as_str(), "available" | "completed");
 
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
     let scan = cdb::upsert_syllabus_a11y_scan(
         &mut tx,
         course.id,

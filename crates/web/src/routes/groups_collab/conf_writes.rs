@@ -538,7 +538,7 @@ async fn create_action(
 
     let conf = gdb::find_context_conference(pool, ctx.type_name(), ctx.id, conf_id)
         .await?
-        .ok_or(Fallback("conference vanished"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = conference_json(&call, &ctx, &r, &conf, plugin, &settings, false).await?;
     Ok(call.json(body))
 }
@@ -1193,8 +1193,8 @@ pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) ->
             let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[*id])
                 .await?
                 .pop()
-                .ok_or(Fallback("conference vanished"))?;
-            let plugin = plugin_of_kind(conf.kind.as_deref()).ok_or(Fallback("calendar web_conference plugin"))?;
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+            let plugin = plugin_of_kind(conf.kind.as_deref()).ok_or(crate::api::Fallback::AFTER_WRITE)?;
             let title = a.title.clone().or(conf.title.clone()).unwrap_or_default();
             let title = if title.trim().is_empty() { "Course Web Conference".to_string() } else { title };
             let description = a.description.clone().unwrap_or(conf.description.clone());

@@ -437,7 +437,7 @@ async fn unstuck_action(call: Call) -> Outcome {
         now,
     )
     .await
-    .map_err(|_| Fallback("jobs2 unstuck enqueue error"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
     Ok(call.json(json!({
         "status": "pending",

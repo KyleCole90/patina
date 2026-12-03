@@ -252,7 +252,7 @@ async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
     let mut conn = call.pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("turnitin_outcomes_placement enqueue"))?;
+        .map_err(Fallback::after_write)?;
     Ok(call.json(StatusCode::OK, json!({})))
 }
 

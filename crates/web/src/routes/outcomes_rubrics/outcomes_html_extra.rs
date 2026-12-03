@@ -131,7 +131,7 @@ pub async fn enqueue_outcome_rollup_calculation(State(app): State<AppState>, req
         let mut conn = pool.acquire().await?;
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue outcome rollup job"))?;
+            .map_err(Fallback::after_write)?;
         drop(conn);
 
         Ok(call.json(json!({
@@ -374,7 +374,7 @@ async fn og_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: Strin
     edb::touch_context(pool, ct, cid, now).await?;
     let full = edb::find_og_full(pool, existing.id)
         .await?
-        .ok_or(Fallback("destroyed outcome group missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.json(json!({ "learning_outcome_group": og_full_json(&full) })))
 }
 
@@ -616,7 +616,7 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
     writes::touch_outcome_group_chain(pool, group_id, now).await?;
     let full = edb::find_lo_full(pool, created.id)
         .await?
-        .ok_or(Fallback("created outcome missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None)? })))
 }
 
@@ -680,7 +680,7 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
     .await?;
     let full = edb::find_lo_full(pool, existing.id)
         .await?
-        .ok_or(Fallback("updated outcome missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None)? })))
 }
 
@@ -702,14 +702,14 @@ async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: 
         if let Some(existing) = edb::find_created_lo_in_context(pool, ct, cid, oid).await? {
             let deleted = edb::soft_delete_lo_and_links(pool, existing.id, now)
                 .await?
-                .ok_or(Fallback("deleted outcome missing"))?;
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             return Ok(call.json(json!({ "learning_outcome": lo_full_json(&deleted, None, None, None)? })));
         }
         if let Some((link_id, content_id)) = edb::find_outcome_link_in_context(pool, ct, cid, oid).await? {
             writes::soft_delete_outcome_link(pool, link_id, None, now).await?;
             let lo = edb::find_lo_full(pool, content_id)
                 .await?
-                .ok_or(Fallback("linked outcome missing"))?;
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?;
             return Ok(call.json(json!({ "learning_outcome": lo_full_json(&lo, None, None, None)? })));
         }
     }

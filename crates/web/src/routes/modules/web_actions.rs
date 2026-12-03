@@ -547,6 +547,7 @@ async fn toggle_collapse_action(
                     }),
                 ));
             }
+            // write-safety: the write is in the other branch
             return Err(Fallback("toggle_collapse unsaved expand"));
         }
     };
@@ -843,6 +844,7 @@ async fn item_redirect_action(
             super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now).await?
         {
             if p.collapsed == Some(true) {
+                // write-safety: Rails' uncollapse! finds it uncollapsed
                 mdb::update_progression_collapsed(pool, p.id, false, now).await?;
             }
         }

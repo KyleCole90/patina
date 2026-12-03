@@ -350,7 +350,7 @@ async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standa
             old.id
         }
     };
-    let row = rows::standard(pool, id).await?.ok_or(Fallback("saved standard row"))?;
+    let row = rows::standard(pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(Ok(row))
 }
 
@@ -875,7 +875,7 @@ pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Out
         let mut conn = pool.acquire().await?;
         enqueue_ruby_job(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("recompute_account_default enqueue"))?;
+            .map_err(Fallback::after_write)?;
         drop(conn);
     }
 

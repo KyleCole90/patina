@@ -255,7 +255,7 @@ async fn unconclude_action(
         let _ = tx.rollback().await;
         return Err(Fallback("auditor_course_records partition missing"));
     }
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     let target = format!("{}/courses/{}", call.origin, course.id);
     let mut res = crate::redirect::found(&target);
     crate::routes::accounts::reports_misc::add_flash_cookie(
@@ -326,8 +326,8 @@ async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants
     cdb::set_enrollment_associated_user(pool, eid, student_id, now).await?;
     let raw = cdb::enrollment_row_json(pool, eid)
         .await?
-        .ok_or(Fallback("courses#link_enrollment row"))?;
-    let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|_| Fallback("enrollment json"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(crate::api::Fallback::after_write)?;
     fix_pg_timestamps(&mut val);
     let assoc_name = match student_id {
         Some(sid) => canvas_db::users_rows::find_user(pool, sid).await?.and_then(|u| u.name),
@@ -437,8 +437,8 @@ async fn move_enrollment_action(
     cdb::update_enrollment_section(pool, eid, sec_id, now).await?;
     let raw = cdb::enrollment_row_json(pool, eid)
         .await?
-        .ok_or(Fallback("move_enrollment row"))?;
-    let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|_| Fallback("enr json"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+    let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(crate::api::Fallback::after_write)?;
     fix_pg_timestamps(&mut val);
     if let Some(obj) = val.as_object_mut() {
         obj.shift_remove("type");

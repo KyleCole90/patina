@@ -116,6 +116,7 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
         enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
         return Ok(done(call, course.id, asg.id));
     }
+    // write-safety-reset: the attachment_id branch above returns
     let Some(file) = form.file.as_ref().filter(|f| f.field_name == "submissions_zip") else {
         return Err(Fallback("submissions_zip_upload no file"));
     };
@@ -161,7 +162,7 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
     .await?;
     store
         .write(att.id, &sanitized, &file.bytes)
-        .map_err(|_| Fallback("submissions_zip_upload local store write"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
     Ok(done(call, course.id, asg.id))
 }
@@ -198,6 +199,6 @@ async fn enqueue(
         now,
     )
     .await
-    .map_err(|_| Fallback("submissions_zip_upload enqueue"))?;
+    .map_err(Fallback::after_write)?;
     Ok(())
 }

@@ -531,6 +531,7 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     }
     if let Some(cid) = course_id {
         // `get_recipients` runs before `validate_context`.
+        // write-safety: reads recipient ids; writes nothing
         let ids = rest::create_recipient_ids(
             &req.call,
             req.user_id,
@@ -586,11 +587,11 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     let out = rest_json(req, params, |call| rest::create_with(call, None, true)).await?;
     let conv_ids: Vec<i64> = out
         .as_array()
-        .ok_or(Fallback("graphql: CreateConversation rest body"))?
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?
         .iter()
         .map(|c| c.get("id").and_then(Value::as_i64))
         .collect::<Option<_>>()
-        .ok_or(Fallback("graphql: CreateConversation rest body"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     // An async batch (202, `[]`) has no conversations yet: Rails returns
     // `conversations: []`.
     // `ConversationParticipant.where(id: batch.conversations)
@@ -608,7 +609,7 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     for cp in &cps {
         let conv = convs
             .get(&cp.conversation_id)
-            .ok_or(Fallback("graphql: CreateConversation conversation missing"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         nodes.push(participant_with_conversation(req, &r, cp, conv, !batch).await?);
     }
     let mut payload = Map::new();

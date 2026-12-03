@@ -394,7 +394,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             return Err(Fallback("auditor_course_records partition missing"));
         }
     }
-    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
     if disable_conditional_release && !call.ctx.app.test_mode {
         let default_shard = canvas_db::default_shard_id(pool).await?;
@@ -420,10 +420,10 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             shard_id,
             ..RubyOptions::default()
         };
-        let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+        let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("disable_conditional_release job enqueue"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     let mut updated_course = course;
@@ -511,13 +511,6 @@ async fn new_quizzes_selection_update_action(call: Call, raw: String, lang: Opti
     for (k, v) in existing_settings {
         new_entries.push((k, v));
     }
-    let encoded = yaml::encode(&YamlVal::Hash(new_entries.clone()));
-    let pool = call.ctx.app.db.default_pool();
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
-    cdb::save_course_settings_yaml_only(&mut conn, course.id, &encoded, now)
-        .await
-        .map_err(|_| Fallback("save_course_settings_yaml_only"))?;
-
     let mut out = Map::new();
     for (k, v) in &new_entries {
         let key = match k {
@@ -526,6 +519,12 @@ async fn new_quizzes_selection_update_action(call: Call, raw: String, lang: Opti
         };
         out.insert(key, yaml_to_json(Some(v)));
     }
+    let encoded = yaml::encode(&YamlVal::Hash(new_entries));
+    let pool = call.ctx.app.db.default_pool();
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    cdb::save_course_settings_yaml_only(&mut conn, course.id, &encoded, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
     Ok(call.json(Value::Object(out)))
 }
 

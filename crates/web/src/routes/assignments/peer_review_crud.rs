@@ -910,7 +910,7 @@ pub(super) async fn apply_peer_review_sync(
                 };
                 found
                     .map(|o| o.id)
-                    .ok_or(Fallback("peer_review_override parent id missing after sync"))
+                    .ok_or(crate::api::Fallback::AFTER_WRITE)
             };
 
             for op in &ov_plan.to_update {

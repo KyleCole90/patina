@@ -1228,7 +1228,7 @@ pub(crate) async fn enqueue_materialized_view_update(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("materialized_view job enqueue"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 

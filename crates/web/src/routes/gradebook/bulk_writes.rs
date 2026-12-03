@@ -168,7 +168,7 @@ async fn handle_update_final_grade_overrides(
     let opts = ruby::progress_job_options(shard_id);
     let enqueued = ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("update_final_grade_overrides enqueue job"))?;
+        .map_err(Fallback::after_write)?;
     if let Some(job_id) = enqueued.id() {
         db::set_progress_delayed_job_id(&mut conn, progress.id, &job_id.to_string(), now).await?;
     }
@@ -314,7 +314,7 @@ async fn handle_apply_score_to_ungraded_submissions(
     let opts = ruby::progress_job_options(shard_id);
     let enqueued = ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("apply_score_to_ungraded enqueue job"))?;
+        .map_err(Fallback::after_write)?;
     if let Some(job_id) = enqueued.id() {
         db::set_progress_delayed_job_id(&mut conn, progress.id, &job_id.to_string(), now).await?;
     }

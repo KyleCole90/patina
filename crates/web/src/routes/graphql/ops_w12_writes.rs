@@ -474,7 +474,7 @@ async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
         now,
     )
     .await
-    .map_err(|_| Fallback("graphql: PostAssignmentGrades enqueue"))?;
+    .map_err(Fallback::after_write)?;
     let mut body = Map::new();
     body.insert(
         "progress".into(),
@@ -1405,7 +1405,7 @@ pub(crate) async fn finish_graded_remove(
     // `UpdateAssignment`'s save of the deleted row
     let post = av::load_attrs(pool, plan.asg_id)
         .await
-        .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment version"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     av::insert_version_now(pool, plan.asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now)
         .await
         .map_err(db_err)?;
@@ -1436,7 +1436,7 @@ pub(crate) async fn finish_graded_remove(
                     .map_err(db_err)?;
                 let attrs = av::load_override_attrs(pool, id)
                     .await
-                    .map_err(|_| Fallback("graphql: UpdateDiscussionTopic override version"))?;
+                    .map_err(crate::api::Fallback::after_write)?;
                 let body = if before.is_none() {
                     attrs.new_record_version_yaml()
                 } else {
@@ -1481,6 +1481,7 @@ pub(super) async fn apply_ungraded_overrides(
     };
     let resp = crate::routes::assignments::update_discussion_overrides(call, course_id, topic_id).await?;
     if !resp.status().is_success() {
+        // write-safety: a refused update wrote nothing
         return Err(Fallback("graphql: UpdateDiscussionTopic ungraded overrides refused"));
     }
     Ok(before)

@@ -2355,7 +2355,7 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
         }
         gdb::update_tag_module_and_position(&mut tx, item.id, target_mod.id, position, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         if old_mid != target_mod.id && !touched_ids.contains(&old_mid) {
             touched_ids.push(old_mid);
         }
@@ -2364,28 +2364,28 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
     for &mid in &touched_ids {
         gdb::reindex_module_tags(&mut tx, mid, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
     }
     gdb::touch_context_modules(&mut tx, &touched_ids, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     gdb::touch_course(&mut tx, course.id, now)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     tx.commit()
         .await
-        .map_err(|_| Fallback("graphql: tx commit error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let target_tags = gdb::module_content_tags(pool, &[target_mod.id])
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+        .map_err(crate::api::Fallback::after_write)?;
     let target_val = serialize_reorder_module(&target_mod, &target_tags);
     let old_val = if source_mod.id == target_mod.id {
         Value::Null
     } else {
         let old_tags = gdb::module_content_tags(pool, &[source_mod.id])
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         serialize_reorder_module(&source_mod, &old_tags)
     };
 

@@ -702,7 +702,7 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
     let opts = ruby::progress_job_options(shard_id);
     ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue bulk custom column update job"))?;
+        .map_err(Fallback::after_write)?;
 
     Ok(call.json(progress_json(&progress, &call.origin)?))
 }

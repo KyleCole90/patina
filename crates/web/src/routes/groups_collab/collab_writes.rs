@@ -360,6 +360,7 @@ async fn show_action(
     }
     // `GoogleDrive::MasqueradingException` (captured at :warn, so no ErrorReport)
     if masquerading {
+        // write-safety: this branch returns
         gdb::touch_collaboration(pool, collab.id, call.ctx.clock.now_naive()).await?;
         return masquerade_flash_redirect(&call, &headers, course.id);
     }

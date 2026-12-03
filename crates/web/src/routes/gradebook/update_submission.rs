@@ -476,6 +476,8 @@ async fn handle_update_submission(
 
     // Execute updates per entry
     let mut result_sub_ids: Vec<i64> = Vec::new();
+    // an earlier entry already saved: a later fallback must not proxy
+    let mut wrote = false;
     let mut provisional_by_sub: HashMap<i64, canvas_db::speedgrader_rows::ProvisionalGradeRow> = HashMap::new();
     let mut grade_err: Option<(StatusCode, String)> = None;
 
@@ -601,10 +603,11 @@ async fn handle_update_submission(
                     {
                         return match err {
                             GradeError::NotFound => Ok(not_found(&call)),
-                            GradeError::Fallback(r) => Err(Fallback(r)),
-                            GradeError::Db(err) => Err(Fallback::from(err)),
+                            GradeError::Fallback(r) => Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                            GradeError::Db(err) => Err(Fallback::after_write(err)),
                             GradeError::BadRequest(_) | GradeError::Forbidden(_) => {
-                                Err(Fallback("gradebooks#update_submission provisional save"))
+                                // write-safety: the failed save wrote nothing; AFTER_WRITE once an entry has
+                                Err(if wrote { Fallback::AFTER_WRITE } else { Fallback("gradebooks#update_submission provisional save") })
                             }
                         };
                     }
@@ -629,12 +632,13 @@ async fn handle_update_submission(
                             }
                             provisional_by_sub.insert(sub.id, pg);
                             result_sub_ids.push(sub.id);
+                            wrote = true;
                         }
                         Err(GradeError::BadRequest(msg)) => grade_err = Some((StatusCode::BAD_REQUEST, msg)),
                         Err(GradeError::Forbidden(msg)) => grade_err = Some((StatusCode::FORBIDDEN, msg)),
                         Err(GradeError::NotFound) => return Ok(not_found(&call)),
-                        Err(GradeError::Fallback(r)) => return Err(Fallback(r)),
-                        Err(GradeError::Db(err)) => return Err(Fallback::from(err)),
+                        Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                        Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
                     }
                     continue;
                 }
@@ -662,6 +666,7 @@ async fn handle_update_submission(
                 match sg::grade_student_as(pool, e.assignment_id, e.user_id, &opts, (!no_grader).then_some(viewer), now).await {
                     Ok(ids) => {
                         graded_just_now = true;
+                        wrote = true;
                         result_sub_ids.extend(ids);
                     }
                     Err(GradeError::BadRequest(msg)) => {
@@ -671,8 +676,8 @@ async fn handle_update_submission(
                         grade_err = Some((StatusCode::FORBIDDEN, msg));
                     }
                     Err(GradeError::NotFound) => return Ok(not_found(&call)),
-                    Err(GradeError::Fallback(r)) => return Err(Fallback(r)),
-                    Err(GradeError::Db(err)) => return Err(Fallback::from(err)),
+                    Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                    Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
                 }
             }
         }
@@ -712,6 +717,7 @@ async fn handle_update_submission(
                     .await
                     {
                         Ok(()) => {
+                            wrote = true;
                             let after = sg::load_submission_by_id(pool, ex.id).await?;
                             let new_lps = after.and_then(|s| s.late_policy_status);
                             if new_lps != old_lps {
@@ -725,8 +731,8 @@ async fn handle_update_submission(
                             grade_err = Some((StatusCode::FORBIDDEN, msg));
                         }
                         Err(GradeError::NotFound) => return Ok(not_found(&call)),
-                        Err(GradeError::Fallback(r)) => return Err(Fallback(r)),
-                        Err(GradeError::Db(err)) => return Err(Fallback::from(err)),
+                        Err(GradeError::Fallback(r)) => return Err(if wrote { Fallback::AFTER_WRITE } else { Fallback(r) }),
+                        Err(GradeError::Db(err)) => return Err(Fallback::after_write(err)),
                     }
                 }
             }
@@ -755,7 +761,7 @@ async fn handle_update_submission(
     let mut subs: Vec<sgdb::SgSubmission> = Vec::with_capacity(final_sub_ids.len());
     for &sid in &final_sub_ids {
         let Some(s) = sgdb::find_submission_by_id(pool, sid).await? else {
-            return Err(Fallback("gradebooks#update_submission reload submission"));
+            return Err(crate::api::Fallback::AFTER_WRITE);
         };
         subs.push(s);
     }
@@ -847,7 +853,7 @@ async fn handle_update_submission(
     // Resolve grading standards for `entered_grade` if `points_deducted > 0`
     let grading_course = sg::load_grading_course(pool, course.id)
         .await?
-        .ok_or(Fallback("gradebooks#update_submission course missing"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut gs_map: HashMap<i64, sg::GradingStandardData> = HashMap::new();
     for &aid in &unique_asg_ids {
         let gs = sg::resolve_grading_standard_or_default(pool, &asg_map[&aid], &grading_course, now)
@@ -1000,7 +1006,7 @@ async fn handle_update_submission(
     res.headers_mut().insert(
         axum::http::header::LOCATION,
         axum::http::HeaderValue::from_str(&location)
-            .map_err(|_| Fallback("gradebooks#update_submission location header"))?,
+            .map_err(crate::api::Fallback::after_write)?,
     );
     Ok(res)
 }

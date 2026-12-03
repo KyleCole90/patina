@@ -1959,10 +1959,11 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         );
         canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue assign_unassigned_members"))?;
+            .map_err(Fallback::after_write)?;
         tx.commit().await?;
         return Ok(call.json(progress.json(None, &call.origin)));
     }
+    // write-safety-reset: the background branch above returns
     if by_section {
         return Err(Fallback("assign_unassigned_members group_by_section"));
     }
@@ -2552,7 +2553,7 @@ async fn import_action(
     .await?;
     store
         .write(att.id, &sanitized, &file_bytes)
-        .map_err(|_| Fallback("group_category import local store write"))?;
+        .map_err(crate::api::Fallback::after_write)?;
 
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
@@ -2567,7 +2568,7 @@ async fn import_action(
     };
     canvas_jobs::ruby::enqueue(&mut tx, &infer_job, &infer_opts, now)
         .await
-        .map_err(|_| Fallback("enqueue infer_encoding"))?;
+        .map_err(Fallback::after_write)?;
     tx.commit().await?;
 
     canvas_db::groups_web_rows::set_group_importer_attachment(pool, import_id, att.id, now).await?;
@@ -2586,7 +2587,7 @@ async fn import_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("create import progress"))?;
+    .map_err(crate::api::Fallback::after_write)?;
     canvas_db::groups_web_rows::set_progress_completion(&mut tx, progress.id, 0.0).await?;
     progress.completion = Some(0.0);
     let strand = format!(r#"["import_groups_from_attachment", {strand_ctx_id}]"#);
@@ -2610,7 +2611,7 @@ async fn import_action(
         now,
     )
     .await
-    .map_err(|_| Fallback("enqueue import_groups_from_attachment"))?;
+    .map_err(Fallback::after_write)?;
     tx.commit().await?;
 
     Ok(call.json(progress.json(None, &call.origin)))

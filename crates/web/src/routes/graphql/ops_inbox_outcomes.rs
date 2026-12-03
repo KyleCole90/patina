@@ -3603,7 +3603,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
         }
         let saved = inbox_store::save_participant(pool, &cp, now)
             .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+            .map_err(crate::api::Fallback::after_write)?;
         if old_ws != saved.workflow_state
             && (old_ws == "unread" || saved.workflow_state == "unread")
         {
@@ -3614,21 +3614,21 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
             };
             inbox_store::bump_unread_count(pool, req.user_id, delta, now)
                 .await
-                .map_err(|_| Fallback("graphql: db error"))?;
+                .map_err(crate::api::Fallback::after_write)?;
         }
         updated_cps.push(saved);
     }
 
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
-        .ok_or(Fallback("graphql: root account missing"))?;
+        .map_err(crate::api::Fallback::after_write)?
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
 
     let user_brief = if !updated_cps.is_empty() {
         inbox_store::users_by_ids(pool, &[req.user_id])
             .await
-            .map_err(|_| Fallback("graphql: db error"))?
+            .map_err(crate::api::Fallback::after_write)?
             .into_iter()
             .next()
     } else {
@@ -3750,7 +3750,7 @@ async fn find_or_create_root_outcome_group(
         req.call.ctx.clock.now_naive(),
     )
     .await
-    .map_err(|_| Fallback("graphql: create root outcome group error"))
+    .map_err(crate::api::Fallback::after_write)
 }
 
 fn outcome_group_brief_json(id: i64, title: &str, apollo: bool) -> Value {

@@ -152,6 +152,7 @@ async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response
         rows::delete_notice_handlers(&call.pool, c.tool.id, &notice_type, now).await?;
         return Ok(call.json(StatusCode::OK, empty_json(&notice_type)));
     }
+    // write-safety-reset: the delete branch above returns
     if notice_type == HELLO_WORLD {
         return Err(Fallback("PNS hello world subscription (sends a notice)"));
     }

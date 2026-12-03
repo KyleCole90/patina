@@ -459,7 +459,7 @@ async fn join(
         }
         match bbb.generate_request("join", &join, false) {
             Some(url) => crate::routes::modules::redirect_302(&url, true)?,
-            None => return Err(Fallback("BigBlueButton join without a config")),
+            None => return Err(crate::api::Fallback::AFTER_WRITE),
         }
     } else {
         flash_redirect(

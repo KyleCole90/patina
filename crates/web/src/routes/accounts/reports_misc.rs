@@ -478,10 +478,10 @@ async fn reports_create_inner(
         shard_id: rjob::shard_id_from_default(default_shard),
         ..Default::default()
     };
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue AccountReport#run_report"))?;
+        .map_err(Fallback::after_write)?;
 
     let user_map = load_user_displays(&call, &[created.user_id]).await?;
     Ok(call.json(Value::Object(account_report_json(
@@ -596,7 +596,7 @@ async fn reports_transition(
             shard_id: rjob::shard_id_from_default(default_shard),
             ..Default::default()
         };
-        let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+        let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
         let _ = rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now).await;
     }
 
@@ -1239,7 +1239,7 @@ async fn remove_user_inner(
             .await?;
     }
 
-    let row = edb::user_json_row(pool, target_uid).await?.ok_or(Fallback("removed user row"))?;
+    let row = edb::user_json_row(pool, target_uid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut res = if web_html {
         crate::redirect::found(&format!("{}/accounts/{}/users", call.origin, account.id))
     } else {

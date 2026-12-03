@@ -350,7 +350,7 @@ async fn create_action(call: Call, course_id_raw: String) -> Outcome {
         let mut conn = pool.acquire().await?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("epub_export enqueue error"))?;
+            .map_err(Fallback::after_write)?;
         (created, StatusCode::CREATED)
     };
 

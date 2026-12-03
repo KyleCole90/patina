@@ -1312,6 +1312,10 @@ async fn create_or_update(
             }
         }
     }
+    // an association by url alone, checked before anything is written
+    if assoc_target.is_none() && ra_param.and_then(|p| p.get("url")).and_then(Param::text).is_some() {
+        return Err(Fallback("rubric association with url only"));
+    }
 
     // Look up existing @rubric
     let parsed_id = match raw_rubric_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1558,7 +1562,7 @@ async fn create_or_update(
             .map(str::to_string);
         if assoc_target.is_some() || assoc_url.is_some() {
             let Some(ref target) = assoc_target else {
-                return Err(Fallback("rubric association with url only"));
+                return Err(Fallback::AFTER_WRITE);
             };
             let (atype, aid) = target.pair();
             let mut purpose = ra_param
@@ -2363,7 +2367,7 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     }
     let row = writes::find_rubric_association_in_context(pool, ct, cid, assoc.id)
         .await?
-        .ok_or(Fallback("destroyed rubric association row"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let Value::Object(mut all) = rubric_association_full_json(&row, None, None, None, false) else {
         unreachable!("an object")
     };

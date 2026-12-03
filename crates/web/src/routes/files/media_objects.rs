@@ -520,7 +520,7 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("media_objects create retrieve_details job"))?;
+        .map_err(Fallback::after_write)?;
     if user_entered_title.is_some() {
         let title_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
             canvas_jobs::ruby::PerformableMethod::on_record("MediaObject", id, "update_title_on_kaltura")
@@ -532,7 +532,7 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
         };
         canvas_jobs::ruby::enqueue(&mut conn, &title_job, &top, now)
             .await
-            .map_err(|_| Fallback("media_objects create update_title job"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     let ts = crate::routes::auth::fmt_time(now);
@@ -655,7 +655,7 @@ async fn update_action(
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("media_objects update_title_on_kaltura job"))?;
+        .map_err(Fallback::after_write)?;
 
     mo.user_entered_title = Some(new_title);
     mo.viewer_restrictions_json = restrictions_json;

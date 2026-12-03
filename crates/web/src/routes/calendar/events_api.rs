@@ -2240,10 +2240,12 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         match res.status() {
             StatusCode::OK => {}
             StatusCode::UNAUTHORIZED => return Ok(res),
+            // write-safety: a refused update wrote nothing
             _ => return Err(Fallback("assignment due_at update via calendar error")),
         }
         return assignments_cal::show_assignment_event(&call, &raw_id, viewer_id).await;
     }
+    // write-safety-reset: the assignment branch above returns
     let pool = call.ctx.app.db.default_pool();
 
     let id = parse_id(&raw_id)?;
@@ -4670,7 +4672,7 @@ async fn set_course_timetable_events_action(
     let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
     enqueue_ruby(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("enqueue timetable_events job"))?;
+        .map_err(Fallback::after_write)?;
     Ok(call.json(json!({ "status": "ok" })))
 }
 
@@ -5011,7 +5013,7 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         shard_id: shard_id_from_default(default_shard),
         ..RubyOptions::default()
     };
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    let mut conn = pool.acquire().await.map_err(crate::api::Fallback::after_write)?;
     for (section_id, events) in jobs {
         let course_ref = RubyValue::ActiveRecord { class: "Course".into(), id: course_id };
         let section_ref = match section_id {
@@ -5034,7 +5036,7 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
             )
             .arg(RubyValue::Array(events)),
         );
-        enqueue_ruby(&mut conn, &job, &opts, now).await.map_err(|_| Fallback("enqueue timetable_events job"))?;
+        enqueue_ruby(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
     }
     drop(conn);
 

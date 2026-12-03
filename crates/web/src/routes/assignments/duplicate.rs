@@ -77,7 +77,7 @@ pub(crate) async fn duplicate_assignment_in(
     if pr_sub.is_some() {
         let count = canvas_db::modules_rows::pr_parent_fields(pool, src_id)
             .await?
-            .ok_or(Fallback("assignment duplicate source row"))?
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?
             .peer_review_count;
         canvas_db::modules_rows::set_assignment_peer_review_count(pool, new_id, count).await?;
     }
@@ -86,12 +86,12 @@ pub(crate) async fn duplicate_assignment_in(
     // With a peer review sub, `duplicate` saves the copy before it sets the
     // unpublished state, `duplicate_of` and `post_to_sis`; the caller's save
     // writes version 2.
-    let attrs = av::load_attrs(pool, new_id).await.map_err(|_| Fallback("assignment duplicate version yaml"))?;
+    let attrs = av::load_attrs(pool, new_id).await.map_err(crate::api::Fallback::after_write)?;
     let first = if pr_sub.is_some() {
-        let src = av::load_attrs(pool, src_id).await.map_err(|_| Fallback("assignment duplicate version yaml"))?;
+        let src = av::load_attrs(pool, src_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut early = attrs.clone();
         for col in ["workflow_state", "post_to_sis"] {
-            early.set(col, src.get(col).cloned().ok_or(Fallback("assignment duplicate version yaml"))?);
+            early.set(col, src.get(col).cloned().ok_or(crate::api::Fallback::AFTER_WRITE)?);
         }
         early.set("duplicate_of_id", canvas_core::yaml::Value::Nil);
         early
@@ -107,10 +107,10 @@ pub(crate) async fn duplicate_assignment_in(
     if let Some(sub) = &pr_sub {
         let p = canvas_db::modules_rows::pr_parent_fields(pool, new_id)
             .await?
-            .ok_or(Fallback("assignment duplicate copy row"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let src_workflow = canvas_db::modules_rows::pr_parent_fields(pool, src_id)
             .await?
-            .ok_or(Fallback("assignment duplicate source row"))?
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?
             .workflow_state;
         let plan = super::peer_review_crud::PlannedPeerReviewSync {
             mode: super::peer_review_crud::PeerReviewSyncMode::Create,
@@ -149,9 +149,9 @@ pub(crate) async fn duplicate_assignment_in(
         .await?;
         let sub_id = applied.pr_sub_id;
         canvas_db::assignments_store::create_default_post_policy(pool, course_id, sub_id, root_account_id, now).await?;
-        let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(|_| Fallback("peer review sub version yaml"))?;
+        let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
         canvas_db::modules_rows::set_assignment_duplicate_of(pool, sub_id, sub.id, now).await?;
-        let sub_final = av::load_attrs(pool, sub_id).await.map_err(|_| Fallback("peer review sub version yaml"))?;
+        let sub_final = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
         av::insert_version(&mut tx, sub_id, &sub_final.version_yaml(&[]), now).await?;

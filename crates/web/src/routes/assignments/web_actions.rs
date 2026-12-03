@@ -347,10 +347,14 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
     {
         return Err(Fallback("assignments#toggle_mute unmute callbacks"));
     }
+    canvas_db::submissions_grading::post_submissions_guard(pool, asg_id).await.map_err(|e| match e {
+        canvas_db::submissions_grading::GradeError::Fallback(r) => Fallback(r),
+        _ => Fallback("assignments#toggle_mute post_submissions"),
+    })?;
 
     let pre = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("toggle_mute version yaml"))?;
     store::set_assignment_muted(pool, asg_id, false, now).await?;
-    let post = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("toggle_mute version yaml"))?;
+    let post = av::load_attrs(pool, asg_id).await.map_err(crate::api::Fallback::after_write)?;
     if !post.same_except_updated_at(&pre) {
         let mut tx = pool.begin().await?;
         av::insert_version(&mut tx, asg_id, &post.version_yaml(&["context_id", "muted", "context_type", "title", "points_possible", "workflow_state"]), now).await?;
@@ -362,10 +366,7 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
 
     canvas_db::submissions_grading::post_submissions(pool, asg_id, course_id, None, false, false, true, now)
         .await
-        .map_err(|e| match e {
-            canvas_db::submissions_grading::GradeError::Fallback(r) => Fallback(r),
-            _ => Fallback("assignments#toggle_mute post_submissions"),
-        })?;
+        .map_err(Fallback::after_write)?;
     // `ensure_post_policy(post_manually: false)`: anonymous assignments stay manual
     if !meta.anonymous_grading {
         store::ensure_assignment_post_policy(pool, course_id, asg_id, false, now).await?;
@@ -373,7 +374,7 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
 
     let row = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id)
         .await?
-        .ok_or(Fallback("toggle_mute reload"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
     // `anonymize_students?` after every submission is posted: only an unpublished
     // moderated anonymous assignment, which `unmute!` refused above
@@ -468,7 +469,7 @@ async fn delete_peer_review_action(
     // `serialization_excludes` (`uuid`)
     let raw = store::assessment_request_row_json(pool, ar.id)
         .await?
-        .ok_or(Fallback("delete_peer_review row"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     store::delete_assessment_request_by_id(pool, ar.id).await?;
     let mut row = ar_row_as_json(&raw)?;
     row.remove("uuid");
@@ -1075,6 +1076,7 @@ async fn web_destroy_assignment_action(
     lang: Option<String>,
 ) -> Outcome {
     if wants_json {
+        // write-safety: returns: no later code runs
         return super::api_crud::destroy_action_inner(call, raw_course, raw_asg, lang).await;
     }
 
@@ -1226,7 +1228,7 @@ async fn web_create_assignment_group_action(
     }
     let raw = store::assignment_group_row_json(pool, created.id)
         .await?
-        .ok_or(Fallback("assignment_groups#create web row"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let mut row = ar_row_as_json(&raw)?;
     // `serialize :integration_data, type: Hash` reads nil as {}
     row.insert("integration_data".into(), json!({}));

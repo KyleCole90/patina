@@ -815,6 +815,7 @@ pub(crate) async fn add_user(
             (m, false)
         }
     } else {
+        // write-safety-reset: the update is in the other branch
         // Check `restricted_self_signup` homogeneity validation
         if cat.as_ref().is_some_and(|c| c.self_signup.as_deref() == Some("restricted")) {
             let ok = perm

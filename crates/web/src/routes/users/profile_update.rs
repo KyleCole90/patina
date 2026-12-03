@@ -100,6 +100,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         db::update_user_preferences(pool, me, &encoded, now).await?;
         return Ok(StatusCode::ALREADY_REPORTED.into_response());
     }
+    // write-safety-reset: the privacy branch above returns
     if !json_format || !xhr {
         return Err(Fallback("profile#update form submission"));
     }
@@ -261,6 +262,12 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         },
     };
 
+    // `strip_inferred_authentication_provider`, checked before any write
+    if pw.as_ref().is_some_and(|c| c.inferred_provider.is_some())
+        && form_db::feature_flag_rows(pool, "persist_inferred_authentication_providers").await? > 0
+    {
+        return Err(Fallback("profile#update persist_inferred_authentication_providers"));
+    }
     // the action reads `user.preferences` (`||= {}`), so a user without
     // them saves even with nothing else changed
     if !changed.is_empty() || user.preferences.is_none() {
@@ -289,9 +296,6 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     if let Some(change) = &pw {
         // `strip_inferred_authentication_provider` drops the inferred id from
         // the write unless the account persists it
-        if change.inferred_provider.is_some() && form_db::feature_flag_rows(pool, "persist_inferred_authentication_providers").await? > 0 {
-            return Err(Fallback("profile#update persist_inferred_authentication_providers"));
-        }
         match &change.outcome {
             PwOutcome::OldPasswordInvalid(unique_id) => {
                 let msg = format!("Invalid old password for the login {unique_id}");

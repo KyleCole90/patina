@@ -581,13 +581,13 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         let mut conn = pool.acquire().await?;
         canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("users#create update_root_account_ids job"))?;
+            .map_err(Fallback::after_write)?;
     }
     if time_zone.is_some() || locale.is_some() || provider_id.is_some() {
         cdb::set_user_time_zone_locale(pool, created.user_id, time_zone.as_deref(), locale.as_deref(), provider_id).await?;
     }
     if let Some(cid) = self_enroll_course {
-        let course = canvas_db::enrollments_store::course_by_id(pool, cid).await?.ok_or(Fallback("users#create course"))?;
+        let course = canvas_db::enrollments_store::course_by_id(pool, cid).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
         crate::routes::enrollments::api::self_enroll_student(pool, &course, None, created.user_id, now).await?;
     }
     if let Some((student, code_id)) = observee {
@@ -599,11 +599,11 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         let inc: Vec<String> = includes.iter().map(|s| s.to_string()).collect();
         let mut v = super::profile_api::user_json_value_by_id(&call, uid, created.user_id, root_id, &inc)
             .await?
-            .ok_or(Fallback("users#create user"))?;
+            .ok_or(crate::api::Fallback::AFTER_WRITE)?;
         v
     } else if target.is_api {
         let mut j = Map::new();
-        let user = cdb::user_basics(pool, created.user_id).await?.ok_or(Fallback("users#create user"))?;
+        let user = cdb::user_basics(pool, created.user_id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
         j.insert("id".into(), json!(created.user_id));
         j.insert("name".into(), json!(user.name));
         j.insert("created_at".into(), json!(model_json::ts(user.created_at)));
@@ -647,7 +647,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
 
     // `PseudonymSession` session maintenance for nobody logged in
     if login_now {
-        let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("users#create without a cookie key"))?;
+        let key = call.ctx.app.cookie_key.as_ref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
         let now_ts = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
         sess.set_str("pseudonym_credentials", &persistence);
@@ -898,11 +898,11 @@ async fn sis_reactivation(
         let mut conn = pool.acquire().await?;
         canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("users#create update_root_account_ids job"))?;
+            .map_err(Fallback::after_write)?;
     }
     let inc = vec!["locale".to_string(), "uuid".to_string()];
     let body = super::profile_api::user_json_value_by_id(call, me, found.user_id, root_id, &inc)
         .await?
-        .ok_or(Fallback("users#create user"))?;
+        .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     Ok(call.json(body))
 }

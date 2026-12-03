@@ -168,6 +168,7 @@ async fn create_action(
         return Err(Fallback("quiz submit lockdown browser popup"));
     }
     if quiz.access_code.as_deref().is_some_and(|c| !c.is_empty()) {
+        // write-safety: the session, not the database
         super::common::delete_session_access_code(&mut sess, quiz.id);
     }
     if quiz.ip_filter.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -725,7 +726,7 @@ pub(super) async fn enqueue_submission_save_jobs(
     };
     enqueue(&mut conn, &clear, &clear_opts, now)
         .await
-        .map_err(|_| Fallback("quiz submit enqueue clear_todo_list_cache"))?;
+        .map_err(Fallback::after_write)?;
     let module = RubyJob::PerformableMethod(
         PerformableMethod::on_record("Submission", sub_id, "context_module_action")
             .sender(Sender::SelfObject),
@@ -738,7 +739,7 @@ pub(super) async fn enqueue_submission_save_jobs(
     };
     enqueue(&mut conn, &module, &module_opts, now)
         .await
-        .map_err(|_| Fallback("quiz submit enqueue context_module_action"))?;
+        .map_err(Fallback::after_write)?;
     Ok(())
 }
 

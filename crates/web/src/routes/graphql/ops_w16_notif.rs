@@ -424,6 +424,14 @@ async fn update(req: &GqlRequest) -> Outcome {
     if let Some(v) = observed {
         changed |= prefs.set("send_observed_names_in_notifications", YVal::Bool(v));
     }
+    // the answer's preference fields, read before anything is written
+    let mut np = Map::new();
+    pref_fields(req, &prefs, &mut np).await?;
+    let privacy_date = match prefs.get("read_notification_privacy_info")? {
+        None | Some(YVal::Nil) => Value::Null,
+        Some(YVal::Str(s)) => json!(s),
+        _ => return Err(Fallback("graphql: read_notification_privacy_info value")),
+    };
     let now = req.call.ctx.clock.now_naive();
     if changed {
         let dumped = yaml::encode(&YVal::Hash(prefs.0.clone()));
@@ -443,13 +451,6 @@ async fn update(req: &GqlRequest) -> Outcome {
         }
     }
 
-    let mut np = Map::new();
-    pref_fields(req, &prefs, &mut np).await?;
-    let privacy_date = match prefs.get("read_notification_privacy_info")? {
-        None | Some(YVal::Nil) => Value::Null,
-        Some(YVal::Str(s)) => json!(s),
-        _ => return Err(Fallback("graphql: read_notification_privacy_info value")),
-    };
     np.insert("readPrivacyNoticeDate".into(), privacy_date);
     let push = push_enabled(req).await?;
     let mut channels = Vec::new();

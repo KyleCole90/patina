@@ -40,7 +40,7 @@ async fn enqueue_term_recompute(
         );
         ruby::enqueue(conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue enrollment term recompute job"))?;
+            .map_err(Fallback::after_write)?;
     }
     Ok(())
 }
@@ -67,7 +67,7 @@ async fn enqueue_course_recompute(
     );
     ruby::enqueue(conn, &score_job, &score_opts, now)
         .await
-        .map_err(|_| Fallback("enqueue course score recompute job"))?;
+        .map_err(Fallback::after_write)?;
 
     if dates_or_workflow_state_changed {
         let (assignment_ids, auditable_ids) = rows::course_active_assignments(pool, course_id).await?;
@@ -85,7 +85,7 @@ async fn enqueue_course_recompute(
             );
             ruby::enqueue(conn, &slm_job, &slm_opts, now)
                 .await
-                .map_err(|_| Fallback("enqueue submission lifecycle manager job"))?;
+                .map_err(Fallback::after_write)?;
         }
     }
     Ok(())
@@ -316,7 +316,7 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         );
         ruby::enqueue(&mut tx, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("enqueue grading period group cleanup job"))?;
+            .map_err(Fallback::after_write)?;
     } else {
         rows::soft_delete_group(&mut *tx, g.id, now).await?;
     }
@@ -452,7 +452,7 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
             );
             ruby::enqueue(&mut tx, &job, &opts, now)
                 .await
-                .map_err(|_| Fallback("enqueue grading period group cleanup job"))?;
+                .map_err(Fallback::after_write)?;
         }
     } else {
         let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));

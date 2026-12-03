@@ -196,29 +196,33 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     let me = e.me().ok_or(Fallback("export without a user"))?;
     let now = e.now();
     let mut atts = store::eportfolio_zip_attachments(e.pool, ep.id, me).await?;
-    let mut attachment = atts.pop();
+    let attachment = atts.pop();
     // `@attachments.where.not(id: @attachment).find_each(&:destroy_permanently_plus)`
-    if !atts.is_empty() {
-        if atts.iter().any(|a| a.filename.is_some()) {
-            return Err(Fallback("eportfolio export destroy stored file"));
+    if atts.iter().any(|a| a.filename.is_some()) {
+        return Err(Fallback("eportfolio export destroy stored file"));
+    }
+    // `stale_zip_file?`, decided before anything is destroyed
+    let stale = match &attachment {
+        None => false,
+        Some(att) => {
+            let created = att.created_at.ok_or(Fallback("eportfolio export zip without created_at"))?;
+            let newest = store::list_entries_for_eportfolio(e.pool, ep.id).await?.iter().map(|x| x.updated_at).max();
+            created < now - chrono::Duration::hours(1) || newest.is_some_and(|n| created < n)
         }
+    };
+    match &attachment {
+        Some(att) if stale && att.filename.is_some() => {
+            return Err(Fallback("eportfolio export destroy stale stored file"));
+        }
+        Some(_) if !stale => return Err(Fallback("eportfolio export existing zip")),
+        _ => {}
+    }
+    if !atts.is_empty() {
         let ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
         canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &ids).await?;
     }
     if let Some(att) = &attachment {
-        // `stale_zip_file?`
-        let created = att.created_at.ok_or(Fallback("eportfolio export zip without created_at"))?;
-        let newest = store::list_entries_for_eportfolio(e.pool, ep.id).await?.iter().map(|x| x.updated_at).max();
-        if created < now - chrono::Duration::hours(1) || newest.is_some_and(|n| created < n) {
-            if att.filename.is_some() {
-                return Err(Fallback("eportfolio export destroy stale stored file"));
-            }
-            canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &[att.id]).await?;
-            attachment = None;
-        }
-    }
-    if attachment.is_some() {
-        return Err(Fallback("eportfolio export existing zip"));
+        canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &[att.id]).await?;
     }
     let root = e.call.ctx.domain_root_account.id;
     let uuid = crate::file_store::generate_uuid();
@@ -228,7 +232,7 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     let mut conn = e.pool.acquire().await.map_err(canvas_db::Error::from)?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("eportfolio export enqueue ContentZipper"))?;
+        .map_err(Fallback::after_write)?;
     Ok(e.call.json(crate::routes::submissions::zip_attachment_json(&created, now)))
 }
 
@@ -1412,6 +1416,7 @@ async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
             .await?;
             store::touch_eportfolio(e.pool, ep.id, now).await?;
         } else {
+            // write-safety: the write is in the other branch
             return Err(Fallback("category missing page redirect"));
         }
     }

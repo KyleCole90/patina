@@ -379,6 +379,12 @@ async fn confirm_register(
     } else {
         None
     };
+    // `redirect_with_success_flash`'s target and the session cookie key,
+    // checked before anything is written
+    if p.cc.confirmation_redirect.is_some() {
+        return Err(Fallback("confirm confirmation_redirect"));
+    }
+    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("confirm without a cookie key"))?;
     let salt = friendly_token(20);
     let persistence = random_hex(64);
     let remote_ip = crate::remote_ip::remote_ip(&headers, peer).map(|ip| ip.to_string());
@@ -426,17 +432,13 @@ async fn confirm_register(
         let mut conn = pool.acquire().await?;
         canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
             .await
-            .map_err(|_| Fallback("confirm update_root_account_ids job"))?;
+            .map_err(Fallback::after_write)?;
     }
 
     // `redirect_with_success_flash`, JSON format
-    let url = match p.cc.confirmation_redirect.as_deref() {
-        None => format!("{}/", call.origin),
-        Some(_) => return Err(Fallback("confirm confirmation_redirect")),
-    };
+    let url = format!("{}/", call.origin);
     let mut res = call.json(json!({ "url": url }));
     // `reset_session_saving_keys(:return_to)`, then the `PseudonymSession` login
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("confirm without a cookie key"))?;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
     sess.reset_saving_keys(&["return_to"]);
