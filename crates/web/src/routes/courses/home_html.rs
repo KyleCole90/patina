@@ -2444,6 +2444,18 @@ async fn course_show_page(
     }
     page.crumb_ids = vec![Some(format!("crumb_course_{cid}"))];
     let mut res = page::render(&req, &shell, page).await?;
+    // `COURSE.front_page_title = @context&.wiki&.front_page&.title`: `wiki`
+    // creates the course's wiki on first use (done here, once no Fallback can follow)
+    canvas_db::pages_store::ensure_wiki_for_context(
+        pool,
+        "Course",
+        cid,
+        course.name.as_deref().unwrap_or(""),
+        course.root_account_id,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
     // AssetUserAccess, logged once no Fallback can follow
     if is_assignments_home && !is_syllabus_home {
         let _ = cdb::log_course_asset_access(
@@ -2468,7 +2480,8 @@ async fn course_show_page(
         &format!("home:course_{cid}"),
         "home",
         "other",
-        enrollment.as_ref().map(|e| e.r#type.as_str()),
+        // `@context_enrollment.class.to_s`: "NilClass" without one
+        Some(enrollment.as_ref().map_or("NilClass", |e| e.r#type.as_str())),
         Some(&course_name),
         now,
     )

@@ -627,12 +627,24 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let full_chain = cdb::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    if !pedb::active_tools_with_placement(pool, "Course", cid, &account_ids, "course_settings_sub_navigation")
-        .await?
-        .is_empty()
-    {
-        return Err(Fallback("courses#settings sub_navigation LTI tools"));
-    }
+    // `@course_settings_sub_navigation_tools`: `all_tools_sorted_array(
+    // exclude_admin_visibility: !read_as_admin)`, no member check
+    let read_as_admin = ctx.try_can("read_as_admin").ok_or(Fallback("courses#settings read_as_admin right"))?;
+    let settings_sub_nav_tools = crate::page::rce::external_tools_display_hashes(
+        pool,
+        &req.base_url(),
+        "course_settings_sub_navigation",
+        crate::page::rce::ToolContext::Course(cid),
+        &account_ids,
+        &[],
+        |right| match right {
+            "participate_as_student" => Some(true),
+            "read_as_admin" => Some(read_as_admin),
+            _ => None,
+        },
+    )
+    .await?;
+    let settings_sub_nav_links = settings_sub_nav_links(&settings_sub_nav_tools)?;
 
     let turnitin_enabled = aedb::find_plugin_setting(pool, "turnitin")
         .await
@@ -1077,6 +1089,24 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         })
     });
 
+    // `load_all_contexts`: `add_groups.call context.groups.active, context`
+    let mut groups_ctx_map = Map::new();
+    for g in cdb::course_groups_for_contexts(pool, cid).await? {
+        groups_ctx_map.insert(
+            g.id.to_string(),
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "type": "group",
+                "state": if g.workflow_state == "available" { "active" } else { "inactive" },
+                "parent": { "course": cid },
+                "context_name": course_name,
+                "category": g.category,
+                "permissions": {},
+            }),
+        );
+    }
+
     // Build ENV
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(cid));
@@ -1088,7 +1118,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         "CONTEXTS".into(),
         json!({
             "courses": courses_ctx_map,
-            "groups": {},
+            "groups": groups_ctx_map,
             "sections": sections_ctx_map,
             "differentiation_tags": {},
         }),
@@ -1357,7 +1387,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                 sortable_tabs_json.push(tool_tab_json(t, cid, disabled_msg));
             }
         } else {
-            let raw_tabs = ctx.tabs();
+            let raw_tabs = ctx.reorder_tabs().ok_or(Fallback("settings sortable tabs"))?;
             for t in raw_tabs {
                 if t.id == TabId::Builtin(TAB_SETTINGS) {
                     continue;
@@ -1444,6 +1474,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             "  <div id=\"course_status\">\n    <h4>\n      Course Status\n    </h4>\n    <div class=\"course_publish_button\" id=\"course_publish_button\"></div>\n  </div>\n",
         );
     }
+    right.push_str(&settings_sub_nav_links);
     if ctx.can("read_reports") {
         let _ = write!(
             right,
@@ -1896,11 +1927,11 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             "        <div class=\"form-label\"><label for=\"availability_options_container\"><label for=\"course_participation_id\">Participation:</label></label></div>\n",
             "        <div class=\"nobr\">\n",
             "          <div id=\"availability_options_container\"></div>\n",
-            "          <input{start_iso} autocomplete=\"off\" type=\"hidden\" name=\"course[start_at]\" id=\"course_start_at\" />\n",
-            "          <input{end_iso} autocomplete=\"off\" type=\"hidden\" name=\"course[conclude_at]\" id=\"course_conclude_at\" />\n",
-            "          <input{restrict_dates} autocomplete=\"off\" type=\"hidden\" name=\"course[restrict_enrollments_to_course_dates]\" id=\"course_restrict_enrollments_to_course_dates\" />\n",
-            "          <input value=\"{restrict_past}\" autocomplete=\"off\" type=\"hidden\" name=\"course[restrict_student_past_view]\" id=\"course_restrict_student_past_view\" />\n",
-            "          <input value=\"{restrict_future}\" autocomplete=\"off\" type=\"hidden\" name=\"course[restrict_student_future_view]\" id=\"course_restrict_student_future_view\" />\n",
+            "          <input autocomplete=\"off\" type=\"hidden\"{start_iso} name=\"course[start_at]\" id=\"course_start_at\" />\n",
+            "          <input autocomplete=\"off\" type=\"hidden\"{end_iso} name=\"course[conclude_at]\" id=\"course_conclude_at\" />\n",
+            "          <input autocomplete=\"off\" type=\"hidden\"{restrict_dates} name=\"course[restrict_enrollments_to_course_dates]\" id=\"course_restrict_enrollments_to_course_dates\" />\n",
+            "          <input autocomplete=\"off\" type=\"hidden\" value=\"{restrict_past}\" name=\"course[restrict_student_past_view]\" id=\"course_restrict_student_past_view\" />\n",
+            "          <input autocomplete=\"off\" type=\"hidden\" value=\"{restrict_future}\" name=\"course[restrict_student_future_view]\" id=\"course_restrict_student_future_view\" />\n",
             "        </div>\n",
             "      </div>\n",
         ),
@@ -1913,7 +1944,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if can_see_rqd {
         let _ = write!(
             content,
-            "      <div class=\"form-row course-quantitative-data-row\">\n        <div class=\"form-label\"><label for=\"restrict_quantitative_data_options\"><label for=\"course_restrict_quantitative_data\">Quantitative Data Options:</label></label></div>\n        <div class=\"nobr\"><div id=\"restrict_quantitative_data_options_container\"></div><input value=\"{course_rqd}\" autocomplete=\"off\" type=\"hidden\" name=\"course[restrict_quantitative_data]\" id=\"course_restrict_quantitative_data\" /></div>\n      </div>\n"
+            "      <div class=\"form-row course-quantitative-data-row\">\n        <div class=\"form-label\"><label for=\"restrict_quantitative_data_options\"><label for=\"course_restrict_quantitative_data\">Quantitative Data Options:</label></label></div>\n        <div class=\"nobr\"><div id=\"restrict_quantitative_data_options_container\"></div><input autocomplete=\"off\" type=\"hidden\" value=\"{course_rqd}\" name=\"course[restrict_quantitative_data]\" id=\"course_restrict_quantitative_data\" /></div>\n      </div>\n"
         );
     }
     // Default due time
@@ -2224,7 +2255,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             let ann_limit = course.home_page_announcement_limit.unwrap_or(3);
             let _ = write!(
                 content,
-                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_show_announcements_on_home_page\">Show recent announcements on Course home page</label><br/></div>\n            <select style=\"width: 75px\"{} name=\"course[home_page_announcement_limit]\" id=\"course_home_page_announcement_limit\">",
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_show_announcements_on_home_page\">Show recent announcements on Course home page</label><br/></div>\n            <select{} style=\"width: 75px\" name=\"course[home_page_announcement_limit]\" id=\"course_home_page_announcement_limit\">",
                 render_checkbox("course_show_announcements_on_home_page", "course[show_announcements_on_home_page]", show_ann, !can_manage, None),
                 if !can_manage || !show_ann { " disabled=\"disabled\"" } else { "" },
             );
@@ -2728,4 +2759,35 @@ fn tool_tab_json(t: &crate::page::Tab, course_id: i64, disabled_msg: &str) -> Va
     }
     obj.insert("disabled_message".into(), json!(disabled_msg));
     Value::Object(obj)
+}
+
+/// `external_tools_menu_items(@course_settings_sub_navigation_tools, link_class:
+/// "... course-settings-sub-navigation-lti", remove_space_between_icon_and_text: true)`:
+/// one `<a>` per tool; the icon partial squished and sanitized (no `/>`).
+fn settings_sub_nav_links(tools: &[Value]) -> Result<String, Fallback> {
+    use crate::page::nav::esc;
+    let mut out = String::new();
+    for t in tools {
+        let s = |k: &str| t.get(k).and_then(Value::as_str);
+        let id = t.get("id").and_then(Value::as_i64).ok_or(Fallback("settings sub_navigation tool id"))?;
+        let launch_method = match t.get("launch_method") {
+            None => String::new(),
+            Some(Value::String(m)) => esc(m),
+            Some(_) => return Err(Fallback("settings sub_navigation tool launch_method")),
+        };
+        let icon = match (t.get("canvas_icon_class"), t.get("icon_url")) {
+            (Some(Value::String(c)), _) => format!("<i class=\"{}\"></i>", esc(c)),
+            (Some(Value::Null) | None, Some(Value::String(u))) => {
+                format!("<img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\">", esc(u))
+            }
+            (Some(Value::Null) | None, Some(Value::Null) | None) => String::new(),
+            _ => return Err(Fallback("settings sub_navigation tool icon")),
+        };
+        out.push_str(&format!(
+            "<a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"course_settings_sub_navigation\" data-tool-launch-method=\"{launch_method}\" class=\"Button Button--link Button--link--has-divider Button--course-settings course-settings-sub-navigation-lti\">{icon}{}</a>",
+            esc(s("base_url").unwrap_or_default()),
+            esc(s("title").unwrap_or_default()),
+        ));
+    }
+    Ok(out)
 }

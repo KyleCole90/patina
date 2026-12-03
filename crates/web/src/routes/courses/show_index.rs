@@ -197,7 +197,8 @@ async fn api_show_action(
             &format!("home:course_{}", course.id),
             "home",
             "other",
-            membership_type.as_deref(),
+            // `@context_membership.class.to_s`: "NilClass" without one
+            Some(membership_type.as_deref().unwrap_or("NilClass")),
             course.name.as_deref(),
             call.ctx.clock.now_naive(),
         )
