@@ -266,7 +266,7 @@ async fn serialize_users(
     out.map_err(|e| Fallback(e.0))
 }
 
-async fn load_menu_tools_for_course(
+pub(crate) async fn load_menu_tools_for_course(
     pool: &canvas_db::PgPool,
     base_url: &str,
     cid: i64,
@@ -292,7 +292,7 @@ async fn load_menu_tools_for_course(
 
 /// `Lti::AppLaunchCollator.launch_definitions(@menu_tools[type], [type])` for the modal
 /// placements of `module_tool_definitions`.
-async fn modal_launch_definitions(
+pub(crate) async fn modal_launch_definitions(
     pool: &canvas_db::PgPool,
     cid: i64,
     account_ids: &[i64],
@@ -817,7 +817,8 @@ async fn index_page(
                 &req,
                 &shell,
                 &headers,
-                Box::new(move |p| ctx.page(p)),
+                // nothing calls `js_env` before `authorized_action`
+                Box::new(move |p| Page { js_env_from_view: true, ..ctx.page(p) }),
                 public.as_deref(),
                 Some("modules"),
                 false,

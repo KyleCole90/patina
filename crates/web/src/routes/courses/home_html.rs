@@ -461,7 +461,9 @@ async fn course_show_page(
         return Err(Fallback("courses#show invitation with for_reload"));
     }
 
-    let ctx = CourseShell::load_any_root(&req, &shell, cid, SHOW_RIGHTS).await?;
+    // courses#show skips get_context: Rails sets badge counts only once authorized
+    let opts = crate::page::context::LoadOpts { any_root: true, defer_badge: true, ..Default::default() };
+    let mut ctx = CourseShell::load_opts(&req, &shell, cid, SHOW_RIGHTS, opts).await?;
     let can_read = ctx.can("read");
     let can_read_as_admin = ctx.can("read_as_admin");
     if !can_read && can_read_as_admin {
@@ -511,11 +513,7 @@ async fn course_show_page(
                         "CAN_ADD_OBSERVEE": can_add_observee,
                     }),
                 );
-                let mut p = ctx.page(p);
-                if let Some(c) = p.context.as_mut().and_then(|c| c.course.as_mut()) {
-                    c.badge = None;
-                }
-                p
+                ctx.page(p)
             }),
             public.as_deref(),
             None,
@@ -523,6 +521,7 @@ async fn course_show_page(
         )
         .await;
     }
+    ctx.set_badge(&req, &shell).await?;
 
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -666,7 +665,8 @@ async fn course_show_page(
     }
     // `@course_home_sub_navigation_tools`: the course's and its accounts'
     // tools, admin-only ones only for a user who may manage course content
-    let sub_nav_links = if facts.has_sub_nav_tools {
+    // (`facts.has_sub_nav_tools` sees only the course's own account)
+    let sub_nav_links = {
         let can_see_admin_tools = ctx.can("manage_course_content_add")
             || ctx.can("manage_course_content_edit")
             || ctx.can("manage_course_content_delete");
@@ -686,8 +686,6 @@ async fn course_show_page(
         )
         .await?;
         course_home_sub_nav_links(&tools)?
-    } else {
-        String::new()
     };
     // `courses/_to_do_list` (`show_legacy_todo_list`) and Coming Up for a
     // non-student, through the dashboard's renderer with `contexts: [@context]`
@@ -1066,8 +1064,24 @@ async fn course_show_page(
     // Non-empty classic modules: render `load_modules` + `_content_next`
     // with the modules index renderer (`course_home: true`).
     let mut delegated = false;
+    // `load_modules`' menu tools; the blank-module templates render them
+    // only through the modules index renderer
+    let menu_account_ids: Vec<i64> =
+        pedb::account_chain_settings(pool, course.account_id).await?.iter().map(|a| a.id).collect();
+    let mut has_menu_tools = false;
+    if is_modules_home {
+        for &placement in MODULE_MENU_PLACEMENTS {
+            if !pedb::active_tools_with_placement(pool, "Course", cid, &menu_account_ids, placement)
+                .await?
+                .is_empty()
+            {
+                has_menu_tools = true;
+                break;
+            }
+        }
+    }
     if is_modules_classic
-        && !mdb::course_modules(pool, cid, can_read_as_admin).await?.is_empty()
+        && (has_menu_tools || !mdb::course_modules(pool, cid, can_read_as_admin).await?.is_empty())
     {
         let m: crate::routes::modules::progression::CourseHomeModules =
             crate::routes::modules::progression::course_home_classic(&req, &shell, cid).await?;
@@ -1098,14 +1112,28 @@ async fn course_show_page(
         if allow_web_export {
             return Err(Fallback("courses#show modules web_zip_export"));
         }
-        for &placement in MODULE_MENU_PLACEMENTS {
-            if !pedb::active_tools_with_placement(pool, "Course", cid, &account_ids, placement)
-                .await?
-                .is_empty()
-            {
-                return Err(Fallback("courses#show modules menu_tools"));
-            }
-        }
+        // only Modules V2 reaches here with menu tools: `module_tool_definitions`
+        let module_tools = if has_menu_tools {
+            use crate::routes::modules::progression::{load_menu_tools_for_course, modal_launch_definitions};
+            let mut m =
+                load_menu_tools_for_course(pool, &base_url, cid, &account_ids, |r: &str| ctx.try_can(r)).await?;
+            let mut take = |k: &str| Value::Array(m.remove(k).unwrap_or_default());
+            json!({
+                "module_index_menu": take("module_index_menu"),
+                "module_group_menu": take("module_group_menu"),
+                "module_menu": take("module_menu"),
+                "module_index_menu_modal": modal_launch_definitions(pool, cid, &account_ids, "module_index_menu_modal").await?,
+                "module_menu_modal": modal_launch_definitions(pool, cid, &account_ids, "module_menu_modal").await?,
+            })
+        } else {
+            json!({
+                "module_index_menu": [],
+                "module_group_menu": [],
+                "module_menu": [],
+                "module_index_menu_modal": [],
+                "module_menu_modal": [],
+            })
+        };
         let rqd = account_inherited_bool(&account_chain, "restrict_quantitative_data", false)
             || course_inherited_bool(
                 course.settings.as_deref(),
@@ -1274,16 +1302,7 @@ async fn course_show_page(
             "PEER_REVIEW_ALLOCATION_AND_GRADING_ENABLED".into(),
             json!(peer_review_alloc),
         );
-        env.insert(
-            "MODULE_TOOLS".into(),
-            json!({
-                "module_index_menu": [],
-                "module_group_menu": [],
-                "module_menu": [],
-                "module_index_menu_modal": [],
-                "module_menu_modal": [],
-            }),
-        );
+        env.insert("MODULE_TOOLS".into(), module_tools);
         env.insert("DEFAULT_POST_TO_SIS".into(), json!(default_post_to_sis));
         env.insert("PUBLISH_FINAL_GRADE".into(), json!(publish_final_grade));
         env.insert("restrict_quantitative_data".into(), json!(false));

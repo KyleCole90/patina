@@ -836,7 +836,9 @@ pub(crate) async fn evaluate_for_modules(
 
 // `courses#show` renders the classic modules home through these;
 // `progression` is the modules submodule already visible to the crate.
-pub(crate) use super::html_views::{CourseHomeModules, course_home_classic, course_home_classic_k5};
+pub(crate) use super::html_views::{
+    CourseHomeModules, course_home_classic, course_home_classic_k5, load_menu_tools_for_course, modal_launch_definitions,
+};
 
 /// One module tag of an item whose lock state a serializer needs.
 pub(crate) struct ItemTag {
