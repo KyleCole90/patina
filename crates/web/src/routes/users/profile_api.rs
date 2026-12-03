@@ -127,7 +127,7 @@ pub async fn user_profile(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| user_profile_action(call, user_id)).await
+    api::serve(app, req, move |call| user_profile_action(call, user_id, "include")).await
 }
 
 pub async fn profile_pics(
@@ -1234,7 +1234,30 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         pref_hash_set(&mut entries, "accepted_terms", Yaml::Time(super::create::yaml_time(call.ctx.clock.now_naive())));
         Some(yaml::encode(&Yaml::Hash(entries)))
     } else {
-        user.preferences.clone()
+        // `serialize :preferences, type: Hash`: a NULL column saves as `{}`
+        user.preferences.clone().or_else(|| Some("--- {}\n".to_string()))
+    };
+    // `are_sis_sticky :name, :sortable_name, :short_name, :pronouns`
+    let stuck = {
+        let mut set: std::collections::BTreeSet<String> = user
+            .stuck_sis_fields
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .collect();
+        for (field, old, new) in [
+            ("name", &user.name, &new_name),
+            ("sortable_name", &user.sortable_name, &new_sortable_name),
+            ("short_name", &user.short_name, &new_short_name),
+            ("pronouns", &user.pronouns, &new_pronouns),
+        ] {
+            if old != new {
+                set.insert(field.to_string());
+            }
+        }
+        set.into_iter().collect::<Vec<_>>().join(",")
     };
     let now = call.ctx.clock.now_naive();
     if new_email.is_some() {
@@ -1299,6 +1322,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         now,
     )
     .await?;
+    if user.stuck_sis_fields.as_deref().unwrap_or("") != stuck {
+        canvas_db::fuc_tail3_rows::set_user_stuck_sis_fields(pool, target_id, &stuck).await?;
+    }
     if accept_terms {
         db::accept_user_terms(pool, target_id, now).await?;
     }
@@ -1306,7 +1332,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         let code = crate::routes::auth::crypto::canvas_slug(None, 25);
         db::set_user_primary_email(pool, target_id, e, &code, now).await?;
     }
-    if profile_dirty {
+    // `@user.profile.save! if @user.profile.changed?`: a profile built for a
+    // user without one is a change
+    if profile_dirty || existing_profile.is_none() {
         db::upsert_user_profile(
             pool,
             target_id,
@@ -1811,7 +1839,9 @@ async fn account_users_index_action(
 // GET /api/v1/users/:user_id/profile (`profile#settings` JSON)
 // ============================================================================
 
-async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
+/// `user_profile_json` for `user_id_raw`, its includes read from
+/// `params[include_key]` (`include` in the API, `includes` in profile#update_profile).
+pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include_key: &str) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
@@ -1851,7 +1881,7 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    let includes = ruby_array(&call.params, "include");
+    let includes = ruby_array(&call.params, include_key);
     let (k5_user, use_classic_font_in_k5) = if target_id == me {
         let k5_roots = canvas_db::dashboard_rows::k5_root_account_settings(pool).await?;
         if k5_roots.is_empty() {

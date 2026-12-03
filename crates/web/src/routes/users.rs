@@ -31,6 +31,7 @@ pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_pref
 mod w16_routes;
 mod w16_b2;
 mod fuc_tail;
+mod fuc_tail3;
 
 use axum::Router;
 use axum::response::Response;
@@ -278,6 +279,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/profile/toggle_disable_inbox",
             ported(post(w16_routes::profile_toggle_disable_inbox)),
+        )
+        .route(
+            "/profile/update_profile",
+            ported(put(fuc_tail3::update_profile).post(fuc_tail3::update_profile)),
         )
         .route("/profile/{segment}", ported(get(profile_no_route)))
         .route("/about/{id}", ported(get(profile_settings::profile_show_about)))

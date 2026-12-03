@@ -394,7 +394,7 @@ async fn user_can_edit_name(pool: &canvas_db::PgPool, me: i64) -> Result<bool, F
 }
 
 /// `Account#pronouns`: empty unless the root allows pronouns.
-fn account_pronouns(s: &Settings, locale: &str) -> Vec<String> {
+pub(super) fn account_pronouns(s: &Settings, locale: &str) -> Vec<String> {
     if !s.truthy("can_add_pronouns") {
         return Vec::new();
     }
@@ -409,7 +409,7 @@ fn account_pronouns(s: &Settings, locale: &str) -> Vec<String> {
     }
 }
 
-fn untranslate_pronoun(s: &str, locale: &str) -> String {
+pub(super) fn untranslate_pronoun(s: &str, locale: &str) -> String {
     for key in ["she_her", "he_him", "they_them"] {
         if crate::i18n::pronouns(locale, key) == s {
             return key.to_string();
