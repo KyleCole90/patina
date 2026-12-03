@@ -95,6 +95,9 @@ def diff(a, b):
         ra, rb = a.get(t, []), b.get(t, [])
         if len(ra) != len(rb):
             out.append(f"{t}: {len(ra)} rows vs {len(rb)}")
+            for side, rows in (("rails", ra), ("rust", rb)):
+                for r in rows:
+                    out.append(f"    {side}: {json.dumps(r, sort_keys=True)[:600]}")
             continue
         for x, y in zip(ra, rb):
             # a row's own id is named by fixture key or insert order; a new id can

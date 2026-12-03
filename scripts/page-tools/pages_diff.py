@@ -33,6 +33,9 @@ def ip(name):
 
 RAILS = f"http://{ip(RAILS_C)}:3000"
 RUST = f"http://{ip(RUST_C)}:3000"
+# CONTROL=1 sends both sides to Rails: what differs then is harness noise
+if os.environ.get("CONTROL") == "1":
+    RUST = RAILS
 ENV_RE = re.compile(r"\n\s*ENV = (\{.*?\});\n", re.S)
 
 
@@ -73,13 +76,16 @@ def parse_env(body):
     m = ENV_RE.search(body)
     if not m:
         return None
+    # rename() turned bare ids into <names>; quote them so the JSON parses
+    text = re.sub(r'(?<=[:\[,])(<[^<>"\s]+>)(?=[,\]}])', r'"\1"', m.group(1))
     try:
-        return json.loads(m.group(1))
+        return json.loads(text)
     except ValueError:
         return {"<unparsed>": m.group(1)}
 
 
-PER_USER = {"user_cache_key", "current_user_uuid", "current_user_usage_metrics_id", "anonymous_id", "uuid"}
+# conversation_cache_key: encrypted with a random IV, differs between two Rails runs
+PER_USER = {"conversation_cache_key", "user_cache_key", "current_user_uuid", "current_user_usage_metrics_id", "anonymous_id", "uuid"}
 
 
 def mask(x):
@@ -129,6 +135,10 @@ def normalize_html(body):
     body = re.sub(r"\s+<", "<", body)
     body = re.sub(r"\s+", " ", body).strip()
     body = re.sub(r'class="([^"]*)"', lambda m: 'class="' + " ".join(m.group(1).split()) + '"', body)
+    # both sides' sub-accounts share a name, so which one comes first (and
+    # carries `selected`) depends on fixture order: sort such neighbours
+    body = re.sub(r'(?:<option value="(<[^"]+>)"[^>]*>[^<]*</option>)(?:<option value="\1"[^>]*>[^<]*</option>)+',
+                  lambda m: "".join(sorted(re.findall(r"<option.*?</option>", m.group(0)))), body)
     return body
 
 
@@ -203,6 +213,9 @@ def main():
         names[k].update({r[c]: f"<{t}#{i}.{c}>" for t, rs in rows.items()
                          for i, r in enumerate(sorted(rs, key=lambda r: r.get("id") or 0))
                          for c in r if isinstance(r[c], str) and re.fullmatch(r"[A-Za-z0-9_\-]{20,}", r[c])})
+    # the fixtures share the root account, so root lists (sub-accounts, admins)
+    # show the other side's rows too: give them the same names as one's own
+    names = {k: {**names[o], **names[k]} for k, o in (("rails", "rust"), ("rust", "rails"))}
     want = sys.argv[1:]
     same = served = 0
     total = 0
@@ -220,6 +233,11 @@ def main():
         r = (r[0], r[1] and rename(r[1], names["rails"]), rename(r[2], names["rails"]), r[3])
         u = (u[0], u[1] and rename(u[1], names["rust"]), rename(u[2], names["rust"]), u[3])
         row_diffs = d.diff(r_rows, u_rows)
+        if os.environ.get("DUMP"):
+            os.makedirs(os.environ["DUMP"], exist_ok=True)
+            for side, body in (("rails", r[2]), ("rust", u[2])):
+                with open(os.path.join(os.environ["DUMP"], re.sub(r"\W+", "_", name) + "." + side), "w") as f:
+                    f.write(body)
         by_rust = rust_served(u[3])
         served += by_rust
         r_env, u_env = mask(parse_env(r[2])), mask(parse_env(u[2]))
