@@ -36,6 +36,12 @@ if ENV["MODE"] == "base"
   Rails.cache.clear; LocalCache.reset; MultiCache.reset; Setting.reset_cache!; Account.clear_special_account_cache!(force: true)
   a = Account.default
   a.manually_created_courses_account # Rails' dashboard makes it lazily, once
+  # horizon courses need the account's setting (both sides' horizon course)
+  a.enable_feature!(:horizon_course_setting)
+  # made lazily by the first outcomes or rubrics page: make it now, so
+  # neither side's pages create it for the other
+  a.root_outcome_group
+  LearningOutcomeGroup.global_root_outcome_group
   if tools
     dk = DeveloperKey.create!(account: a, name: "pt key", redirect_uris: ["http://x.example.com"])
     t13 = lambda do |ctx, name, settings|
@@ -119,14 +125,44 @@ else
   sub.account_users.create!(user: subadmin)
   teacher, tp = user.call("pt_teacher", "ptt")
   student, sp = user.call("pt_student", "pts")
-  [c, c2].each do |course|
+  ta, tap = user.call("pt_ta", "ptta")
+  observer, op = user.call("pt_observer", "pto")
+  # an empty course (modules home with no modules), a horizon course and a
+  # K-5 subject course in a K-5 sub-account
+  c4 = a.courses.create!(name: "Empty Course", workflow_state: "available", default_view: "modules")
+  c5 = a.courses.create!(name: "Horizon Course", workflow_state: "available", horizon_course: true)
+  k5 = a.sub_accounts.create!(name: "K5 Sub")
+  k5.settings[:enable_as_k5_account] = { value: true }
+  k5.save!
+  c6 = k5.courses.create!(name: "K5 Course", workflow_state: "available")
+  [c, c2, c4, c5, c6].each do |course|
     course.enroll_teacher(teacher, enrollment_state: "active")
     course.enroll_student(student, enrollment_state: "active")
   end
-  [c, c2, c3].each(&:root_outcome_group)
+  [c, c4].each do |course|
+    course.enroll_ta(ta, enrollment_state: "active")
+    course.enroll_user(observer, "ObserverEnrollment", associated_user_id: student.id, enrollment_state: "active")
+  end
+  [c, c2, c3, c4, c5, c6, sub, k5].each(&:root_outcome_group)
   asg = c.assignments.create!(title: "PT Assignment", points_possible: 10, workflow_state: "published")
   c.context_modules.create!(name: "PT Module")
   c.wiki_pages.create!(title: "PT Page", body: "hi")
+  quiz = c.quizzes.create!(title: "PT Quiz", quiz_type: "assignment")
+  quiz.quiz_questions.create!(question_data: { question_name: "Q1", question_type: "essay_question", question_text: "why?", points_possible: 1 })
+  quiz.generate_quiz_data
+  quiz.publish!
+  topic = c.discussion_topics.create!(title: "PT Topic", message: "hi", user: teacher)
+  c.announcements.create!(title: "PT Announcement", message: "hello", user: teacher)
+  data = StringIO.new("hello")
+  data.define_singleton_method(:original_filename) { "pt.txt" }
+  data.define_singleton_method(:content_type) { "text/plain" }
+  file = c.attachments.create!(uploaded_data: data, display_name: "pt.txt")
+  ev = c.calendar_events.create!(title: "PT Event", start_at: Time.utc(2030, 1, 1, 12), end_at: Time.utc(2030, 1, 1, 13))
+  bank = c.assessment_question_banks.create!(title: "PT Bank")
+  rubric = c.rubrics.create!(title: "PT Rubric", user: teacher, data: [{ id: "c1", description: "Crit", points: 5, ratings: [{ id: "r1", description: "Full", points: 5 }, { id: "r2", description: "None", points: 0 }] }])
+  rubric.update_with_association(teacher, {}, c, association_object: c, purpose: "bookmark")
+  ep = Eportfolio.create!(user: student, name: "PT Portfolio")
+  sec = c.default_section
   gcat = c.group_categories.create!(name: "PT Set")
   g = c.groups.create!(name: "PT Group", group_category: gcat)
   g.add_user(student, "accepted")
@@ -139,7 +175,10 @@ else
     t11.call(c3, "Elsewhere", { course_navigation: { text: "Elsewhere", url: "http://e.example.com/c" }, user_navigation: { url: "http://e.example.com/u" } })
     t11.call(g, "Group Tool", { course_navigation: { text: "Group Nav", url: "http://gt.example.com/c" } }) rescue nil
   end
-  puts JSON.generate({ a: a.id, sub: sub.id, c: c.id, c2: c2.id, c3: c3.id, g: g.id, asg: asg.id,
+  puts JSON.generate({ a: a.id, sub: sub.id, c: c.id, c2: c2.id, c3: c3.id, c4: c4.id, c5: c5.id, c6: c6.id, k5: k5.id,
+                       g: g.id, asg: asg.id, quiz: quiz.id, topic: topic.id, file: file.id, ev: ev.id, bank: bank.id,
+                       rubric: rubric.id, ep: ep.id, sec: sec.id,
                        gcat: gcat.id, admin: admin.id, subadmin: subadmin.id, teacher: teacher.id, student: student.id,
-                       ap: ap.id, sap: sap.id, tp: tp.id, sp: sp.id })
+                       ta: ta.id, observer: observer.id,
+                       ap: ap.id, sap: sap.id, tp: tp.id, tap: tap.id, sp: sp.id, op: op.id })
 end

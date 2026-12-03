@@ -84,8 +84,8 @@ def parse_env(body):
         return {"<unparsed>": m.group(1)}
 
 
-# conversation_cache_key: encrypted with a random IV, differs between two Rails runs
-PER_USER = {"conversation_cache_key", "user_cache_key", "current_user_uuid", "current_user_usage_metrics_id", "anonymous_id", "uuid"}
+# conversation_cache_key, discussion_cache_key: encrypted with a random IV, differs between two Rails runs
+PER_USER = {"conversation_cache_key", "discussion_cache_key", "user_cache_key", "current_user_uuid", "current_user_usage_metrics_id", "anonymous_id", "uuid"}
 
 
 def mask(x):
@@ -114,11 +114,15 @@ def env_diffs(a, b, path, depth=0):
 def rename(text, names):
     """Each side's ids and email tags as shared names."""
     text = re.sub(r"-(rails|rust)@example", "-SIDE@example", text)
+    # random per render: the preview iframe's `rand`, a file's signed sf_verifier
+    text = re.sub(r"rand=\d+", "rand=RAND", text)
+    text = re.sub(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*", "JWT", text)
     text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", "TIME", text)
     for i in sorted((i for i in names if isinstance(i, str)), key=len, reverse=True):
         text = text.replace(i, names[i])
     for i in sorted((i for i in names if isinstance(i, int) and i >= 1_000_000), key=lambda i: -len(str(i))):
-        text = re.sub(rf"(?<![A-Za-z0-9.]){i}(?![A-Za-z0-9]|\.\d)", names[i], text)
+        # (`%2F` before an id in a URL-encoded path)
+        text = re.sub(rf"(?:(?<![A-Za-z0-9.])|(?<=%2F)){i}(?![A-Za-z0-9]|\.\d)", names[i], text)
     return text
 
 
@@ -142,26 +146,49 @@ def normalize_html(body):
     return body
 
 
+COURSE = ["", "/assignments", "/assignments/{asg}", "/assignments/{asg}/edit", "/assignments/new",
+          "/assignments/syllabus", "/assignments/{asg}/peer_reviews", "/assignments/{asg}/submissions/{student}",
+          "/modules", "/modules/progressions", "/grades", "/grades/{student}", "/gradebook",
+          "/gradebook/speed_grader?assignment_id={asg}", "/gradebook/history", "/gradebook_uploads/new", "/settings",
+          "/users", "/users/{student}", "/files", "/files/{file}", "/pages", "/pages/pt-page", "/pages/pt-page/edit",
+          "/discussion_topics", "/discussion_topics/{topic}", "/discussion_topics/{topic}/edit",
+          "/discussion_topics/new", "/announcements", "/quizzes", "/quizzes/{quiz}", "/quizzes/{quiz}/edit",
+          "/outcomes", "/rubrics", "/rubrics/{rubric}", "/external_tools", "/course_pacing", "/groups",
+          "/content_migrations", "/collaborations", "/conferences", "/sections/{sec}", "/question_banks",
+          "/calendar_events/new", "/calendar_events/{ev}/edit", "/copy", "/accessibility", "/grading_standards",
+          "/ai_experiences"]
+USER = ["/", "/profile", "/profile/settings", "/profile/communication", "/profile/content_shares", "/calendar",
+        "/calendar2", "/conversations", "/courses", "/grades", "/files", "/users/self/files", "/services",
+        "/dashboard-sidebar", "/users/{me}", "/eportfolios/{ep}", "/groups/{g}", "/groups/{g}/users",
+        "/groups/{g}/files", "/groups/{g}/announcements", "/groups/{g}/discussion_topics", "/groups/{g}/pages",
+        "/login", "/login/canvas"]
+ACCOUNT = ["", "/settings", "/users", "/external_tools", "/admin_tools", "/permissions", "/authentication_providers",
+           "/grading_standards", "/developer_keys", "/outcomes", "/avatars", "/calendar_settings", "/question_banks",
+           "/rubrics", "/sub_accounts", "/grading_settings"]
+# who: (pseudonym key, user key); anon has no login
+ROLES = {"ap": ("ap", "admin"), "sap": ("sap", "subadmin"), "tp": ("tp", "teacher"), "tap": ("tap", "ta"),
+         "sp": ("sp", "student"), "op": ("op", "observer"), "anon": (None, "student")}
+
+
+def tr_sorted(body):
+    """Each table's rows sorted."""
+    return re.sub(r"(<tbody[^>]*>)(.*?)(</tbody>)",
+                  lambda m: m.group(1) + "".join(sorted(re.findall(r"<tr.*?</tr>", m.group(2), re.S))) + m.group(3),
+                  body, flags=re.S)
+
+
 def cases(s):
-    a, sub, c, c2, g, asg = s["a"], s["sub"], s["c"], s["c2"], s["g"], s["asg"]
-    course_pages = ["", "/assignments", f"/assignments/{asg}", "/modules", "/grades", "/gradebook", "/settings",
-                    "/users", "/files", "/pages", "/discussion_topics", "/announcements", "/quizzes", "/outcomes",
-                    "/external_tools"]
+    """(name, path, pseudonym) for every role and page; names don't depend on the side."""
+    tmpl = [f"/courses/{{c}}{p}" for p in COURSE]
+    tmpl += [f"/courses/{{c2}}{p}" for p in ("", "/assignments", "/users", "/settings")]
+    tmpl += [f"/courses/{{{k}}}{p}" for k in ("c4", "c5", "c6") for p in ("", "/settings", "/modules")]
+    tmpl += USER
+    tmpl += [f"/accounts/{{{k}}}{p}" for k in ("a", "sub") for p in ACCOUNT]
     out = []
-    for who in ("ap", "tp", "sp"):
-        for p in course_pages:
-            out.append((f"{who} course{p}".replace(str(asg), "ASG"), f"/courses/{c}{p}", s[who]))
-        for p in ("", "/assignments", "/users", "/settings"):
-            out.append((f"{who} subcourse{p}", f"/courses/{c2}{p}", s[who]))
-        for p in ("/", "/profile", "/profile/settings", "/calendar", "/conversations", "/courses", "/users/self/files",
-                  f"/groups/{g}", f"/groups/{g}/users"):
-            out.append((f"{who} {p}".replace(str(g), "G"), p, s[who]))
-    for who in ("ap", "sap", "sp"):
-        for p in ("", "/settings", "/users", "/external_tools", "/admin_tools", "/permissions"):
-            out.append((f"{who} account{p}", f"/accounts/{a}{p}", s[who]))
-            out.append((f"{who} subaccount{p}", f"/accounts/{sub}{p}", s[who]))
-    for p in ("/", "/login/canvas", f"/courses/{c}", f"/accounts/{a}"):
-        out.append((f"anon {p}", p, None))
+    for who, (pk, uk) in ROLES.items():
+        vals = {**s, "me": s[uk]}
+        for t in tmpl:
+            out.append((f"{who} {t}", t.format(**vals), s[pk] if pk else None))
     return out
 
 
@@ -178,6 +205,30 @@ END $$;
 SELECT * FROM pg_temp.hw();
 """
 HIGH = {}
+
+
+def users_now():
+    """The fixture users' rows less updated_at, by id."""
+    out = {}
+    for line in d.psql("SELECT to_jsonb(u) - 'updated_at' FROM public.users u WHERE u.name LIKE 'pt\\_%';").splitlines():
+        if line.startswith("{"):
+            j = json.loads(line)
+            out[j["id"]] = j
+    return out
+
+
+def drop_touches(ch, before):
+    """Rails' `touch_context` stops for the whole process once any save skips
+    it (`@@skip_touch_context ||= ...`), so whether a folder save touches its
+    user differs between two Rails runs: a users row whose only change is
+    updated_at is not compared."""
+    rows = [r for r in ch.get("users", [])
+            if {k: v for k, v in r.items() if k != "updated_at"} != before.get(r.get("id"))]
+    if rows:
+        ch["users"] = rows
+    else:
+        ch.pop("users", None)
+    return ch
 
 
 def rows_of(ch, names):
@@ -224,12 +275,12 @@ def main():
         if want and not any(w in name for w in want):
             continue
         total += 1
-        x = d.mark()
+        before, x = users_now(), d.mark()
         r = fetch(RAILS, path, pid)
-        r_rows = rows_of(d.changes(x), names["rails"])
-        x = d.mark()
+        r_rows = rows_of(drop_touches(d.changes(x), before), names["rails"])
+        before, x = users_now(), d.mark()
         u = fetch(RUST, upath, upid)
-        u_rows = rows_of(d.changes(x), names["rust"])
+        u_rows = rows_of(drop_touches(d.changes(x), before), names["rust"])
         r = (r[0], r[1] and rename(r[1], names["rails"]), rename(r[2], names["rails"]), r[3])
         u = (u[0], u[1] and rename(u[1], names["rust"]), rename(u[2], names["rust"]), u[3])
         row_diffs = d.diff(r_rows, u_rows)
@@ -241,6 +292,9 @@ def main():
         by_rust = rust_served(u[3])
         served += by_rust
         r_env, u_env = mask(parse_env(r[2])), mask(parse_env(u[2]))
+        if name.endswith(" /grades"):
+            # users#grades lists courses in an order two Rails runs don't share
+            r, u = [(x[0], x[1], tr_sorted(x[2]), x[3]) for x in (r, u)]
         ok = r[0] == u[0] and r[1] == u[1] and r_env == u_env and normalize_html(r[2]) == normalize_html(u[2]) and not row_diffs
         same += ok
         writes = ",".join(sorted(r_rows)) or "-"
