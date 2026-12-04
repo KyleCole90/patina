@@ -3,6 +3,7 @@
 
 mod accessibility;
 mod action_not_found;
+mod block_editor_templates;
 mod accounts;
 mod assignments;
 pub(crate) mod calendar;
@@ -70,6 +71,7 @@ pub fn table() -> Router<AppState> {
         .route("/api/v1/users/{user_id}/features/flags/{feature}", ported(get(ff::user_show)))
         .merge(chrome::routes())
         .merge(action_not_found::routes())
+        .merge(block_editor_templates::routes())
         .merge(calendar::routes())
         .merge(courses::routes())
         .merge(dashboard::routes())

@@ -6,6 +6,7 @@ pub mod accessibility_scans;
 pub mod accounts;
 pub mod api_find;
 pub mod accounts_rows;
+pub mod unreg_a_rows;
 pub mod accounts_roles_rows;
 pub mod accounts_ext_rows;
 pub mod asset_access;
