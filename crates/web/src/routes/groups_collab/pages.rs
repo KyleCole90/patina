@@ -1267,6 +1267,31 @@ pub(crate) async fn render_unauthorized_message(
     unauthorized_page_body(req, shell, headers, Box::new(|p| p), None, None, false, false, Some(message)).await
 }
 
+/// `reject_student_view_student` after `require_context`: the 401 page in
+/// the context `wrap` draws, with the Student View message.
+pub(crate) async fn reject_student_view_in(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    wrap: Box<dyn FnOnce(Page) -> Page + Send + '_>,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    let msg = crate::i18n::t(
+        shell.locale.as_str(),
+        "application.errors.student_view_unauthorized",
+        "You cannot access this functionality in student view.",
+        &[],
+    );
+    // nothing called `js_env` before the before_action: no head consent script
+    let wrap = Box::new(move |p: Page| Page { js_env_from_view: true, ..wrap(p) });
+    let mut res = unauthorized_page_body(req, shell, headers, wrap, None, active_tab, false, true, Some(&msg)).await?;
+    // a before_action renders before `cache_buster`: `no-cache`, no Pragma
+    let h = res.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.remove(axum::http::header::PRAGMA);
+    Ok(res)
+}
+
 /// The unauthorized page when `@context` is the current user (the implicit
 /// context of bare `/files/:id` routes, on the files tab).
 pub(crate) async fn render_unauthorized_user_context(
