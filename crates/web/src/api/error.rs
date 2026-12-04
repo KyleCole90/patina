@@ -66,3 +66,24 @@ impl ApiError {
         }
     }
 }
+
+/// One `errors.add`: the attribute (`"base"` for `errors.add(:base, ...)`),
+/// the message, and the type (`:blank` and the like, or the message itself
+/// when a string was added).
+pub type RecordError<'a> = (&'a str, &'a str, &'a str);
+
+/// `Api::Errors::Reporter.to_json(record.errors)`, which `render json:` uses
+/// for any `ActiveModel::Errors` (`recursively_transform_errors`): errors
+/// grouped by attribute in the order they were added, `base` as a null
+/// attribute.
+pub fn record_errors(errors: &[RecordError]) -> Value {
+    let mut by = serde_json::Map::new();
+    for &(attr, message, ty) in errors {
+        let attribute = if attr == "base" { Value::Null } else { attr.into() };
+        let list = by.entry(attr.to_string()).or_insert_with(|| json!([]));
+        if let Value::Array(list) = list {
+            list.push(json!({ "attribute": attribute, "message": message, "type": ty }));
+        }
+    }
+    json!({ "errors": by })
+}
