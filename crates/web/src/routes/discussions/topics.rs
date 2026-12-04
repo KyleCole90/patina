@@ -650,10 +650,7 @@ pub(crate) async fn create(
 
     let is_announcement = call.params.boolean("is_announcement") && can_create_ann;
     if is_announcement {
-        // `Announcement`'s broadcast policy, and `process_pin_parameters` on its list
-        if super::topic_stream::topic_notifications_exist(pool).await? {
-            return Err(Fallback("discussion_topic#create announcement broadcasts"));
-        }
+        // `process_pin_parameters` on the announcement list
         if call.params.has("pinned") {
             return Err(Fallback("discussion_topic#create pinned announcement"));
         }
@@ -999,12 +996,40 @@ pub(crate) async fn create(
     }
 
     // An active (non-delayed) new topic goes to its participants' streams
-    let stream_recips = if workflow_state == "active" {
-        if should_lock_yet {
-            return Err(Fallback("discussion_topic#create active broadcasts/streams"));
+    if workflow_state == "active" && should_lock_yet {
+        return Err(Fallback("discussion_topic#create active broadcasts/streams"));
+    }
+    // `has_a_broadcast_policy` (`Announcement`'s replaces `DiscussionTopic`'s): a new
+    // active topic broadcasts when its context is available
+    let broadcast = if workflow_state == "active" && super::topic_stream::topic_notifications_exist(pool).await? {
+        match &ctx {
+            ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
+            ResolvedContext::Course(c) if is_announcement => crate::notifications::plan_announcement(
+                pool,
+                &crate::notifications::AnnouncementFacts {
+                    course_id: c.id,
+                    root_account_id: c.root_account_id,
+                    author: Some(me),
+                    locked,
+                    section_specific: is_section_specific,
+                    message: message.as_deref(),
+                },
+            )
+            .await?
+            .map(TopicCreateBroadcast::Announcement),
+            ResolvedContext::Course(c) if create_assignment.is_none() && group_category_id.is_none() && !is_section_specific => {
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, me, message.as_deref())
+                    .await?
+                    .map(TopicCreateBroadcast::Topic)
+            }
+            _ => return Err(Fallback("discussion_topic#create broadcast notification")),
         }
+    } else {
+        None
+    };
+    let stream_recips = if workflow_state == "active" {
         let sids = is_section_specific.then_some(&section_ids[..]);
-        Some(super::topic_stream::topic_stream_recipients(pool, &ctx, me, sids, now).await?)
+        Some(super::topic_stream::topic_stream_participants(pool, &ctx, me, sids, now).await?)
     } else {
         None
     };
@@ -1145,8 +1170,24 @@ pub(crate) async fn create(
     }
 
     associations.apply(&ucreq, new_id).await?;
+    let base = crate::notifications::base_url(&call.ctx);
+    match broadcast {
+        Some(TopicCreateBroadcast::Announcement(b)) => {
+            b.send(pool, &base, new_id, title, message.as_deref(), now).await.map_err(Fallback::after_write)?
+        }
+        Some(TopicCreateBroadcast::Topic(b)) => {
+            b.send(pool, &base, new_id, title, message.as_deref(), now).await.map_err(Fallback::after_write)?
+        }
+        None => {}
+    }
     let rewritten_message = resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), &format!("discussion_topic_{new_id}")).await?;
     render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await
+}
+
+/// The broadcast a new topic sends once it is written.
+enum TopicCreateBroadcast {
+    Announcement(crate::notifications::AnnouncementBroadcast),
+    Topic(crate::notifications::TopicBroadcast),
 }
 
 /// `DiscussionTopicsController#update` (`PUT /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).

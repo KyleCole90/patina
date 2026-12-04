@@ -229,9 +229,23 @@ pub(crate) async fn save_entry(
     if module_course.is_none() && !module_tags.is_empty() {
         return Err(Fallback("discussion_entry#add_entry module tag"));
     }
-    if gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply"]).await? {
-        return Err(Fallback("discussion_entry#add_entry broadcast notification"));
-    }
+    let broadcast = crate::notifications::plan_entry(
+        pool,
+        &crate::notifications::EntryFacts {
+            topic_id: topic.id,
+            topic_user_id: topic.user_id,
+            title: topic.title.as_deref().unwrap_or(""),
+            is_announcement: topic.is_announcement(),
+            anonymous: topic.anonymous_state.is_some(),
+            context_type: ctx_type,
+            context_id: ctx_id,
+            graded: assignment_id.is_some(),
+            root_account_id: topic.root_account_id,
+            author: me,
+            message: &message,
+        },
+    )
+    .await?;
     if canvas_db::discussions_store::find_materialized_view(pool, topic.id).await?.is_none() {
         return Err(Fallback("discussion_entry#add_entry missing materialized view"));
     }
@@ -405,6 +419,13 @@ pub(crate) async fn save_entry(
     // `after_transaction_commit { update_materialized_view }`: after
     // `@entry.save`'s transaction, so a failure here keeps the rows above
     enqueue_create_materialized_view(pool, topic.id, now).await?;
+    // `has_a_broadcast_policy`'s `after_transaction_commit`, registered after the
+    // materialized view's
+    if let Some(b) = broadcast {
+        b.send(pool, &crate::notifications::base_url(&call.ctx), entry_id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     // `log_asset_access(@topic, "topics", "topics", "participate")`
     let (_, _, root_account, membership) = match ctx {
