@@ -4880,3 +4880,28 @@ pub async fn user_has_submissions(pool: &PgPool, user_id: i64) -> Result<bool, s
     .fetch_one(pool)
     .await
 }
+
+/// `course.web_zip_exports.visible_to(user).order(created_at: :desc)`.
+pub async fn course_web_zip_exports(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<EpubExportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content_export_id, course_id, user_id, workflow_state, created_at, updated_at \
+         FROM epub_exports WHERE course_id = $1 AND type = 'WebZipExport' AND user_id = $2 \
+         ORDER BY created_at DESC",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.web_zip_exports.where(id:).first`.
+pub async fn find_web_zip_export(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<EpubExportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content_export_id, course_id, user_id, workflow_state, created_at, updated_at \
+         FROM epub_exports WHERE course_id = $1 AND type = 'WebZipExport' AND id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
