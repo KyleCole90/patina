@@ -109,7 +109,7 @@ async fn report_launch(req: Req, raw_ap: String, raw_report: String) -> Result<R
     let sub_lti_id = report.submission_lti_id.clone().ok_or(Fallback("report launch submission lti_id"))?;
     let dk_id = tool.developer_key_id.ok_or(Fallback("report launch tool without a developer key"))?;
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("report launch developer key"))?;
-    let pns = super::resource_link::notice_service_scope(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
+    let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
         return Err(Fallback("report launch non-hash oidc_initiation_urls"));
     }
@@ -214,13 +214,14 @@ async fn report_launch(req: Req, raw_ap: String, raw_report: String) -> Result<R
         format!("{CLAIM}launch_presentation"),
         json!({ "document_target": "iframe", "return_url": return_url, "locale": "en" }),
     );
-    if pns {
+    if services.pns {
         let (k, v) = super::resource_link::notice_service_claim(&host, tool.id);
         p.insert(k, v);
     }
     p.insert("locale".into(), json!("en"));
     p.insert(format!("{CLAIM}roles"), json!(roles));
     p.insert(format!("{CLAIM}custom"), Value::Object(custom));
+    services.service_claims(&mut p, &host, course.id);
     p.insert(format!("{CLAIM}lti11_legacy_user_id"), json!(user_opaque));
     // `include_lti1p1_claims?`: the saved `lti_context_id` never equals the uuid `lti_id`
     p.insert(format!("{CLAIM}lti1p1"), json!({ "user_id": user_opaque }));

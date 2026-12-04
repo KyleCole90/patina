@@ -164,7 +164,7 @@ pub(super) async fn resource_selection_login(
     };
     let dk_id = tool.developer_key_id.ok_or(Fallback("lti 1.3 tool without a developer key"))?;
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("lti 1.3 developer key"))?;
-    let pns = super::resource_link::notice_service_scope(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
+    let services = super::resource_link::service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
         return Err(Fallback("lti 1.3 launch non-hash oidc_initiation_urls"));
     }
@@ -315,13 +315,14 @@ pub(super) async fn resource_selection_login(
         lp.insert("width".into(), json!(w));
     }
     p.insert(format!("{CLAIM}launch_presentation"), Value::Object(lp));
-    if pns {
+    if services.pns {
         let (k, v) = super::resource_link::notice_service_claim(&host, tool.id);
         p.insert(k, v);
     }
     p.insert("locale".into(), json!("en"));
     p.insert(format!("{CLAIM}roles"), json!(roles));
     p.insert(format!("{CLAIM}custom"), Value::Object(custom));
+    services.service_claims(&mut p, &host, course.id);
     p.insert(format!("{CLAIM}lti11_legacy_user_id"), json!(user_opaque));
     // `include_lti1p1_claims?`: the saved `lti_context_id` never equals the uuid `lti_id`
     if lti_id.as_deref() != Some(user_opaque.as_str()) || assoc.is_some() {

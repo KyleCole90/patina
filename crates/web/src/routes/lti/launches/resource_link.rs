@@ -27,9 +27,29 @@ fn given_family(sortable: &str) -> (String, String) {
     (first.unwrap_or_default(), last.unwrap_or_default())
 }
 
-/// `include_platform_notification_service_claims?` for the developer key's
-/// scopes; AGS and NRPS scopes (their service claims) fall back.
-pub(super) fn notice_service_scope(scopes_yaml: Option<&str>) -> Result<bool, Fallback> {
+/// The developer key's scopes that decide the service claims:
+/// `include_platform_notification_service_claims?`,
+/// `include_assignment_and_grade_service_claims?` and
+/// `include_names_and_roles_service_claims?` (a course context).
+pub(super) struct ServiceScopes {
+    pub pns: bool,
+    /// `developer_key.scopes & TokenScopes::LTI_AGS_SCOPES`
+    ags: Vec<String>,
+    nrps: bool,
+}
+
+const AGS_SCOPES: &[&str] = &[
+    "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/score",
+    "https://canvas.instructure.com/lti-ags/progress/scope/show",
+];
+const NRPS_SCOPE: &str = "https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly";
+const AGS_CLAIM: &str = "https://purl.imsglobal.org/spec/lti-ags/claim/endpoint";
+const NRPS_CLAIM: &str = "https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice";
+
+pub(super) fn service_scopes(scopes_yaml: Option<&str>) -> Result<ServiceScopes, Fallback> {
     let scopes: Vec<String> = match scopes_yaml.map(str::trim).filter(|t| !t.is_empty()) {
         None => Vec::new(),
         Some(text) => match crate::api::raised::yaml(text)? {
@@ -38,10 +58,45 @@ pub(super) fn notice_service_scope(scopes_yaml: Option<&str>) -> Result<bool, Fa
             _ => return Err(Fallback("lti 1.3 scopes yaml")),
         },
     };
-    if scopes.iter().any(|s| s.contains("/lti-ags/scope/") || s.contains("/lti-nrps/scope/")) {
-        return Err(Fallback("lti 1.3 launch AGS or NRPS claims"));
+    let mut ags: Vec<String> = Vec::new();
+    for s in &scopes {
+        if AGS_SCOPES.contains(&s.as_str()) && !ags.contains(s) {
+            ags.push(s.clone());
+        }
     }
-    Ok(scopes.iter().any(|s| s == PNS_SCOPE))
+    Ok(ServiceScopes { pns: scopes.iter().any(|s| s == PNS_SCOPE), ags, nrps: scopes.iter().any(|s| s == NRPS_SCOPE) })
+}
+
+impl ServiceScopes {
+    /// `ResourceLinkRequest#add_line_item_url_to_ags_claim!`, which runs
+    /// before the standard claims: the claim object starts with `lineitem`.
+    pub(super) fn line_item_claim(&self, p: &mut Map<String, Value>, host: &str, course_id: i64, line_item: Option<i64>) {
+        if let (false, Some(li)) = (self.ags.is_empty(), line_item) {
+            let url = format!("http://{host}/api/lti/courses/{course_id}/line_items/{li}");
+            p.insert(AGS_CLAIM.into(), json!({ "lineitem": url }));
+        }
+    }
+
+    /// `add_assignment_and_grade_service_claims!` and
+    /// `add_names_and_roles_service_claims!`, after the custom claim.
+    pub(super) fn service_claims(&self, p: &mut Map<String, Value>, host: &str, course_id: i64) {
+        if !self.ags.is_empty() {
+            let claim = p.entry(AGS_CLAIM).or_insert_with(|| json!({}));
+            if let Value::Object(m) = claim {
+                m.insert("scope".into(), json!(self.ags));
+                m.insert("lineitems".into(), json!(format!("http://{host}/api/lti/courses/{course_id}/line_items")));
+            }
+        }
+        if self.nrps {
+            p.insert(
+                NRPS_CLAIM.into(),
+                json!({
+                    "context_memberships_url": format!("http://{host}/api/lti/courses/{course_id}/names_and_roles"),
+                    "service_versions": ["2.0"],
+                }),
+            );
+        }
+    }
 }
 
 const PNS_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/noticehandlers";
@@ -125,7 +180,7 @@ pub(super) async fn assignment_login(
     let dk_id = tool.developer_key_id.ok_or(Fallback("lti 1.3 tool without a developer key"))?;
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("lti 1.3 developer key"))?;
     // AGS, NRPS and PNS claims follow the key's scopes
-    let pns = notice_service_scope(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
+    let services = service_scopes(rows::developer_key_scopes(pool, dk_id).await?.as_deref())?;
     // `settings.dig("oidc_initiation_urls", region)`: unset region, so a hash never matches
     if settings.get("oidc_initiation_urls").is_some_and(|v| !v.is_object()) {
         return Err(Fallback("lti 1.3 launch non-hash oidc_initiation_urls"));
@@ -153,6 +208,8 @@ pub(super) async fn assignment_login(
     if link.as_ref().is_some_and(|l| l.custom.as_deref().is_some_and(|c| !matches!(c, "{}" | "null"))) {
         return Err(Fallback("lti 1.3 launch resource link custom params"));
     }
+    // `line_item_for_assignment`: `assignment_line_item?` is the first by created_at
+    let line_item = canvas_db::lti_ags::first_line_item_id(pool, assignment.assignment_id).await?;
     let description = rows::assignment_description(pool, assignment.assignment_id).await?;
     let privacy = privacy_claims(pool, tool, user_id, course, &shell.default_host).await?;
     let iss = lti_iss().ok_or(Fallback("lti 1.3 launch no lti_iss"))?;
@@ -240,6 +297,7 @@ pub(super) async fn assignment_login(
         format!("{CLAIM}resource_link"),
         json!({ "id": launch_rl_id, "description": description, "title": title }),
     );
+    services.line_item_claim(&mut p, host, course.id, line_item);
     p.insert("aud".into(), json!(dk_global));
     p.insert("azp".into(), json!(dk_global));
     p.insert(format!("{CLAIM}deployment_id"), json!(deployment_id));
@@ -269,13 +327,14 @@ pub(super) async fn assignment_login(
         format!("{CLAIM}launch_presentation"),
         json!({ "document_target": "iframe", "return_url": return_url, "locale": "en" }),
     );
-    if pns {
+    if services.pns {
         let (k, v) = notice_service_claim(&shell.default_host, tool.id);
         p.insert(k, v);
     }
     p.insert("locale".into(), json!("en"));
     p.insert(format!("{CLAIM}roles"), json!(roles));
     p.insert(format!("{CLAIM}custom"), json!({}));
+    services.service_claims(&mut p, host, course.id);
     p.insert(format!("{CLAIM}lti11_legacy_user_id"), json!(user_opaque));
     // `include_lti1p1_claims?`: the legacy claim above saved `lti_context_id`,
     // which never equals the uuid `lti_id`
