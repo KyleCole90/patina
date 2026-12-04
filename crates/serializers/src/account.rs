@@ -17,6 +17,11 @@ pub fn use_utc_default_time_zone() {
     UTC_DEFAULT_TIME_ZONE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`use_utc_default_time_zone`] was called.
+pub fn utc_default_time_zone() -> bool {
+    UTC_DEFAULT_TIME_ZONE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The includes `account_json` reads that the port doesn't build.
 const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("registration_settings", "account_json registration_settings"),

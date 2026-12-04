@@ -30,6 +30,7 @@ mod routes;
 pub mod session;
 mod session_sync;
 mod throttle;
+pub mod time_parse;
 
 use std::sync::Arc;
 

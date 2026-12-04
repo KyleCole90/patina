@@ -1,0 +1,5805 @@
+{
+  "now": "2026-07-15T03:30:00",
+  "cases": [
+    {
+      "zone": "UTC",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-03T23:59:59.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-03T23:59:59.999999000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-02-30",
+      "result": "2026-03-02T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2024-02-29",
+      "result": "2024-02-29T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-04-31",
+      "result": "2026-05-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "12/03/2026",
+      "result": "2026-03-12T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-12T23:59:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3/12/26",
+      "result": "0003-12-26T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026/12/03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-03T23:59:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-03T23:59:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3 Dec 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Dec 3",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "December",
+      "result": "2026-12-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Thursday",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "10:00",
+      "result": "2026-07-15T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "10am",
+      "result": "2026-07-15T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "10 am",
+      "result": "2026-07-15T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T22:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "12am",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "12pm",
+      "result": "2026-07-15T12:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T23:59:59.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-08T02:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-08T02:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-11-01 01:30",
+      "result": "2026-11-01T01:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-11-01T01:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-29T01:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-25T01:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-05T02:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-27T02:15:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-05T01:45:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-04T02:15:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "20261203",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "20261203T101500",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "261203",
+      "result": "0026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "1203",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "03",
+      "result": "2026-07-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "'26",
+      "result": "0026-07-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-337",
+      "result": "2026-07-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-W49-4",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-W49",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "--12-03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Dec-03-2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "03-Dec-2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "R08.12.03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3.12.2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026.12.03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3rd",
+      "result": "2026-07-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "the 3rd of December",
+      "result": "2026-12-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Jan 1 0001",
+      "result": "0001-01-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "0001-01-01",
+      "result": "0001-01-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "-0001-01-01",
+      "result": "-0001-01-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "1900-01-01",
+      "result": "1900-01-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-03T10:00:00.500000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-03T10:00:00.250000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "1:2:3",
+      "result": "2026-07-15T01:02:03.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "10h30",
+      "result": "2026-07-15T10:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "10h30m15s",
+      "result": "2026-07-15T10:30:15.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "12/2026",
+      "result": "2026-12-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Monday 10am",
+      "result": "2026-07-15T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "next monday",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T12:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "13:00 pm",
+      "result": "2026-07-15T13:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "0:00 am",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-03T07:05:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-12-3",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "26-12-03",
+      "result": "0026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "UTC",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-02T03:04:05.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-04T06:59:59.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-04T06:59:59.999999000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-02-30",
+      "result": "2026-03-02T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2024-02-29",
+      "result": "2024-02-29T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-04-31",
+      "result": "2026-05-01T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-04T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-04T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "12/03/2026",
+      "result": "2026-03-12T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-13T05:59:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3/12/26",
+      "result": "0003-12-26T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026/12/03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-03T17:15:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-04T06:59:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-04T06:59:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3 Dec 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T21:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Dec 3",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "December",
+      "result": "2026-12-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Thursday",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "10:00",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "10am",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "10 am",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "12am",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "12pm",
+      "result": "2026-07-14T18:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T05:59:59.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-08T09:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-08T09:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-11-01 01:30",
+      "result": "2026-11-01T07:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-11-01T07:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-29T07:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-25T07:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-05T08:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-27T08:15:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-05T07:45:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-04T08:15:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "20261203",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "20261203T101500",
+      "result": "2026-12-03T17:15:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "261203",
+      "result": "0026-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "1203",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "03",
+      "result": "2026-07-03T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "'26",
+      "result": "0026-07-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-337",
+      "result": "2026-07-01T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-W49",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "--12-03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Dec-03-2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "03-Dec-2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "R08.12.03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3.12.2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026.12.03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3rd",
+      "result": "2026-07-03T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "the 3rd of December",
+      "result": "2026-12-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Jan 1 0001",
+      "result": "0001-01-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "0001-01-01",
+      "result": "0001-01-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "-0001-01-01",
+      "result": "-0001-01-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "1900-01-01",
+      "result": "1900-01-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-03T17:00:00.500000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-03T17:00:00.250000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "1:2:3",
+      "result": "2026-07-14T07:02:03.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "10h30",
+      "result": "2026-07-14T16:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "10h30m15s",
+      "result": "2026-07-14T16:30:15.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "12/2026",
+      "result": "2026-12-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Monday 10am",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "next monday",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T19:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "13:00 pm",
+      "result": "2026-07-14T19:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "0:00 am",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-03T14:05:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-12-3",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "26-12-03",
+      "result": "0026-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "America/Denver",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-02T10:04:05.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-04T06:59:59.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-04T06:59:59.999999000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-02-30",
+      "result": "2026-03-02T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2024-02-29",
+      "result": "2024-02-29T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-04-31",
+      "result": "2026-05-01T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-04T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-04T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "12/03/2026",
+      "result": "2026-03-12T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-13T05:59:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3/12/26",
+      "result": "0003-12-26T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026/12/03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-03T17:15:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-04T06:59:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-04T06:59:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3 Dec 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Dec 3",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "December",
+      "result": "2026-12-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Thursday",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "10:00",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "10am",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "10 am",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "12am",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "12pm",
+      "result": "2026-07-14T18:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T05:59:59.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-08T09:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-08T09:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-11-01 01:30",
+      "result": "2026-11-01T07:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-11-01T07:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-29T07:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-25T07:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-05T08:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-27T08:15:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-05T07:45:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-04T08:15:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "20261203",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "20261203T101500",
+      "result": "2026-12-03T17:15:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "261203",
+      "result": "0026-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "1203",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "03",
+      "result": "2026-07-03T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "'26",
+      "result": "0026-07-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-337",
+      "result": "2026-07-01T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-W49",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "--12-03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Dec-03-2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "03-Dec-2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "R08.12.03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3.12.2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026.12.03",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3rd",
+      "result": "2026-07-03T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "the 3rd of December",
+      "result": "2026-12-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Jan 1 0001",
+      "result": "0001-01-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "0001-01-01",
+      "result": "0001-01-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "-0001-01-01",
+      "result": "-0001-01-01T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "1900-01-01",
+      "result": "1900-01-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-03T17:00:00.500000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-03T17:00:00.250000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "1:2:3",
+      "result": "2026-07-14T07:02:03.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "10h30",
+      "result": "2026-07-14T16:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "10h30m15s",
+      "result": "2026-07-14T16:30:15.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "12/2026",
+      "result": "2026-12-01T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Monday 10am",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "next monday",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T19:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "13:00 pm",
+      "result": "2026-07-14T19:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "0:00 am",
+      "result": "2026-07-14T06:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-03T14:05:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-12-3",
+      "result": "2026-12-03T07:00:00.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "26-12-03",
+      "result": "0026-12-03T06:59:56.000000000Z"
+    },
+    {
+      "zone": "Mountain Time (US & Canada)",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-02T10:04:05.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-04T04:59:59.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-04T04:59:59.999999000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-02-30",
+      "result": "2026-03-02T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2024-02-29",
+      "result": "2024-02-29T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-04-31",
+      "result": "2026-05-01T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-04T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-04T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "12/03/2026",
+      "result": "2026-03-12T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-13T03:59:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3/12/26",
+      "result": "0003-12-26T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026/12/03",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-03T15:15:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-04T04:59:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-04T04:59:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3 Dec 2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T19:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Dec 3",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "December",
+      "result": "2026-12-01T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Thursday",
+      "result": "2026-07-14T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "10:00",
+      "result": "2026-07-14T14:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "10am",
+      "result": "2026-07-14T14:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "10 am",
+      "result": "2026-07-14T14:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T02:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "12am",
+      "result": "2026-07-14T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "12pm",
+      "result": "2026-07-14T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T03:59:59.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-08T07:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-08T07:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-11-01 01:30",
+      "result": "2026-11-01T05:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-11-01T05:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-29T05:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-25T05:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-05T06:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-27T06:15:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-05T05:45:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-04T06:15:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "20261203",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "20261203T101500",
+      "result": "2026-12-03T15:15:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "261203",
+      "result": "0026-12-03T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "1203",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "03",
+      "result": "2026-07-03T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "'26",
+      "result": "0026-07-01T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-337",
+      "result": "2026-07-01T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-W49",
+      "result": "2026-07-14T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "--12-03",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Dec-03-2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "03-Dec-2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "R08.12.03",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3.12.2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026.12.03",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3rd",
+      "result": "2026-07-03T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "the 3rd of December",
+      "result": "2026-12-01T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-03T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-03T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Jan 1 0001",
+      "result": "0001-01-01T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "0001-01-01",
+      "result": "0001-01-01T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "-0001-01-01",
+      "result": "-0001-01-01T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "1900-01-01",
+      "result": "1900-01-01T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-03T15:00:00.500000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-03T15:00:00.250000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "1:2:3",
+      "result": "2026-07-14T05:02:03.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "10h30",
+      "result": "2026-07-14T14:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "10h30m15s",
+      "result": "2026-07-14T14:30:15.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "12/2026",
+      "result": "2026-12-01T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Monday 10am",
+      "result": "2026-07-14T14:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "next monday",
+      "result": "2026-07-14T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "13:00 pm",
+      "result": "2026-07-14T17:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "0:00 am",
+      "result": "2026-07-14T04:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-03T12:05:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-12-3",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "26-12-03",
+      "result": "0026-12-03T04:56:02.000000000Z"
+    },
+    {
+      "zone": "America/New_York",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-02T08:04:05.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-03T18:29:59.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-03T18:29:59.999999000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-02-30",
+      "result": "2026-03-01T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2024-02-29",
+      "result": "2024-02-28T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-04-31",
+      "result": "2026-04-30T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-03T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-03T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "12/03/2026",
+      "result": "2026-03-11T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-12T18:29:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3/12/26",
+      "result": "0003-12-25T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026/12/03",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-03T18:29:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-03T18:29:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3 Dec 2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T08:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Dec 3",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "December",
+      "result": "2026-11-30T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Thursday",
+      "result": "2026-07-14T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "10:00",
+      "result": "2026-07-15T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "10am",
+      "result": "2026-07-15T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "10 am",
+      "result": "2026-07-15T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "12am",
+      "result": "2026-07-14T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "12pm",
+      "result": "2026-07-15T06:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T18:29:59.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-07T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-07T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-11-01 01:30",
+      "result": "2026-10-31T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-10-31T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-28T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-24T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-04T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-26T20:45:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-04T20:15:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-03T20:45:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "20261203",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "20261203T101500",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "261203",
+      "result": "0026-12-02T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "1203",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "03",
+      "result": "2026-07-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "'26",
+      "result": "0026-06-30T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-337",
+      "result": "2026-06-30T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-W49",
+      "result": "2026-07-14T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "--12-03",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Dec-03-2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "03-Dec-2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "R08.12.03",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3.12.2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026.12.03",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3rd",
+      "result": "2026-07-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "the 3rd of December",
+      "result": "2026-11-30T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-02T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-02T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Jan 1 0001",
+      "result": "0000-12-31T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "0001-01-01",
+      "result": "0000-12-31T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "-0001-01-01",
+      "result": "-0002-12-31T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "1900-01-01",
+      "result": "1899-12-31T18:38:50.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-03T04:30:00.500000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-03T04:30:00.250000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "1:2:3",
+      "result": "2026-07-14T19:32:03.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "10h30",
+      "result": "2026-07-15T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "10h30m15s",
+      "result": "2026-07-15T05:00:15.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "12/2026",
+      "result": "2026-11-30T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Monday 10am",
+      "result": "2026-07-15T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "next monday",
+      "result": "2026-07-14T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T06:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "13:00 pm",
+      "result": "2026-07-15T07:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "0:00 am",
+      "result": "2026-07-14T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-03T01:35:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-12-3",
+      "result": "2026-12-02T18:30:00.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "26-12-03",
+      "result": "0026-12-02T18:06:32.000000000Z"
+    },
+    {
+      "zone": "Asia/Kolkata",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-01T21:34:05.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-03T10:59:59.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-03T10:59:59.999999000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-02-30",
+      "result": "2026-03-01T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2024-02-29",
+      "result": "2024-02-28T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-04-31",
+      "result": "2026-04-30T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-03T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-03T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "12/03/2026",
+      "result": "2026-03-11T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-12T10:59:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3/12/26",
+      "result": "0003-12-25T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026/12/03",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-02T21:15:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-03T10:59:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-03T10:59:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3 Dec 2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T01:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Dec 3",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "December",
+      "result": "2026-11-30T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Thursday",
+      "result": "2026-07-14T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "10:00",
+      "result": "2026-07-14T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "10am",
+      "result": "2026-07-14T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "10 am",
+      "result": "2026-07-14T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T10:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "12am",
+      "result": "2026-07-14T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "12pm",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T11:59:59.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-07T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-07T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-11-01 01:30",
+      "result": "2026-10-31T12:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-10-31T12:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-28T12:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-24T12:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-04T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-26T14:15:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-04T12:45:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-03T13:15:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "20261203",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "20261203T101500",
+      "result": "2026-12-02T21:15:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "261203",
+      "result": "0026-12-02T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "1203",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "03",
+      "result": "2026-07-02T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "'26",
+      "result": "0026-06-30T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-337",
+      "result": "2026-06-30T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-W49",
+      "result": "2026-07-14T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "--12-03",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Dec-03-2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "03-Dec-2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "R08.12.03",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3.12.2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026.12.03",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3rd",
+      "result": "2026-07-02T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "the 3rd of December",
+      "result": "2026-11-30T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-02T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-02T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Jan 1 0001",
+      "result": "0000-12-31T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "0001-01-01",
+      "result": "0000-12-31T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "-0001-01-01",
+      "result": "-0002-12-31T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "1900-01-01",
+      "result": "1899-12-31T12:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-02T21:00:00.500000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-02T21:00:00.250000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "1:2:3",
+      "result": "2026-07-14T13:02:03.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "10h30",
+      "result": "2026-07-14T22:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "10h30m15s",
+      "result": "2026-07-14T22:30:15.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "12/2026",
+      "result": "2026-11-30T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Monday 10am",
+      "result": "2026-07-14T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "next monday",
+      "result": "2026-07-14T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "13:00 pm",
+      "result": "2026-07-15T01:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "0:00 am",
+      "result": "2026-07-14T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-02T18:05:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-02T21:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-12-3",
+      "result": "2026-12-02T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "26-12-03",
+      "result": "0026-12-02T12:20:56.000000000Z"
+    },
+    {
+      "zone": "Pacific/Auckland",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-01T14:04:05.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-03T12:59:59.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-03T12:59:59.999999000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-02-30",
+      "result": "2026-03-01T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2024-02-29",
+      "result": "2024-02-28T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-04-31",
+      "result": "2026-04-30T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-03T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-03T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "12/03/2026",
+      "result": "2026-03-11T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-12T12:59:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3/12/26",
+      "result": "0003-12-25T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026/12/03",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-02T23:15:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-03T12:59:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-03T12:59:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3 Dec 2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T03:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Dec 3",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "December",
+      "result": "2026-11-30T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Thursday",
+      "result": "2026-07-14T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "10:00",
+      "result": "2026-07-14T23:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "10am",
+      "result": "2026-07-14T23:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "10 am",
+      "result": "2026-07-14T23:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "12am",
+      "result": "2026-07-14T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "12pm",
+      "result": "2026-07-15T01:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T13:29:59.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-07T15:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-07T15:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-11-01 01:30",
+      "result": "2026-10-31T14:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-10-31T14:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-28T14:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-24T14:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-04T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-26T15:45:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-04T14:45:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-03T16:15:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "20261203",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "20261203T101500",
+      "result": "2026-12-02T23:15:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "261203",
+      "result": "0026-12-02T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "1203",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "03",
+      "result": "2026-07-02T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "'26",
+      "result": "0026-06-30T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-337",
+      "result": "2026-06-30T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-W49",
+      "result": "2026-07-14T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "--12-03",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Dec-03-2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "03-Dec-2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "R08.12.03",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3.12.2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026.12.03",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3rd",
+      "result": "2026-07-02T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "the 3rd of December",
+      "result": "2026-11-30T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-02T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-02T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Jan 1 0001",
+      "result": "0000-12-31T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "0001-01-01",
+      "result": "0000-12-31T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "-0001-01-01",
+      "result": "-0002-12-31T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "1900-01-01",
+      "result": "1899-12-31T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-02T23:00:00.500000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-02T23:00:00.250000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "1:2:3",
+      "result": "2026-07-14T14:32:03.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "10h30",
+      "result": "2026-07-15T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "10h30m15s",
+      "result": "2026-07-15T00:00:15.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "12/2026",
+      "result": "2026-11-30T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Monday 10am",
+      "result": "2026-07-14T23:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "next monday",
+      "result": "2026-07-14T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T01:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "13:00 pm",
+      "result": "2026-07-15T02:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "0:00 am",
+      "result": "2026-07-14T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-02T20:05:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-12-3",
+      "result": "2026-12-02T13:00:00.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "26-12-03",
+      "result": "0026-12-02T13:23:40.000000000Z"
+    },
+    {
+      "zone": "Australia/Lord_Howe",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-01T16:04:05.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": " ",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "foo",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "nil",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00.123456Z",
+      "result": "2026-12-03T10:00:00.123456000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00.1234567891Z",
+      "result": "2026-12-03T10:00:00.123456789Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00-07:00",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00+0530",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00:00 UTC",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00:00 -0700",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T23:59:59",
+      "result": "2026-12-03T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T23:59:59.999999",
+      "result": "2026-12-03T23:59:59.999999000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-02-30",
+      "result": "2026-03-02T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-02-29T00:00:00Z",
+      "result": "2026-03-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2024-02-29",
+      "result": "2024-02-29T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-04-31",
+      "result": "2026-04-30T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-13-01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-00-10",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-32",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T24:00:00",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T24:00:01",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T23:60:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T23:59:60",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T25:00:00",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "12/03/2026",
+      "result": "2026-03-12T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "12/3/2026 11:59pm",
+      "result": "2026-03-12T23:59:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3/12/26",
+      "result": "0003-12-26T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026/12/03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026/12/03 10:15",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Dec 3, 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "December 3, 2026 11:59 PM",
+      "result": "2026-12-03T23:59:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Dec 3 2026 11:59pm",
+      "result": "2026-12-03T23:59:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3 Dec 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3 December 2026 14:00",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Thu, 03 Dec 2026 10:00:00 GMT",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Thu Dec 03 2026 10:00:00 GMT-0700 (MST)",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Wed, 3 Dec 2026 10:00:00 +0000",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Dec 3",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "December",
+      "result": "2026-12-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Thursday",
+      "result": "2026-07-14T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "tomorrow",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "10:00",
+      "result": "2026-07-15T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "10am",
+      "result": "2026-07-15T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "10 am",
+      "result": "2026-07-15T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "10:30 p.m.",
+      "result": "2026-07-15T21:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "12am",
+      "result": "2026-07-14T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "12pm",
+      "result": "2026-07-15T11:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "11:59:59 PM",
+      "result": "2026-07-15T22:59:59.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "noon",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "midnight",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 EST",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 EDT",
+      "result": "2026-12-03T14:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 Eastern Standard Time",
+      "result": "2026-12-03T15:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 PST",
+      "result": "2026-12-03T18:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 CET",
+      "result": "2026-12-03T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 foo",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 utc+5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 +5",
+      "result": "2026-12-03T05:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 +5.5",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 +05:30",
+      "result": "2026-12-03T04:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 +25:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 +2500",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 -12:00",
+      "result": "2026-12-03T22:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-03-08T02:30:00",
+      "result": "2026-03-08T02:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-03-08 02:30",
+      "result": "2026-03-08T02:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-11-01 01:30",
+      "result": "2026-11-01T01:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-11-01T01:30:00",
+      "result": "2026-11-01T01:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-03-29 01:30",
+      "result": "2026-03-29T01:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-10-25 01:30",
+      "result": "2026-10-25T00:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-04-05 02:30",
+      "result": "2026-04-05T01:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-09-27 02:15",
+      "result": "2026-09-27T01:15:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-04-05 01:45",
+      "result": "2026-04-05T00:45:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-10-04 02:15",
+      "result": "2026-10-04T01:15:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "20261203",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "20261203T101500",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "20261203T101500Z",
+      "result": "2026-12-03T10:15:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "261203",
+      "result": "0026-12-03T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "1203",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "03",
+      "result": "2026-07-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "'26",
+      "result": "0026-07-01T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-337",
+      "result": "2026-06-30T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-W49-4",
+      "result": "2026-07-14T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-W49",
+      "result": "2026-07-14T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "--12-03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Dec-03-2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "03-Dec-2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "R08.12.03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3.12.2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026.12.03",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3rd",
+      "result": "2026-07-02T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Dec 3rd 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "the 3rd of December",
+      "result": "2026-12-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3 dec ad 2026",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3 dec bc 2026",
+      "result": "-2025-12-03T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "3 dec 2026 bc",
+      "result": "-2025-12-03T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Jan 1 0001",
+      "result": "0001-01-01T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "0001-01-01",
+      "result": "0001-01-01T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "-0001-01-01",
+      "result": "-0001-01-01T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "9999-12-31T23:59:59Z",
+      "result": "9999-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "1969-12-31T23:59:59Z",
+      "result": "1969-12-31T23:59:59.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "1900-01-01",
+      "result": "1900-01-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Sat, 01 Jan 2000 00:00:00 +0100",
+      "result": "1999-12-31T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00 Z",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00 America/Denver",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 MST",
+      "result": "2026-12-03T17:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 MDT",
+      "result": "2026-12-03T16:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00:00.5",
+      "result": "2026-12-03T10:00:00.500000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00:00,25",
+      "result": "2026-12-03T10:00:00.250000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "1:2:3",
+      "result": "2026-07-15T00:02:03.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "10h30",
+      "result": "2026-07-15T09:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "10h30m15s",
+      "result": "2026-07-15T09:30:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00[+09:00]",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "20261203T1015[+0530]",
+      "result": "2026-12-03T04:45:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "12/2026",
+      "result": "2026-12-01T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03                                                                                                                       ",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "   2026-12-03   ",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026–12–03",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "１２月",
+      "result": "nil"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03\t10:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Monday 10am",
+      "result": "2026-07-15T09:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "next monday",
+      "result": "2026-07-14T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 12:00:00 AM",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 12:00:00 PM",
+      "result": "2026-12-03T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "13:00 pm",
+      "result": "2026-07-15T12:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "0:00 am",
+      "result": "2026-07-14T23:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 7:05 am",
+      "result": "2026-12-03T07:05:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00+14:00",
+      "result": "2026-12-02T20:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00-23:59",
+      "result": "2026-12-04T09:59:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03T10:00:00+24:00",
+      "result": "2026-12-03T10:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 GMT+2",
+      "result": "2026-12-03T08:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-03 10:00 UTC-0330",
+      "result": "2026-12-03T13:30:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "Fri Dec 4 00:00:00 UTC 2026",
+      "result": "2026-12-04T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "1764756000",
+      "result": "ArgumentError"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-12-3",
+      "result": "2026-12-03T00:00:00.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "26-12-03",
+      "result": "0026-12-03T00:01:15.000000000Z"
+    },
+    {
+      "zone": "Europe/London",
+      "input": "2026-1-2 3:4:5",
+      "result": "2026-01-02T03:04:05.000000000Z"
+    }
+  ]
+}
