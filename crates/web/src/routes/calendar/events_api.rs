@@ -3873,6 +3873,111 @@ async fn participants_action(call: Call, raw_id: String, lang: Option<String>) -
 // reserve
 // ============================================================================
 
+/// `appointment_reserved_by_user` (a participant reserving for themselves, to
+/// the instructors) and `appointment_reserved_for_user` (to the participant,
+/// unless they reserved), planned before the reservation's writes.
+struct ReservedBroadcast {
+    items: Vec<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, bool)>,
+    root_account_id: i64,
+    ag_id: i64,
+    ppa: Option<i32>,
+    title: String,
+    start_at: chrono::NaiveDateTime,
+    attendee: String,
+    updating_user: String,
+    course: String,
+}
+
+impl ReservedBroadcast {
+    async fn send(self, call: &Call, reservation_id: i64, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+        use canvas_db::notify_store as ns;
+        let pool = call.ctx.app.db.default_pool();
+        let slots = match self.ppa {
+            Some(ppa) => Some(ns::available_slots_current(pool, self.ag_id, ppa, now, 0).await?),
+            None => None,
+        };
+        let base = crate::notifications::base_url(&call.ctx);
+        let msg = crate::notifications::ReservationMsg {
+            ag_id: self.ag_id,
+            title: &self.title,
+            start_at: self.start_at,
+            attendee: &self.attendee,
+            courses: &self.course,
+            available_slots: slots,
+            updating_user: &self.updating_user,
+            cancel_reason: None,
+        };
+        for (n, plan, by_user) in &self.items {
+            let r = crate::notifications::appointment_reserved(&base, &msg, reservation_id, *by_user, now);
+            let rendered = vec![r; plan.deliveries.len()];
+            ns::write(pool, n, plan, "CalendarEvent", reservation_id, Some(self.root_account_id), &rendered, now).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn plan_reserved(
+    call: &Call,
+    slot: &cdb::CalendarEventRow,
+    ag_id: i64,
+    participant: ContextRef,
+    viewer: i64,
+) -> Result<Option<ReservedBroadcast>, Fallback> {
+    use canvas_db::notify_store as ns;
+    let pool = call.ctx.app.db.default_pool();
+    let names = ["Appointment Reserved By User", "Appointment Reserved For User"];
+    if !cdb::has_any_notification(pool, &names).await? {
+        return Ok(None);
+    }
+    let facts = ns::appointment_facts(pool, ag_id).await?;
+    let ContextRef::User(student) = participant else {
+        return Err(Fallback("calendar broadcast notifications"));
+    };
+    let [course_id] = facts.course_ids[..] else {
+        return Err(Fallback("calendar broadcast notifications"));
+    };
+    if facts.has_sub_contexts {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+    // both lists add the participant's observers
+    if ns::has_observers_of(pool, &facts.course_ids, student).await? {
+        return Err(Fallback("calendar broadcast observers"));
+    }
+    let root_account_id = ns::course_root_account_id(pool, course_id).await?;
+    let mut items = Vec::new();
+    let mut recipients = Vec::new();
+    let mut lists: Vec<(&str, Vec<i64>, bool)> = Vec::new();
+    if student == viewer {
+        lists.push((names[0], ns::course_instructor_ids(pool, &facts.course_ids).await?, true));
+    } else {
+        lists.push((names[1], vec![student], false));
+    }
+    for (name, users, by_user) in lists {
+        if let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? {
+            recipients.extend(plan.deliveries.iter().map(|d| d.user_id));
+            items.push((n, plan, by_user));
+        }
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
+        return Err(Fallback("calendar broadcast time zone"));
+    }
+    let start_at = slot.start_at.ok_or(Fallback("calendar broadcast notifications"))?;
+    Ok(Some(ReservedBroadcast {
+        items,
+        root_account_id,
+        ag_id,
+        ppa: facts.participants_per_appointment,
+        title: slot.title.clone().unwrap_or_default(),
+        start_at,
+        attendee: ns::names(pool, "users", &[student]).await?.pop().unwrap_or_default(),
+        updating_user: ns::names(pool, "users", &[viewer]).await?.pop().unwrap_or_default(),
+        course: ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default(),
+    }))
+}
+
 async fn reserve_action(
     call: Call,
     raw_id: String,
@@ -3886,15 +3991,6 @@ async fn reserve_action(
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_any_notification(
-        pool,
-        &["Appointment Reserved By User", "Appointment Reserved For User"],
-    )
-    .await?
-    {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
-
     let id = parse_id(&raw_id)?;
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -4057,6 +4153,7 @@ async fn reserve_action(
         return Ok(res);
     }
 
+    let reserved = plan_reserved(&call, &event, ag.id, participant, viewer_id).await?;
     let cancel_existing = call.params.boolean("cancel_existing");
     let mut canceled_broadcasts = Vec::new();
     let mut active_res = existing_res.clone();
@@ -4166,6 +4263,9 @@ async fn reserve_action(
     }
     for (b, rid) in canceled_broadcasts {
         b.send(&call, rid, now).await?;
+    }
+    if let Some(b) = reserved {
+        b.send(&call, res_row.id, now).await.map_err(Fallback::after_write)?;
     }
 
     let includes = vec!["child_events".to_string()];
