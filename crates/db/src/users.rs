@@ -126,7 +126,12 @@ pub async fn set_browser_locale(
     locale: &str,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let sql = format!("UPDATE public.users SET browser_locale = $2, updated_at = $3 WHERE {QUIET_SAVE}");
+    // `serialize :preferences`: a NULL column loads as `{}`, which the save
+    // writes back as YAML
+    let sql = format!(
+        "UPDATE public.users SET browser_locale = $2, updated_at = $3,
+                preferences = COALESCE(preferences, E'--- {{}}\\n') WHERE {QUIET_SAVE}"
+    );
     let done = sqlx::query(&sql).bind(id).bind(locale).bind(now).execute(pool).await?;
     if done.rows_affected() == 1 {
         return Ok(true);
@@ -137,6 +142,7 @@ pub async fn set_browser_locale(
            WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
            ORDER BY position, id LIMIT 1)
          UPDATE public.users SET browser_locale = $2, updated_at = $3,
+                preferences = COALESCE(preferences, E'--- {}\\n'),
                 name = (SELECT path FROM email), sortable_name = (SELECT path FROM email)
          WHERE id = $1 AND name = 'User' AND short_name IS NULL AND sortable_name = 'User'
            AND (SELECT path FROM email) !~ '[[:space:],]'
