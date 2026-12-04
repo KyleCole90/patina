@@ -348,7 +348,6 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             ctx,
             &headers,
             super::pages::CourseUnauthOpts {
-                js_env_from_view: true,
                 env,
                 instui_topnav: true,
                 ..Default::default()
@@ -356,6 +355,11 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         )
         .await;
     }
+
+    // (read before the write below) `user_is_admin? || account_membership_allows || !visibility_limited_to_course_sections?`
+    let limited = ddb::course_visibility_limited_to_sections(pool, course_id, me)
+        .await?
+        .ok_or(Fallback("discussion_topics#edit temporary enrollment"))?;
 
     // Side effect: `@context.try(:require_assignment_group) unless @topic.is_announcement`
     if !is_announcement {
@@ -385,8 +389,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     } else {
         ctx.can("moderate_forum") && ctx.can("manage_assignments_edit")
     };
-    let is_course_admin_or_unrestricted =
-        ctx.can("manage") || ctx.can("read_as_admin") || !user_has_restricted_vis;
+    let is_course_admin_or_unrestricted = ctx.can("manage") || ctx.can("read_as_admin") || !limited;
     let can_manage_assign_to_ungraded = if is_new {
         ctx.can("create_forum") && is_course_admin_or_unrestricted
     } else {

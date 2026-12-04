@@ -4367,8 +4367,8 @@ async fn group_files_html_inner(
         || ctx.can("manage_files_delete");
     if !can_read {
         // `authorized_action` -> `render_unauthorized_action`
-        return crate::routes::discussions::pages::render_group_unauthorized(
-            &req, &shell, ctx, &headers, serde_json::Map::new(), Some("files"), false, false,
+        return crate::routes::discussions::pages::render_group_unauthorized_env(
+            &req, &shell, ctx, &headers, serde_json::Map::new(), Some("files"), false, false, true,
         )
         .await;
     }

@@ -201,6 +201,8 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
                 crumbs,
                 active_tab: Some("people"),
                 instui_topnav: true,
+                // the action itself never calls `js_env`; the view does
+                js_env_from_view: true,
                 ..Page::default()
             },
             display_name,
@@ -1053,7 +1055,7 @@ pub(crate) async fn group_roster_page_with_headers(
             return Err(Fallback("context#roster group unauthorized"));
         };
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
-        return render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, false)
+        return render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(Page { js_env_from_view: true, ..p })), public.as_deref(), None, false)
             .await;
     }
 

@@ -3207,6 +3207,30 @@ pub async fn topic_assignment_meta(
     .await
 }
 
+/// `Course#visibility_limited_to_course_sections?(user)`: every enrollment
+/// `section_visibilities_for` keeps limits privileges to its section (true
+/// with none). `None` when a temporary enrollment would need its state.
+pub async fn course_visibility_limited_to_sections(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<bool>, sqlx::Error> {
+    let rows: Vec<(Option<bool>, bool)> = sqlx::query_as(
+        "SELECT limit_privileges_to_course_section, temporary_enrollment_source_user_id IS NOT NULL \
+         FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    if rows.iter().any(|(_, temp)| *temp) {
+        return Ok(None);
+    }
+    Ok(Some(rows.iter().all(|(lim, _)| lim.unwrap_or(false))))
+}
+
 pub async fn course_visible_section_ids(
     pool: &PgPool,
     course_id: i64,
