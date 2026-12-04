@@ -244,7 +244,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
         None => 86_400_000,
     };
-    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    let key = req.ctx.app.encryption_keys.current();
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
     let immersive_reader = page.immersive_reader_page
         && (shell.flag(Owner::Root, "immersive_reader_wiki_pages")
@@ -943,7 +943,7 @@ pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::Con
         Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
         None => 86_400_000,
     };
-    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    let key = req.ctx.app.encryption_keys.current();
     let mut js_env = env::base(&Inputs {
         shell,
         assets: a,

@@ -384,7 +384,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     };
     let account = canvas_flags::Target::account(&flags, adv.course.account_id).await?;
     let checkpoints = flags.feature_enabled(&account, "discussion_checkpoints").await?;
-    let ek = call.app.encryption_keys.first().cloned().ok_or(Fallback("encryption_key missing"))?;
+    let ek = call.app.encryption_keys.current().clone();
     let post_manually = asg.post_manually.unwrap_or(false);
     // the auditor record's `request_id`: this request's context id
     let request_id = call.request_id.clone().unwrap_or_else(|| "MISSING".to_string());

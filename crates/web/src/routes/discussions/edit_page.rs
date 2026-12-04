@@ -460,10 +460,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         let enc_key = req
             .ctx
             .app
-            .encryption_keys
-            .first()
-            .map(String::as_str)
-            .ok_or(Fallback("no encryption key"))?;
+            .encryption_keys.current().as_str();
         let jwt_key = jwt_encryption_key()?;
         let targs = TopicArgs {
             context: Some(ContextKind::Course(course_id)),

@@ -1353,7 +1353,7 @@ async fn recent_submissions_json(
     let call = e.call;
     let root = call.ctx.domain_root_account.id;
     let now = e.now();
-    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str).ok_or(Fallback("encryption_key missing"))?;
+    let enc_key = call.ctx.app.encryption_keys.current().as_str();
     let jwt_key = super::assignments::jwt_encryption_key()?;
     let mut by_id: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
     let mut courses: Vec<i64> = subs.iter().map(|s| s.2).collect();

@@ -1,0 +1,107 @@
+//! `CanvasSecurity.config`: the Rails env's section of `config/security.yml`,
+//! read once. `encryption_key` comes from `ENCRYPTION_KEY` at boot instead
+//! ([`crate::EncryptionKeys`]).
+
+use std::sync::OnceLock;
+
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::api::Fallback;
+
+/// `CanvasSecurity.jwt_encryption_keys`. Where the list is empty or a key
+/// isn't 64 characters, Rails raises at the first token it signs or reads.
+/// Handlers here look the key up before they know whether the response
+/// needs one (Rails' discussion and module APIs answer 200 without it), so
+/// the request goes to Rails, which raises or not by itself.
+pub fn jwt_encryption_keys() -> Result<&'static [String], Fallback> {
+    configured().as_deref().map_err(|_| Fallback("jwt encryption key missing"))
+}
+
+/// The keys, or none where [`jwt_encryption_keys`] raises. Only for readers
+/// that still treat that as "no key matched" (LTI 2 and file JWT checks).
+pub fn jwt_encryption_keys_or_none() -> &'static [String] {
+    configured().as_deref().unwrap_or(&[])
+}
+
+fn configured() -> &'static Result<Vec<String>, &'static str> {
+    static KEYS: OnceLock<Result<Vec<String>, &'static str>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        let text = std::fs::read_to_string(std::path::Path::new(&root).join("config/security.yml")).unwrap_or_default();
+        jwt_keys_from(&text, &rails_env())
+    })
+}
+
+/// `CanvasSecurity.jwt_encryption_key`.
+pub fn jwt_encryption_key() -> Result<&'static str, Fallback> {
+    match configured() {
+        Ok(k) => Ok(&k[0]),
+        Err(_) => Err(Fallback("jwt encryption key missing")),
+    }
+}
+
+fn rails_env() -> String {
+    crate::dynamic_settings::rails_env(std::env::var("CANVAS_TEST_SERVER_MODE").as_deref() == Ok("1"))
+}
+
+fn jwt_keys_from(yml: &str, env: &str) -> Result<Vec<String>, &'static str> {
+    let doc = YamlLoader::load_from_str(yml).ok().and_then(|d| d.into_iter().next()).unwrap_or(Yaml::Null);
+    // `Array.wrap(config["jwt_encryption_keys"]).map(&:to_s)`
+    let keys: Vec<String> = match lookup(&doc[env], "jwt_encryption_keys") {
+        Some(Yaml::Array(a)) => a.iter().filter_map(scalar).collect(),
+        Some(v) => scalar(v).into_iter().collect(),
+        None => vec![],
+    };
+    if keys.is_empty() {
+        return Err("jwt encryption key required, see config/security.yml");
+    }
+    if keys.iter().any(|k| k.chars().count() != 64) {
+        return Err("jwt encryption key must be 64 characters");
+    }
+    Ok(keys)
+}
+
+/// `block[key]`, following `<<:` merges as Psych does.
+fn lookup<'a>(block: &'a Yaml, key: &str) -> Option<&'a Yaml> {
+    let Yaml::Hash(h) = block else { return None };
+    if let Some(v) = h.get(&Yaml::String(key.into())).filter(|v| !v.is_null()) {
+        return Some(v);
+    }
+    match h.get(&Yaml::String("<<".into()))? {
+        Yaml::Array(parents) => parents.iter().find_map(|p| lookup(p, key)),
+        parent => lookup(parent, key),
+    }
+}
+
+fn scalar(v: &Yaml) -> Option<String> {
+    match v {
+        Yaml::String(s) | Yaml::Real(s) => Some(s.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn reads_the_env_section_through_merges() {
+        let yml = format!("production: &default\n  jwt_encryption_keys:\n    - {KEY}\ntest:\n  <<: *default\n");
+        assert_eq!(jwt_keys_from(&yml, "test").unwrap(), vec![KEY.to_string()]);
+        let own = format!("production:\n  jwt_encryption_keys: [{KEY}]\ntest:\n  jwt_encryption_keys: '{}'\n", "b".repeat(64));
+        assert_eq!(jwt_keys_from(&own, "test").unwrap(), vec!["b".repeat(64)]);
+    }
+
+    #[test]
+    fn raises_like_canvas_security() {
+        let none = "test:\n  encryption_key: abc\n";
+        assert_eq!(jwt_keys_from(none, "test"), Err("jwt encryption key required, see config/security.yml"));
+        assert_eq!(jwt_keys_from("", "test"), Err("jwt encryption key required, see config/security.yml"));
+        let short = "test:\n  jwt_encryption_keys:\n    - short\n";
+        assert_eq!(jwt_keys_from(short, "test"), Err("jwt encryption key must be 64 characters"));
+    }
+}

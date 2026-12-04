@@ -79,7 +79,7 @@ async fn world(test_mode: bool) -> World {
     let app = Arc::new(App {
         db: Shards::from_default_pool(pool.clone()),
         cookie_key: Some(CookieKey::new(fx["secret"].as_str().unwrap()).unwrap()),
-        encryption_keys: vec![fx["encryption_key"].as_str().unwrap().to_string()],
+        encryption_keys: canvas_web::EncryptionKeys::new(fx["encryption_key"].as_str().unwrap().to_string(), vec![]),
         test_mode,
         upstream: Upstream::new("http://127.0.0.1:9").unwrap(),
         flags: Default::default(),

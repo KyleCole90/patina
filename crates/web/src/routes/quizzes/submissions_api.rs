@@ -534,10 +534,7 @@ pub(super) async fn render_quiz_submissions_payload(
             let enc_key = call
                 .ctx
                 .app
-                .encryption_keys
-                .first()
-                .map(String::as_str)
-                .ok_or(Fallback("encryption_key missing"))?;
+                .encryption_keys.current().as_str();
             let jwt_key = jwt_encryption_key()?;
             out_subs = cw_perm
                 .ask(|p| {

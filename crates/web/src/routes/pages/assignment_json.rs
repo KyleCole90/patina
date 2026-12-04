@@ -153,10 +153,7 @@ pub(super) async fn page_assignments_json_for_req(
     let enc_key = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .map(String::as_str)
-        .ok_or(Fallback("no encryption key"))?;
+        .encryption_keys.current().as_str();
     let jwt_key = jwt_encryption_key()?;
     let _ = FlagTarget::load;
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);

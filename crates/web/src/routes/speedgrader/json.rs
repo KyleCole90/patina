@@ -128,9 +128,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let enc_key = call
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("no encryption key"))?
+        .encryption_keys.current()
         .as_str();
 
     let custom_statuses_enabled = perm.site_admin_flag("custom_gradebook_statuses").await?;

@@ -486,7 +486,7 @@ async fn web_update_action(
                     let key = slack_map.get("slack_api_key").and_then(Param::text).unwrap_or_default();
                     let mut iv = [0u8; 16];
                     getrandom::fill(&mut iv).map_err(|_| Fallback("random iv"))?;
-                    let ek = call.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+                    let ek = call.ctx.app.encryption_keys.current();
                     let (secret, salt) = canvas_core::security::encrypt_password(
                         key,
                         "instructure_slack_encrypted_key",

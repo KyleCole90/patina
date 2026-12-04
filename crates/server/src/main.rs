@@ -81,7 +81,7 @@ async fn run() -> Result<(), String> {
         }
     };
     let encryption_keys = match env::var("ENCRYPTION_KEY") {
-        Ok(k) if k.len() >= 20 => vec![k],
+        Ok(k) if k.len() >= 20 => canvas_web::EncryptionKeys::new(k, vec![]),
         _ => {
             return Err(
                 "ENCRYPTION_KEY must be at least 20 characters (config/security.yml)".into(),

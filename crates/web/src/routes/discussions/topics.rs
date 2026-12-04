@@ -2749,7 +2749,8 @@ pub(crate) async fn duplicate(
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut rperm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
     let enc_key = encryption_key(&call)?;
-    let jwt_key = jwt_encryption_key()?;
+    // after the copy is saved: answer Rails' 500 rather than proxy
+    let jwt_key = jwt_encryption_key().map_err(Fallback::after_write)?;
     let mut obj = rperm
         .ask(|p| -> Result<Map<String, Value>, Fallback> {
             let v = view(&call, p, &drows.base);

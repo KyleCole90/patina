@@ -27,6 +27,7 @@ pub mod remote_ip;
 mod rescue;
 mod route_actions;
 mod routes;
+pub mod security_yml;
 pub mod session;
 pub mod site_admin;
 mod session_sync;
@@ -47,13 +48,35 @@ pub struct App {
     pub db: Shards,
     /// From `CANVAS_SESSION_SECRET` or `settings.session_secret_key`. `None` means no session can be read.
     pub cookie_key: Option<CookieKey>,
-    /// `security.yml` `encryption_key`, then any previous keys.
-    pub encryption_keys: Vec<String>,
+    pub encryption_keys: EncryptionKeys,
     /// Booted with `CANVAS_TEST_SERVER_MODE=1`: honor the `X-Canvas-Test-*` headers.
     pub test_mode: bool,
     pub upstream: proxy::Upstream,
     /// `Feature.definitions`, loaded at boot.
     pub flags: canvas_flags::Registry,
+}
+
+/// `security.yml`'s `encryption_key`, then any previous keys. Never empty:
+/// Rails aborts its boot without the key (`validate_encryption_key` in
+/// `config/initializers/canvas_security.rb`), and so does `canvas-server`.
+pub struct EncryptionKeys(Vec<String>);
+
+impl EncryptionKeys {
+    pub fn new(current: String, previous: Vec<String>) -> EncryptionKeys {
+        EncryptionKeys(std::iter::once(current).chain(previous).collect())
+    }
+
+    /// `CanvasSecurity.encryption_key`.
+    pub fn current(&self) -> &String {
+        &self.0[0]
+    }
+}
+
+impl std::ops::Deref for EncryptionKeys {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
 }
 
 pub type AppState = Arc<App>;

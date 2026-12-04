@@ -84,9 +84,6 @@ async fn object_snippet_action(call: Call) -> Result<Response, Fallback> {
     let snippet_raw = call.params.get("object_data").unwrap_or("");
     let sig = call.params.get("s").unwrap_or("");
     let keys = &call.ctx.app.encryption_keys;
-    if keys.is_empty() {
-        return Err(Fallback("object_snippet missing encryption keys"));
-    }
     let valid = !sig.is_empty()
         && keys
             .iter()

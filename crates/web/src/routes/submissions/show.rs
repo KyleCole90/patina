@@ -449,9 +449,7 @@ async fn submission_show_action(
     let ek = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("no encryption key"))?
+        .encryption_keys.current()
         .to_string();
     let jk = sub_jwt_key()?;
     let base_url = req.base_url();

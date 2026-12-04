@@ -807,43 +807,10 @@ pub(crate) fn random_uuid_v4() -> Result<String, Fallback> {
     ))
 }
 
-/// First `jwt_encryption_keys` entry from `config/security.yml`.
-pub(super) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
-    static KEY: OnceLock<Option<String>> = OnceLock::new();
-    let opt = KEY.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        let path = std::path::Path::new(&root).join("config/security.yml");
-        let text = std::fs::read_to_string(path).ok()?;
-        let mut in_keys = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("jwt_encryption_keys:") {
-                in_keys = true;
-                continue;
-            }
-            if in_keys {
-                if let Some(rest) = trimmed.strip_prefix("- ") {
-                    let k = rest.trim().trim_matches('\'').trim_matches('"');
-                    if k.len() == 64 {
-                        return Some(k.to_string());
-                    }
-                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    in_keys = false;
-                }
-            }
-        }
-        None
-    });
-    opt.as_deref().ok_or(Fallback("jwt_encryption_key missing"))
-}
+pub(super) use crate::security_yml::jwt_encryption_key;
 
 pub(super) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
-    call.ctx
-        .app
-        .encryption_keys
-        .first()
-        .map(String::as_str)
-        .ok_or(Fallback("encryption_key missing"))
+    Ok(call.ctx.app.encryption_keys.current())
 }
 
 fn parse_assignment_ids(params: &Params) -> Result<Option<Vec<i64>>, Fallback> {

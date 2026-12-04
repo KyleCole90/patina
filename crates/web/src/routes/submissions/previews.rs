@@ -229,9 +229,7 @@ async fn preview_show_action(
     let ek = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("no encryption key"))?
+        .encryption_keys.current()
         .to_string();
     let jk = sub_jwt_key()?;
 
@@ -885,7 +883,7 @@ async fn preview_show_action(
                         user_global_id: shell.global_id(viewer),
                         unread: sdb::user_preference_truthy(pool, viewer, "unread_submission_annotations", shell.global_id(sub.id))
                             .await?,
-                        hmac_key: req.ctx.app.encryption_keys.first().cloned().ok_or(Fallback("no encryption key"))?,
+                        hmac_key: req.ctx.app.encryption_keys.current().clone(),
                         base_url: shell.base_url.clone(),
                     })
                 }

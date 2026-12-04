@@ -27,7 +27,6 @@ mod web_actions;
 mod web_writes;
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use axum::Router;
 use axum::extract::Request;
@@ -806,42 +805,10 @@ pub(crate) async fn is_horizon_course(
 }
 
 pub(crate) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
-    call.ctx
-        .app
-        .encryption_keys
-        .first()
-        .map(String::as_str)
-        .ok_or(Fallback("encryption_key missing"))
+    Ok(call.ctx.app.encryption_keys.current())
 }
 
-pub(crate) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
-    static KEY: OnceLock<Option<String>> = OnceLock::new();
-    let opt = KEY.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        let path = std::path::Path::new(&root).join("config/security.yml");
-        let text = std::fs::read_to_string(path).ok()?;
-        let mut in_keys = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("jwt_encryption_keys:") {
-                in_keys = true;
-                continue;
-            }
-            if in_keys {
-                if let Some(rest) = trimmed.strip_prefix("- ") {
-                    let k = rest.trim().trim_matches('\'').trim_matches('"');
-                    if k.len() == 64 {
-                        return Some(k.to_string());
-                    }
-                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    in_keys = false;
-                }
-            }
-        }
-        None
-    });
-    opt.as_deref().ok_or(Fallback("jwt_encryption_key missing"))
-}
+pub(crate) use crate::security_yml::jwt_encryption_key;
 
 /// `ConditionalRelease::Service.enabled_in_context?(course)` -> `course.conditional_release?`
 /// (`add_setting :conditional_release, default: false, boolean: true, inherited: true`).

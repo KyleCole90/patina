@@ -678,9 +678,7 @@ impl<'a> Env<'a> {
             .call
             .ctx
             .app
-            .encryption_keys
-            .first()
-            .ok_or(Fallback("missing encryption key"))?;
+            .encryption_keys.current();
         let global_id = self.shard * IDS_PER_SHARD + context_id;
         let now = self.call.ctx.clock.now_naive();
         match context_type {

@@ -1520,12 +1520,7 @@ fn grading_scheme_template_rows(data: &[(String, SchemeBound)]) -> Vec<Value> {
 }
 
 fn page_encryption_key(req: &Req) -> Result<&str, Fallback> {
-    req.ctx
-        .app
-        .encryption_keys
-        .first()
-        .map(String::as_str)
-        .ok_or(Fallback("no encryption key"))
+    Ok(req.ctx.app.encryption_keys.current())
 }
 
 fn readable_submission_types(l: &str, raw: Option<&str>) -> Option<String> {
