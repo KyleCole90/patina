@@ -46,30 +46,80 @@ pub struct RedisClient {
     reader: BufReader<TcpStream>,
 }
 
+/// Host, port and DB: `config/redis.yml`'s convention.
+fn target(test_mode: bool) -> (String, u16, u32) {
+    let host = std::env::var("CANVAS_REDIS_HOST").unwrap_or_else(|_| "redis".to_string());
+    let port: u16 = std::env::var("CANVAS_REDIS_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(6379);
+    let db: u32 = if test_mode {
+        std::env::var("PARALLEL_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    } else {
+        0
+    };
+    (host, port, db)
+}
+
+#[derive(Debug)]
+pub(crate) enum ConnectError {
+    Refused { addr: std::net::SocketAddr, url: String },
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectError::Refused { addr, .. } => write!(f, "redis connect: connection refused ({addr})"),
+            ConnectError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl ConnectError {
+    /// redis-rb's `CannotConnectError`, with the causes `Canvas::Errors`
+    /// appends: `RedisClient::CannotConnectError`, then `Errno::ECONNREFUSED`.
+    /// The `ErrorReport` message of Rails' `CannotConnectError`, where the
+    /// failure is one Rails shares (a refused connection).
+    pub(crate) fn rails_message(&self) -> Option<String> {
+        let ConnectError::Refused { addr, url } = self else { return None };
+        let errno = format!("Connection refused - connect(2) for {addr}");
+        Some(format!("{errno} ({url}) caused by {errno} caused by {errno}"))
+    }
+}
+
+/// The `Fallback` Rails' Redis call gives when Canvas's Redis can't be
+/// reached, for callers that connected through another client.
+pub(crate) fn unreachable(test_mode: bool) -> crate::api::Fallback {
+    match RedisClient::connect_or_raise(test_mode) {
+        Err(raised) => raised,
+        Ok(_) => crate::api::Fallback("redis connection"),
+    }
+}
+
 impl RedisClient {
     /// Connect to Canvas's Redis instance and `SELECT` the active DB.
     pub fn connect(test_mode: bool) -> Result<Self, String> {
-        let host = std::env::var("CANVAS_REDIS_HOST").unwrap_or_else(|_| "redis".to_string());
-        let port: u16 = std::env::var("CANVAS_REDIS_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(6379);
-        let db: u32 = if test_mode {
-            std::env::var("PARALLEL_INDEX")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1)
-        } else {
-            0
-        };
+        Self::open(test_mode).map_err(|e| e.to_string())
+    }
 
-        let addr = format!("{host}:{port}")
-            .to_socket_addrs()
-            .map_err(|e| format!("redis resolve: {e}"))?
-            .next()
-            .ok_or_else(|| "redis resolve: no addresses".to_string())?;
-        let stream =
-            TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| format!("redis connect: {e}"))?;
+    /// [`RedisClient::connect`] where Rails' command has no `failsafe:`: a
+    /// refused connection raises `Redis::CannotConnectError` as Rails does.
+    pub fn connect_or_raise(test_mode: bool) -> Result<Self, crate::api::Fallback> {
+        Self::open(test_mode).map_err(|e| match e.rails_message() {
+            Some(message) => crate::api::Fallback::raised("Redis::CannotConnectError", message),
+            None => crate::api::Fallback("redis connection"),
+        })
+    }
+
+    pub(crate) fn open(test_mode: bool) -> Result<Self, ConnectError> {
+        let (host, port, db) = target(test_mode);
+        let resolved = format!("{host}:{port}").to_socket_addrs().ok().and_then(|mut a| a.next());
+        let addr = resolved.ok_or_else(|| ConnectError::Other("redis resolve: no addresses".into()))?;
+        let stream = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                ConnectError::Refused { addr, url: format!("redis://{host}:{port}/{db}") }
+            } else {
+                ConnectError::Other(format!("redis connect: {e}"))
+            }
+        })?;
         let _ = stream.set_read_timeout(Some(TIMEOUT));
         let _ = stream.set_write_timeout(Some(TIMEOUT));
         let mut client = RedisClient {
@@ -77,7 +127,7 @@ impl RedisClient {
         };
         if db != 0 {
             let db_str = db.to_string();
-            let _ = client.cmd(&["SELECT", &db_str])?;
+            let _ = client.cmd(&["SELECT", &db_str]).map_err(ConnectError::Other)?;
         }
         Ok(client)
     }

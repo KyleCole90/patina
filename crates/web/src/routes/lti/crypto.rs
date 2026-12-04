@@ -526,37 +526,9 @@ pub fn verify_oauth_request(
 // Canvas::Security JWT (HS256/HS384/HS512) & Lti::OAuth2::AccessToken
 // ============================================================================
 
-/// Read `jwt_encryption_keys` from `config/security.yml` (cached for process lifetime).
+/// `CanvasSecurity.jwt_encryption_keys`, empty where Rails raises.
 pub fn jwt_encryption_keys() -> &'static [String] {
-    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        let path = format!("{root}/config/security.yml");
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut keys = Vec::new();
-        let mut in_section = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('#') || trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.starts_with("jwt_encryption_keys:") {
-                in_section = true;
-                continue;
-            }
-            if in_section {
-                if let Some(rest) = trimmed.strip_prefix('-') {
-                    let k = rest.trim().trim_matches('\'').trim_matches('"').to_string();
-                    if k.len() == 64 {
-                        keys.push(k);
-                    }
-                } else {
-                    in_section = false;
-                }
-            }
-        }
-        keys
-    })
+    crate::security_yml::jwt_encryption_keys_or_none()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -717,8 +689,8 @@ pub fn create_lti2_access_token(
     reg_key: Option<&str>,
     shard_id: i64,
     now: DateTime<Utc>,
-) -> Option<String> {
-    let key = jwt_encryption_keys().first()?;
+) -> Result<String, crate::api::Fallback> {
+    let key = crate::security_yml::jwt_encryption_key()?;
     let now_s = now.timestamp();
     let mut body = Map::new();
     body.insert("iss".into(), json!("Canvas"));
@@ -732,7 +704,7 @@ pub fn create_lti2_access_token(
     if let Some(rk) = reg_key {
         body.insert("reg_key".into(), json!(rk));
     }
-    Some(sign_jwt_hs256(&Value::Object(body), key))
+    Ok(sign_jwt_hs256(&Value::Object(body), key))
 }
 
 #[allow(dead_code)]

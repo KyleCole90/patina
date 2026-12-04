@@ -767,7 +767,16 @@ async fn run_llm_step(
     let mut redis_opt: Option<RedisClient> = None;
 
     if let Some(limit) = cfg.limit {
-        let mut redis = RedisClient::connect(call.ctx.app.test_mode).map_err(|_| Fallback("rate limit without Redis"))?;
+        // `with_rate_limit`'s GET raises without Redis, and the action
+        // rescues it: `capture_exception(:discussion_summary)` and a 422
+        let mut redis = match RedisClient::open(call.ctx.app.test_mode) {
+            Ok(r) => r,
+            Err(e) => {
+                let message = e.rails_message().ok_or(Fallback("rate limit without Redis"))?;
+                capture_summary_error(call, &message).await?;
+                return Ok(GenOutcome::Response(error_json(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE)));
+            }
+        };
         let day = call.ctx.clock.now().format("%Y%m%d");
         let key = format!("inst_llm_helper/rate_limit/{user_uuid}/{}/{day}", cfg.name);
         let current: i64 = redis.get(&key).ok().flatten().and_then(|v| v.trim().parse().ok()).unwrap_or(0);

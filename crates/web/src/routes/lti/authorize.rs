@@ -156,7 +156,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     }
     // `validate_launch_eligibility!` → `cached_launch_with_nonce`
     let redis_key = format!("{kind}:external_tool:id_token:{verifier}");
-    let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
+    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(call.ctx.app.test_mode))?;
     let Some(payload) = redis.get(&redis_key) else {
         // `InvalidLaunch`, captured at `:info` (no ErrorReport)
         let redirect_uri = param("redirect_uri").ok_or(Fallback("authorize nil redirect_uri"))?.to_string();

@@ -58,7 +58,7 @@ async fn jwt_token(e: &Env<'_>, course: db::CourseRow) -> Outcome {
     }
     // `default_launch_url(nil)`: the tool's url
     let effective_url = tool.url.clone().filter(|s| !s.is_empty()).ok_or(Fallback("jwt_token tool without a url"))?;
-    let key = call.ctx.app.encryption_keys.first().ok_or(Fallback("missing encryption key"))?;
+    let key = call.ctx.app.encryption_keys.current();
     let link_code = match course.lti_context_id.clone() {
         Some(id) => id,
         None => {

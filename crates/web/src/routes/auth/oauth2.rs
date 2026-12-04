@@ -264,8 +264,7 @@ fn generate_code_in_redis(
     code_challenge: Option<&str>,
     code_challenge_method: Option<&str>,
 ) -> Result<String, Fallback> {
-    let mut redis =
-        RedisClient::connect(test_mode).map_err(|_| Fallback("redis unavailable for oauth2"))?;
+    let mut redis = RedisClient::connect_or_raise(test_mode)?;
     let code = random_hex(64);
     let payload = json!({
         "user": user_id,
@@ -878,8 +877,7 @@ async fn token_action(
             ));
         };
 
-        let mut redis = RedisClient::connect(ctx.app.test_mode)
-            .map_err(|_| Fallback("redis unavailable for oauth2 token"))?;
+        let mut redis = RedisClient::connect_or_raise(ctx.app.test_mode)?;
 
         if use_pkce {
             let pkce_key = format!("{PKCE_REDIS_PREFIX}{code}");

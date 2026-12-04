@@ -85,10 +85,12 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
         return Err(Fallback("cas ticket locale or session"));
     }
     crate::page::english_only(header(&parts.headers, "accept-language"), None)?;
-    let mut redis = RedisClient::connect(ctx.app.test_mode).map_err(|_| Fallback("redis"))?;
-    // `aac.debugging?` and `Canvas.timeout_protection("cas:<id>")`'s cutoff
-    if redis.get(&format!("auth_provider_debugging/{}/debugging", aac.id)).map_err(|_| Fallback("redis"))?.is_some()
-        || redis.get(&format!("service:timeouts:cas:{}:error_count", aac.id)).map_err(|_| Fallback("redis"))?.is_some()
+    // `aac.debugging?` and `Canvas.timeout_protection("cas:<id>")`'s cutoff;
+    // both reads pass `failsafe:`, so an unreachable Redis reads as unset
+    let mut redis = RedisClient::connect(ctx.app.test_mode).ok();
+    let mut get = |key: String| redis.as_mut().and_then(|r| r.get(&key).ok().flatten());
+    if get(format!("auth_provider_debugging/{}/debugging", aac.id)).is_some()
+        || get(format!("service:timeouts:cas:{}:error_count", aac.id)).is_some()
     {
         return Err(Fallback("cas debugging or timeout protection"));
     }

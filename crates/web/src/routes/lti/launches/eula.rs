@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::super::crypto::{RedisClient, jwt_encryption_keys, random_hex, random_uuid_v4, sign_jwt_hs256};
+use super::super::crypto::{RedisClient, random_hex, random_uuid_v4, sign_jwt_hs256};
 use super::*;
 use crate::page::Req;
 
@@ -118,7 +118,7 @@ pub(super) async fn context_opaque_id(req: &Req, c: &LaunchCtx, shard: i64) -> R
     if let Some(id) = &c.lti_context_id {
         return Ok(id.clone());
     }
-    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("missing encryption key"))?;
+    let key = req.ctx.app.encryption_keys.current();
     let id = hmac_sha1_hex(&format!("{}_{}", c.kind.to_ascii_lowercase(), shard * IDS_PER_SHARD + c.id), key);
     let (pool, now) = (req.ctx.app.db.default_pool(), req.ctx.clock.now_naive());
     if c.kind == "Course" {
@@ -301,11 +301,11 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
 
     // `cache_launch` then the `lti_message_hint` JWT
     let verifier = random_hex(64);
-    let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
+    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
     if !redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", c.kind), CACHE_TTL, &cached.to_string()) {
         return Err(Fallback("redis setex failed"));
     }
-    let jwt_key = jwt_encryption_keys().first().ok_or(Fallback("eula_launch no jwt key"))?;
+    let jwt_key = crate::security_yml::jwt_encryption_key()?;
     let hint = sign_jwt_hs256(
         &json!({
             "verifier": verifier,
@@ -324,7 +324,7 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
         None => match user_ctx_id {
             Some(id) => id,
             None => {
-                let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("missing encryption key"))?;
+                let key = req.ctx.app.encryption_keys.current();
                 let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
                 db::set_user_lti_context_id(pool, user.id, &id, req.ctx.clock.now_naive()).await?;
                 id

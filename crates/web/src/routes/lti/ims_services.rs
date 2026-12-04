@@ -573,8 +573,7 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
         auds.push(call.host.clone());
     }
     let reg_key = code.unwrap_or(&resolved_sub);
-    let access_token = create_lti2_access_token(&auds, &resolved_sub, Some(reg_key), shard, call.now())
-        .ok_or(Fallback("missing jwt_encryption_keys"))?;
+    let access_token = create_lti2_access_token(&auds, &resolved_sub, Some(reg_key), shard, call.now())?;
 
     Ok(call.json(
         StatusCode::OK,
@@ -664,9 +663,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
     // Compute `lti_course_id`
     let key = call
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
     let course = db::find_course(&call.pool, assignment.context_id)
         .await?
         .ok_or(Fallback("missing assignment course"))?;
@@ -822,9 +819,7 @@ async fn lti_user_json(
     } else {
         let key = call
             .app
-            .encryption_keys
-            .first()
-            .ok_or(Fallback("missing encryption key"))?;
+            .encryption_keys.current();
         let gid = shard * IDS_PER_SHARD + u.id;
         let computed = hmac_sha1_hex(&format!("user_{gid}"), key);
         db::set_user_lti_context_id(&call.pool, u.id, &computed, call.now_naive()).await?;

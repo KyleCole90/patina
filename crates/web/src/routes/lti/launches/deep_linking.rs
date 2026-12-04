@@ -8,7 +8,7 @@ use canvas_db::lti13_launch as rows;
 use serde_json::{Map, Value, json};
 
 use super::super::crypto::{
-    RedisClient, decode_canvas_jwt, hmac_sha1_hex, jwt_encryption_keys, random_hex, random_uuid_v4, sign_jwt_hs256,
+    RedisClient, decode_canvas_jwt, hmac_sha1_hex, random_hex, random_uuid_v4, sign_jwt_hs256,
 };
 use super::eula::{
     CACHE_TTL, CLAIM, EULA_DEPLOYMENT_SCOPE, EULA_USER_SCOPE, HINT_LIFESPAN, ID_TOKEN_PREFIX, LaunchCtx, all_roles_lti13,
@@ -183,8 +183,8 @@ pub(super) async fn resource_selection_login(
         None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("lti 1.3 launch no tool url"))?,
     };
     let iss = lti_iss().ok_or(Fallback("lti 1.3 launch no lti_iss"))?;
-    let jwt_key = jwt_encryption_keys().first().ok_or(Fallback("lti 1.3 launch no jwt key"))?.clone();
-    let enc_key = req.ctx.app.encryption_keys.first().ok_or(Fallback("missing encryption key"))?.clone();
+    let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
+    let enc_key = req.ctx.app.encryption_keys.current().clone();
     let shard = canvas_db::default_shard_id(pool).await?;
     let roles = all_roles_lti13(pool, me, Some(course.id), course.account_id, course.root_account_id).await?;
     let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback("lti 1.3 launch root account"))?;
@@ -346,7 +346,7 @@ pub(super) async fn resource_selection_login(
         },
     });
     let verifier = random_hex(64);
-    let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
+    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
     if !redis.setex(&format!("Course:{ID_TOKEN_PREFIX}{verifier}"), CACHE_TTL, &cached.to_string()) {
         return Err(Fallback("redis setex failed"));
     }

@@ -158,7 +158,15 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
     let Some(secs) = sections(&auth_type) else {
         return Err(Fallback("debugging an unmapped provider type"));
     };
-    let mut redis = RedisClient::connect(call.ctx.app.test_mode).map_err(|_| Fallback("redis unavailable for debugging"))?;
+    // `debug_get` passes `failsafe: nil`; `stop_debugging`'s DEL and
+    // `debug_set`'s SET don't, so Rails raises on those
+    let mut redis = match (RedisClient::connect(call.ctx.app.test_mode), &action) {
+        (Ok(r), _) => r,
+        (Err(_), Action::Show) => {
+            return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": ["Provider is not currently debugging"] }))));
+        }
+        (Err(_), _) => return Err(crate::routes::auth::redis_client::unreachable(call.ctx.app.test_mode)),
+    };
     let clear = |redis: &mut RedisClient| -> Result<(), Fallback> {
         for (_, keys) in secs {
             for (k, _) in *keys {
@@ -178,7 +186,7 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
             render(&call, &mut redis, ap.id, secs, json_format)
         }
         Action::Show => {
-            if redis.get(&key(ap.id, "debugging")).map_err(|_| Fallback("redis get"))?.is_none() {
+            if redis.get(&key(ap.id, "debugging")).ok().flatten().is_none() {
                 return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": ["Provider is not currently debugging"] }))));
             }
             render(&call, &mut redis, ap.id, secs, json_format)
@@ -199,7 +207,7 @@ fn render(
     for (section, keys) in sections {
         let mut seen = false;
         for (k, label) in *keys {
-            let Some(value) = redis.get(&key(id, k)).map_err(|_| Fallback("redis get"))? else { continue };
+            let Some(value) = redis.get(&key(id, k)).ok().flatten() else { continue };
             if !seen {
                 if let Some(title) = section {
                     seen = true;

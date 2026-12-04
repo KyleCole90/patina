@@ -421,7 +421,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
     // 5. Store launch settings in Redis (300s TTL)
     let verifier = random_hex(32);
     let redis_key = format!("{}:{SESSIONLESS_LAUNCH_PREFIX}{verifier}", ctx.db_type());
-    let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
+    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(e.call.ctx.app.test_mode))?;
     let payload_str = serde_json::to_string(&launch_settings).map_err(|_| Fallback("json"))?;
     if !redis.setex(&redis_key, 300, &payload_str) {
         return Err(Fallback("redis setex failed"));
@@ -584,9 +584,7 @@ async fn external_tool_show_html_action(
     let key = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
     let global_course_id = shard * IDS_PER_SHARD + course.id;
     let link_code = match course.lti_context_id.clone() {
         Some(id) => id,
@@ -913,9 +911,7 @@ async fn resource_selection_action(
     let key = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
     let global_course_id = shard * IDS_PER_SHARD + course.id;
     let link_code = match course.lti_context_id.clone() {
         Some(id) => id,
@@ -1434,9 +1430,7 @@ fn opaque_id_for_tag(e: &Env<'_>, tag_id: i64) -> Result<String, Fallback> {
         .call
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
     let global_id = e.shard * IDS_PER_SHARD + tag_id;
     Ok(hmac_sha1_hex(&format!("content_tag_{global_id}"), key))
 }
@@ -1465,9 +1459,7 @@ async fn maybe_session_token(e: &Env<'_>) -> Result<Option<String>, Fallback> {
         .call
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
     let created_at = e.call.ctx.clock.now().timestamp();
     let pseudo_gid = e.shard * IDS_PER_SHARD + pseudo.id;
     let cur_gid = login
@@ -1510,9 +1502,7 @@ async fn build_lti1_launch_params(
         .call
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
 
     out.insert("lti_message_type".into(), "basic-lti-launch-request".into());
     out.insert("lti_version".into(), "LTI-1p0".into());
@@ -1738,9 +1728,7 @@ async fn lti1_html_params(
     let key = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
 
     out.insert("lti_message_type".into(), "basic-lti-launch-request".into());
     out.insert("lti_version".into(), "LTI-1p0".into());
@@ -2006,9 +1994,7 @@ async fn tag_launch_inner(
     let key = req
         .ctx
         .app
-        .encryption_keys
-        .first()
-        .ok_or(Fallback("missing encryption key"))?;
+        .encryption_keys.current();
     let base_url = req.base_url();
     let context_id = match course.lti_context_id.clone() {
         Some(id) => id,
@@ -2644,8 +2630,9 @@ async fn sessionless_launch_html(
         return sessionless_not_found();
     }
     let redis_key = format!("{context_type}:{SESSIONLESS_LAUNCH_PREFIX}{verifier}");
-    let cached = RedisClient::connect().and_then(|mut r| r.get(&redis_key));
-    if cached.is_none() {
+    // an unreachable Redis raises in the page, as `fetch_and_delete_launch` does
+    let cached = RedisClient::connect().map(|mut r| r.get(&redis_key));
+    if matches!(cached, Some(None)) {
         return sessionless_not_found();
     }
     page::serve(app, req, move |req| async move {
@@ -2665,7 +2652,7 @@ async fn sessionless_launch_page(
     let ctx_id = parse_local_id(&raw_context_id, shard)?;
 
     let shell = Shell::load_borderless(&req).await?;
-    let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
+    let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
     let Some(raw_json) = redis.get(&redis_key) else {
         return Ok(sessionless_not_found());
     };
