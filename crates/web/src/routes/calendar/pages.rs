@@ -408,10 +408,10 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
                 flag_env.feature_enabled(&t, "new_sis_integrations").await?,
             );
         }
-        let ct = Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(c.id))
-            .await?
-            .ok_or(Fallback("course flag target"))?;
-        course_post_grades.insert(c.id, flag_env.feature_enabled(&ct, "post_grades").await?);
+        course_post_grades.insert(
+            c.id,
+            crate::page::context::sis_grade_export_enabled(&req, &shell, Some(c.id), c.account_id).await?,
+        );
     }
     let show_checkpoints = acct_cp_cache.values().any(|&v| v);
 
