@@ -5,12 +5,23 @@
 Commits, in landing order (the queue lands them as one stack):
 
 1. `30896008433` web: add async-graphql-parser (new crate)
-2. web: add async-graphql-value (new crate)
-3. web: name the Ruby exception an after_write raises
-4. graphql: run any projection of a known document, which also carries the
-   gate 1 resolver fixes below
+2. `6c47695845d` web: add async-graphql-value (new crate)
+3. `11103172c4b` web: name the Ruby exception an after_write raises
+4. `ec93a40759a` graphql: run any projection of a known document, which also
+   carries the gate 1 resolver fixes below
+5. `11d2b737031` graphql: UpdateDiscussionTopic on a post_delayed topic
 
-Find them with `git log --grep` on these subjects.
+### post_delayed topics (`11d2b737031`)
+
+The last GraphQL request the cp16 check suite proxied: the edit page saving a
+topic created with a future date. Rust now follows Rails' state rules for it.
+`published: true` makes the topic active before the dates run; without it the
+topic stays post_delayed. Stream items and a new file's lock follow the date.
+A kept file on a state change still goes to Rails.
+
+Gate 1: `rust/scripts/graphql/w15/udt.sh` cases t6-t11 on slot 9 gave 13/13
+identical responses, 0 DB diffs, and a 302 on both servers when logged out.
+Gate 2: discussions edit and new page specs, 129/129 in both modes.
 
 ### The executor (`routes/graphql/exec.rs`)
 
