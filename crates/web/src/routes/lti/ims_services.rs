@@ -968,13 +968,10 @@ async fn tcp_show_action(
                             .and_then(Value::as_array)
                             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                             .unwrap_or_default();
-                        services.push(json!({
-                            "@type": "RestService",
-                            "@id": format!("{tcp_url}#{id}"),
-                            "endpoint": format!("{endpoint_slug}{ep}"),
-                            "format": fmts,
-                            "action": acts,
-                        }));
+                        let ep = format!("{endpoint_slug}{ep}");
+                        let fmts: Vec<&str> = fmts.iter().map(String::as_str).collect();
+                        let acts: Vec<&str> = acts.iter().map(String::as_str).collect();
+                        services.push(rest_service(&tcp_url, id, &ep, &fmts, &acts));
                     }
                 }
             }
@@ -1014,45 +1011,12 @@ async fn tcp_show_action(
 
     let profile_guid = tcp_uuid.as_str();
 
+    // `IMS::LTI::Models::ToolConsumerProfile#to_json`: attributes in the
+    // models' definition order, the JSON-LD keys last
     let profile = json!({
-        "@context": ["http://purl.imsglobal.org/ctx/lti/v2/ToolConsumerProfile"],
-        "@type": "ToolConsumerProfile",
-        "@id": tcp_url,
         "lti_version": "LTI-2p0",
         "guid": profile_guid,
-        "product_instance": {
-            "guid": root_account.lti_guid,
-            "product_info": {
-                "product_name": {
-                    "default_value": "Canvas by Instructure",
-                    "key": "product.name"
-                },
-                "product_version": "none",
-                "product_family": {
-                    "code": "canvas",
-                    "vendor": {
-                        "code": "https://instructure.com",
-                        "vendor_name": {
-                            "default_value": "Instructure",
-                            "key": "vendor.name"
-                        },
-                        "timestamp": "2008-03-27T06:00:00Z"
-                    }
-                }
-            },
-            "service_owner": {
-                "service_owner_name": {
-                    "default_value": root_account.name,
-                    "key": "service_owner.name"
-                },
-                "description": {
-                    "default_value": root_account.name,
-                    "key": "service_owner.description"
-                }
-            }
-        },
         "capability_offered": capabilities,
-        "service_offered": services,
         "security_profile": [
             {
                 "security_profile_name": "lti_oauth_hash_message_security",
@@ -1069,7 +1033,42 @@ async fn tcp_show_action(
                 "security_profile_name": "lti_jwt_message_security",
                 "digest_algorithm": ["HS256"]
             }
-        ]
+        ],
+        "product_instance": {
+            "guid": root_account.lti_guid,
+            "product_info": {
+                "product_version": "none",
+                "product_family": {
+                    "code": "canvas",
+                    "vendor": {
+                        "code": "https://instructure.com",
+                        "vendor_name": {
+                            "default_value": "Instructure",
+                            "key": "vendor.name"
+                        },
+                        "timestamp": "2008-03-27T06:00:00Z"
+                    }
+                },
+                "product_name": {
+                    "default_value": "Canvas by Instructure",
+                    "key": "product.name"
+                }
+            },
+            "service_owner": {
+                "description": {
+                    "default_value": root_account.name,
+                    "key": "service_owner.description"
+                },
+                "service_owner_name": {
+                    "default_value": root_account.name,
+                    "key": "service_owner.name"
+                }
+            }
+        },
+        "service_offered": services,
+        "@id": tcp_url,
+        "@type": "ToolConsumerProfile",
+        "@context": ["http://purl.imsglobal.org/ctx/lti/v2/ToolConsumerProfile"]
     });
 
     Ok(call.json_ct(
@@ -1339,12 +1338,13 @@ fn rest_service(
     formats: &[&str],
     actions: &[&str],
 ) -> Value {
+    // the ims-lti model's attribute order, not the assignment order
     json!({
-        "@type": "RestService",
-        "@id": format!("{tcp_url}#{id}"),
         "endpoint": endpoint,
         "format": formats,
         "action": actions,
+        "@id": format!("{tcp_url}#{id}"),
+        "@type": "RestService",
     })
 }
 
