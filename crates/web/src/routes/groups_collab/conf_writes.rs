@@ -5,6 +5,7 @@
 //! conference created with `calendar_event` also saves its calendar event. Anything that
 //! would notify invitees or enqueue invites stays with Rails.
 
+use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::yaml::{self, RubyValue};
@@ -204,7 +205,7 @@ async fn load_ctx(call: &Call, kind: Kind, raw: &str) -> Result<(Ctx, Rights), F
         Kind::Course => {
             let course = find_course(call, raw)
                 .await?
-                .map_err(|_| Fallback("conferences web context not found"))?;
+                .map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
             let short_name = gdb::course_code(pool, course.id).await?;
             let ctx = ContextObj::Course(course.clone());
             let mut perm = Perm::load(call, &ctx.scope(Some(me))).await?;
@@ -225,7 +226,7 @@ async fn load_ctx(call: &Call, kind: Kind, raw: &str) -> Result<(Ctx, Rights), F
         Kind::Group => {
             let group = find_group(call, raw)
                 .await?
-                .map_err(|_| Fallback("conferences web context not found"))?;
+                .map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
             let scope = GroupScope {
                 users: vec![UserId(me)],
                 groups: vec![group.id],

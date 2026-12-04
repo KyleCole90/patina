@@ -2,6 +2,7 @@
 //! `settings`, `recording`, `delete_recording`, `destroy`, `update`, and `close`
 //! (course + group, BBB + Wimba, GET + POST).
 
+use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -585,14 +586,14 @@ async fn recording_action(
     }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
     let is_part = gdb::is_conference_participant(pool, conf.id, me).await?;
     let can_read = (is_part && r.read)
         || (r.create_conferences && (r.content_add || r.content_edit || r.content_delete));
     if !can_read {
         if !json_req {
-            return Err(Fallback("conference recording unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         }
         return Ok(unauthorized(&call));
     }
@@ -658,11 +659,11 @@ async fn delete_recording_action(
     }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
     if !(r.create_conferences && r.content_delete) {
         if !json_req {
-            return Err(Fallback("conference delete_recording unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         }
         return Ok(unauthorized(&call));
     }
@@ -739,11 +740,11 @@ async fn destroy_action(
     }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
     if !(r.create_conferences && r.content_delete) {
         if !json_req {
-            return Err(Fallback("conference destroy unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         }
         return Ok(unauthorized(&call));
     }
@@ -865,7 +866,7 @@ async fn close_action(
     }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
     if !matches!(conf.kind.as_deref(), Some("BigBlueButtonConference" | "WimbaConference")) {
         return Err(Fallback("conference close plugin"));
@@ -964,7 +965,7 @@ async fn update_action(
     }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
     };
     if !matches!(conf.kind.as_deref(), Some("BigBlueButtonConference" | "WimbaConference")) {
         return Err(Fallback("conference update plugin"));
@@ -974,7 +975,7 @@ async fn update_action(
     let finished = conf.started_at.is_some() && !active;
     if !(r.create_conferences && r.content_edit && !finished) {
         if !json_req {
-            return Err(Fallback("conference update unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         }
         return Ok(unauthorized(&call));
     }

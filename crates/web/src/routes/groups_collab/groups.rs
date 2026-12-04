@@ -1,5 +1,6 @@
 //! `GroupsController` API handlers (`app/controllers/groups_controller.rb`).
 
+use crate::page::error_pages::ErrorAt;
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
@@ -736,8 +737,9 @@ async fn create_action(
                 CreateSource::WebCourse(raw_course) => match find_course(&call, &raw_course).await? {
                     Ok(c) => ContextObj::Course(c),
                     Err(res) => {
-                        if web_mode.is_some_and(|(j, x)| !j && !x) {
-                            return Err(Fallback("web group create context not found HTML"));
+                        if web_mode.is_some_and(|(j, x)| !j || x) {
+                            // `render_xhr_exception` for an XHR
+                            return Err(Fallback::not_found_at(ErrorAt::default()));
                         }
                         return Ok(res);
                     }
@@ -745,8 +747,9 @@ async fn create_action(
                 CreateSource::WebAccount(raw_account) => match find_account(&call, &raw_account).await? {
                     Ok(a) => ContextObj::Account(a),
                     Err(res) => {
-                        if web_mode.is_some_and(|(j, x)| !j && !x) {
-                            return Err(Fallback("web group create context not found HTML"));
+                        if web_mode.is_some_and(|(j, x)| !j || x) {
+                            // `render_xhr_exception` for an XHR
+                            return Err(Fallback::not_found_at(ErrorAt::default()));
                         }
                         return Ok(res);
                     }
@@ -755,12 +758,12 @@ async fn create_action(
                     if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()) {
                         match find_course(&call, cid).await? {
                             Ok(c) => ContextObj::Course(c),
-                            Err(_) => return Err(Fallback("web group create context not found")),
+                            Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
                         }
                     } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()) {
                         match find_account(&call, aid).await? {
                             Ok(a) => ContextObj::Account(a),
-                            Err(_) => return Err(Fallback("web group create context not found")),
+                            Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
                         }
                     } else {
                         return Err(Fallback("POST /groups without context"));
@@ -868,7 +871,7 @@ async fn create_action(
     if !can_create {
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
-                return Err(Fallback("web group create unauthorized HTML"));
+                return Err(Fallback::unauthorized_at(ErrorAt::new(ctx.kind(), ctx.id(), None)));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }
@@ -1188,19 +1191,19 @@ async fn update_action(
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
+    // `get_context`: the 404 and 401 pages' `@context`
+    let mut error_ctx: Option<(&'static str, i64)> = None;
     if let Some(ref wctx) = web_ctx {
-        match wctx {
-            WebGroupCtx::Course(cid) => {
-                if find_course(&call, cid).await?.is_err() {
-                    return Err(Fallback("web group update context not found"));
-                }
-            }
-            WebGroupCtx::Account(aid) => {
-                if find_account(&call, aid).await?.is_err() {
-                    return Err(Fallback("web group update context not found"));
-                }
-            }
-        }
+        error_ctx = Some(match wctx {
+            WebGroupCtx::Course(cid) => match find_course(&call, cid).await? {
+                Ok(c) => ("Course", c.id),
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
+            },
+            WebGroupCtx::Account(aid) => match find_account(&call, aid).await? {
+                Ok(a) => ("Account", a.id),
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
+            },
+        });
     }
     let is_web = web_mode.is_some();
     if is_web && !call.params.has("group") {
@@ -1212,8 +1215,9 @@ async fn update_action(
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
         Err(res) => {
-            if web_mode.is_some_and(|(j, x)| !j && !x) {
-                return Err(Fallback("web group update not found HTML"));
+            if web_mode.is_some_and(|(j, x)| !j || x) {
+                // `render_xhr_exception` for an XHR
+                return Err(Fallback::not_found_at(ErrorAt { ctx: error_ctx, ..ErrorAt::default() }));
             }
             return Ok(res);
         }
@@ -1307,7 +1311,12 @@ async fn update_action(
     if !can_update {
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
-                return Err(Fallback("web group update unauthorized HTML"));
+                // `/groups/:id` has no `@context` (`get_context` reads `group_id`)
+                let at = match error_ctx {
+                    Some((kind, id)) => ErrorAt::new(kind, id, None),
+                    None => ErrorAt { no_context: true, ..ErrorAt::default() },
+                };
+                return Err(Fallback::unauthorized_at(at));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }
@@ -1576,25 +1585,26 @@ async fn destroy_action(
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
+    // `get_context`: the 404 and 401 pages' `@context`
+    let mut error_ctx: Option<(&'static str, i64)> = None;
     if let Some(ref wctx) = web_ctx {
-        match wctx {
-            WebGroupCtx::Course(cid) => {
-                if find_course(&call, cid).await?.is_err() {
-                    return Err(Fallback("web group destroy context not found"));
-                }
-            }
-            WebGroupCtx::Account(aid) => {
-                if find_account(&call, aid).await?.is_err() {
-                    return Err(Fallback("web group destroy context not found"));
-                }
-            }
-        }
+        error_ctx = Some(match wctx {
+            WebGroupCtx::Course(cid) => match find_course(&call, cid).await? {
+                Ok(c) => ("Course", c.id),
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
+            },
+            WebGroupCtx::Account(aid) => match find_account(&call, aid).await? {
+                Ok(a) => ("Account", a.id),
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
+            },
+        });
     }
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
         Err(res) => {
-            if web_mode.is_some_and(|(j, x)| !j && !x) {
-                return Err(Fallback("web group destroy not found HTML"));
+            if web_mode.is_some_and(|(j, x)| !j || x) {
+                // `render_xhr_exception` for an XHR
+                return Err(Fallback::not_found_at(ErrorAt { ctx: error_ctx, ..ErrorAt::default() }));
             }
             return Ok(res);
         }
@@ -1618,7 +1628,12 @@ async fn destroy_action(
     if !can_delete {
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
-                return Err(Fallback("web group destroy unauthorized HTML"));
+                // `/groups/:id` has no `@context` (`get_context` reads `group_id`)
+                let at = match error_ctx {
+                    Some((kind, id)) => ErrorAt::new(kind, id, None),
+                    None => ErrorAt { no_context: true, ..ErrorAt::default() },
+                };
+                return Err(Fallback::unauthorized_at(at));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }
@@ -1698,8 +1713,8 @@ async fn web_add_user_action(
     let group = match find_group(&call, &raw_group).await? {
         Ok(g) => g,
         Err(res) => {
-            if !json_fmt && !xhr {
-                return Err(Fallback("web group add_user group not found HTML"));
+            if !json_fmt || xhr {
+                return Err(Fallback::not_found_at(ErrorAt::default()));
             }
             return Ok(res);
         }
@@ -1730,13 +1745,13 @@ async fn web_add_user_action(
         .await?;
     if !can_manage {
         if !json_fmt && !xhr {
-            return Err(Fallback("web group add_user unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Group", group.id, None)));
         }
         return Ok(finish_web_resp(unauthorized(&call), xhr));
     }
     if !gdb::user_exists(pool, target_uid).await? {
-        if !json_fmt && !xhr {
-            return Err(Fallback("web group add_user user not found HTML"));
+        if !json_fmt || xhr {
+            return Err(Fallback::not_found_at(ErrorAt { ctx: Some(("Group", group.id)), ..ErrorAt::default() }));
         }
         return Ok(finish_web_resp(call.error(ApiError::NotFound), xhr));
     }
@@ -1783,8 +1798,8 @@ async fn web_remove_user_action(
     let group = match find_group(&call, &raw_group).await? {
         Ok(g) => g,
         Err(res) => {
-            if !json_fmt && !xhr {
-                return Err(Fallback("web group remove_user group not found HTML"));
+            if !json_fmt || xhr {
+                return Err(Fallback::not_found_at(ErrorAt::default()));
             }
             return Ok(res);
         }
@@ -1807,7 +1822,7 @@ async fn web_remove_user_action(
         .await?;
     if !can_manage {
         if !json_fmt && !xhr {
-            return Err(Fallback("web group remove_user unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Group", group.id, None)));
         }
         return Ok(finish_web_resp(unauthorized(&call), xhr));
     }

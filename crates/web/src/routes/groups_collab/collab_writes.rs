@@ -1,6 +1,7 @@
 //! `CollaborationsController` web actions: `destroy` (`DELETE`, or `POST` with
 //! `_method=delete`, from `ui/features/collaborations/jquery/index.js`) and `show`.
 
+use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::groups_collab_store::{self as gdb, CollaborationFullRow};
@@ -146,11 +147,11 @@ async fn destroy_action(
     // require_context, require_collaborations_configured, reject_student_view_student
     let (ctx_type, ctx_id, account_id) = match kind {
         Kind::Course => {
-            let course = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback("collaborations web context not found"))?;
+            let course = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
             ("Course", course.id, course.account_id)
         }
         Kind::Group => {
-            let group = find_group(&call, &raw_ctx).await?.map_err(|_| Fallback("collaborations web context not found"))?;
+            let group = find_group(&call, &raw_ctx).await?.map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
             ("Group", group.id, group.account_id)
         }
     };
@@ -164,7 +165,7 @@ async fn destroy_action(
 
     let Some(collab) = gdb::find_context_collaboration(pool, ctx_type, ctx_id, collab_id).await? else {
         if !xhr {
-            return Err(Fallback("collaboration not found HTML page"));
+            return Err(Fallback::not_found_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
         }
         return Ok(web_not_found());
     };
@@ -172,7 +173,7 @@ async fn destroy_action(
     // `Collaboration` policy `:delete`
     let (ctx_delete, ctx_create) = match kind {
         Kind::Course => {
-            let course = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback("collaborations web context not found"))?;
+            let course = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
             let ctx = ContextObj::Course(course);
             let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
             perm.ask(|p| {
@@ -328,7 +329,7 @@ async fn show_action(
     let collab_id = local_id(&raw_id)?;
     let course = find_course(&call, &raw_ctx)
         .await?
-        .map_err(|_| Fallback("collaborations web context not found"))?;
+        .map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
     if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
         return Err(Fallback("collaborations not configured redirect"));
     }
@@ -336,7 +337,7 @@ async fn show_action(
         return Err(Fallback("collaborations student view"));
     }
     let Some(collab) = gdb::find_context_collaboration(pool, "Course", course.id, collab_id).await? else {
-        return Err(Fallback("collaboration not found HTML page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, Some("collaborations"))));
     };
     if collab.kind.as_deref() != Some("GoogleDocsCollaboration") {
         return Err(Fallback("collaborations HTML page / LTI redirect"));
@@ -357,7 +358,7 @@ async fn show_action(
         || delete
         || gdb::user_is_collaborator(pool, collab.id, me).await?;
     if !can_read {
-        return Err(Fallback("collaborations#show unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, Some("collaborations"))));
     }
     // `GoogleDrive::MasqueradingException` (captured at :warn, so no ErrorReport)
     if masquerading {

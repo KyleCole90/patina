@@ -1,5 +1,6 @@
 //! `GroupCategoriesController` handlers (`app/controllers/group_categories_controller.rb`).
 
+use crate::page::error_pages::ErrorAt;
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
@@ -448,12 +449,12 @@ pub async fn web_index(State(app): State<AppState>, req: Request) -> Response {
         let ctx = if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()) {
             match find_course(&call, cid).await? {
                 Ok(c) => ContextObj::Course(c),
-                Err(_) => return Err(Fallback("group_categories web index context not found")),
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
             }
         } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()) {
             match find_account(&call, aid).await? {
                 Ok(a) => ContextObj::Account(a),
-                Err(_) => return Err(Fallback("group_categories web index context not found")),
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
             }
         } else {
             return Err(Fallback("group_categories web index without context"));
@@ -894,8 +895,9 @@ async fn create_action(
         ContextInput::Course(raw) => match find_course(&call, &raw).await? {
             Ok(c) => ContextObj::Course(c),
             Err(res) => {
-                if web_mode.is_some_and(|(j, x)| !j && !x) {
-                    return Err(Fallback("web group_category create context not found HTML"));
+                if web_mode.is_some_and(|(j, x)| !j || x) {
+                    // `render_xhr_exception` for an XHR
+                    return Err(Fallback::not_found_at(ErrorAt::default()));
                 }
                 return Ok(res);
             }
@@ -903,8 +905,9 @@ async fn create_action(
         ContextInput::Account(raw) => match find_account(&call, &raw).await? {
             Ok(a) => ContextObj::Account(a),
             Err(res) => {
-                if web_mode.is_some_and(|(j, x)| !j && !x) {
-                    return Err(Fallback("web group_category create context not found HTML"));
+                if web_mode.is_some_and(|(j, x)| !j || x) {
+                    // `render_xhr_exception` for an XHR
+                    return Err(Fallback::not_found_at(ErrorAt::default()));
                 }
                 return Ok(res);
             }
@@ -932,7 +935,7 @@ async fn create_action(
     if !allowed {
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
-                return Err(Fallback("web group_category create unauthorized HTML"));
+                return Err(Fallback::unauthorized_at(ErrorAt::new(ctx.kind(), ctx.id(), None)));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
         }
@@ -1119,6 +1122,7 @@ async fn update_action(
     if !allowed {
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
+                // `get_category_context` sets `@context` without `get_context`'s badge counts
                 return Err(Fallback("web group_category update unauthorized HTML"));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));
@@ -1318,6 +1322,7 @@ async fn destroy_action(
     if !allowed {
         if let Some((json_fmt, xhr)) = web_mode {
             if !json_fmt && !xhr {
+                // `get_category_context` sets `@context` without `get_context`'s badge counts
                 return Err(Fallback("web group_category destroy unauthorized HTML"));
             }
             return Ok(finish_web_resp(unauthorized(&call), xhr));

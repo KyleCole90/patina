@@ -8,6 +8,7 @@
 //! its 500. The token request doesn't depend on the save, so it's made first:
 //! any other answer goes to Rails before anything is written.
 
+use crate::page::error_pages::ErrorAt;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use canvas_db::groups_collab_store as gdb;
@@ -80,10 +81,10 @@ async fn update(
 
     // require_context, require_collaborations_configured, reject_student_view_student
     let (ctx_type, ctx_id, account_id) = if group {
-        let g = find_group(&call, &raw_ctx).await?.map_err(|_| Fallback("collaborations web context not found"))?;
+        let g = find_group(&call, &raw_ctx).await?.map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
         ("Group", g.id, g.account_id)
     } else {
-        let c = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback("collaborations web context not found"))?;
+        let c = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
         ("Course", c.id, c.account_id)
     };
     if !check_collaborations_configured(&call, ctx_type, ctx_id, account_id).await? {
@@ -96,7 +97,7 @@ async fn update(
         return crate::routes::modules::web_unauthorized(&call, true);
     }
     let Some(collab) = gdb::find_context_collaboration(pool, ctx_type, ctx_id, collab_id).await? else {
-        return Err(Fallback("collaboration not found HTML page"));
+        return Err(Fallback::not_found_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
     };
 
     // `authorized_action(@collaboration, @current_user, :update)`
@@ -109,14 +110,14 @@ async fn update(
         })
         .await?
     } else {
-        let course = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback("collaborations web context not found"))?;
+        let course = find_course(&call, &raw_ctx).await?.map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
         let c = ContextObj::Course(course);
         let mut perm = Perm::load(&call, &c.scope(Some(me))).await?;
         perm.ask(|p| (c.grants(p, Some(UserId(me)), "manage_course_content_edit"), c.grants(p, Some(UserId(me)), "create_collaborations")))
             .await?
     };
     if !(edit || (collab.user_id == Some(me) && create)) {
-        return Err(Fallback("collaborations#update unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
     }
 
     if collab.kind.as_deref() != Some("GoogleDocsCollaboration") || collab.workflow_state == "deleted" {
