@@ -1780,6 +1780,9 @@ pub async fn dashboard_sidebar(State(app): State<AppState>, req: Request) -> Res
 }
 
 async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::request::Parts) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Ok(super::login_page(app, parts).await);
+    }
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -1845,7 +1848,15 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
         None
     };
     let facts = db::dashboard_html_facts(pool, target_user, pseud_id).await?;
-    let planner_enabled = facts.has_student_enrollment;
+    // `planner_enabled?`: the current user's student enrollment or observer
+    // role (limited access already went to Rails)
+    let me_student = if target_user == me {
+        facts.has_student_enrollment
+    } else {
+        canvas_db::courses_rows::user_has_student_enrollment(pool, me).await?
+    };
+    let planner_enabled = me_student
+        || crate::routes::chrome::user_roles(pool, me, root_id, site_admin).await?.contains(&"observer");
     let render_student_todo = if render_both {
         facts.has_student_enrollment
     } else {
