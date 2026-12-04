@@ -1,12 +1,13 @@
 # frozen_string_literal: true
 require "json"
 setup = JSON.parse(File.read(ARGV[0]))
-KEYS = %w[a1 a2 a3 t4 t5].freeze
+KEYS = %w[a1 a2 a3 t4 t5 t6 t7 t8 t9 t10 t11].freeze
 
 def state(e)
   since = Time.parse(e["since"])
   names = { e["teacher_id"] => "teacher", e["student_id"] => "student", e["course_id"] => "course",
-            e["att_id"] => "att", e["att0_id"] => "att0" }
+            e["att_id"] => "att", e["att0_id"] => "att0",
+            e["att1_id"] => "att1", e["att2_id"] => "att2" }
   KEYS.each { |k| names[e["#{k}_id"]] = k }
   scrub = ->(s) { s.to_s.gsub(/\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?( UTC|Z|[+-]\d\d:\d\d)?/, "<TS>").gsub(/(?<![\d.])\d{2,}(?![\d.])/) { |d| names[d.to_i] || "N" }.gsub(/ (r|u)\b/, " <side>") }
   canon = lambda do |v|

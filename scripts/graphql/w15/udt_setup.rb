@@ -44,10 +44,21 @@ def twin(root, tag, side)
     attachment: att0
   )
   t5 = course.discussion_topics.create!(title: "T5", message: "<p>T5</p>", user: teacher, require_initial_post: true)
+  # post_delayed topics, as the new page leaves a topic with a future date
+  pd = (6..11).to_h do |i|
+    t = course.discussion_topics.create!(title: "T#{i}", message: "<p>T#{i}</p>", user: teacher,
+                                         delayed_post_at: 2.days.from_now, workflow_state: "post_delayed")
+    ["t#{i}", t]
+  end
+  att1 = course.attachments.create!(uploaded_data: StringIO.new("kept"), filename: "kept.txt", display_name: "kept.txt")
+  pd["t11"].update!(attachment: att1)
+  att2 = teacher.attachments.create!(uploaded_data: StringIO.new("new2"), filename: "new2.txt", display_name: "new2.txt", folder:, user: teacher)
   {
     "teacher_pid" => tp.id, "student_pid" => sp.id, "teacher_id" => teacher.id, "student_id" => student.id,
     "course_id" => course.id, "a1_id" => a1.id, "a2_id" => a2.id, "a3_id" => a3.id, "t4_id" => t4.id, "t5_id" => t5.id,
     "att_id" => att.id, "att0_id" => att0.id,
+    "att1_id" => att1.id, "att2_id" => att2.id, "t6_delayed" => pd["t6"].delayed_post_at.utc.iso8601(6),
+    **pd.transform_keys { |k| "#{k}_id" }.transform_values(&:id),
     "a1_delayed" => a1.delayed_post_at.utc.iso8601, "a3_delayed" => a3.delayed_post_at.utc.iso8601(6),
     "since" => Time.now.utc.iso8601(6)
   }

@@ -80,6 +80,14 @@ cases = [
     ("UDT:ann_future_unchanged_fallback", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["a3_id"]), title="A3", message="<p>a3 x</p>", delayedPostAt=e["a3_delayed"], specificSections="all")),
     ("UDT:initial_post_all_options", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t4_id"]), title="new title", message="<p>new message</p>", discussionType="not_threaded", fileId=s(e["att_id"]), delayedPostAt="2023-10-10T16:00:00Z", lockAt="2023-11-11T15:59:59Z", removeAttachment=False)),
     ("UDT:initial_post_kept", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t5_id"]), title="T5 new", message="<p>T5</p>", requireInitialPost=True)),
+    # post_delayed topics (the edit page after a future-dated create)
+    ("UDT:pd_edit_no_published", "teacher_pid", UT, lambda e: {k: v for k, v in dict(base, discussionTopicId=s(e["t6_id"]), title="T6 new", message="<p>T6 x</p>", delayedPostAt=e["t6_delayed"]).items() if k != "published"}),
+    ("UDT:pd_published_same_date_fallback", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t7_id"]), title="T7", message="<p>T7 x</p>", delayedPostAt=e["t6_delayed"])),
+    ("UDT:pd_published_new_future", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t8_id"]), title="T8", message="<p>T8 x</p>", delayedPostAt="2031-01-01T00:00:00Z")),
+    ("UDT:pd_published_cleared", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t9_id"]), title="T9", message="<p>T9 x</p>")),
+    ("UDT:pd_cleared_no_published_file", "teacher_pid", UT, lambda e: {k: v for k, v in dict(base, discussionTopicId=s(e["t10_id"]), title="T10", message="<p>T10 x</p>", fileId=s(e["att2_id"]), removeAttachment=False).items() if k != "published"}),
+    ("UDT:pd_kept_file_fallback", "teacher_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t11_id"]), title="T11", message="<p>T11 x</p>", removeAttachment=False)),
+    ("UDT:pd_student_refused", "student_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t6_id"]), title="hack", message="<p>hack</p>")),
     ("UDT:student_refused", "student_pid", UT, lambda e: dict(base, discussionTopicId=s(e["t5_id"]), title="hack", message="<p>hack</p>")),
 ]
 

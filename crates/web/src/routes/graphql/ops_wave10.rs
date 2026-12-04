@@ -2718,7 +2718,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     } else if topic.workflow_state == "unpublished" && vars.get("published") == Some(&Value::Bool(true)) {
         // `publish!` sends the new topic's notifications
         Some("graphql: UpdateDiscussionTopic publish")
-    } else if topic.workflow_state != "active" && topic.workflow_state != "unpublished" {
+    } else if !matches!(topic.workflow_state.as_str(), "active" | "unpublished" | "post_delayed") {
         Some("graphql: UpdateDiscussionTopic topic state: unpublished")
     } else if topic.root_topic_id.is_some() {
         Some("graphql: UpdateDiscussionTopic topic state: child topic")
@@ -2886,6 +2886,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // published: "still published" (`last_reply_at = Time.zone.now`), or
     // `unpublish!` on a topic that already is (it only saves again)
     let unpublished = topic.workflow_state == "unpublished";
+    // `published: true` makes a post_delayed topic active before the dates run;
+    // without it, it stays post_delayed whatever the dates say
+    let stays_delayed =
+        topic.workflow_state == "post_delayed" && vars.get("published") != Some(&Value::Bool(true));
     match vars.get("published") {
         None | Some(Value::Null) => {}
         Some(Value::Bool(true)) => {}
@@ -3001,12 +3005,18 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let admins_only = lock_at.is_some_and(|d| d < now);
     // `process_future_date_inputs`: a published topic posting later is post_delayed
     // only an active topic moves to post_delayed
-    let post_delayed = !unpublished && delayed_post_at.is_some_and(|d| d > now);
+    let post_delayed = stays_delayed || (!unpublished && delayed_post_at.is_some_and(|d| d > now));
     let delayed_changed = delayed_post_at != cur_delayed;
+    // `not_available_yet?` reads the date, not the state
+    let not_yet = delayed_post_at.is_some_and(|d| d > now);
     // `process_future_date_inputs` moves an active topic to post_delayed only
     // when a date changed; an unchanged future date keeps it active
-    if post_delayed && !delayed_changed {
+    if post_delayed && !delayed_changed && !stays_delayed {
         return fb("graphql: UpdateDiscussionTopic unlock date");
+    }
+    // `sync_attachment_with_publish_state` relocks a kept file on a state change
+    if (topic.workflow_state == "post_delayed") != post_delayed && kept_file.is_some() {
+        return fb("graphql: UpdateDiscussionTopic kept attachment state change");
     }
     // outside test mode `clear_stream_items` is a job that also clears Redis
     if topic.is_announcement() && post_delayed && !req.call.ctx.app.test_mode {
@@ -3240,7 +3250,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
     if let Some(att) = &new_file {
         // `sync_attachment_with_publish_state`: locked while the topic isn't available
-        gw12::attach_topic_file(pool, topic.id, att.id, post_delayed || admins_only, now).await.map_err(db_err)?;
+        gw12::attach_topic_file(pool, topic.id, att.id, not_yet || admins_only, now).await.map_err(db_err)?;
     } else if remove_attachment && topic.attachment_id.is_some() {
         gw12::detach_topic_file(pool, topic.id).await.map_err(db_err)?;
     }
@@ -3260,8 +3270,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    // a post_delayed or unpublished topic isn't sent to streams
-    if content_changed && !post_delayed && !unpublished {
+    // `should_send_to_stream`: not before its date, and not unpublished
+    if content_changed && !not_yet && !unpublished {
         let recips = if admins_only {
             gw12::active_course_admin_ids(pool, course.id, now).await.map_err(db_err)?
         } else {
@@ -3336,7 +3346,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
             let no_verifier = env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api").await.unwrap_or(false);
-            edit_v2_attachment_json(req, att, true, post_delayed || admins_only, no_verifier, true, now).await?
+            edit_v2_attachment_json(req, att, true, not_yet || admins_only, no_verifier, true, now).await?
         }
         None => match &kept_file {
             Some(att) => {
