@@ -185,14 +185,17 @@ pub async fn set_browser_locale(
 }
 
 /// `user.used_feature(feature)` with `features_used` as read: the list with
-/// the feature appended. `false` when the save wouldn't be quiet.
+/// the feature appended. `false` when the save wouldn't be quiet. A NULL
+/// `preferences` is saved as `{}` too: the request has already read
+/// `User#preferences` (`self["preferences"] ||= {}`), which dirties it.
 pub async fn set_features_used(
     pool: &PgPool,
     id: i64,
     features_used: &str,
     now: NaiveDateTime,
 ) -> Result<bool, sqlx::Error> {
-    let sql = format!("UPDATE public.users SET features_used = $2, updated_at = $3 WHERE {QUIET_SAVE}");
+    let sql = format!("UPDATE public.users SET features_used = $2, updated_at = $3,
+         preferences = COALESCE(preferences, '--- {{}}\n') WHERE {QUIET_SAVE}");
     let done = sqlx::query(&sql).bind(id).bind(features_used).bind(now).execute(pool).await?;
     Ok(done.rows_affected() == 1)
 }
