@@ -50,7 +50,7 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, iso8601_utc, opt_iso8601_utc,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, root_field_error, iso8601_utc, opt_iso8601_utc,
     paginate_connection, parse_relay_or_legacy_id, var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -3479,7 +3479,7 @@ async fn handle_update_announcement_read_state(
         .await
         .map_err(db_err)?
     else {
-        return graphql_exec_error(req, "updateDiscussionReadState", "not found");
+        return root_field_error(req, "updateDiscussionReadState", "not found");
     };
 
     let scope = match topic.context_type.as_str() {
@@ -3532,7 +3532,7 @@ async fn handle_update_announcement_read_state(
         .await
         .map_err(db_err)?;
     if !can_read {
-        return graphql_exec_error(req, "updateDiscussionReadState", "not found");
+        return root_field_error(req, "updateDiscussionReadState", "not found");
     }
 
     // If topic is in a context module and being marked read, let Rails run module progression side-effect

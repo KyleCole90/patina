@@ -28,7 +28,7 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, parse_relay_or_legacy_id};
+use super::helpers::{data_response, encode_relay_id, root_field_error, parse_relay_or_legacy_id};
 use super::ops_discussions::{
     PREFERRED_LANGUAGES, compute_subscription_hold, resolve_topic_context, view_entries,
 };
@@ -1181,7 +1181,7 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: topic participant topic not found"));
+        return root_field_error(req, "updateDiscussionTopicParticipant", "not found");
     };
     if topic.workflow_state == "deleted" {
         return Err(Fallback("graphql: topic participant deleted topic"));
@@ -1227,14 +1227,25 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
         .await
         .map_err(db_err)?;
     if !can_read {
-        // GraphQL::ExecutionError locations depend on the sent text
-        return Err(Fallback("graphql: topic participant insufficient permission"));
+        return root_field_error(req, "updateDiscussionTopicParticipant", "insufficient permission");
     }
-    let Some(mut part) = gdisc::find_topic_participant(pool, topic.id, req.user_id)
+    let mut part = match gdisc::find_topic_participant(pool, topic.id, req.user_id)
         .await
         .map_err(db_err)?
-    else {
-        return Err(Fallback("graphql: topic participant create"));
+    {
+        Some(p) => p,
+        // the author's new row subscribes them unless `subscription_hold`
+        None if topic.user_id == Some(req.user_id) => {
+            return Err(Fallback("graphql: topic participant create"));
+        }
+        // `update_or_create_participant` builds the row, then sets the input
+        None => {
+            apply_topic_offset(req, &topic, false, 0).await?;
+            gdisc::find_topic_participant(pool, topic.id, req.user_id)
+                .await
+                .map_err(crate::api::Fallback::after_write)?
+                .ok_or(crate::api::Fallback::AFTER_WRITE)?
+        }
     };
 
     let mut changed = false;
@@ -1379,14 +1390,14 @@ async fn apply_topic_offset(
     .map_err(db_err)
 }
 
-/// Loads one entry and its live topic; `None` sends the request to Rails.
+/// Loads one entry and its live topic; `None` when no entry has the id.
 async fn load_entry_and_topic(
     req: &GqlRequest,
     entry_id: i64,
-) -> Result<(gdisc::DiscussionEntryFullRow, gdisc::DiscussionTopicFullRow), Fallback> {
+) -> Result<Option<(gdisc::DiscussionEntryFullRow, gdisc::DiscussionTopicFullRow)>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: entry participant entry not found"));
+        return Ok(None);
     };
     let Some(topic_id) = entry.discussion_topic_id else {
         return Err(Fallback("graphql: entry participant entry without topic"));
@@ -1397,7 +1408,7 @@ async fn load_entry_and_topic(
     if topic.workflow_state == "deleted" {
         return Err(Fallback("graphql: entry participant deleted topic"));
     }
-    Ok((entry, topic))
+    Ok(Some((entry, topic)))
 }
 
 /// `Mutations::UpdateDiscussionEntriesReadState` for one or more active entries
@@ -1407,7 +1418,17 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
         return Err(Fallback("graphql: entries read state ids not a list"));
     };
     if raw_ids.is_empty() {
-        return Err(Fallback("graphql: entries read state empty ids"));
+        // a bad `read` is graphql-ruby's variable error, before the resolver
+        if !matches!(req.variables.get("read"), Some(Value::Bool(_))) {
+            return Err(Fallback("graphql: entries read state non-boolean read"));
+        }
+        // `validation_error`; the known documents select no `errors`
+        let mut payload = Map::new();
+        payload.insert("discussionEntries".into(), Value::Null);
+        typename(&mut payload, apollo, "UpdateDiscussionEntriesReadStatePayload");
+        let mut data = Map::new();
+        data.insert("updateDiscussionEntriesReadState".into(), Value::Object(payload));
+        return Ok(req.call.json(data_response(data)));
     }
     let mut entry_ids = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
@@ -1455,8 +1476,7 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
         .await?
         .is_none()
     {
-        // GraphQL::ExecutionError "not found" carries locations from the sent text
-        return Err(Fallback("graphql: entries read state not found"));
+        return root_field_error(req, "updateDiscussionEntriesReadState", "not found");
     }
     let exists = topic_participant_plan(pool, &topic, req.user_id).await?;
 
@@ -1519,15 +1539,20 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
         Some(_) => return Err(Fallback("graphql: entry participant bad rating")),
     };
     let pool = req.call.ctx.app.db.default_pool();
-    let (entry, topic) = load_entry_and_topic(req, entry_id).await?;
+    let Some((entry, topic)) = load_entry_and_topic(req, entry_id).await? else {
+        return root_field_error(req, "updateDiscussionEntryParticipant", "not found");
+    };
     if view_entries(req, &topic, &[&entry], "read", false, true, apollo).await?.is_none() {
-        return Err(Fallback("graphql: entry participant not found"));
+        return root_field_error(req, "updateDiscussionEntryParticipant", "not found");
     }
-    // Rails raises "insufficient permissions" after the read write; refuse
-    // before writing anything so Rails does both.
+    // Rails raises "insufficient permissions" after the read write; with a
+    // read to write, refuse before writing anything so Rails does both.
     if rating.is_some() {
         if view_entries(req, &topic, &[&entry], "rate", false, true, apollo).await?.is_none() {
-            return Err(Fallback("graphql: entry participant cannot rate"));
+            if read.is_some() {
+                return Err(Fallback("graphql: entry participant cannot rate"));
+            }
+            return root_field_error(req, "updateDiscussionEntryParticipant", "insufficient permissions");
         }
         // `MaterializedView.for` creates a missing view row before enqueueing
         if dstore::find_materialized_view(pool, topic.id).await.map_err(db_err)?.is_none() {
@@ -2181,6 +2206,50 @@ fn create_entry_validation_error(req: &GqlRequest, apollo: bool, msg: &str) -> O
     Ok(req.call.json(data_response(data)))
 }
 
+/// `log_asset_access(topic, "topics", "topics", "participate")` in the topic's
+/// course or group, with the user's membership there.
+async fn log_topic_participate(
+    req: &GqlRequest,
+    topic: &gdisc::DiscussionTopicFullRow,
+    ctx: &super::ops_discussions::ResolvedContext,
+    now: NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let (context_type, membership) = match (topic.context_type.as_str(), &ctx.group) {
+        ("Group", Some(g)) => (
+            "Group",
+            canvas_db::discussions_store::user_group_membership_uuid(pool, g.id, req.user_id)
+                .await?
+                .map(|_| "GroupMembership".to_string()),
+        ),
+        _ => (
+            "Course",
+            canvas_db::discussions_store::user_course_enrollment_feed(pool, topic.context_id, req.user_id)
+                .await?
+                .map(|(_, t)| t),
+        ),
+    };
+    let asset = if topic.is_announcement() {
+        format!("announcement_{}", topic.id)
+    } else {
+        format!("discussion_topic_{}", topic.id)
+    };
+    canvas_db::discussions_store::log_asset_participate(
+        pool,
+        req.user_id,
+        context_type,
+        topic.context_id,
+        ctx.root_account_id,
+        &asset,
+        "topics",
+        "topics",
+        topic.title.as_deref(),
+        membership.as_deref(),
+        now,
+    )
+    .await
+}
+
 /// `Mutations::CreateDiscussionEntry` for ungraded discussion topics.
 async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(topic_id) = parse_id_var(
@@ -2190,6 +2259,13 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     )? else {
         return Err(Fallback("graphql: CreateDiscussionEntry missing topic id"));
     };
+    // the controller's `DiscussionTopic.find` casts the raw variable with
+    // `to_i`, so a relay id finds another row or none
+    if !matches!(req.variables.get("discussionTopicId"), Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()))
+        && !matches!(req.variables.get("discussionTopicId"), Some(Value::Number(_)))
+    {
+        return Err(Fallback("graphql: CreateDiscussionEntry relay topic id"));
+    }
     let Some(Value::String(message)) = req.variables.get("message") else {
         return Err(Fallback("graphql: CreateDiscussionEntry missing message"));
     };
@@ -2212,7 +2288,9 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: CreateDiscussionEntry topic not found"));
+        // `prep_page_view_for_create_discussion_entry`'s `find`, before the
+        // query runs: the API 404
+        return Err(Fallback::NOT_FOUND);
     };
     if topic.workflow_state == "deleted" {
         return Err(Fallback("graphql: CreateDiscussionEntry deleted topic"));
@@ -2280,7 +2358,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         .map_err(db_err)?;
 
     if !can_read {
-        return Err(Fallback("graphql: CreateDiscussionEntry not found"));
+        return root_field_error(req, "createDiscussionEntry", "not found");
     }
 
     let disc_type = topic.discussion_type.as_deref().unwrap_or("not_threaded");
@@ -2366,6 +2444,9 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // checkpoints: (sub assignment, submitted_at) to submit, and existing submissions
     let mut checkpoint_submits: Vec<(i64, NaiveDateTime)> = Vec::new();
     let mut checkpoint_existing: Vec<(i64, Option<String>)> = Vec::new();
+    // `active_participants_with_visibility`: a differentiated assignment's
+    // stream item goes to the students who can see it, and the admins
+    let mut stream_visibility_assignment: Option<i64> = None;
     if let Some(aid) = effective_assignment_id {
         if gdisc::assignment_has_lti_asset_processors(pool, aid)
             .await
@@ -2379,16 +2460,28 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         else {
             return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
         };
-        if (asgn.has_sub_assignments && !is_student_participant)
-            || asgn.only_visible_to_overrides
-            || gw7::has_context_module_tags_for_assignment(pool, aid)
-                .await
-                .map_err(db_err)?
+        if asgn.has_sub_assignments && !is_student_participant {
+            return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+        }
+        // Overrides only shape a student's submission (`visible_to_user?` and
+        // its due date), which `SubmissionLifecycleManager` already wrote on
+        // the row a first entry submits; an instructor's entry submits nothing
+        let differentiated = asgn.only_visible_to_overrides
             || gw7::has_active_overrides_for_assignment(pool, aid)
                 .await
-                .map_err(db_err)?
+                .map_err(db_err)?;
+        if differentiated
+            && is_student_participant
+            && (asgn.has_sub_assignments
+                || gw7::find_active_submission_for_user(pool, aid, req.user_id)
+                    .await
+                    .map_err(db_err)?
+                    .is_none())
         {
-            return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+            return Err(Fallback("graphql: CreateDiscussionEntry graded overrides"));
+        }
+        if differentiated {
+            stream_visibility_assignment = topic.assignment_id;
         }
         if is_student_participant {
             // a group's child topic submits for the group; a root topic
@@ -2466,18 +2559,19 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // and its assignment's module items, after the entry and its submission.
     let mut module_contents: Vec<(&str, i64)> = vec![("DiscussionTopic", topic.id)];
     module_contents.extend(topic.assignment_id.map(|a| ("Assignment", a)));
-    let module_action_course = if gw7::has_context_module_tags_for_topics(pool, &tag_topic_ids)
+    let tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents)
         .await
-        .map_err(db_err)?
+        .map_err(db_err)?;
+    let module_action_course = if !tags.is_empty()
+        || gw7::has_context_module_tags_for_topics(pool, &tag_topic_ids)
+            .await
+            .map_err(db_err)?
     {
         let course = match (&ctx.course, topic.root_topic_id) {
             (Some(c), None) => c,
             _ => return Err(Fallback("graphql: CreateDiscussionEntry module tag")),
         };
         // the module action's own fallbacks, checked before the entry is written
-        let tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents)
-            .await
-            .map_err(db_err)?;
         if tags.len() > 1 {
             return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
         }
@@ -2531,9 +2625,26 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
                     return Err(Fallback("graphql: CreateDiscussionEntry inactive course stream"));
                 }
-                let base = gw7::active_course_participant_ids(pool, c.id, now)
+                let mut base = gw7::active_course_participant_ids(pool, c.id, now)
                     .await
                     .map_err(db_err)?;
+                if let Some(aid) = stream_visibility_assignment {
+                    let admins = canvas_db::assignments_submittable::course_participating_admin_ids(pool, c.id)
+                        .await
+                        .map_err(db_err)?;
+                    let mut kept = Vec::with_capacity(base.len());
+                    for uid in base {
+                        if admins.contains(&uid)
+                            || canvas_db::modules_rows::visible_assignment_ids_for_students(pool, c.id, &[uid])
+                                .await
+                                .map_err(db_err)?
+                                .contains(&aid)
+                        {
+                            kept.push(uid);
+                        }
+                    }
+                    base = kept;
+                }
                 if topic.is_section_specific {
                     let sids = gw7::topic_section_visibility_ids(pool, topic.id)
                         .await
@@ -2546,7 +2657,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 }
             }
             "Group" => {
-                if topic.is_section_specific {
+                if topic.is_section_specific || stream_visibility_assignment.is_some() {
                     return Err(Fallback("graphql: CreateDiscussionEntry complex stream item"));
                 }
                 let g = ctx.group.as_ref().unwrap();
@@ -2780,10 +2891,14 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
 
     if let Some(recips) = stream_recipients {
         if !recips.is_empty() {
-            let fresh_topic = gdisc::find_topic(pool, topic.id)
+            let mut fresh_topic = gdisc::find_topic(pool, topic.id)
                 .await
                 .map_err(db_err)?
                 .ok_or(crate::api::Fallback::AFTER_WRITE)?;
+            // Rails builds the stream item from the topic it loaded before the
+            // entry's `update_topic` (`update_all`), as the REST create does
+            fresh_topic.updated_at = topic.updated_at;
+            fresh_topic.last_reply_at = topic.last_reply_at;
             if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await.map_err(db_err)? {
                 let (total_root, latest_entries) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
                     .await
@@ -2802,7 +2917,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                     ctx_short_name,
                     user_ids_can_see.as_deref(),
                     topic_att.as_ref().map(|(id, name)| (*id, name.as_deref())),
-                    crate::routes::graphql::StreamTimes::Plain,
+                    crate::routes::graphql::StreamTimes::Loaded,
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await
@@ -2834,6 +2949,10 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         .await
         .map_err(crate::api::Fallback::after_write)?;
     }
+
+    // `prep_page_view_for_create_discussion_entry`: an answer without errors
+    // logs `log_asset_access(topic, "topics", "topics", "participate")`
+    log_topic_participate(req, &topic, &ctx, now).await.map_err(crate::api::Fallback::after_write)?;
 
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);

@@ -12,7 +12,7 @@ use canvas_db::graphql_discussions as ddb;
 use serde_json::{Map, Value, json};
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, parse_relay_or_legacy_id};
+use super::helpers::{data_response, root_field_error, parse_relay_or_legacy_id};
 use super::ops_discussions::{compute_subscription_hold, discussion_node};
 use super::{GqlRequest, Outcome};
 use crate::api::Fallback;
@@ -75,18 +75,17 @@ async fn subscribe(req: &GqlRequest) -> Outcome {
     };
     let topic_id = parse_relay_or_legacy_id(&raw, "DiscussionTopic")
         .map_err(|_| Fallback("graphql: subscribeToDiscussionTopic id"))?;
-    let topic = ddb::find_topic(pool, topic_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: subscribeToDiscussionTopic not found"))?;
+    let Some(topic) = ddb::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return root_field_error(req, "subscribeToDiscussionTopic", "not found");
+    };
     // `grants_right?(:read)`: an unreadable topic is the "not found" error
     let Some(before) = discussion_fragment(req, topic_id).await? else {
-        return Err(Fallback("graphql: subscribeToDiscussionTopic not found"));
+        return root_field_error(req, "subscribeToDiscussionTopic", "not found");
     };
     if subscribed && !topic.is_announcement() {
         let initial_post = before.get("initialPostRequiredForCurrentUser") == Some(&Value::Bool(true));
         if compute_subscription_hold(pool, &topic, me, initial_post).await? {
-            return Err(Fallback("graphql: subscribeToDiscussionTopic unauthorized"));
+            return root_field_error(req, "subscribeToDiscussionTopic", "unauthorized");
         }
     }
     // `return true if subscribed?(current_user) == new_state`

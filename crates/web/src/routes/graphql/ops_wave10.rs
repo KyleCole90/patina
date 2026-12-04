@@ -26,7 +26,7 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, opt_iso8601_utc};
+use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601_utc};
 use super::ops_discussions::{resolve_topic_context, view_entries};
 use super::ops_wave7::{build_topic_stream_item_yaml, build_topic_stream_item_yaml_ext, parse_id_var, safe_entry_html};
 use super::{GqlRequest, Outcome, flag_env};
@@ -1226,7 +1226,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     // 2. Authorization check (`verify_authorized_action!(discussion_topic, :create)`).
     if !can_create {
         // `verify_authorized_action!` raises before anything is saved.
-        return field_not_found(req, "createDiscussionTopic");
+        return root_field_error(req, "createDiscussionTopic", "not found");
     }
 
     // 3. Announcement specific_sections handling.
@@ -2038,7 +2038,7 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: UpdateDiscussionEntry not found"));
+        return root_field_error(req, "updateDiscussionEntry", "not found");
     };
     let Some(topic_id) = entry.discussion_topic_id else {
         return Err(Fallback("graphql: UpdateDiscussionEntry topic not found"));
@@ -2100,7 +2100,7 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
         .map_err(super::raised::db_err)?;
 
     if !can_read {
-        return Err(Fallback("graphql: UpdateDiscussionEntry not found"));
+        return root_field_error(req, "updateDiscussionEntry", "not found");
     }
     if !can_update {
         return entry_mut_validation_error(
@@ -2308,7 +2308,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: DeleteDiscussionEntry not found"));
+        return root_field_error(req, "deleteDiscussionEntry", "not found");
     };
     let Some(topic_id) = entry.discussion_topic_id else {
         return Err(Fallback("graphql: DeleteDiscussionEntry topic not found"));
@@ -2368,7 +2368,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
         .map_err(super::raised::db_err)?;
 
     if !can_read {
-        return Err(Fallback("graphql: DeleteDiscussionEntry not found"));
+        return root_field_error(req, "deleteDiscussionEntry", "not found");
     }
     if !can_delete {
         return entry_mut_validation_error(
@@ -2444,7 +2444,8 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry not found"));
+        // `RecordNotFound`, which this mutation doesn't rescue: the API 404
+        return Err(Fallback::NOT_FOUND);
     };
     let Some(topic_id) = entry.discussion_topic_id else {
         return Err(Fallback("graphql: RestoreDeletedDiscussionEntry topic not found"));
@@ -2538,7 +2539,8 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
         .map_err(super::raised::db_err)?;
 
     if !can_read {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry not found"));
+        // `RecordNotFound`, which this mutation doesn't rescue: the API 404
+        return Err(Fallback::NOT_FOUND);
     }
     if !can_update {
         return entry_mut_validation_error(
@@ -2601,21 +2603,6 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     let mut data = Map::new();
     data.insert("restoreDeletedDiscussionEntry".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
-}
-
-/// graphql-ruby's response for a `GraphQL::ExecutionError` raised in a
-/// mutation resolver: `"not found"` at the mutation field's position.
-fn field_not_found(req: &GqlRequest, field: &str) -> Outcome {
-    let needle = format!("{field}(");
-    let Some(pos) = req.raw_query.find(&needle) else {
-        return Err(Fallback("graphql: mutation field location"));
-    };
-    let before = &req.raw_query[..pos];
-    let line = before.matches('\n').count() + 1;
-    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-    let mut data = Map::new();
-    data.insert(field.into(), Value::Null);
-    Ok(req.call.json(super::helpers::execution_error_response("not found", line, column, &[field], data)))
 }
 
 // ============================================================================
@@ -2701,10 +2688,9 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         "graphql: UpdateDiscussionTopic bad id",
     )?
     .ok_or(Fallback("graphql: UpdateDiscussionTopic bad id"))?;
-    let topic = gdisc::find_topic(pool, topic_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: UpdateDiscussionTopic not found"))?;
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return root_field_error(req, "updateDiscussionTopic", "not found");
+    };
     // an ungraded topic given an assignment creates one (`CreateAssignment`)
     let creating_assignment = topic.assignment_id.is_none()
         && graded_input.is_some_and(|g| !matches!(g.get("setAssignment"), Some(Value::Bool(false))));
@@ -2824,7 +2810,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .await
         .map_err(super::raised::db_err)?;
     if !can_update {
-        return fb("graphql: UpdateDiscussionTopic insufficient permission");
+        return root_field_error(req, "updateDiscussionTopic", "insufficient permission");
     }
     let new_file = match file_id {
         Some(fid) if Some(fid) != topic.attachment_id => {

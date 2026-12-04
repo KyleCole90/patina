@@ -2358,10 +2358,8 @@ pub(super) async fn discussion_node(
     };
 
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(topic) = ddb::find_topic(pool, topic_id)
-        .await
-        .map_err(db_err)?
-    else {
+    // Rails raises on a missing row (a 500)
+    let Some(topic) = ddb::find_topic(pool, topic_id).await.map_err(db_err)? else {
         return Err(Fallback("graphql: discussion not found"));
     };
     if topic.workflow_state == "deleted" {
@@ -3789,10 +3787,8 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         return null_legacy_node(req);
     };
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(topic) = ddb::find_topic(pool, topic_id)
-        .await
-        .map_err(db_err)?
-    else {
+    // Rails raises on a missing row (a 500)
+    let Some(topic) = ddb::find_topic(pool, topic_id).await.map_err(db_err)? else {
         return Err(Fallback("graphql: discussion not found"));
     };
     if topic.workflow_state == "deleted" {
@@ -4624,11 +4620,8 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let before_relative = var_bool(&req.variables, "beforeRelativeEntry").unwrap_or(true);
 
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(entry) = ddb::find_entry(pool, entry_id)
-        .await
-        .map_err(db_err)?
-    else {
-        return Err(Fallback("graphql: discussion entry not found"));
+    let Some(entry) = ddb::find_entry(pool, entry_id).await.map_err(db_err)? else {
+        return null_legacy_node(req);
     };
     let Some(topic_id) = entry.discussion_topic_id else {
         return null_legacy_node(req);
@@ -5063,11 +5056,8 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     };
 
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(entry) = ddb::find_entry(pool, entry_id)
-        .await
-        .map_err(db_err)?
-    else {
-        return Err(Fallback("graphql: discussion entry not found"));
+    let Some(entry) = ddb::find_entry(pool, entry_id).await.map_err(db_err)? else {
+        return null_legacy_node(req);
     };
     let Some(topic_id) = entry.discussion_topic_id else {
         return null_legacy_node(req);
