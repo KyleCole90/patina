@@ -461,29 +461,6 @@ async fn single_user_action(
     };
     english_context_full(&call, &course).await?;
 
-    let clean_uid = strip_json(&raw_id);
-    // `api_find_all`: `self`, a `sis_user_id:` in the domain root account, or an id
-    let target_uid = if clean_uid == "self" {
-        match call.ctx.login.as_ref() {
-            Some(l) => l.user.id,
-            None => return Err(Fallback("courses#user self logged out")),
-        }
-    } else if let Some(sis) = clean_uid.strip_prefix("sis_user_id:") {
-        let pool = call.ctx.app.db.default_pool();
-        match cdb::user_ids_by_sis_user_id(pool, call.ctx.domain_root_account.id, sis).await?.as_slice() {
-            [id] => *id,
-            [] => return Ok(call.error(ApiError::NotFound)),
-            _ => return Err(Fallback("courses#user ambiguous sis_user_id")),
-        }
-    } else {
-        let pool = call.ctx.app.db.default_pool();
-        let me = call.ctx.login.as_ref().map(|l| l.user.id);
-        match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, me, clean_uid).await? {
-            Some(id) => id,
-            None => return Ok(call.error(ApiError::NotFound)),
-        }
-    };
-
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),
@@ -512,6 +489,30 @@ async fn single_user_action(
     if !read_roster {
         return Ok(unauthorized(&call));
     }
+    // `authorized_action(:read_roster)` runs before the user lookup
+    let clean_uid = strip_json(&raw_id);
+    // `api_find_all`: `self`, a `sis_user_id:` in the domain root account, or an id
+    let target_uid = if clean_uid == "self" {
+        match call.ctx.login.as_ref() {
+            Some(l) => l.user.id,
+            None => return Err(Fallback("courses#user self logged out")),
+        }
+    } else if let Some(sis) = clean_uid.strip_prefix("sis_user_id:") {
+        let pool = call.ctx.app.db.default_pool();
+        match cdb::user_ids_by_sis_user_id(pool, call.ctx.domain_root_account.id, sis).await?.as_slice() {
+            [id] => *id,
+            [] => return Ok(call.error(ApiError::NotFound)),
+            _ => return Err(Fallback("courses#user ambiguous sis_user_id")),
+        }
+    } else {
+        let pool = call.ctx.app.db.default_pool();
+        let me = call.ctx.login.as_ref().map(|l| l.user.id);
+        match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, me, clean_uid).await? {
+            Some(id) => id,
+            None => return Ok(call.error(ApiError::NotFound)),
+        }
+    };
+
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
     let include_inactive = includes.iter().any(|i| i == "inactive_enrollments");

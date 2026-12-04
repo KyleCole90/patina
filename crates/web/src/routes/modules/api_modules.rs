@@ -300,7 +300,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let page = Page::from_params(&call.params, mods.len())
         .ok_or(Fallback("context_modules_api invalid page"))?;
     let page_mods = page.slice(&mods);
-    let base_url = format!("{}/api/v1/courses/{raw_course}/modules", call.origin);
+    let base_url = format!("{}/api/v1/courses/{}/modules", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
 
     let now = call.ctx.clock.now_naive();
