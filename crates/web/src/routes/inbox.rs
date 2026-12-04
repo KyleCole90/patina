@@ -63,6 +63,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/conversations/mark_all_as_read.json", ported(post(conversations_mark_all_as_read)))
         .route("/api/v1/conversations/batches", ported(get(conversations_batches)))
         .route("/api/v1/conversations/batches.json", ported(get(conversations_batches)))
+        .route("/conversations/find_recipients", ported(get(web_find_recipients)))
         .route("/api/v1/conversations/find_recipients", ported(get(search_recipients)))
         .route("/api/v1/conversations/find_recipients.json", ported(get(search_recipients)))
         // API v1 single-conversation routes
@@ -319,6 +320,25 @@ async fn search_recipients(State(app): State<AppState>, req: Request) -> Respons
     let lang = accept_language(&req);
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| address_book::recipients_action(call, lang, xhr)).await
+}
+
+/// `GET /conversations/find_recipients`: the same `search#recipients`
+/// outside `/api`. Its errors differ there (a login redirect, the HTML 404
+/// page), so those requests go to Rails.
+async fn web_find_recipients(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    let xhr = is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Err(Fallback("find_recipients outside /api logged out"));
+        }
+        if call.params.get("user_id").is_some_and(|s| !s.is_empty()) {
+            return Err(Fallback("find_recipients outside /api user_id lookup"));
+        }
+        let res = address_book::recipients_action(call, lang, xhr).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
