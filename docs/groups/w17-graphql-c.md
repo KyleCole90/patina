@@ -54,6 +54,13 @@ On HEAD `baa7042be12`:
 - `58406e57973`: gate scripts in `rust/scripts/graphql/w17c/`
   (`run.sh nf seed_nf.rb`, `run.sh gd seed_gd.rb`).
 
+- `c2f8325f16f`: GetDiscussionsQuery asked the Course policy for `manage_forum`,
+  which no Course rule names. Rails' `discussions_connection` never checks it.
+  A debug build panicked on that request (`Policy::grants`' `debug_assert`),
+  and release answered false, so the check now asks only `read_as_admin`.
+  graphql-d found this. Gate 1 (`run.sh dq seed_nf.rb`, release): 10/10
+  identical, all 10 served by Rust.
+
 ## Gates
 - Gate 1, not-found family (`nf`): 268/270 identical. Rust served 254; 16 were
   proxied on purpose (the GetDiscussionQuery/ForEdit missing-topic 500s).
