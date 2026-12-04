@@ -25,7 +25,7 @@ use super::json::{fmt_date, fmt_time, opt_str};
 use super::tz::CalTz;
 use super::{
     CalPerm, ContextRef, Outcome, course_color, course_friendly_name, get_user_course_nicknames,
-    html_needs_ruby_rewrite, invalid_page, param_strings, parse_id, unauthorized,
+    html_needs_ruby_rewrite, needs_api_user_content, invalid_page, param_strings, parse_id, unauthorized,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::policy_flags::PolicyFlags;
@@ -557,7 +557,7 @@ pub(crate) async fn render_assignment_events_for_user(
                 continue;
             }
             if let Some(desc) = item.effective.description.as_deref() {
-                if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
+                if needs_api_user_content(call, desc) {
                     let loc = format!("{loc_prefix}_{}", item.effective.id);
                     let res = super::rewrite_api_user_content(
                         call,
@@ -717,7 +717,7 @@ pub(crate) async fn show_assignment_event(
     let mut rewritten_descs: HashMap<i64, Result<String, &'static str>> = HashMap::new();
     if !excludes.iter().any(|e| e == "description") {
         if let Some(desc) = asg.description.as_deref() {
-            if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
+            if needs_api_user_content(call, desc) {
                 let loc = format!("assignment_{}", asg.id);
                 let res = super::rewrite_api_user_content(
                     call,

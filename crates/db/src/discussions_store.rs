@@ -847,6 +847,24 @@ pub async fn course_has_partial_enrollments(pool: &PgPool, course_id: i64) -> Re
     .await
 }
 
+/// `Context.get_account(context)`: the account a course, section or group
+/// belongs to (a group through its own context). `None` for any other
+/// context, where `api_user_content` uses the domain root account.
+pub async fn brand_account_for_context(pool: &PgPool, ctx_type: &str, ctx_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match ctx_type {
+        "Account" => return Ok(Some(ctx_id)),
+        "Course" => "SELECT account_id FROM public.courses WHERE id = $1",
+        "CourseSection" => "SELECT c.account_id FROM public.course_sections s JOIN public.courses c ON c.id = s.course_id WHERE s.id = $1",
+        "Group" => {
+            "SELECT CASE g.context_type WHEN 'Course' THEN c.account_id WHEN 'Account' THEN g.context_id END \
+             FROM public.groups g LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id \
+             WHERE g.id = $1"
+        }
+        _ => return Ok(None),
+    };
+    Ok(sqlx::query_scalar::<_, Option<i64>>(sql).bind(ctx_id).fetch_optional(pool).await?.flatten())
+}
+
 /// `account.effective_brand_config&.css_and_js_overrides` for mobile: `None` without a
 /// brand config, else its chain's `(mobile_css_overrides, mobile_js_overrides)`, ancestors
 /// first. `Err` names a case not ported (a branded sub-account, or a federated root).

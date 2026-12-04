@@ -19,7 +19,7 @@ use super::assignments_cal::{self, FeedAssignment};
 use super::events_api::user_pertinent_contexts;
 use super::tz::CalTz;
 use super::{
-    CalPerm, ContextRef, Outcome, html_needs_ruby_rewrite, user_is_root_account_admin,
+    CalPerm, ContextRef, Outcome, needs_api_user_content, user_is_root_account_admin,
     user_manageable_appointment_context_codes, user_section_context_codes,
 };
 use crate::AppState;
@@ -715,7 +715,7 @@ async fn item_ics(
     let mut description: Option<String> = None;
     let mut alt_desc: Option<String> = None;
     if let (Some(desc), true) = (raw_desc, include_desc) {
-        let html = if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
+        let html = if needs_api_user_content(call, desc) {
             let (ctype, cid) = table_for(context);
             let media_ctx = match context {
                 ContextRef::Course(id) => Some(("courses", id)),

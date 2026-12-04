@@ -1409,6 +1409,13 @@ pub(crate) fn end_of_day(d: NaiveDate) -> NaiveDateTime {
     d.and_time(NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_000).unwrap())
 }
 
+/// True when `api_user_content(html)` might differ from `html` for this
+/// request: outside a session login it can add the brand's mobile CSS/JS.
+pub(crate) fn needs_api_user_content(call: &Call, html: &str) -> bool {
+    let in_app = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, crate::auth::Source::Session));
+    !html.is_empty() && (!in_app || html_needs_ruby_rewrite(html))
+}
+
 /// True when `html` might be altered by `CanvasSanitize` or `api_user_content`.
 pub(crate) fn html_needs_ruby_rewrite(html: &str) -> bool {
     html.contains('<')

@@ -1966,7 +1966,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         for &aid in &chosen_aids {
             if let Some(a) = rows.assignments.get(&aid) {
                 if let Some(desc) = a.description.as_deref() {
-                    if !desc.is_empty() && crate::routes::calendar::html_needs_ruby_rewrite(desc) {
+                    if crate::routes::calendar::needs_api_user_content(&call, desc) {
                         let loc = format!("assignment_{}", a.id);
                         let res = crate::routes::calendar::rewrite_api_user_content(
                             &call,

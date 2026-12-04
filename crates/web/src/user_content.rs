@@ -103,12 +103,9 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
             .as_ref()
             .is_some_and(|l| matches!(l.source, crate::auth::Source::Session));
 
-    // Outside the app, `rewrite_outgoing` appends the brand's mobile CSS/JS.
-    if !html_mode && !in_app && canvas_db::pages_store::account_has_brand_config(pool, domain_root_id).await? {
-        return Err(Fallback("api_user_content brand overrides"));
-    }
-
     let site_admin = crate::site_admin::id(&call.ctx).await?;
+    // Outside the app, `rewrite_outgoing` adds the brand's mobile CSS/JS
+    let mobile = if html_mode { None } else { mobile_overrides(call, c, site_admin).await? };
     let fenv = Env {
         pool,
         registry: &app.flags,
@@ -177,7 +174,7 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
     // `Canvas::Security.hmac_sha1(snippet)` for `object`/`embed` snapshots.
     let key = call.ctx.app.encryption_keys.first().cloned();
     let signer = key.map(|k| move |snippet: &str| canvas_core::token::hashed(snippet, &k));
-    finish_api_user_content_full(
+    let out = finish_api_user_content_full(
         &stage1,
         ctx_table,
         c.ctx_id,
@@ -187,7 +184,51 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         precise,
         signer.as_ref().map(|f| f as &dyn Fn(&str) -> String),
     )
-    .map_err(|_| Fallback("api_user_content HTML rewrite"))
+    .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
+    Ok(match mobile {
+        Some((css, js)) => add_overrides_to_html(&out, &css, &js),
+        None => out,
+    })
+}
+
+/// `include_mobile` (`!in_app?`) and `Context.get_account(context)`'s
+/// `effective_brand_config.css_and_js_overrides`: the mobile CSS and JS
+/// URLs, ancestors first, or `None` when nothing is added.
+async fn mobile_overrides(req: &Req<'_>, c: &Content<'_>, site_admin: i64) -> Result<Option<(Vec<String>, Vec<String>)>, Fallback> {
+    let in_app = match &req.ctx.login {
+        Some(l) => matches!(l.source, crate::auth::Source::Session),
+        // `session[:session_id]`, which isn't modeled
+        None => false,
+    };
+    if in_app {
+        return Ok(None);
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let account_id = canvas_db::discussions_store::brand_account_for_context(pool, c.ctx_type, c.ctx_id)
+        .await?
+        .unwrap_or(req.ctx.domain_root_account.id);
+    let overrides = canvas_db::discussions_store::mobile_brand_overrides(pool, account_id, site_admin).await?.map_err(Fallback)?;
+    let overrides = overrides.filter(|(css, js)| !css.is_empty() || !js.is_empty());
+    if overrides.is_some() && req.ctx.login.is_none() {
+        return Err(Fallback("api_user_content brand overrides"));
+    }
+    Ok(overrides)
+}
+
+/// `Api::Html::Content.add_overrides_to_html` on the rewritten fragment: a
+/// `<link>` per CSS URL prepended, a `<script>` per JS URL appended, as
+/// Nokogiri's HTML5 serializer writes them.
+fn add_overrides_to_html(html: &str, css: &[String], js: &[String]) -> String {
+    let attr = |u: &str| u.replace('&', "&amp;").replace('\u{a0}', "&nbsp;").replace('"', "&quot;");
+    let mut out = String::new();
+    for u in css {
+        out.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">", attr(u)));
+    }
+    out.push_str(html);
+    for u in js {
+        out.push_str(&format!("<script src=\"{}\"></script>", attr(u)));
+    }
+    out
 }
 
 struct Files<'a> {

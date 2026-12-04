@@ -32,7 +32,7 @@ use super::{
     check_restricted_file_access, context_grants, course_concluded,
     course_friendly_name, course_is_public_for_calendar, course_section_visibility,
     ensure_single_shard, get_enabled_account_calendar_ids, get_selected_calendar_contexts,
-    get_user_course_nicknames, get_user_custom_colors, html_needs_ruby_rewrite, invalid_page,
+    get_user_course_nicknames, get_user_custom_colors, needs_api_user_content, invalid_page,
     param_strings, parse_api_date, parse_id, require_user, set_user_pref, unauthorized,
     user_appointment_context_codes, user_is_root_account_admin,
     user_manageable_appointment_context_codes, user_section_context_codes,
@@ -601,7 +601,7 @@ pub(crate) async fn load_render_data<'a>(
         let Some(desc) = ev.description.as_deref() else {
             continue;
         };
-        if desc.is_empty() || !html_needs_ruby_rewrite(desc) {
+        if !needs_api_user_content(call, desc) {
             continue;
         }
         let (eff_ct, eff_cid): (&str, i64) = if ev.context_type == "CourseSection" {
