@@ -526,10 +526,11 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     if let Some(sid) = qs.submission_id {
         mark_unread(pool, sid, user_id, l.course.id, post_manually, now).await?;
     }
-    qdb::update_quiz_submission_version_yaml(pool, qs.id, number, &yaml::encode(&Yaml::Hash(ver)))
+    qdb::update_quiz_submission_version_yaml(pool, qs.id, number, &super::submit::encode_version(ver))
         .await?;
+    let mut sent_to_stream = false;
     if for_assignment {
-        sg::save_quiz_submission_explicit_version(
+        sent_to_stream = sg::save_quiz_submission_explicit_version(
             pool,
             quiz.assignment_id.unwrap_or(0),
             user_id,
@@ -573,6 +574,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
             request_id: &request_id,
             grader_id: p.grader_id,
             just_completed: qs.workflow_state != workflow,
+            instance: sg::QuizSubmissionInstance::AfterExplicitSave { sent_to_stream },
         };
         // `update_final_score`'s `multiple_module_actions`, inline outside production
         let sub = crate::routes::modules::module_action::with_module_actions(

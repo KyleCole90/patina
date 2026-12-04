@@ -1982,6 +1982,8 @@ struct SaveOpts<'a> {
     /// a record loaded and then saved: version yaml with these keys first
     /// (see [`SubmissionFullRow::to_loaded_version_yaml`])
     loaded_version_leading: Option<&'a [&'a str]>,
+    /// `@already_sent_to_stream`: an earlier save of the same instance sent it
+    already_sent_to_stream: bool,
 }
 
 /// `update_muted_status!`'s save: `muted`, then what Assignment's
@@ -2410,7 +2412,9 @@ async fn save_submission_with_callbacks(
 
     // after_update `queue_update_stream_items` (before the after_save callbacks)
     let leading = opts.loaded_version_leading.unwrap_or(&[]);
-    crate::submission_callbacks::send_to_stream(pool, sub, leading, now).await?;
+    if !opts.already_sent_to_stream {
+        crate::submission_callbacks::send_to_stream(pool, sub, leading, now).await?;
+    }
     // after_save `update_body_word_count_later`, `touch_user`, `touch_graders`,
     // `update_assignment`, `queue_websnap`
     crate::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
@@ -2720,6 +2724,7 @@ pub async fn save_provisional_grade_submission_as(
             suspend_delete_submission_drafts: false,
             request_id,
             loaded_version_leading: None,
+            already_sent_to_stream: false,
         },
         now,
     )
@@ -3049,6 +3054,7 @@ async fn grade_student_full(
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
                 loaded_version_leading: Some(leading),
+                already_sent_to_stream: false,
             },
             now,
         )
@@ -3080,7 +3086,45 @@ pub struct QuizGradeFields<'a> {
     /// `just_completed?`: the quiz submission's `workflow_state` changed, so
     /// `grade_submission!` sets the assignment submission to `graded`.
     pub just_completed: bool,
+    /// Which in-memory submission `update_assignment_submission` assigns to.
+    pub instance: QuizSubmissionInstance,
 }
+
+/// The assignment submission instance a quiz save writes. Its attribute order
+/// (the version and stream item YAML) follows what was read or assigned first.
+#[derive(Clone, Copy)]
+pub enum QuizSubmissionInstance {
+    /// `find_or_create_submission`'s, on completion.
+    Found,
+    /// `update_scores`' `submission`: `mark_unread` loaded it and
+    /// `with_versioning(explicit: true, &:save)` saved it first.
+    /// `sent_to_stream` is that save's `@already_sent_to_stream`.
+    AfterExplicitSave { sent_to_stream: bool },
+}
+
+/// `update_assignment_submission`'s assignments, then the save's callbacks'
+/// reads, on a found submission (captured from Rails' version YAML).
+const QUIZ_COMPLETE_LEADING: &[&str] = &[
+    "assignment_id",
+    "score",
+    "submitted_at",
+    "grade_matches_current_submission",
+    "quiz_submission_id",
+    "graded_at",
+    "grader_id",
+    "body",
+    "user_id",
+    "submission_type",
+    "posted_at",
+    "updated_at",
+    "workflow_state",
+    "excused",
+    "custom_grade_status_id",
+    "late_policy_status",
+    "seconds_late_override",
+];
+/// What `mark_unread` and the explicit save read first (Rails' version YAML).
+const QUIZ_EXPLICIT_LEADING: &[&str] = &["workflow_state", "grade"];
 
 /// The fallbacks `save_quiz_submission_grade` can raise, checked before the
 /// caller writes anything else.
@@ -3173,7 +3217,14 @@ pub async fn save_quiz_submission_grade(
             ignore_unposted_anonymous: false,
             suspend_delete_submission_drafts: false,
             request_id: f.request_id,
-            loaded_version_leading: None,
+            loaded_version_leading: Some(match f.instance {
+                QuizSubmissionInstance::Found => QUIZ_COMPLETE_LEADING,
+                QuizSubmissionInstance::AfterExplicitSave { .. } => QUIZ_EXPLICIT_LEADING,
+            }),
+            already_sent_to_stream: matches!(
+                f.instance,
+                QuizSubmissionInstance::AfterExplicitSave { sent_to_stream: true }
+            ),
         },
         now,
     )
@@ -3182,14 +3233,15 @@ pub async fn save_quiz_submission_grade(
 }
 
 /// `submission.with_versioning(explicit: true, &:save)` on an unchanged
-/// assignment submission: a new version of its current state.
+/// assignment submission: a new version of its current state. Returns whether
+/// the save sent the submission to the stream.
 pub async fn save_quiz_submission_explicit_version(
     pool: &PgPool,
     assignment_id: i64,
     user_id: i64,
     request_id: &str,
     now: NaiveDateTime,
-) -> Result<(), GradeError> {
+) -> Result<bool, GradeError> {
     let asg = load_grading_assignment(pool, assignment_id)
         .await?
         .ok_or(GradeError::NotFound)?;
@@ -3197,7 +3249,7 @@ pub async fn save_quiz_submission_explicit_version(
         .await?
         .ok_or(GradeError::NotFound)?;
     let Some(before) = load_submission_any_state(pool, asg.id, user_id).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -3213,11 +3265,13 @@ pub async fn save_quiz_submission_explicit_version(
         &SaveOpts {
             versioning: Versioning::Explicit,
             request_id,
+            loaded_version_leading: Some(QUIZ_EXPLICIT_LEADING),
             ..SaveOpts::default()
         },
         now,
     )
-    .await
+    .await?;
+    Ok(crate::submission_callbacks::sends_to_stream(&sub, now))
 }
 
 /// `quiz_submission.latest_submitted_attempt.pending_review?`: the submission
@@ -3403,6 +3457,7 @@ pub async fn apply_status_and_sticker(
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
                 loaded_version_leading: None,
+                already_sent_to_stream: false,
             },
             now,
         )
@@ -4576,6 +4631,7 @@ pub async fn submit_homework(
             suspend_delete_submission_drafts: group_id.is_some(),
             request_id: opts.request_id,
             loaded_version_leading: Some(SUBMIT_LEADING),
+            already_sent_to_stream: false,
         };
         save_submission_with_callbacks(
             pool,

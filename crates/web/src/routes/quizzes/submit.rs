@@ -504,6 +504,7 @@ async fn complete(
             request_id: &request_id,
             grader_id: None,
             just_completed: true,
+            instance: sg::QuizSubmissionInstance::Found,
         };
         let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
         // `update_final_score`'s `multiple_module_actions`, inline outside production
@@ -532,7 +533,8 @@ async fn complete(
         qdb::delete_quiz_submitting_ignores(pool, quiz.id, user_id).await?;
     }
     let version = version_yaml(&qs, &row, sub_yaml, quiz_data_yaml, now);
-    qdb::insert_quiz_submission_version(pool, qs.id, &yaml::encode(&version), now).await?;
+    let version = loaded_version_yaml(version, for_assignment);
+    qdb::insert_quiz_submission_version(pool, qs.id, &version, now).await?;
     // `QuizSubmission#context_module_action` (after save, then again from
     // `SubmissionGrader#grade_submission`)
     if let Some(uid) = qs.user_id {
@@ -703,6 +705,97 @@ fn version_yaml(
         (s("question_references_fixed"), b(row.question_references_fixed)),
         (s("root_account_id"), i(row.root_account_id)),
     ])
+}
+
+/// `grade_submission`'s assignments, then the save's callbacks: the order
+/// Rails' in-memory attributes list them (captured from its version YAML).
+/// `submission_id` is assigned only for an assignment's quiz with a user.
+const GRADED_LEADING: &[&str] = &[
+    "quiz_id",
+    "id",
+    "manually_scored",
+    "score",
+    "submission_data",
+    "workflow_state",
+    "score_before_regrade",
+    "manually_unlocked",
+    "finished_at",
+    "submission_id",
+    "quiz_points_possible",
+    "kept_score",
+    "root_account_id",
+];
+
+/// The version YAML of the graded in-memory submission: [`GRADED_LEADING`]
+/// first, then column order, its times `ActiveSupport::TimeWithZone`s.
+fn loaded_version_yaml(version: Yaml, for_assignment: bool) -> String {
+    let Yaml::Hash(mut entries) = version else { unreachable!("version_yaml builds a Hash") };
+    let mut ordered = Vec::with_capacity(entries.len());
+    for name in GRADED_LEADING {
+        if *name == "submission_id" && !for_assignment {
+            continue;
+        }
+        if let Some(i) = entries.iter().position(|(k, _)| matches!(k, Yaml::Str(s) if s == name)) {
+            ordered.push(entries.remove(i));
+        }
+    }
+    ordered.extend(entries);
+    let utc = || Yaml::Object {
+        class: "ActiveSupport::TimeZone".into(),
+        ivars: vec![(Yaml::Str("name".into()), Yaml::Str("Etc/UTC".into()))],
+    };
+    let ordered = ordered
+        .into_iter()
+        .map(|(k, v)| match v {
+            Yaml::Time(t) => (
+                k,
+                Yaml::Object {
+                    class: "ActiveSupport::TimeWithZone".into(),
+                    ivars: vec![
+                        (Yaml::Str("utc".into()), Yaml::Time(t.clone())),
+                        (Yaml::Str("zone".into()), utc()),
+                        (Yaml::Str("time".into()), Yaml::Time(t)),
+                    ],
+                },
+            ),
+            v => (k, v),
+        })
+        .collect();
+    encode_version(ordered)
+}
+
+/// A quiz submission version's YAML as Psych dumps the loaded record: its
+/// top-level `TimeWithZone`s share one zone object (`&1`, then `*1`);
+/// `quiz_data`'s own times keep theirs.
+pub(super) fn encode_version(entries: Vec<(Yaml, Yaml)>) -> String {
+    use canvas_core::yaml::RubyValue as R;
+    let mut zone_written = false;
+    let out = entries
+        .into_iter()
+        .map(|(k, v)| {
+            let v = match v {
+                Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => R::Object {
+                    class,
+                    ivars: ivars
+                        .into_iter()
+                        .map(|(ik, iv)| {
+                            let iv = if matches!(&ik, Yaml::Str(s) if s == "zone") {
+                                let z = if zone_written { R::Alias(1) } else { R::Anchor(1, Box::new(iv.into())) };
+                                zone_written = true;
+                                z
+                            } else {
+                                iv.into()
+                            };
+                            (ik.into(), iv)
+                        })
+                        .collect(),
+                },
+                other => other.into(),
+            };
+            (R::from(k), v)
+        })
+        .collect();
+    yaml::encode_ruby(&R::Hash(out))
 }
 
 /// `Submission` `after_save` jobs: `touch_graders` (`Course#clear_todo_list_cache_later(:admins)`)
