@@ -264,7 +264,8 @@ fn rights(r: [bool; 5]) -> Rights {
 
 /// `require_config` and `reject_student_view_student`, plus the LTI conference placement
 /// the port doesn't model.
-async fn prologue(call: &Call) -> Result<Vec<String>, Fallback> {
+/// `require_config` and `reject_student_view_student` (the JSON 401).
+async fn prologue(call: &Call) -> Result<Result<Vec<String>, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
     let plugins: Vec<String> = gdb::enabled_conference_plugins(pool)
@@ -285,9 +286,9 @@ async fn prologue(call: &Call) -> Result<Vec<String>, Fallback> {
         return Err(Fallback("conference_selection_lti_placement enabled"));
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
-        return Err(Fallback("conferences student view"));
+        return Ok(Err(crate::routes::modules::web_unauthorized(call, true)?));
     }
-    Ok(plugins)
+    Ok(Ok(plugins))
 }
 
 fn param_text<'a>(call: &'a Call, name: &str) -> Result<Option<&'a str>, Fallback> {
@@ -315,7 +316,10 @@ async fn create_action(
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let (ctx, r) = load_ctx(&call, kind, &raw_ctx).await?;
-    let plugins = prologue(&call).await?;
+    let plugins = match prologue(&call).await? {
+        Ok(p) => p,
+        Err(res) => return Ok(res),
+    };
     if !r.create_conferences {
         return Ok(unauthorized(&call));
     }

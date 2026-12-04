@@ -85,6 +85,9 @@ async fn course_potential_collaborators_action(
     if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
         return Err(Fallback("collaborations not configured redirect"));
     }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
 
     let me = viewer_id(&call);
     let pool = call.ctx.app.db.default_pool();
@@ -175,6 +178,9 @@ async fn group_potential_collaborators_action(
     };
     if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
         return Err(Fallback("collaborations not configured redirect"));
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
     }
 
     let me = viewer_id(&call);
@@ -312,6 +318,9 @@ async fn collaborations_api_index(
             if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
                 return Err(Fallback("collaborations not configured redirect"));
             }
+            if let Some(res) = reject_student_view(&call).await? {
+                return Ok(res);
+            }
             let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
             let (read, manage, edit, del, create) = perm
                 .ask(|p| {
@@ -350,6 +359,9 @@ async fn collaborations_api_index(
             };
             if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
                 return Err(Fallback("collaborations not configured redirect"));
+            }
+            if let Some(res) = reject_student_view(&call).await? {
+                return Ok(res);
             }
             let scope = GroupScope {
                 users: me.map(UserId).into_iter().collect(),
@@ -542,6 +554,9 @@ async fn collaboration_members_action(
     if !check_collaborations_configured(&call, &collab.context_type, collab.context_id, account_id).await? {
         return Err(Fallback("collaborations not configured redirect"));
     }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
 
     // `Collaboration#set_policy` for `:read`
     let is_author = collab.user_id == Some(me);
@@ -687,6 +702,9 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
                 Ok(c) => c,
                 Err(res) => return Ok(res),
             };
+            if let Some(res) = reject_student_view(&call).await? {
+                return Ok(res);
+            }
             let ctx = ContextObj::Course(course.clone());
             check_context_english(&call, &ctx).await?;
             let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
@@ -718,6 +736,9 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
                 Ok(g) => g,
                 Err(res) => return Ok(res),
             };
+            if let Some(res) = reject_student_view(&call).await? {
+                return Ok(res);
+            }
             let scope = GroupScope {
                 users: vec![UserId(me)],
                 groups: vec![group.id],
@@ -1108,4 +1129,14 @@ pub(crate) async fn calendar_event_conferences_json(
             (c.id, v)
         })
         .collect())
+}
+
+/// `reject_student_view_student` for the JSON actions: the 401 JSON.
+async fn reject_student_view(call: &Call) -> Result<Option<Response>, Fallback> {
+    if let Some(me) = viewer_id(call)
+        && gdb::user_has_student_view_enrollment(call.ctx.app.db.default_pool(), me).await?
+    {
+        return Ok(Some(unauthorized(call)));
+    }
+    Ok(None)
 }

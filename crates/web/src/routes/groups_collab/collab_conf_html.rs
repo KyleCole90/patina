@@ -227,6 +227,8 @@ pub(crate) struct CollabContextInfo<'a> {
     /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
     pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
+    /// `reject_student_view_student`, after `require_collaborations_configured`.
+    pub student_view: bool,
 }
 
 async fn course_collaborations_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
@@ -236,9 +238,6 @@ async fn course_collaborations_page(mut req: Req, raw_course: String, headers: a
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("collaborations student view"));
-    }
     let extra = &[
         "read",
         "create_collaborations",
@@ -277,6 +276,7 @@ async fn course_collaborations_page(mut req: Req, raw_course: String, headers: a
         headers,
         unauthorized: None,
         wrap_page: Box::new(move |p| ctx.page(p)),
+        student_view: shell.fake_student(),
     };
     render_collaborations_index(&req, &shell, info).await
 }
@@ -292,9 +292,6 @@ async fn course_lti_collaborations_page(
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("collaborations student view"));
-    }
     let extra = &[
         "read",
         "create_collaborations",
@@ -305,6 +302,13 @@ async fn course_lti_collaborations_page(
         "manage_course_content_delete",
     ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    if shell.fake_student() {
+        // `require_collaborations_configured` runs first; only a plugin is modeled here
+        if gdb::enabled_collab_plugins(req.ctx.app.db.default_pool()).await?.is_empty() {
+            return Err(Fallback("collaborations student view without a plugin"));
+        }
+        return super::pages::reject_student_view_in(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), None).await;
+    }
     if !ctx.can("read") {
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
@@ -425,6 +429,9 @@ pub(crate) async fn render_collaborations_index(
         let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
         let now = req.ctx.clock.now().timestamp();
         return super::before::flash_redirect_with(key, now, &info.headers, &location, "error", &msg, false);
+    }
+    if info.student_view {
+        return super::pages::reject_student_view_in(req, shell, &info.headers, info.wrap_page, None).await;
     }
 
     if !info.can_read {
@@ -926,9 +933,6 @@ async fn course_conference_show_inner(
     }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("conferences student view"));
-    }
     if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/courses/{cid}")).await? {
         return Ok(res);
     }
@@ -941,6 +945,9 @@ async fn course_conference_show_inner(
         "manage_course_content_delete",
     ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    if shell.fake_student() {
+        return super::pages::reject_student_view_in(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), Some("conferences")).await;
+    }
     let conf = match super::before::find_id(&raw_conf)? {
         Some(id) => gdb::find_course_conference_owner(pool, cid, id).await?,
         None => None,
@@ -977,6 +984,8 @@ pub(crate) struct ConfContextInfo<'a> {
     pub can_manage_content_delete: bool,
     pub can_manage_content: bool,
     pub show_conference_alternatives: bool,
+    /// `reject_student_view_student` (after `require_config`): the request headers.
+    pub student_view: Option<axum::http::HeaderMap>,
     /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
     pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
@@ -991,9 +1000,6 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
     let shell = Shell::load(&req).await?;
     if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/courses/{cid}")).await? {
         return Ok(res);
-    }
-    if shell.fake_student() {
-        return Err(Fallback("conferences student view"));
     }
     let extra = &[
         "read",
@@ -1010,6 +1016,7 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
         .await?
         .ok_or(Fallback("course row"))?;
     let show_alt = yaml_get_bool(course_row.settings.as_deref(), "show_conference_alternatives");
+    let sv_headers = shell.fake_student().then(|| headers.clone());
     let info = ConfContextInfo {
         context_type: "Course",
         context_id: cid,
@@ -1028,6 +1035,7 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
         show_conference_alternatives: show_alt,
         unauthorized: None,
         wrap_page: Box::new(move |p| ctx.page(p)),
+        student_view: sv_headers,
     };
     render_conferences_index(&req, &shell, info).await
 }
@@ -1039,9 +1047,6 @@ async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axu
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("collaborations student view"));
-    }
     let extra = &[
         "read",
         "create_collaborations",
@@ -1074,6 +1079,7 @@ async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axu
         headers: headers.clone(),
         unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
         wrap_page: Box::new(move |p| ctx.page(p)),
+        student_view: shell.fake_student(),
     };
     render_collaborations_index(&req, &shell, info).await
 }
@@ -1085,11 +1091,15 @@ async fn group_lti_collaborations_page(mut req: Req, raw_group: String, headers:
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("collaborations student view"));
-    }
     let extra = &["read", "create_collaborations"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    if shell.fake_student() {
+        // `require_collaborations_configured` runs first; only a plugin is modeled here
+        if gdb::enabled_collab_plugins(req.ctx.app.db.default_pool()).await?.is_empty() {
+            return Err(Fallback("collaborations student view without a plugin"));
+        }
+        return super::pages::reject_student_view_in(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), None).await;
+    }
     if !ctx.can("read") {
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
         return super::pages::render_unauthorized_page(
@@ -1137,9 +1147,6 @@ async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::
     if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/groups/{gid}")).await? {
         return Ok(res);
     }
-    if shell.fake_student() {
-        return Err(Fallback("conferences student view"));
-    }
     let extra = &[
         "read",
         "create_conferences",
@@ -1162,6 +1169,7 @@ async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::
     } else {
         false
     };
+    let sv_headers = shell.fake_student().then(|| headers.clone());
     let info = ConfContextInfo {
         context_type: "Group",
         context_id: gid,
@@ -1180,6 +1188,7 @@ async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::
         show_conference_alternatives: show_alt,
         unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
         wrap_page: Box::new(move |p| ctx.page(p)),
+        student_view: sv_headers,
     };
     render_conferences_index(&req, &shell, info).await
 }
@@ -1198,9 +1207,6 @@ async fn group_conference_show_inner(
         return Err(Fallback("conference show external_url"));
     }
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("conferences student view"));
-    }
     if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &format!("/groups/{gid}")).await? {
         return Ok(res);
     }
@@ -1213,6 +1219,9 @@ async fn group_conference_show_inner(
         "manage_course_content_delete",
     ];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    if shell.fake_student() {
+        return super::pages::reject_student_view_in(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), Some("conferences")).await;
+    }
     let conf = match super::before::find_id(&raw_conf)? {
         Some(id) => gdb::find_group_conference_owner(pool, gid, id).await?,
         None => None,
@@ -1338,6 +1347,9 @@ pub(crate) async fn render_conferences_index(
     }
     if enabled_types.is_empty() {
         return Err(Fallback("conferences require_config redirect"));
+    }
+    if let Some(headers) = &info.student_view {
+        return super::pages::reject_student_view_in(req, shell, headers, info.wrap_page, Some("conferences")).await;
     }
 
     if !info.can_read {

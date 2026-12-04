@@ -110,7 +110,9 @@ fn to_rights(r: [bool; 5]) -> Rights {
     }
 }
 
-async fn check_conf_config(call: &Call) -> Result<Vec<String>, Fallback> {
+/// `require_config` and `reject_student_view_student`; `json`: the request
+/// renders the JSON 401 (an HTML refusal still goes to Rails).
+async fn check_conf_config(call: &Call, json: bool) -> Result<Result<Vec<String>, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let plugins: Vec<String> = gdb::enabled_conference_plugins(pool)
         .await?
@@ -129,10 +131,13 @@ async fn check_conf_config(call: &Call) -> Result<Vec<String>, Fallback> {
     }
     if let Some(me) = viewer_id(call) {
         if gdb::user_has_student_view_enrollment(pool, me).await? {
-            return Err(Fallback("conferences student view"));
+            if !json {
+                return Err(Fallback("conferences student view html"));
+            }
+            return Ok(Err(crate::routes::modules::web_unauthorized(call, true)?));
         }
     }
-    Ok(plugins)
+    Ok(Ok(plugins))
 }
 
 /// `WebConference#active?` (including BBB `isMeetingRunning` when timestamps
@@ -357,7 +362,10 @@ async fn serve_recording_ready(
                 Err(res) => return Ok(res),
             },
         };
-        let plugins = check_conf_config(&call).await?;
+        let plugins = match check_conf_config(&call, true).await? {
+            Ok(p) => p,
+            Err(res) => return Ok(res),
+        };
         let conf_id = local_id(&raw_conf)?;
         let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
             return Err(Fallback("recording_ready conference not found"));
@@ -463,9 +471,6 @@ async fn settings_action(
         Err(res) => return Ok(res),
     };
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("conferences student view"));
-    }
     if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &kind.path(ctx_id)).await? {
         return Ok(res);
     }
@@ -487,6 +492,12 @@ async fn settings_action(
             (cc, ce, (public, Box::new(move |p| ctx.page(p)) as Box<dyn FnOnce(page::Page) -> page::Page + Send>))
         }
     };
+    if shell.fake_student() {
+        if !req.html_format {
+            return Err(Fallback("conferences student view non-HTML"));
+        }
+        return super::pages::reject_student_view_in(&req, &shell, &headers, unauth_page.1, Some("conferences")).await;
+    }
     let conf = match super::before::find_id(&raw_conf)? {
         Some(id) => edb::find_conference_full(pool, kind.type_name(), ctx_id, id).await?,
         None => None,
@@ -569,7 +580,9 @@ async fn recording_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    check_conf_config(&call).await?;
+    if let Err(res) = check_conf_config(&call, json_req).await? {
+        return Ok(res);
+    }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback("conference not found"));
@@ -640,7 +653,9 @@ async fn delete_recording_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    check_conf_config(&call).await?;
+    if let Err(res) = check_conf_config(&call, json_req).await? {
+        return Ok(res);
+    }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback("conference not found"));
@@ -719,7 +734,9 @@ async fn destroy_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    check_conf_config(&call).await?;
+    if let Err(res) = check_conf_config(&call, json_req).await? {
+        return Ok(res);
+    }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback("conference not found"));
@@ -843,7 +860,9 @@ async fn close_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    check_conf_config(&call).await?;
+    if let Err(res) = check_conf_config(&call, crate::routes::modules::wants_json(headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()))).await? {
+        return Ok(res);
+    }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback("conference not found"));
@@ -940,7 +959,9 @@ async fn update_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    check_conf_config(&call).await?;
+    if let Err(res) = check_conf_config(&call, json_req).await? {
+        return Ok(res);
+    }
     let conf_id = local_id(&raw_id)?;
     let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
         return Err(Fallback("conference not found"));

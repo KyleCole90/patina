@@ -158,7 +158,8 @@ async fn destroy_action(
         return Err(Fallback("collaborations not configured redirect"));
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
-        return Err(Fallback("collaborations student view"));
+        // `reject_student_view_student`; only JSON reaches here
+        return crate::routes::modules::web_unauthorized(&call, true);
     }
 
     let Some(collab) = gdb::find_context_collaboration(pool, ctx_type, ctx_id, collab_id).await? else {

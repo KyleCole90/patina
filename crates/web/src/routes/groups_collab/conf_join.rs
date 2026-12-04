@@ -188,9 +188,6 @@ async fn join(
     let ctx_type = if is_course { "Course" } else { "Group" };
     let ctx_path = if is_course { format!("/courses/{ctx_id}") } else { format!("/groups/{ctx_id}") };
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("conferences student view"));
-    }
     if let Some(res) = super::before::conferences_require_config(&req, &headers, &shell.locale, &ctx_path).await? {
         return Ok(res);
     }
@@ -243,6 +240,12 @@ async fn join(
         );
         (r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, Box::new(move |p| ctx.page(p)))
     };
+    if shell.fake_student() {
+        if !req.html_format {
+            return Err(Fallback("conferences student view non-HTML"));
+        }
+        return super::pages::reject_student_view_in(&req, &shell, &headers, wrap_page, Some("conferences")).await;
+    }
 
     let row = match super::before::find_id(&raw_conf)? {
         Some(id) => gdb::find_context_conference(pool, ctx_type, ctx_id, id).await?,
