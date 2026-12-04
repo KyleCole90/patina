@@ -3,7 +3,7 @@
 //! and `Schemas::LtiConfiguration.from_internal_lti_configuration`.
 //! Only the no-overlay case: with an overlay row the caller falls back.
 
-use canvas_db::dev_keys_lti::ImsRegistration;
+use canvas_db::dev_keys_lti::{ImsRegistration, ManualConfiguration};
 use chrono::{TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
@@ -229,6 +229,31 @@ pub fn internal_lti_configuration(ims: &ImsRegistration) -> Result<Map<String, V
     put(&mut ls, "message_settings", message_settings(&config)?.as_ref());
     h.insert("launch_settings".into(), Value::Object(ls));
     Ok(h)
+}
+
+/// `Lti::ToolConfiguration#internal_lti_configuration` (every key, nil
+/// included), which `Lti::Overlay.apply_to(nil, _)` returns unchanged.
+pub fn manual_internal_lti_configuration(c: &ManualConfiguration) -> Map<String, Value> {
+    let jsonb = |t: &Option<String>| -> Value {
+        t.as_deref().map_or(Value::Null, |t| serde_json::from_str(t).expect("Postgres prints jsonb as JSON"))
+    };
+    let mut h = Map::new();
+    h.insert("title".into(), opt_str(&c.title));
+    h.insert("description".into(), opt_str(&c.description));
+    h.insert("domain".into(), opt_str(&c.domain));
+    h.insert("tool_id".into(), opt_str(&c.tool_id));
+    h.insert("privacy_level".into(), opt_str(&c.privacy_level));
+    h.insert("target_link_uri".into(), opt_str(&c.target_link_uri));
+    h.insert("oidc_initiation_url".into(), opt_str(&c.oidc_initiation_url));
+    h.insert("oidc_initiation_urls".into(), jsonb(&c.oidc_initiation_urls));
+    h.insert("public_jwk_url".into(), opt_str(&c.public_jwk_url));
+    h.insert("public_jwk".into(), jsonb(&c.public_jwk));
+    h.insert("custom_fields".into(), jsonb(&c.custom_fields));
+    h.insert("scopes".into(), c.scopes.as_ref().map_or(Value::Null, |v| json!(v)));
+    h.insert("redirect_uris".into(), c.redirect_uris.as_ref().map_or(Value::Null, |v| json!(v)));
+    h.insert("launch_settings".into(), jsonb(&c.launch_settings));
+    h.insert("placements".into(), jsonb(&c.placements));
+    h
 }
 
 /// `Schemas::LtiConfiguration.from_internal_lti_configuration`

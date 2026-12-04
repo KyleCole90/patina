@@ -266,8 +266,10 @@ impl<'a> Env<'a> {
             }
             match rows.pop() {
                 Some(row) => Ok((row.id, lti_config::from_internal(lti_config::internal_lti_configuration(&row)?)?)),
-                None if r.has_manual_configuration => Err(Fallback("LTI developer key manual configuration")),
-                None => Err(Fallback("LTI developer key registration without configuration")),
+                None => match dkl::manual_configuration(self.pool, id).await? {
+                    Some(c) => Ok((0, lti_config::from_internal(lti_config::manual_internal_lti_configuration(&c))?)),
+                    None => Err(Fallback("LTI developer key registration without configuration")),
+                },
             }
         };
         if let Some(id) = k.lti_registration_id {
