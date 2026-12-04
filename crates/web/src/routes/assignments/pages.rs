@@ -7,6 +7,7 @@
 //! - `GET /courses/:course_id/assignments/syllabus` (`assignments#syllabus`)
 //! - `GET /courses/:course_id/assignments/:assignment_id/rubric` (`assignments#rubric`)
 
+use crate::page::error_pages::ErrorAt;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -228,55 +229,31 @@ async fn record_not_found_page(
     // `show_student_view_button?`: the action is in `STUDENT_VIEW_PAGES`
     student_view_button: Option<String>,
 ) -> Result<Response, Fallback> {
-    use axum::http::header;
-    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    // `send_broken_content!` reads the referer
-    if hv(header::REFERER).is_some() {
-        return Err(Fallback("assignments HTML 404 error page referer"));
-    }
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("assignments HTML 404 error page session state"));
-    }
-    let accept = hv(header::ACCEPT).unwrap_or("*/*");
-    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
-        return Err(Fallback("assignments HTML 404 error page format"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
-    let now_ts = req.ctx.clock.now().timestamp();
-    let mut sess = match req.ctx.session {
-        Some(_) => crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(
-            key,
-            headers,
-            now_ts,
-            req.ctx.session_expire_after,
-        ),
-        None => crate::routes::auth::session_cookie::SessionHash::default(),
-    };
-    let mut env = Map::new();
-    env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
-    let mut p = ctx.page(Page {
-        title: Some("Page Not Found".into()),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        env,
+    use crate::page::error_pages::{NotFound, render_not_found};
+    let nf = NotFound {
+        layout: Some(Box::new(move |p| ctx.page(Page { student_view_button, ..p }))),
         active_tab: Some("assignments"),
-        student_view_button,
-        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
-        ..Page::default()
-    });
-    // `clear_crumbs`
-    p.crumbs.clear();
-    p.crumb_ids.clear();
-    p.context_crumbs = 0;
-    let mut res = page::render(req, shell, p).await?;
-    *res.status_mut() = axum::http::StatusCode::NOT_FOUND;
-    sess.delete("flash");
-    let h = res.headers_mut();
-    // the rescue renders outside the action's caching headers
-    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
-    h.remove(header::PRAGMA);
-    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
-    Ok(res)
+        ..NotFound::default()
+    };
+    render_not_found(req, Some(shell), headers, nf).await
+}
+
+/// [`record_not_found_page`] for `edit`, which runs `rce_js_env` before its
+/// `find` (`ctx` loaded with `manage_files_add` and `manage_files_edit`).
+async fn edit_not_found_page(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    use crate::page::error_pages::{NotFound, render_not_found};
+    // `setup_active_tab` may pick `quizzes`
+    if req.params.has("quiz_lti") {
+        return Err(Fallback("assignments#edit 404 quiz_lti"));
+    }
+    let env = crate::routes::discussions::pages::rce_env_for_course(req, shell, &ctx, ctx.course.id).await?;
+    let nf = NotFound { layout: Some(Box::new(move |p| ctx.page(p))), active_tab: Some("assignments"), env };
+    render_not_found(req, Some(shell), headers, nf).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4686,10 +4663,10 @@ async fn edit_assignment_inner(
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Err(Fallback("assignments HTML 404 error page"));
+        return edit_not_found_page(&req, &shell, ctx, &headers).await;
     };
     if asg.workflow_state == "deleted" {
-        return Err(Fallback("assignments HTML 404 error page"));
+        return edit_not_found_page(&req, &shell, ctx, &headers).await;
     }
 
     let can_update = assignment_perm(&req, &shell, course_id, asg.id, "update").await?;
@@ -6345,10 +6322,10 @@ async fn rubric_inner(
     let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(asg_page) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Err(Fallback("assignments HTML 404 error page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course_id, Some("assignments"))));
     };
     if asg_page.workflow_state == "deleted" {
-        return Err(Fallback("assignments HTML 404 error page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course_id, Some("assignments"))));
     }
     let can_read = assignment_perm(&req, &shell, course_id, asg_id, "read").await?;
     if !can_read {
