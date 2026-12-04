@@ -605,6 +605,7 @@ pub async fn finalize_outcome_import(
 }
 
 /// `OutcomeProficiency.find_or_create_default!(context)` (`app/models/outcome_proficiency.rb:108`).
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn find_or_create_default_outcome_proficiency(
     pool: &PgPool,
     context_type: &str,
@@ -874,6 +875,7 @@ pub async fn user_name_and_uuid(
 
 // ---- OutcomeCalculationMethod default & HTML Outcomes views ----
 
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn find_or_create_default_outcome_calculation_method(
     pool: &PgPool,
     context_type: &str,

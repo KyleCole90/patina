@@ -69,6 +69,7 @@ pub async fn sis_for(
 /// `last_request_at` (Authlogic's `last_request_at_threshold`, 10 minutes):
 /// a row last seen at least 10 minutes ago gets `now`. A NULL
 /// `last_request_at` stays NULL, as Rails' `update_all` condition leaves it.
+// write-safety: Rails' rerun finds the row fresh and skips its own
 pub async fn touch_last_request_at(
     pool: &PgPool,
     id: i64,

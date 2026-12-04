@@ -171,6 +171,7 @@ pub async fn folder_exists_in_context(
 }
 
 /// Ensures at least one active root folder exists for `context` (`Folder.root_folders(context)`).
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_root_folder(
     pool: &PgPool,
     context_type: &str,
@@ -308,6 +309,7 @@ pub async fn set_progress_delayed_job_id(
     Ok(())
 }
 
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_dummy_root_account(pool: &PgPool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id = 0)")
         .fetch_one(pool)

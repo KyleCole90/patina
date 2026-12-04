@@ -81,6 +81,7 @@ pub async fn binding_state(
 /// `User-Generated` developer key's id, creating `Account.site_admin`, the key,
 /// its `on` site-admin binding, and the `User-Generated_developer_key_id`
 /// setting when missing.
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_default(
     pool: &PgPool,
     api_key: &str,

@@ -685,6 +685,7 @@ pub async fn any_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error>
 }
 
 /// Find the first active assignment group for a course, or create the default `"Assignments"` group.
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_default_assignment_group(
     pool: &PgPool,
     course_id: i64,
@@ -696,6 +697,7 @@ pub async fn ensure_default_assignment_group(
 
 /// [`ensure_default_assignment_group`] with the group's translated name and
 /// `default_assignment_name` (the name itself outside English).
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_default_assignment_group_named(
     pool: &PgPool,
     course_id: i64,

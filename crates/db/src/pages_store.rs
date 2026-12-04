@@ -186,6 +186,7 @@ pub async fn find_wiki(pool: &PgPool, id: i64) -> Result<Option<WikiRow>, sqlx::
 }
 
 /// `Wiki.wiki_for_context(context)`: returns existing wiki or creates one and links it.
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_wiki_for_context(
     pool: &PgPool,
     context_type: &str,

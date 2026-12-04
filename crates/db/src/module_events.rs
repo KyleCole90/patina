@@ -200,6 +200,7 @@ pub async fn concluded_user_ids(pool: &sqlx::PgPool, course_id: i64, user_ids: &
 }
 
 /// `progression.update_column(:current, true)`.
+// write-safety: Rails' rerun finds the progression current
 pub async fn mark_progression_current(pool: &sqlx::PgPool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.context_module_progressions SET current = TRUE WHERE id = $1 AND current IS NOT TRUE")
         .bind(id)

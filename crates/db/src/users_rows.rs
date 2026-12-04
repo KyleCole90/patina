@@ -83,6 +83,7 @@ pub async fn update_user_preferences(
         .map(drop)
 }
 
+// write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
         .bind(now)
@@ -3280,6 +3281,7 @@ pub async fn user_only_student_or_observer_in_root(
     Ok(!has_other_role)
 }
 
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn get_or_create_profile_pics_folder(
     pool: &PgPool,
     user_id: i64,

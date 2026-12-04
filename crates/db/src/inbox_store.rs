@@ -286,6 +286,7 @@ pub async fn shard_count(pool: &PgPool) -> Result<i64, Error> {
 }
 
 /// Reset `users.unread_conversations_count` if out of sync with visible unread CPs.
+// write-safety: a recount; Rails' rerun finds the counter in sync
 pub async fn reset_unread_conversations_counter(pool: &PgPool, user_id: i64) -> Result<(), Error> {
     let unread: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM public.conversation_participants \

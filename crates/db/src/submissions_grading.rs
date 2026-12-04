@@ -887,6 +887,7 @@ pub async fn load_submission_any_state(
 
 /// Find or create a `Submission` matching `AbstractAssignment#find_or_create_submission`
 /// (with `anonymous_id` and `lti_id` populated).
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn find_or_create_submission_full(
     pool: &PgPool,
     course_id: i64,
@@ -2572,6 +2573,7 @@ async fn save_submission_with_callbacks(
         let was_posted = before.posted_at.is_some();
         let now_posted = sub.posted_at.is_some();
         if now_posted && !was_posted {
+            // write-safety: `skip_updating_timestamp` skips the branch that falls back
             post_submissions(
                 pool,
                 asg.id,
@@ -3803,6 +3805,7 @@ pub async fn post_submission_for_comment(
         crate::submission_callbacks::touch_user(pool, sub.user_id, now).await?;
     }
 
+    // write-safety: `skip_updating_timestamp` skips the branch that falls back
     post_submissions_with(
         pool,
         assignment_id,
@@ -5072,6 +5075,21 @@ async fn check_quiz_sync(pool: &PgPool, qs_id: i64) -> Result<(), GradeError> {
     if data.contains('<') || data.contains('&') || data.contains('>') {
         return Err(GradeError::Fallback("grade_student quiz essay html"));
     }
+    // the version YAML [`sync_quiz_submission_score`] rewrites after the grade's writes
+    let versions: Vec<String> = sqlx::query_scalar(
+        "SELECT yaml FROM public.versions
+         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1
+         ORDER BY number DESC",
+    )
+    .bind(qs_id)
+    .fetch_all(pool)
+    .await?;
+    for (k, y) in versions.iter().enumerate() {
+        let d = canvas_core::yaml::decode(y).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
+        if k == 0 && d.get("score").and_then(|v| v.as_f64()).is_none() {
+            return Err(GradeError::Fallback("quiz submission version without score"));
+        }
+    }
     Ok(())
 }
 
@@ -5140,9 +5158,10 @@ async fn sync_quiz_submission_score(
     let Some((version_id, version_yaml)) = versions.first().cloned() else {
         return Ok(());
     };
-    let doc = canvas_core::yaml::decode(&version_yaml)
-        .map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
+    // write-safety: `check_quiz_sync` refused this before the first write
+    let doc = canvas_core::yaml::decode(&version_yaml).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
     let num = |d: &Y, k: &str| d.get(k).and_then(|v| v.as_f64());
+    // write-safety: `check_quiz_sync` refused this before the first write
     let old_score = num(&doc, "score").ok_or(GradeError::Fallback("quiz submission version without score"))?;
     let old_fudge = num(&doc, "fudge_points").unwrap_or(0.0);
     let new_fudge = final_score - (old_score - old_fudge);
@@ -5160,6 +5179,7 @@ async fn sync_quiz_submission_score(
             scores.push((a.into(), final_score));
         }
         for (_, y) in versions.iter().filter(|(id, _)| *id != version_id) {
+            // write-safety: `check_quiz_sync` refused this before the first write
             let d = canvas_core::yaml::decode(y).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
             let a = d.get("attempt").and_then(|v| v.as_i64()).unwrap_or(0);
             if !scores.iter().any(|(x, _)| *x == a) {
@@ -5414,6 +5434,7 @@ async fn potential_submissions_by_type(
 /// `ContentParticipation.add_missing_content_participation_items` then
 /// `mark_all_as_read_for_user`. `Ok(false)` when the user has no
 /// `ContentParticipationCount` row for the course (Rails raises on `nil`).
+// write-safety: marks participations read; Rails' rerun finds them read
 pub async fn clear_unread_submissions(
     pool: &PgPool,
     course_id: i64,

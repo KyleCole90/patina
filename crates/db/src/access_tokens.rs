@@ -34,6 +34,7 @@ pub async fn find_by_crypted(
 
 /// `AccessToken#used!`: at most one write per 10 minutes, and none when
 /// another request already moved `last_used_at`.
+// write-safety: Rails' rerun finds `last_used_at` fresh and skips its own
 pub async fn touch(
     pool: &PgPool,
     token: &AccessToken,

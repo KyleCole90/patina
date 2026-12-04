@@ -1817,6 +1817,7 @@ pub async fn upsert_enrollment_state(
     .map(drop)
 }
 
+// write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(conn: &mut PgConnection, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)

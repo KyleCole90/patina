@@ -1025,6 +1025,7 @@ pub async fn delete_user_preference(
 // Read-state writes (content_participations, viewed_submission_comments, stream_item_instances)
 // ---------------------------------------------------------------------------
 
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn find_or_create_submission_minimal(
     pool: &PgPool,
     course_id: i64,
@@ -1129,6 +1130,7 @@ pub async fn participate_submission(
 /// [`participate_submission`] with the unread count a new count row starts
 /// from, when the caller counted it before its own writes (`None`: count now).
 #[allow(clippy::too_many_arguments)]
+// write-safety: moves the participation to the asked state; Rails' rerun finds it there and changes nothing
 pub async fn participate_submission_counted(
     pool: &PgPool,
     submission_id: i64,
@@ -1506,6 +1508,7 @@ pub async fn peer_review_notification_exists(pool: &PgPool) -> Result<bool, sqlx
 
 /// Finds or creates `<user root folder>/Submissions/<course.name>` matching
 /// `User#submissions_folder(for_course)`.
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_user_submissions_folder(
     pool: &PgPool,
     user_id: i64,

@@ -589,6 +589,7 @@ pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, n
 }
 
 /// `Folder.get_or_create_root_folder_for(context, name)`
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn get_or_create_root_folder(
     pool: &PgPool,
     context_type: &str,
@@ -654,6 +655,7 @@ pub async fn get_or_create_root_folder(
 /// with that name, else a new one under `my files` (`create!`:
 /// acts_as_list's bottom position among the siblings, root account 0, and
 /// `touch_context` on the user).
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn user_default_folder(pool: &PgPool, user_id: i64, name: &str, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM public.folders
@@ -688,6 +690,7 @@ pub async fn user_default_folder(pool: &PgPool, user_id: i64, name: &str, now: N
 }
 
 /// `Folder.unfiled_folder(context)`
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn get_or_create_unfiled_folder(
     pool: &PgPool,
     context_type: &str,
@@ -736,6 +739,7 @@ pub async fn get_or_create_unfiled_folder(
 }
 
 /// `Folder.unique_folder(context, unique_type, default_name)`
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn get_or_create_unique_folder(
     pool: &PgPool,
     context_type: &str,
@@ -800,6 +804,7 @@ pub async fn get_or_create_unique_folder(
 }
 
 /// `Folder.assert_path(path, context)`
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn assert_folder_path(
     pool: &PgPool,
     context_type: &str,

@@ -8,6 +8,7 @@ use sqlx::PgPool;
 
 use crate::grade_calculator::f64_to_dec;
 
+// write-safety: a recomputation from the same rows; Rails' rerun writes the same statistics
 pub async fn update(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     let root_account_id: Option<i64> = sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
         .bind(course_id)

@@ -44,6 +44,7 @@ pub async fn special(pool: &PgPool, kind: &str) -> Result<Option<Account>, sqlx:
 /// setting naming a missing account gives `None`. The setting's unique name
 /// index is the guard Rails relies on, so a setting another process wrote
 /// first rolls this transaction back instead of leaving a second account.
+// write-safety: `Account.get_special_account`; Rails' rerun finds the account
 pub async fn ensure_special(
     pool: &PgPool,
     kind: &str,

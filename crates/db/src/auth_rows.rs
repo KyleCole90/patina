@@ -242,6 +242,7 @@ pub async fn user_is_fake_student(pool: &PgPool, user_id: i64) -> Result<bool, s
     .await
 }
 
+// write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
         .bind(user_id)
@@ -1903,6 +1904,7 @@ pub async fn active_pseudonyms_by_position(
 /// `TermsOfService.ensure_terms_for_account`: the root account's row (any
 /// `workflow_state`, as `has_one :terms_of_service` reads it), created with
 /// the default type when there is none. Returns (terms_type, passive).
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_terms_of_service(
     pool: &PgPool,
     account_id: i64,
