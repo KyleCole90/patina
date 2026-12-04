@@ -2,6 +2,7 @@
 //! handle still goes to Rails, so a route only takes what it ports.
 
 mod accessibility;
+mod action_not_found;
 mod accounts;
 mod assignments;
 pub(crate) mod calendar;
@@ -67,6 +68,7 @@ pub fn table() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/features/flags/{feature}", ported(get(ff::course_show)))
         .route("/api/v1/users/{user_id}/features/flags/{feature}", ported(get(ff::user_show)))
         .merge(chrome::routes())
+        .merge(action_not_found::routes())
         .merge(calendar::routes())
         .merge(courses::routes())
         .merge(dashboard::routes())
