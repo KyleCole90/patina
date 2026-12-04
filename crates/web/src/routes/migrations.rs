@@ -16,6 +16,7 @@ mod import_page;
 mod master_courses;
 mod migration_issues;
 mod user_exports_page;
+mod web_zip_exports;
 
 use std::collections::BTreeSet;
 
@@ -62,6 +63,7 @@ pub fn routes() -> Router<AppState> {
         .merge(content_exports::routes())
         .merge(master_courses::routes())
         .merge(epub_exports::routes())
+        .merge(web_zip_exports::routes())
         .merge(content_shares::routes())
         .merge(import_page::routes())
 }
