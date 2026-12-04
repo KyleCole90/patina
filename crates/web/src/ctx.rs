@@ -251,25 +251,13 @@ impl Ctx {
         let pool = app.db.default_pool();
 
         let domain_root_account = match test.domain_root_account {
+            // `Account.find(id)` in the harness's `default_domain_root_account`
             Some(id) => accounts::find(pool, id)
                 .await?
-                .ok_or(CtxError::Unsupported("Account.default creation"))?,
-            None => match accounts::special(pool, "default").await? {
-                Some(a) => a,
-                None if app.test_mode => {
-                    accounts::ensure_special(
-                        pool,
-                        "default",
-                        "Default Account",
-                        &random_alnum(40),
-                        &random_alnum(40),
-                        clock.now_naive(),
-                    )
-                    .await?
-                    .ok_or(CtxError::Unsupported("default_account_id names a missing account"))?
-                }
-                None => return Err(CtxError::Unsupported("Account.default creation")),
-            },
+                .ok_or(CtxError::Unsupported("test domain root account missing"))?,
+            None => crate::site_admin::default_at(app, clock.now_naive())
+                .await
+                .map_err(|f| CtxError::Unsupported(f.0))?,
         };
         // Every Rails action reads `Account.site_admin` before its own
         // before_actions, so a missing Site Admin exists once any request ran.
@@ -277,6 +265,14 @@ impl Ctx {
             crate::site_admin::account_at(app, clock.now_naive())
                 .await
                 .map_err(|f| CtxError::Unsupported(f.0))?;
+            // `load_account`: `request.host_with_port != HostUrl.context_host`
+            // asks `HostUrl.is_file_host?`, which reads `Account.default`
+            let default_host = test.test_host.unwrap_or("localhost");
+            if host_with_port(parts) != default_host {
+                crate::site_admin::default_at(app, clock.now_naive())
+                    .await
+                    .map_err(|f| CtxError::Unsupported(f.0))?;
+            }
         }
 
         let raw_session_cookie = cookie(&parts.headers, session::COOKIE);
@@ -518,6 +514,14 @@ fn random() -> [u8; csrf::TOKEN_LEN] {
     let mut b = [0; csrf::TOKEN_LEN];
     getrandom::fill(&mut b).expect("OS randomness");
     b
+}
+
+/// `request.host_with_port`: the Host header without the scheme's default port.
+fn host_with_port(parts: &Parts) -> &str {
+    let host = parts.headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let https = parts.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
+    let default_port = if https { ":443" } else { ":80" };
+    host.strip_suffix(default_port).unwrap_or(host)
 }
 
 pub(crate) fn random_alnum(len: usize) -> String {
