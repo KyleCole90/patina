@@ -154,6 +154,46 @@ pub async fn exception_page(
     meta_headers: &'static str,
     path_parameters: &'static [(&'static str, &'static str)],
 ) -> Response {
+    let raise = crate::after_write::PageRaise {
+        class: class.to_string(),
+        message,
+        meta_headers: meta_headers.to_string(),
+        team: "unknown".to_string(),
+        in_context: false,
+    };
+    raised_page(app, parts, body, raise, path_parameters).await
+}
+
+/// [`crate::api::Fallback::RAISED`]: the 500 Rails answers for the exception
+/// the handler noted, `rescue_action_in_api`'s on /api/, else the page's.
+pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body) -> Response {
+    let raise = crate::after_write::page_raise(&parts);
+    let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
+        return crate::after_write::respond(app, &parts, body).await;
+    };
+    if raise.in_context {
+        // the page carries the context's `js_env`, which this one lacks
+        return crate::proxy::forward_parts(app, parts, body, "500 page in a context").await;
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        use axum::response::IntoResponse;
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let mut res = raised_page(app.clone(), parts, bytes, raise, &[]).await;
+    // the rescue renders on a fresh response: `no-cache`, no `Pragma`
+    res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    res.headers_mut().remove(header::PRAGMA);
+    res
+}
+
+async fn raised_page(
+    app: AppState,
+    parts: Parts,
+    body: Bytes,
+    raise: crate::after_write::PageRaise,
+    path_parameters: &'static [(&'static str, &'static str)],
+) -> Response {
+    let crate::after_write::PageRaise { class, message, meta_headers, team, .. } = raise;
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     if h("accept").is_some_and(|a| a.starts_with("text/plain")) {
@@ -172,16 +212,16 @@ pub async fn exception_page(
                 path_parameters.to_vec()
             };
             let raised = crate::api::error_report::Raised {
-                class,
+                class: &class,
                 message: &message,
                 response_code: 500,
-                meta_headers,
+                meta_headers: &meta_headers,
                 path_parameters: &path_parameters,
                 request_parameters: &request_parameters,
                 json: json_request,
             };
             let rcid = crate::api::error_report::request_context_id();
-            let id = crate::api::error_report::log(&req.ctx, &parts2, &raised, &rcid).await?;
+            let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
             let mut res = crate::api::Encoding::default().render(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": "500 Internal Server Error" }),
@@ -245,16 +285,16 @@ pub async fn exception_page(
             path_parameters.to_vec()
         };
         let raised = crate::api::error_report::Raised {
-            class,
+            class: &class,
             message: &message,
             response_code: 500,
-            meta_headers,
+            meta_headers: &meta_headers,
             path_parameters: &path_parameters,
             request_parameters: &request_parameters,
             json: json_request,
         };
         let rcid = crate::api::error_report::request_context_id();
-        let id = crate::api::error_report::log(&req.ctx, &parts2, &raised, &rcid).await?;
+        let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
         let Some(key) = req.ctx.app.cookie_key.as_ref() else {
             return Err(Fallback("no session cookie key"));
         };

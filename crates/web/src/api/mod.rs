@@ -77,6 +77,19 @@ impl Fallback {
         Fallback::UNAUTHORIZED
     }
 
+    /// Rails raises here before any write ([`Fallback::raised`]).
+    pub const RAISED: Fallback = Fallback("raised before a write");
+
+    /// An exception Rails raises on the same input, before any write:
+    /// `rescue_action_in_public`'s `ErrorReport` and 500, answered by Rust
+    /// (`rescue_action_in_api` on /api/, else `render_rescue_action`).
+    pub fn raised(class: &'static str, message: String) -> Fallback {
+        tracing::info!(class, message, "raised before a write");
+        let e = crate::after_write::RubyError { class, message };
+        crate::after_write::note_error(&e, &e);
+        Fallback::RAISED
+    }
+
     /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
     pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
         tracing::error!(error = ?e, "error after a write");

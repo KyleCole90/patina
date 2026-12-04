@@ -180,6 +180,47 @@ fn glob(pat: &str, path: &str) -> bool {
     }
 }
 
+/// The report's `meta_headers` at the raise and the owning team.
+fn meta_and_team(parts: &Parts, path_params: &[(String, String)], no_context: bool) -> (String, String) {
+    let rc = parts
+        .extensions
+        .get::<crate::request_context::RequestContext>();
+    let mut meta = rc.map(|rc| rc.meta()).unwrap_or_default();
+    if !no_context {
+        meta.push_str(&context_meta(path_params));
+    }
+    let controller = path_params
+        .iter()
+        .find(|(k, _)| k == "controller")
+        .map_or("", |(_, v)| v.as_str());
+    (meta, team(controller))
+}
+
+/// What [`crate::api::Fallback::raised`] noted, for Rails' 500 page.
+pub(crate) struct PageRaise {
+    pub class: String,
+    pub message: String,
+    pub meta_headers: String,
+    pub team: String,
+    /// The route names a context (`get_context`), whose 500 page Rails
+    /// renders with that context's `js_env`.
+    pub in_context: bool,
+}
+
+pub(crate) fn page_raise(parts: &Parts) -> Option<PageRaise> {
+    let (raised, no_context) = STATE
+        .try_with(|s| {
+            let s = s.borrow();
+            (s.raised.clone(), s.no_context)
+        })
+        .ok()?;
+    let (class, message) = raised?;
+    let path_params = error_report::route_path_parameters(parts);
+    let (meta_headers, team) = meta_and_team(parts, &path_params, no_context);
+    let in_context = !context_meta(&path_params).is_empty();
+    Some(PageRaise { class, message, meta_headers, team, in_context })
+}
+
 /// `@context` from the route (`get_context`'s params): `t=…;i=…;`.
 fn context_meta(path_params: &[(String, String)]) -> String {
     for (k, t) in [
@@ -247,14 +288,7 @@ async fn report(
         .extensions
         .get::<crate::request_context::RequestContext>();
     let path_params = error_report::route_path_parameters(parts);
-    let mut meta = rc.map(|rc| rc.meta()).unwrap_or_default();
-    if !no_context {
-        meta.push_str(&context_meta(&path_params));
-    }
-    let controller = path_params
-        .iter()
-        .find(|(k, _)| k == "controller")
-        .map_or("", |(_, v)| v.as_str());
+    let (meta, team) = meta_and_team(parts, &path_params, no_context);
     let form = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -296,7 +330,7 @@ async fn report(
         parts,
         &raised,
         &request_context_id,
-        &team(controller),
+        &team,
     )
     .await
     .map(Some)
