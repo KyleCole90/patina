@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Run a build command while holding one of $CARGO_SLOTS shared build slots.
 #   rust/scripts/cargo-slot.sh nice mise exec rust@stable -- cargo build ...
-# Each canvas-web build takes about 4 GB. In wave 12, 16 builds at once used
-# 66 GB, and the machine thrashed through 120 GB of zram swap. The commit
+# Each canvas-web build peaks at 9-12 GB of rustc RSS (measured Dec 2026);
+# 6 at once pushed the 128 GB box into heavy zram swap, so the default is 4. The commit
 # guard doesn't go through here, so queued commits never wait on workers.
-n=${CARGO_SLOTS:-6}
+n=${CARGO_SLOTS:-4}
 dir=/scratch/cargo/slots
 mkdir -p "$dir"
 while :; do
