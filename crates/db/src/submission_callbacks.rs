@@ -10,6 +10,11 @@ use sqlx::PgPool;
 
 use crate::submissions_grading::SubmissionFullRow;
 
+/// `on_update_send_to_streams`' condition: graded in the last 5 minutes.
+pub fn sends_to_stream(sub: &SubmissionFullRow, now: NaiveDateTime) -> bool {
+    sub.graded_at.is_some_and(|g| g > now - Duration::minutes(5)) && sub.workflow_state != "deleted"
+}
+
 /// `on_update_send_to_streams { user_id if graded_at > 5.minutes.ago }`:
 /// `StreamItem.generate_all(submission, [user_id])`. `leading` is the
 /// in-memory attribute order (see `SubmissionFullRow::loaded_ruby_entries`).
@@ -19,7 +24,7 @@ pub async fn send_to_stream(
     leading: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    if !sub.graded_at.is_some_and(|g| g > now - Duration::minutes(5)) || sub.workflow_state == "deleted" {
+    if !sends_to_stream(sub, now) {
         return Ok(());
     }
     let course_id = sub.course_id;
