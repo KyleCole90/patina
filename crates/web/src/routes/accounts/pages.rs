@@ -324,8 +324,7 @@ async fn calendar_settings_page(mut req: Req, account_raw: String, headers: axum
     let mut prefs_entries: Vec<(canvas_core::yaml::Value, canvas_core::yaml::Value)> =
         match prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
             None => Vec::new(),
-            Some(s) => match canvas_core::yaml::decode(s)
-                .map_err(|_| Fallback("unparseable user preferences YAML"))?
+            Some(s) => match crate::api::raised::yaml(s)?
             {
                 canvas_core::yaml::Value::Nil => Vec::new(),
                 canvas_core::yaml::Value::Hash(e)
@@ -1532,7 +1531,7 @@ fn report_datetime_string(t: chrono::NaiveDateTime, now: chrono::NaiveDateTime) 
 fn report_extra_text(params: Option<&str>) -> Result<Option<String>, Fallback> {
     use canvas_core::yaml::Value as Y;
     let Some(text) = params else { return Ok(None) };
-    let v = canvas_core::yaml::decode(text).map_err(|_| Fallback("reports_tab report parameters"))?;
+    let v = crate::api::raised::yaml(text)?;
     let entries = match v {
         Y::Hash(e) | Y::HashWithIndifferentAccess(e) => e,
         Y::Nil => return Ok(None),
@@ -1760,7 +1759,7 @@ async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<
     let ser = |raw: Option<&str>| -> Result<Value, Fallback> {
         match raw.filter(|r| !r.trim().is_empty()) {
             None => Ok(Value::Null),
-            Some(r) => sis_yaml_json(&canvas_core::yaml::decode(r).map_err(|_| Fallback("sis_import json yaml"))?),
+            Some(r) => sis_yaml_json(&crate::api::raised::yaml(r)?),
         }
     };
     let options = match ser(b.options.as_deref())? {

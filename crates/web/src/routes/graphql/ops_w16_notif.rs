@@ -128,7 +128,7 @@ impl Prefs {
     fn parse(raw: Option<&str>) -> Result<Self, Fallback> {
         let entries = match raw.filter(|s| !s.trim().is_empty()) {
             None => vec![],
-            Some(s) => match yaml::decode(s).map_err(|_| Fallback("graphql: notification prefs yaml"))? {
+            Some(s) => match crate::api::raised::yaml(s)? {
                 YVal::Nil => vec![],
                 YVal::Hash(e) => e,
                 _ => return Err(Fallback("graphql: notification prefs yaml shape")),
@@ -258,7 +258,7 @@ async fn push_enabled(req: &GqlRequest) -> Result<bool, Fallback> {
         .ok_or(Fallback("graphql: notification preferences root account"))?;
     let parsed = match settings.as_deref().filter(|s| !s.trim().is_empty()) {
         None => YVal::Nil,
-        Some(s) => yaml::decode(s).map_err(|_| Fallback("graphql: account settings yaml"))?,
+        Some(s) => crate::api::raised::yaml(s)?,
     };
     match parsed.get("enable_push_notifications") {
         None | Some(YVal::Nil) | Some(YVal::Bool(true)) => Ok(true),
@@ -404,7 +404,7 @@ async fn update(req: &GqlRequest) -> Outcome {
         let (settings, _) = db::account_settings_and_locale(pool, root_id).await.map_err(db_err)?.ok_or(db_err(()))?;
         let parsed = match settings.as_deref().filter(|s| !s.trim().is_empty()) {
             None => YVal::Nil,
-            Some(s) => yaml::decode(s).map_err(|_| Fallback("graphql: account settings yaml"))?,
+            Some(s) => crate::api::raised::yaml(s)?,
         };
         let allowed = match parsed.get("allow_sending_scores_in_emails") {
             Some(YVal::Bool(false)) => false,

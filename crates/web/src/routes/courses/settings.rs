@@ -792,7 +792,7 @@ pub(crate) fn resolve_inherited_bool(
         if !raw.contains(key) {
             continue;
         }
-        let doc = yaml::decode(raw).map_err(|_| Fallback("account settings YAML"))?;
+        let doc = crate::api::raised::yaml(raw)?;
         let Some(entry) = doc.get(key) else {
             continue;
         };
@@ -828,7 +828,7 @@ fn resolve_inherited_str(
         if !raw.contains(key) {
             continue;
         }
-        let doc = yaml::decode(raw).map_err(|_| Fallback("account settings YAML"))?;
+        let doc = crate::api::raised::yaml(raw)?;
         let Some(entry) = doc.get(key) else {
             continue;
         };

@@ -1214,8 +1214,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         }
         let mut out = Vec::with_capacity(alert_rows.len());
         for a in alert_rows {
-            let parsed = yaml::decode(&a.recipients)
-                .map_err(|_| Fallback("courses#settings alert recipients yaml"))?;
+            let parsed = crate::api::raised::yaml(&a.recipients)?;
             let items = match parsed {
                 YamlVal::Array(arr) => arr,
                 YamlVal::Nil => vec![],

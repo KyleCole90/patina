@@ -293,7 +293,7 @@ pub fn parse_raw_data(raw: &str) -> Result<Value, Fallback> {
     if trimmed.starts_with('{') {
         serde_json::from_str(trimmed).map_err(|_| Fallback("unparseable tool_proxy JSON raw_data"))
     } else {
-        let val = yaml::decode(trimmed).map_err(|_| Fallback("unparseable tool_proxy YAML raw_data"))?;
+        let val = crate::api::raised::yaml(trimmed)?;
         Ok(yaml_to_json(&val))
     }
 }
@@ -952,7 +952,7 @@ async fn tcp_show_action(
 
     if let Some(ref custom) = matched_tcp {
         if let Some(raw_svcs) = custom.services.as_deref().filter(|s| !s.trim().is_empty()) {
-            let val = yaml::decode(raw_svcs).map_err(|_| Fallback("tcp services yaml"))?;
+            let val = crate::api::raised::yaml(raw_svcs)?;
             if let Value::Array(arr) = yaml_to_json(&val) {
                 for item in arr {
                     if let Value::Object(m) = item {
@@ -985,7 +985,7 @@ async fn tcp_show_action(
 
     if let Some(ref custom) = matched_tcp {
         if let Some(raw_caps) = custom.capabilities.as_deref().filter(|s| !s.trim().is_empty()) {
-            let val = yaml::decode(raw_caps).map_err(|_| Fallback("tcp capabilities yaml"))?;
+            let val = crate::api::raised::yaml(raw_caps)?;
             if let Value::Array(arr) = yaml_to_json(&val) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -1684,7 +1684,7 @@ async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) 
     // `@tool_proxy.update?`
     let payload = match tp.update_payload.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => return Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#)),
-        Some(text) => yaml::decode(text).map_err(|_| Fallback("accept_update unparseable update_payload"))?,
+        Some(text) => crate::api::raised::yaml(text)?,
     };
     if payload.as_hash().is_none_or(|h| h.is_empty()) {
         return Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#));
@@ -2098,7 +2098,7 @@ async fn dismiss_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64)
     // `@tool_proxy.update_payload[:acknowledgement_url]`
     let payload = match tp.update_payload.as_deref() {
         None => return tool_proxy_raise(e, parts, &ctx, "dismiss_update", "NoMethodError", "undefined method '[]' for nil").await,
-        Some(text) if text.starts_with("---") => yaml::decode(text).map_err(|_| Fallback("dismiss_update unparseable update_payload"))?,
+        Some(text) if text.starts_with("---") => crate::api::raised::yaml(text)?,
         Some(_) => return Err(Fallback("dismiss_update non-YAML update_payload")),
     };
     // a plain Hash answers the symbol key, an indifferent one the string key

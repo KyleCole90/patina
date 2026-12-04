@@ -17,7 +17,7 @@ use axum::Router;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use canvas_core::id::GlobalId;
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::dashboard_rows as db;
 use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
@@ -421,7 +421,7 @@ pub(crate) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    match yaml::decode(s).map_err(|_| Fallback("unparseable user preferences YAML"))? {
+    match crate::api::raised::yaml(s)? {
         Yaml::Nil => Ok(vec![]),
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         _ => Err(Fallback("non-hash user preferences")),
@@ -484,7 +484,7 @@ pub(crate) async fn read_pref_map(
             let Some(raw) = row.value.filter(|v| !v.trim().is_empty()) else {
                 return Ok(Map::new());
             };
-            let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))?;
+            let parsed = crate::api::raised::yaml(&raw)?;
             if parsed == Yaml::Nil {
                 return Ok(Map::new());
             }
@@ -511,7 +511,7 @@ pub(crate) async fn read_all_nicknames(
                     .parse()
                     .map_err(|_| Fallback("non-numeric nickname sub_key"))?;
                 if let Some(raw) = row.value.as_deref().filter(|v| !v.trim().is_empty()) {
-                    let y = yaml::decode(raw).map_err(|_| Fallback("unparseable nickname YAML"))?;
+                    let y = crate::api::raised::yaml(raw)?;
                     if let Yaml::Str(name) = y {
                         map.insert(cid, name);
                     }

@@ -1206,7 +1206,7 @@ fn merge_bbb_settings_yaml(
 ) -> Result<String, Fallback> {
     let mut entries: Vec<(RubyValue, RubyValue)> = match raw.filter(|r| !r.trim().is_empty()) {
         None => vec![],
-        Some(s) => match yaml::decode(s).map_err(|_| Fallback("web_conference settings yaml"))? {
+        Some(s) => match crate::api::raised::yaml(s)? {
             yaml::Value::Hash(e) => e.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
             yaml::Value::Nil => vec![],
             _ => return Err(Fallback("web_conference settings shape")),

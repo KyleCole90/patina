@@ -610,7 +610,7 @@ fn parse_csp_inherited_data(
     if s.trim().is_empty() {
         return Ok(None);
     }
-    let parsed = yaml::decode(s).map_err(|_| Fallback("unparseable account settings yaml"))?;
+    let parsed = crate::api::raised::yaml(s)?;
     let Some(data) = parsed.get("csp_inherited_data") else {
         return Ok(None);
     };

@@ -32,7 +32,7 @@ fn given_family(sortable: &str) -> (String, String) {
 pub(super) fn notice_service_scope(scopes_yaml: Option<&str>) -> Result<bool, Fallback> {
     let scopes: Vec<String> = match scopes_yaml.map(str::trim).filter(|t| !t.is_empty()) {
         None => Vec::new(),
-        Some(text) => match canvas_core::yaml::decode(text).map_err(|_| Fallback("lti 1.3 scopes yaml"))? {
+        Some(text) => match crate::api::raised::yaml(text)? {
             canvas_core::yaml::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             canvas_core::yaml::Value::Nil => Vec::new(),
             _ => return Err(Fallback("lti 1.3 scopes yaml")),

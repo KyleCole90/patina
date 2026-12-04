@@ -657,7 +657,7 @@ pub(crate) async fn get_user_preference(
     let Some(raw) = prefs.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("users.preferences YAML decode"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let Some(outer) = doc.get(key) else {
         return Ok(None);
     };
@@ -667,8 +667,7 @@ pub(crate) async fn get_user_preference(
         let Some(val_str) = val_raw.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
         };
-        let vdoc = yaml::decode(val_str)
-            .map_err(|_| Fallback("user_preference_values YAML decode"))?;
+        let vdoc = crate::api::raised::yaml(val_str)?;
         return Ok(if matches!(vdoc, Yaml::Nil) { None } else { Some(vdoc) });
     }
     match sub_key {
@@ -708,7 +707,7 @@ pub(crate) async fn set_user_preference(
 
     let prefs_raw = db::user_preferences(pool, user_id).await?;
     let mut root_entries = match prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("users.preferences YAML decode"))? {
+        Some(raw) => match crate::api::raised::yaml(raw)? {
             Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
             Yaml::Nil => vec![],
             _ => return Err(Fallback("non-hash users.preferences")),
@@ -772,7 +771,7 @@ pub(crate) fn progress_json(p: &ProgressRow, origin: &str) -> Result<Value, Fall
     let results = match p.results.as_deref().filter(|s| !s.trim().is_empty()) {
         None => Value::Null,
         Some(raw) => {
-            let y = yaml::decode(raw).map_err(|_| Fallback("progress results YAML"))?;
+            let y = crate::api::raised::yaml(raw)?;
             yaml_to_json(&y).ok_or(Fallback("progress results JSON"))?
         }
     };

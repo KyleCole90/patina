@@ -311,7 +311,7 @@ fn grading_standard_json(title: Option<String>, data: Option<String>) -> Result<
     let data_val = match data.as_deref() {
         None => Value::Null,
         Some(raw) => {
-            let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: grading standard YAML"))?;
+            let doc = crate::api::raised::yaml(raw)?;
             let rows = doc
                 .as_array()
                 .ok_or(Fallback("graphql: grading standard YAML shape"))?;
@@ -1461,7 +1461,7 @@ fn allowed_extensions(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(Value::Array(vec![]));
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: allowed_extensions YAML"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let list = doc.as_array().ok_or(Fallback("graphql: allowed_extensions YAML shape"))?;
     let mut out = Vec::with_capacity(list.len());
     for v in list {

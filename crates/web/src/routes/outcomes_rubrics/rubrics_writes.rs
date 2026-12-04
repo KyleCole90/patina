@@ -737,7 +737,7 @@ async fn will_change_with_update(
     if Some(generated.title.as_str()) != r.title.as_deref() || Some(generated.points_possible) != r.points_possible {
         return Ok(true);
     }
-    let parse = |raw: &str| yaml::decode(raw).map_err(|_| Fallback("rubric data YAML"));
+    let parse = |raw: &str| crate::api::raised::yaml(raw);
     let new = normalize_criteria(&parse(&criteria_to_yaml(&generated.criteria))?)?;
     let old = match r.data.as_deref().filter(|d| !d.trim().is_empty()) {
         Some(d) => normalize_criteria(&parse(d)?)?,

@@ -326,8 +326,7 @@ pub(crate) async fn render_activity_stream(
             sub_ids.push(r.asset_id.ok_or(Fallback("activity_stream submission asset_id"))?);
         }
         let raw_yaml = r.data.as_deref().ok_or(Fallback("activity_stream empty data"))?;
-        let yv = canvas_core::yaml::decode(raw_yaml)
-            .map_err(|_| Fallback("activity_stream yaml parse"))?;
+        let yv = crate::api::raised::yaml(raw_yaml)?;
         if at == "Conversation" {
             if let Some(aid) = r.asset_id {
                 conv_ids.push(aid);

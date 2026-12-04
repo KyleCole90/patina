@@ -333,7 +333,7 @@ async fn update_api_action(
         let Some((_, raw)) = versions.iter().find(|(n, _)| *n == attempt) else {
             return Ok(reject(&call, StatusCode::BAD_REQUEST, "invalid attempt"));
         };
-        let v = yaml::decode(raw).map_err(|_| Fallback("quiz submission version YAML"))?;
+        let v = crate::api::raised::yaml(raw)?;
         let state = match &v {
             Yaml::Hash(e) => match hash_get(e, "workflow_state") {
                 Some(Yaml::Str(s)) => s.clone(),
@@ -402,7 +402,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     let Some((_, raw)) = versions.iter().find(|(n, _)| *n == number) else {
         return Err(Fallback("update_scores unknown version"));
     };
-    let mut ver = match yaml::decode(raw).map_err(|_| Fallback("quiz submission version YAML"))? {
+    let mut ver = match crate::api::raised::yaml(raw)? {
         Yaml::Hash(e) => e,
         _ => return Err(Fallback("quiz submission version YAML")),
     };
@@ -433,7 +433,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     let module_tags =
         super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
     let quiz_data = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) => yaml::decode(s).map_err(|_| Fallback("quiz YAML decode"))?,
+        Some(s) => crate::api::raised::yaml(s)?,
         None => Yaml::Array(Vec::new()),
     };
 

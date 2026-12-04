@@ -1509,7 +1509,7 @@ async fn load_closed_notification_ids(
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let parsed = yaml::decode(&raw).map_err(|_| Fallback("graphql: unparseable prefs yaml"))?;
+    let parsed = crate::api::raised::yaml(&raw)?;
     let Some(val) = parsed.get("closed_notifications") else {
         return Ok(Vec::new());
     };
@@ -1521,7 +1521,7 @@ async fn load_closed_notification_ids(
             return Ok(Vec::new());
         };
         let ext_val =
-            yaml::decode(&ext_raw).map_err(|_| Fallback("graphql: unparseable pref value yaml"))?;
+            crate::api::raised::yaml(&ext_raw)?;
         let Some(items) = ext_val.as_array() else {
             return Ok(Vec::new());
         };
@@ -3609,7 +3609,7 @@ async fn get_pref_from_pairs(
                 return Ok(None);
             }
             let parsed =
-                yaml::decode(&raw).map_err(|_| Fallback("graphql: unparseable pref value yaml"))?;
+                crate::api::raised::yaml(&raw)?;
             Ok(Some(parsed))
         }
         Some(other) => Ok(Some(other.clone())),

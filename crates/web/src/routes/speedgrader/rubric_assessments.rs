@@ -1052,7 +1052,7 @@ pub(super) fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>,
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let parsed = yaml::decode(s).map_err(|_| Fallback("rubric data YAML"))?;
+    let parsed = crate::api::raised::yaml(s)?;
     let val = yaml_to_json(&parsed);
     let arr = val
         .as_array()

@@ -162,7 +162,7 @@ pub(super) fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
     match raw.filter(|s| !s.trim().is_empty()) {
         None => Ok(Value::Array(vec![])),
         Some(s) => {
-            let doc = yaml::decode(s).map_err(|_| Fallback("rubric data YAML decode"))?;
+            let doc = crate::api::raised::yaml(s)?;
             yaml_to_json(&doc)
         }
     }

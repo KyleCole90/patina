@@ -591,7 +591,7 @@ pub(crate) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    match yaml::decode(s).map_err(|_| Fallback("unparseable user preferences YAML"))? {
+    match crate::api::raised::yaml(s)? {
         Yaml::Nil => Ok(vec![]),
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         _ => Err(Fallback("non-hash user preferences")),
@@ -636,7 +636,7 @@ pub(crate) async fn get_user_pref(
             if raw.trim().is_empty() {
                 return Ok(None);
             }
-            let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))?;
+            let parsed = crate::api::raised::yaml(&raw)?;
             if parsed == Yaml::Nil {
                 Ok(None)
             } else {

@@ -2793,7 +2793,7 @@ fn parse_grading_scheme_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(default_grading_scheme());
     };
-    let decoded = yaml::decode(s).map_err(|_| Fallback("unparseable grading_standard YAML"))?;
+    let decoded = crate::api::raised::yaml(s)?;
     let Yaml::Array(rows) = decoded else {
         return Err(Fallback("non-array grading_standard data"));
     };

@@ -72,7 +72,7 @@ async fn migration_info(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     };
     // `migration_progress.results[:total_batches]` and `[:tool_id]`
     let results = match results.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(text) => yaml::decode(text).map_err(|_| Fallback("migration_info results yaml"))?,
+        Some(text) => crate::api::raised::yaml(text)?,
         None => return Err(Fallback("migration_info progress without results")),
     };
     let get = |key: &str| match &results {

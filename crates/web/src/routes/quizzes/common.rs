@@ -280,7 +280,7 @@ pub fn decode_yaml_json(raw: Option<&str>) -> Result<Option<Value>, Fallback> {
     if s.trim().is_empty() {
         return Ok(None);
     }
-    let y = yaml::decode(s).map_err(|_| Fallback("quiz YAML decode"))?;
+    let y = crate::api::raised::yaml(s)?;
     Ok(Some(yaml_to_json(&y)))
 }
 

@@ -1129,7 +1129,7 @@ fn parse_tab_configuration(raw: Option<&str>) -> Result<Vec<(String, bool)>, Fal
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::decode(s).map_err(|_| Fallback("unparseable tab_configuration"))?;
+    let val = crate::api::raised::yaml(s)?;
     let Value::Array(arr) = yaml_to_json(&val) else {
         return Ok(vec![]);
     };
@@ -1354,7 +1354,7 @@ async fn save_account_rce_favorites(
 /// inheritable id-list setting.
 async fn save_account_favorites(e: &Env<'_>, acc: &AccountRow, setting: &str, fav_ids: &[i64]) -> Result<(), Fallback> {
     let mut pairs = match acc.settings.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("account settings YAML"))? {
+        Some(raw) => match crate::api::raised::yaml(raw)? {
             YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
             YamlVal::Nil => vec![],
             _ => return Err(Fallback("non-hash account settings")),

@@ -75,7 +75,7 @@ pub(super) async fn header_html(pool: &PgPool, f: &Facts<'_>) -> Result<String, 
     if raw.is_empty() || raw == "{}" || raw == "--- {}" {
         return Ok(String::new());
     }
-    let data = yaml::decode(raw).map_err(|_| Fallback("submissions#show plagiarism data"))?;
+    let data = crate::api::raised::yaml(raw)?;
     let asset = format!("submission_{}", f.submission_id);
     let provider = get_sym(&data, "provider");
     let score = get_str(&data, &asset);

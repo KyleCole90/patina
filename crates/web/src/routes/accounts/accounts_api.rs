@@ -494,7 +494,7 @@ async fn show_settings_action(call: Call, raw_account: String, lang: Option<Stri
     ];
 
     let parsed = match account.settings.as_deref() {
-        Some(s) if !s.trim().is_empty() => yaml::decode(s).map_err(|_| Fallback("account settings yaml"))?,
+        Some(s) if !s.trim().is_empty() => crate::api::raised::yaml(s)?,
         _ => Yaml::Hash(vec![]),
     };
 
@@ -562,7 +562,7 @@ async fn environment_action(call: Call, lang: Option<String>) -> Outcome {
     }
 
     let parsed = match root.settings.as_deref() {
-        Some(s) if !s.trim().is_empty() => yaml::decode(s).map_err(|_| Fallback("root settings yaml"))?,
+        Some(s) if !s.trim().is_empty() => crate::api::raised::yaml(s)?,
         _ => Yaml::Hash(vec![]),
     };
 
@@ -1978,7 +1978,7 @@ fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallba
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::decode(s).map_err(|_| Fallback("account settings yaml decode"))?;
+    let val = crate::api::raised::yaml(s)?;
     match val {
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         Yaml::Nil => Ok(vec![]),

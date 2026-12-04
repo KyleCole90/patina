@@ -852,7 +852,7 @@ fn parse_tab_config_entries(raw: Option<&str>) -> Result<Vec<TabCfgEntry>, Fallb
     let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("tab_configuration YAML"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let Some(arr) = doc.as_array() else {
         return Ok(vec![]);
     };

@@ -547,7 +547,7 @@ fn completion_requirement_is_must_mark_done(
     let Some(raw) = yaml_str.filter(|s| !s.trim().is_empty()) else {
         return Ok(false);
     };
-    let doc = canvas_core::yaml::decode(raw).map_err(|_| Fallback("completion_requirements yaml"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let canvas_core::yaml::Value::Array(entries) = doc else {
         return Ok(false);
     };

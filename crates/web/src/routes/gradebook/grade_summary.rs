@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::gradebook_rows::{
     self as db, CourseRow, GradeSummaryAssignmentRow, GradeSummaryCommentRow,
@@ -2945,7 +2945,7 @@ fn decode_rubric_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(Value::Array(vec![]));
     };
-    let doc = yaml::decode(s).map_err(|_| Fallback("grade_summary rubric YAML decode"))?;
+    let doc = crate::api::raised::yaml(s)?;
     yaml_to_json_rubric(&doc)
 }
 
@@ -2999,7 +2999,7 @@ fn rubric_assoc_as_json(
         }
     }
     if let Some(Value::String(s)) = m.get("summary_data") {
-        let doc = yaml::decode(s).map_err(|_| Fallback("grade_summary rubric_association YAML"))?;
+        let doc = crate::api::raised::yaml(s)?;
         m.insert("summary_data".into(), yaml_to_json_rubric(&doc)?);
     }
     let hide_points = rqd || assoc.hide_points.unwrap_or(false);

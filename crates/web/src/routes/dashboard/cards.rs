@@ -507,7 +507,7 @@ fn parse_tab_configuration(raw: Option<&str>) -> Result<Vec<(TabId, bool)>, Fall
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let parsed = yaml::decode(s).map_err(|_| Fallback("unparseable tab_configuration"))?;
+    let parsed = crate::api::raised::yaml(s)?;
     let Some(items) = parsed.as_array() else {
         return Ok(vec![]);
     };
@@ -828,7 +828,7 @@ async fn nicknames_index_action(call: Call) -> Outcome {
             .parse()
             .map_err(|_| Fallback("non-numeric nickname sub_key"))?;
         let val = match row.value.as_deref().filter(|v| !v.trim().is_empty()) {
-            Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("nickname YAML"))? {
+            Some(raw) => match crate::api::raised::yaml(raw)? {
                 Yaml::Str(s) => Some(s),
                 Yaml::Nil => None,
                 _ => return Err(Fallback("non-string nickname value")),

@@ -433,7 +433,7 @@ pub(crate) async fn eula_launch_urls(
         }
         let scopes = match t.developer_key_scopes.as_deref() {
             None => Vec::new(),
-            Some(text) => match canvas_core::yaml::decode(text).map_err(|_| Fallback("eula_launch_urls scopes yaml"))? {
+            Some(text) => match crate::api::raised::yaml(text)? {
                 canvas_core::yaml::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
                 canvas_core::yaml::Value::Nil => Vec::new(),
                 _ => return Err(Fallback("eula_launch_urls scopes yaml")),

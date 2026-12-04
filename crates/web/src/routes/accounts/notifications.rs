@@ -1462,7 +1462,7 @@ async fn load_closed_notification_ids(
     let Some(raw) = edb::user_preferences_yaml(pool, user_id).await? else {
         return Ok(Vec::new());
     };
-    let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable user preferences yaml"))?;
+    let parsed = crate::api::raised::yaml(&raw)?;
     let Some(val) = parsed.get("closed_notifications") else {
         return Ok(Vec::new());
     };
@@ -1470,7 +1470,7 @@ async fn load_closed_notification_ids(
         let Some(ext_raw) = edb::get_user_preference_value(pool, user_id, "closed_notifications").await? else {
             return Ok(Vec::new());
         };
-        let ext_val = yaml::decode(&ext_raw).map_err(|_| Fallback("unparseable user_preference_value yaml"))?;
+        let ext_val = crate::api::raised::yaml(&ext_raw)?;
         let Some(items) = ext_val.as_array() else {
             return Ok(Vec::new());
         };

@@ -1214,7 +1214,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     let mut known_user = known_user_json(pool, me, can_add_pronouns, l).await?;
     // `known_user` is read after the dismissal's save
     if let (Some(d), Some(user)) = (&dismissed_prefs, known_user.get_mut("user")) {
-        let prefs = yaml::decode(d).map_err(|_| Fallback("profile#settings preferences yaml"))?;
+        let prefs = crate::api::raised::yaml(d)?;
         user["preferences"] = yaml_to_json_simple(&prefs)?;
     }
     profile_json.insert("known_user".into(), known_user);

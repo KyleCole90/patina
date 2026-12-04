@@ -102,7 +102,7 @@ fn parse_standard_data_json(raw: Option<&str>, version: Option<i32>) -> Result<V
         return Err(Fallback("grading standard version != 2"));
     }
     let raw = raw.unwrap_or("");
-    let val = yaml::decode(raw).map_err(|_| Fallback("grading standard YAML"))?;
+    let val = crate::api::raised::yaml(raw)?;
     let arr = val.as_array().ok_or(Fallback("grading standard data array"))?;
     let mut out = Vec::with_capacity(arr.len());
     for row in arr {
@@ -2214,7 +2214,7 @@ async fn handle_show_submissions_upload(
     let mut ignored: Vec<String> = Vec::new();
     if finished {
         let raw = progress.as_ref().and_then(|p| p.1.as_deref()).unwrap_or("");
-        let doc = yaml::decode(raw).map_err(|_| Fallback("submissions upload results YAML"))?;
+        let doc = crate::api::raised::yaml(raw)?;
         let top = yaml_entries(&doc).ok_or(Fallback("submissions upload results shape"))?;
         if let Some(Yaml::Array(cs)) = yaml_get(top, "comments") {
             for c in cs {

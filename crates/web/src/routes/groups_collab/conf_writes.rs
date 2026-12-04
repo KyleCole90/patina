@@ -1098,7 +1098,7 @@ fn merge_user_settings(settings: &mut Vec<(RubyValue, RubyValue)>, plugin: Plugi
 
 fn decode_settings(raw: Option<&str>) -> Result<Vec<(RubyValue, RubyValue)>, Fallback> {
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { return Ok(vec![]) };
-    match yaml::decode(raw).map_err(|_| Fallback("web_conference settings yaml"))? {
+    match crate::api::raised::yaml(raw)? {
         yaml::Value::Hash(entries) => Ok(entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
         yaml::Value::Nil => Ok(vec![]),
         _ => Err(Fallback("web_conference settings shape")),

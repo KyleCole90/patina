@@ -402,7 +402,7 @@ async fn complete(
     let pool = call.ctx.app.db.default_pool();
     let attempt = qs.attempt.unwrap_or(0);
     let quiz_data_yaml = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) => yaml::decode(s).map_err(|_| Fallback("quiz YAML decode"))?,
+        Some(s) => crate::api::raised::yaml(s)?,
         None => Yaml::Array(Vec::new()),
     };
     let questions: Vec<Value> = match super::common::yaml_to_json(&quiz_data_yaml) {
@@ -563,7 +563,7 @@ pub(super) async fn kept_score(
     let mut versions = qdb::quiz_submission_versions_raw(pool, qs.id).await?;
     versions.reverse();
     for (_, raw) in versions {
-        let v = yaml::decode(&raw).map_err(|_| Fallback("quiz submission version YAML"))?;
+        let v = crate::api::raised::yaml(&raw)?;
         let Value::Object(m) = super::common::yaml_to_json(&v) else {
             return Err(Fallback("quiz submission version YAML"));
         };

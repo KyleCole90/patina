@@ -997,8 +997,7 @@ fn normalize_ar_row_json(
                     }
                 }
                 Value::String(s) => {
-                    let parsed = canvas_core::yaml::decode(s)
-                        .map_err(|_| Fallback("ar row yaml decode"))?;
+                    let parsed = crate::api::raised::yaml(s)?;
                     m.insert(col.into(), yaml_to_json(&parsed)?);
                 }
                 _ => {}

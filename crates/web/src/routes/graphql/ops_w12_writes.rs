@@ -219,7 +219,7 @@ async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
     let raw = ordb::user_preferences(pool, req.user_id).await.map_err(db_err)?;
     let mut prefs: Vec<(Yaml, Yaml)> = match raw.as_deref().filter(|s| !s.trim().is_empty()) {
         None => Vec::new(),
-        Some(r) => match yaml::decode(r).map_err(|_| Fallback("graphql: user preferences yaml"))? {
+        Some(r) => match crate::api::raised::yaml(r)? {
             Yaml::Hash(h) => h,
             Yaml::Nil => Vec::new(),
             _ => return Err(Fallback("graphql: user preferences yaml")),

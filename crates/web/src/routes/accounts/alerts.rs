@@ -333,8 +333,7 @@ pub(crate) fn alert_as_json(
     criteria: &[AlertCriterionRow],
     roles: &[rdb::RoleRow],
 ) -> Result<Value, Fallback> {
-    let raw_rec = yaml::decode(&alert.recipients)
-        .map_err(|_| Fallback("unparseable alert recipients yaml"))?;
+    let raw_rec = crate::api::raised::yaml(&alert.recipients)?;
     let rec_list = match raw_rec {
         Yaml::Array(a) => a,
         Yaml::Nil => Vec::new(),

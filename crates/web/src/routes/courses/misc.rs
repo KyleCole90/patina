@@ -1489,7 +1489,7 @@ fn parse_req_items(raw: Option<&str>) -> Result<Vec<ReqItem>, Fallback> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let doc = yaml::decode(s).map_err(|_| Fallback("completion_requirements YAML"))?;
+    let doc = crate::api::raised::yaml(s)?;
     let Some(arr) = doc.as_array() else {
         return Ok(vec![]);
     };
@@ -2104,7 +2104,7 @@ pub(crate) fn progress_to_json(p: &ProgressRow, origin: &str) -> Result<Value, F
     let pending = matches!(p.workflow_state.as_str(), "queued" | "running");
     if !pending {
         if let Some(raw_res) = p.results.as_deref().filter(|s| !s.trim().is_empty()) {
-            let doc = yaml::decode(raw_res).map_err(|_| Fallback("progress results YAML"))?;
+            let doc = crate::api::raised::yaml(raw_res)?;
             if doc != YamlVal::Nil {
                 m.insert("results".into(), yaml_to_json(Some(&doc)));
             }

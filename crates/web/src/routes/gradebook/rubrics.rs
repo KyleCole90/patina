@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::PgPool;
 use canvas_db::gradebook_rubrics_rows as db;
 use chrono::NaiveDateTime;
@@ -209,7 +209,7 @@ fn record(raw: &str, yaml_col: &str) -> Result<Map<String, Value>, Fallback> {
         }
     }
     if let Some(Value::String(s)) = m.get(yaml_col) {
-        let doc = yaml::decode(s).map_err(|_| Fallback("grading_rubrics YAML decode"))?;
+        let doc = crate::api::raised::yaml(s)?;
         let v = yaml_to_json(&doc)?;
         m.insert(yaml_col.into(), v);
     }

@@ -335,7 +335,7 @@ fn parse_api_rubric_criteria(raw: Option<&str>) -> Result<Vec<ApiRubricCriterion
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let parsed = canvas_core::yaml::decode(s).map_err(|_| Fallback("rubric data YAML"))?;
+    let parsed = crate::api::raised::yaml(s)?;
     let val = crate::routes::speedgrader::common::yaml_to_json(&parsed);
     let arr = val.as_array().ok_or(Fallback("rubric data not array"))?;
     let mut out = Vec::with_capacity(arr.len());

@@ -80,8 +80,8 @@ pub async fn resolve(
 
 /// The serialized `variables` hash, string values only.
 fn yaml_map(raw: &str) -> Result<Map<String, Value>, Fallback> {
-    use canvas_core::yaml::{self, Value as Y};
-    let (Y::Hash(h) | Y::HashWithIndifferentAccess(h)) = yaml::decode(raw).map_err(|_| Fallback("brand variables yaml"))? else {
+    use canvas_core::yaml::Value as Y;
+    let (Y::Hash(h) | Y::HashWithIndifferentAccess(h)) = crate::api::raised::yaml(raw)? else {
         return Err(Fallback("brand variables shape"));
     };
     let mut m = Map::new();

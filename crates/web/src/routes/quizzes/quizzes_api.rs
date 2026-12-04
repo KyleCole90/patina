@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::{self, Value as YamlValue};
+use canvas_core::yaml::Value as YamlValue;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
 use serde_json::{Value, json};
 
@@ -2098,7 +2098,7 @@ async fn ip_filters_action(
         let Some(raw_settings) = acct.settings.as_deref().filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        let y = yaml::decode(raw_settings).map_err(|_| Fallback("account settings YAML decode"))?;
+        let y = crate::api::raised::yaml(raw_settings)?;
         let Some(ip_map) = y.get("ip_filters").and_then(YamlValue::as_hash) else {
             continue;
         };

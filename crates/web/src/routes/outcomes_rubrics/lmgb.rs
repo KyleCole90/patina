@@ -112,7 +112,7 @@ pub async fn load_lmgb_settings(
     let Some(raw) = prefs.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(Map::new());
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("users.preferences YAML decode"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let Some(outer) = doc.get("learning_mastery_gradebook_settings") else {
         return Ok(Map::new());
     };
@@ -128,8 +128,7 @@ pub async fn load_lmgb_settings(
         let Some(val_str) = val_raw.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Ok(Map::new());
         };
-        let vdoc = yaml::decode(val_str)
-            .map_err(|_| Fallback("user_preference_values YAML decode"))?;
+        let vdoc = crate::api::raised::yaml(val_str)?;
         return match yaml_to_json(&vdoc) {
             Some(Value::Object(m)) => Ok(m),
             Some(Value::Null) => Ok(Map::new()),
@@ -156,7 +155,7 @@ pub async fn load_lmgb_settings(
 
 fn mark_lmgb_settings_external(prefs: Option<&str>) -> Result<Option<String>, Fallback> {
     let mut root_entries = match prefs.filter(|s| !s.trim().is_empty()) {
-        Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("users.preferences YAML decode"))? {
+        Some(raw) => match crate::api::raised::yaml(raw)? {
             Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
             Yaml::Nil => vec![],
             _ => return Err(Fallback("non-hash users.preferences")),

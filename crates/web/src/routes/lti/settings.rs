@@ -125,7 +125,7 @@ pub fn parse_settings(raw: Option<&str>) -> Result<Map<String, Value>, Fallback>
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(Map::new());
     };
-    let val = yaml::decode(s).map_err(|_| Fallback("unparseable tool settings YAML"))?;
+    let val = crate::api::raised::yaml(s)?;
     match yaml_to_json(&val) {
         Value::Object(m) => Ok(m),
         Value::Null => Ok(Map::new()),

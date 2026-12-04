@@ -170,7 +170,7 @@ pub(super) fn config_json(raw: &str) -> Result<Value, Fallback> {
         None => Value::Object(Map::new()),
         Some(y) => {
             let (Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h)) =
-                yaml::decode(y).map_err(|_| Fallback("brand variables yaml"))?
+                crate::api::raised::yaml(y)?
             else {
                 return Err(Fallback("brand variables shape"));
             };

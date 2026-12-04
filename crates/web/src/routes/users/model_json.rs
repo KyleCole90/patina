@@ -2,7 +2,7 @@
 //! table order except each model's `serialization_excludes`, read through
 //! the getters Rails serializes with.
 
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::users_rows as db;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
@@ -69,7 +69,7 @@ fn yaml_json(v: &Yaml) -> Result<Value, Fallback> {
 fn serialized(m: &mut Map<String, Value>, col: &str, empty: Value) -> Result<(), Fallback> {
     let v = match m.get(col) {
         Some(Value::String(raw)) if !raw.trim().is_empty() => {
-            yaml_json(&yaml::decode(raw).map_err(|_| Fallback("model_json yaml"))?)?
+            yaml_json(&crate::api::raised::yaml(raw)?)?
         }
         _ => empty,
     };

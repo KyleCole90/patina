@@ -2039,7 +2039,7 @@ fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallba
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::decode(s).map_err(|_| Fallback("account settings yaml decode"))?;
+    let val = crate::api::raised::yaml(s)?;
     match val {
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         Yaml::Nil => Ok(vec![]),
@@ -2185,7 +2185,7 @@ fn render_account_as_json(
     let settings_json = match row.settings.as_deref().filter(|s| !s.trim().is_empty()) {
         None => Value::Object(Map::new()),
         Some(raw) => {
-            let y = yaml::decode(raw).map_err(|_| Fallback("as_json settings yaml"))?;
+            let y = crate::api::raised::yaml(raw)?;
             yaml_to_json(&y)?
         }
     };

@@ -663,7 +663,7 @@ fn account_report_json(
     };
     let params_val = match r.parameters.as_deref() {
         Some(s) if !s.trim().is_empty() => {
-            let rv = yaml::decode(s).map_err(|_| Fallback("unparseable report parameters yaml"))?;
+            let rv = crate::api::raised::yaml(s)?;
             yval_to_json(&rv)
         }
         _ => Value::Object(Map::new()),
@@ -1038,7 +1038,7 @@ async fn show_kaltura_config_inner(call: Call, al: Option<String>) -> Outcome {
     let enabled_cfg = match ps {
         Some(row) if row.disabled != Some(true) => match row.settings.as_deref() {
             Some(s) if !s.trim().is_empty() => {
-                let rv = yaml::decode(s).map_err(|_| Fallback("kaltura yaml"))?;
+                let rv = crate::api::raised::yaml(s)?;
                 let enabled = rv.get("enabled").and_then(YVal::as_bool).unwrap_or(true);
                 if enabled { Some(rv) } else { None }
             }
@@ -1275,7 +1275,7 @@ fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Val
     // `self["preferences"] ||= {}`, then the hash's own `as_json`
     let preferences = match u.preferences.as_deref().map(str::trim) {
         None | Some("") => json!({}),
-        Some(text) => match yaml::decode(text).map_err(|_| Fallback("remove_user user json preferences"))? {
+        Some(text) => match crate::api::raised::yaml(text)? {
             YVal::Nil => json!({}),
             v @ (YVal::Hash(_) | YVal::HashWithIndifferentAccess(_)) => preference_json(&v)?,
             _ => return Err(Fallback("remove_user user json preferences")),

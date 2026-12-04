@@ -441,7 +441,7 @@ async fn backup_or_record_action(
     }
 
     let quiz_data = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) => yaml::decode(s).map_err(|_| Fallback("quiz YAML decode"))?,
+        Some(s) => crate::api::raised::yaml(s)?,
         None => yaml::Value::Array(Vec::new()),
     };
     let event = super::submit::question_answered_event(&quiz_data, &new_params)?;

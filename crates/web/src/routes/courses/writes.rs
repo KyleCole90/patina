@@ -1761,7 +1761,7 @@ fn course_version_yaml(
     let i = |v: Option<i32>| v.map_or(YamlVal::Nil, |n| YamlVal::Int(n as i64));
     let settings = match r.settings.as_deref().filter(|x| !x.trim().is_empty()) {
         None => YamlVal::Nil,
-        Some(raw) => yaml::decode(raw).map_err(|_| Fallback("course version settings yaml"))?,
+        Some(raw) => crate::api::raised::yaml(raw)?,
     };
     // column order; `leading` names the attributes the action touched first
     let mut pairs: Vec<(&str, YamlVal)> = vec![
@@ -2238,7 +2238,7 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
         match raw.filter(|x| !x.trim().is_empty()) {
             None => Ok(empty),
             Some(raw) => {
-                let y = yaml::decode(raw).map_err(|_| Fallback("courses#update web json yaml"))?;
+                let y = crate::api::raised::yaml(raw)?;
                 Ok(match yaml_to_json(Some(&y)) {
                     Value::Null => empty,
                     v => v,

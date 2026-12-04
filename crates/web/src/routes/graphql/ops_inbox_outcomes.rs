@@ -3690,7 +3690,7 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
         .map_err(super::raised::db_err)?;
     let mut labels: Vec<Value> = Vec::new();
     if let Some(raw) = prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
-        let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: user preferences YAML decode"))?;
+        let doc = crate::api::raised::yaml(raw)?;
         if let Some(val) = doc.get("inbox_labels") {
             match val {
                 Yaml::Array(arr) => {
@@ -4205,7 +4205,7 @@ fn parse_outcome_criterion(data: Option<&str>) -> Result<ParsedOutcomeCriterion,
     let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
         return Ok(default());
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: outcome YAML decode"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let Some(crit) = doc.get("rubric_criterion") else {
         return Ok(default());
     };
@@ -4818,7 +4818,7 @@ fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubricCriterion
     let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: rubric data YAML decode"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let Some(arr) = doc.as_array() else {
         return match doc {
             Yaml::Nil => Ok(vec![]),

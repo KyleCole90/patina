@@ -4379,7 +4379,7 @@ async fn get_pref_from_pairs(
                 return Ok(None);
             }
             let parsed =
-                yaml::decode(&raw).map_err(|_| Fallback("graphql: unparseable pref value yaml"))?;
+                crate::api::raised::yaml(&raw)?;
             Ok(Some(parsed))
         }
         Some(other) => Ok(Some(other.clone())),

@@ -599,7 +599,7 @@ impl OutcomeCriterion {
         let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
         };
-        let doc = yaml::decode(raw).map_err(|_| Fallback("outcome data YAML decode"))?;
+        let doc = crate::api::raised::yaml(raw)?;
         if doc.get("rubric_criterion").is_none() {
             return Ok(None);
         }
@@ -610,7 +610,7 @@ impl OutcomeCriterion {
         let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
             return Ok(Self::default_criterion());
         };
-        let doc = yaml::decode(raw).map_err(|_| Fallback("outcome data YAML decode"))?;
+        let doc = crate::api::raised::yaml(raw)?;
         let Some(crit) = doc.get("rubric_criterion") else {
             return Ok(Self::default_criterion());
         };
@@ -684,7 +684,7 @@ impl OutcomeCriterion {
 
     pub fn encode_into_data(&self, existing: Option<&str>) -> Result<String, Fallback> {
         let mut root_entries = match existing.filter(|s| !s.trim().is_empty()) {
-            Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("outcome data YAML decode"))? {
+            Some(raw) => match crate::api::raised::yaml(raw)? {
                 Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
                 Yaml::Nil => vec![],
                 _ => return Err(Fallback("non-hash outcome data YAML")),

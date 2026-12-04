@@ -614,7 +614,7 @@ pub(crate) fn account_help_links(
 ) -> Result<Vec<Map<String, Value>>, Fallback> {
     let pairs: Vec<(YamlVal, YamlVal)> = match raw_settings.filter(|s| !s.trim().is_empty()) {
         None => Vec::new(),
-        Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("custom help links yaml"))? {
+        Some(raw) => match crate::api::raised::yaml(raw)? {
             YamlVal::Nil => Vec::new(),
             YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
             _ => return Err(Fallback("custom help links yaml")),

@@ -2670,7 +2670,7 @@ fn parse_outcome_criterion(data: Option<&str>) -> Result<(Option<f64>, Option<f6
     let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
         return Ok((Some(3.0), Some(5.0), default_ratings()));
     };
-    let doc = yaml::decode(raw).map_err(|_| Fallback("graphql: outcome YAML decode"))?;
+    let doc = crate::api::raised::yaml(raw)?;
     let Some(crit) = doc.get("rubric_criterion") else {
         return Ok((Some(3.0), Some(5.0), default_ratings()));
     };
@@ -5272,7 +5272,7 @@ pub(super) fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubr
         return Ok(vec![]);
     };
     let cleaned = raw.replace(": !str ", ": ");
-    let doc = yaml::decode(&cleaned).map_err(|_| Fallback("graphql: rubric data YAML decode"))?;
+    let doc = crate::api::raised::yaml(&cleaned)?;
     let Some(arr) = doc.as_array() else {
         return match doc {
             Yaml::Nil => Ok(vec![]),

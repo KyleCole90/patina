@@ -18,7 +18,7 @@ fn yaml_str(s: &str) -> String {
 fn prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
     match raw.filter(|r| !r.trim().is_empty()) {
         None => Ok(vec![]),
-        Some(r) => match yaml::decode(r).map_err(|_| Fallback("user merge preferences yaml"))? {
+        Some(r) => match crate::api::raised::yaml(r)? {
             Yaml::Hash(h) => Ok(h),
             Yaml::Nil => Ok(vec![]),
             _ => Err(Fallback("user merge non-hash preferences")),
@@ -238,7 +238,7 @@ pub(super) async fn split(call: &Call, uid: i64) -> Result<Value, Fallback> {
     let decode_str = |raw: Option<String>| -> Result<Option<String>, Fallback> {
         match raw {
             None => Ok(None),
-            Some(r) => match yaml::decode(&r).map_err(|_| Fallback("users#split item yaml"))? {
+            Some(r) => match crate::api::raised::yaml(&r)? {
                 Yaml::Str(s) => Ok(Some(s)),
                 Yaml::Nil => Ok(None),
                 _ => Err(Fallback("users#split non-string item")),

@@ -953,7 +953,7 @@ pub(crate) struct VersionModel {
 
 /// Decodes a `SimplyVersioned::Version#yaml` document using `canvas_core::yaml`.
 pub(crate) fn decode_version_yaml(raw: &str) -> Result<VersionModel, Fallback> {
-    let val = yaml::decode(raw).map_err(|_| Fallback("version yaml decode"))?;
+    let val = crate::api::raised::yaml(raw)?;
     let title = val.get("title").and_then(yaml_to_opt_string).transpose()?;
     let body = val.get("body").and_then(yaml_to_opt_string).transpose()?;
     let url = val.get("url").and_then(yaml_to_opt_string).transpose()?;

@@ -690,7 +690,7 @@ pub(super) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
     let Some(s) = raw.filter(|t| !t.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    match yaml::decode(s).map_err(|_| Fallback("update_item prefs yaml decode"))? {
+    match crate::api::raised::yaml(s)? {
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         Yaml::Nil => Ok(vec![]),
         _ => Err(Fallback("update_item prefs non-hash")),
@@ -731,8 +731,7 @@ pub(super) async fn update_module_link_default_tab(
         Some(Yaml::Symbol(s)) if s == "external" => {
             match mdb::get_user_preference_value(pool, user_id, KEY).await? {
                 Some(raw) => {
-                    let v = yaml::decode(&raw)
-                        .map_err(|_| Fallback("update_item pref value decode"))?;
+                    let v = crate::api::raised::yaml(&raw)?;
                     yaml_truthy(&v)
                 }
                 None => false,

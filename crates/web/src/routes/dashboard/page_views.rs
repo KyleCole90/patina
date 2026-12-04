@@ -975,7 +975,7 @@ async fn read_pref_yaml(
             let Some(raw) = row.value.filter(|v| !v.trim().is_empty()) else {
                 return Ok(None);
             };
-            match yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))? {
+            match crate::api::raised::yaml(&raw)? {
                 Yaml::Nil => Ok(None),
                 v => Ok(Some(v)),
             }
@@ -1341,8 +1341,7 @@ async fn fetch_courses_with_grades(
             };
             let scheme = if settings.truthy("grading_standard_enabled") && row.grading_standard_id.is_some() {
                 if let Some(raw_gs) = row.grading_standard_data.as_deref() {
-                    let parsed = yaml::decode(raw_gs)
-                        .map_err(|_| Fallback("unparseable grading_standard data"))?;
+                    let parsed = crate::api::raised::yaml(raw_gs)?;
                     yaml_to_json_any(&parsed)?
                 } else {
                     json!("percentage")
@@ -2343,7 +2342,7 @@ pub(crate) async fn recent_activity_html(
             .data
             .as_deref()
             .ok_or(Fallback("dashboard_stream_items empty data"))?;
-        let yv = yaml::decode(raw_yaml).map_err(|_| Fallback("dashboard_stream_items yaml"))?;
+        let yv = crate::api::raised::yaml(raw_yaml)?;
         let data_type = yv.get("type").and_then(|v| v.as_str()).unwrap_or(at);
         let category: &'static str = if data_type == "Message" {
             match yv.get("notification_name").and_then(|v| v.as_str()) {

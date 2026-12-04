@@ -2,7 +2,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 
 use crate::AppState;
 use crate::api::Fallback;
@@ -16,7 +16,7 @@ pub(super) async fn show(State(app): State<AppState>, Path(id): Path<String>, re
 /// stored under a string key renders blank, as in Rails.
 fn symbol_keyed(settings: Option<&str>) -> Result<bool, Fallback> {
     let Some(raw) = settings else { return Ok(false) };
-    match yaml::decode(raw).map_err(|_| Fallback("plugins#show settings yaml"))? {
+    match crate::api::raised::yaml(raw)? {
         Yaml::Hash(entries) => Ok(entries.iter().any(|(k, _)| matches!(k, Yaml::Symbol(_)))),
         Yaml::Nil => Ok(false),
         _ => Err(Fallback("plugins#show settings shape")),

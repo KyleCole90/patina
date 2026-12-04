@@ -650,7 +650,7 @@ pub(crate) fn decode_user_prefs(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, 
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    match yaml::decode(s).map_err(|_| Fallback("unparseable user preferences YAML"))? {
+    match crate::api::raised::yaml(s)? {
         Yaml::Nil => Ok(vec![]),
         Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
         _ => Err(Fallback("non-hash user preferences")),
@@ -759,7 +759,7 @@ pub(crate) async fn get_gradebook_settings(
             if raw.trim().is_empty() {
                 return Ok(Map::new());
             }
-            let parsed = yaml::decode(&raw).map_err(|_| Fallback("gradebook_settings YAML"))?;
+            let parsed = crate::api::raised::yaml(&raw)?;
             match yaml_to_json(&parsed) {
                 Value::Object(m) => Ok(m),
                 Value::Null => Ok(Map::new()),

@@ -1474,7 +1474,7 @@ fn lo_full_json(
 ) -> Result<Value, Fallback> {
     let data_json = match o.data.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
-            let y = yaml::decode(raw).map_err(|_| Fallback("learning_outcome data YAML"))?;
+            let y = crate::api::raised::yaml(raw)?;
             yaml_value_to_json(&y)
         }
         _ => Value::Null,
