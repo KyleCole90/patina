@@ -171,10 +171,10 @@ ROLES = {"ap": ("ap", "admin"), "sap": ("sap", "subadmin"), "tp": ("tp", "teache
 
 
 def tr_sorted(body):
-    """Each table's rows sorted."""
-    return re.sub(r"(<tbody[^>]*>)(.*?)(</tbody>)",
-                  lambda m: m.group(1) + "".join(sorted(re.findall(r"<tr.*?</tr>", m.group(2), re.S))) + m.group(3),
-                  body, flags=re.S)
+    """Each table's rows sorted (users#grades' course_details tables have no tbody)."""
+    rows = lambda m: m.group(1) + "".join(sorted(re.findall(r"<tr.*?</tr>", m.group(2), re.S))) + m.group(3)
+    body = re.sub(r"(<tbody[^>]*>)(.*?)(</tbody>)", rows, body, flags=re.S)
+    return re.sub(r"(<table class=\"course_details[^>]*>)(.*?)(</table>)", rows, body, flags=re.S)
 
 
 def cases(s):
@@ -295,6 +295,11 @@ def main():
         if name.endswith(" /grades"):
             # users#grades lists courses in an order two Rails runs don't share
             r, u = [(x[0], x[1], tr_sorted(x[2]), x[3]) for x in (r, u)]
+        if re.search(r"/grades(/\{student\})?$", name):
+            # courses_with_grades has no ORDER BY in Rails either: heap order
+            for e in (r_env, u_env):
+                if isinstance(e, dict) and isinstance(e.get("courses_with_grades"), list):
+                    e["courses_with_grades"].sort(key=lambda c: json.dumps(c, sort_keys=True))
         ok = r[0] == u[0] and r[1] == u[1] and r_env == u_env and normalize_html(r[2]) == normalize_html(u[2]) and not row_diffs
         same += ok
         writes = ",".join(sorted(r_rows)) or "-"
