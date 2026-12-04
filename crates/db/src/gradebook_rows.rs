@@ -2423,13 +2423,11 @@ pub async fn grade_summary_observed_courses(
     observer_id: i64,
     student_id: i64,
 ) -> Result<Vec<GradeSummaryCourseRow>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT DISTINCT c.id, c.name, c.enrollment_term_id,
-                COALESCE(
-                    (SELECT gpg.id FROM public.grading_period_groups gpg
-                     WHERE gpg.course_id = c.id AND gpg.workflow_state = 'active' LIMIT 1),
-                    et.grading_period_group_id
-                ) AS grading_period_group_id
+    // the observed course ids, then `Course.where(id: observed_course_ids)`
+    // as [`grade_summary_student_courses`] reads them: no ORDER BY, so both
+    // servers get the courses in heap order
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT se.course_id
          FROM public.enrollments se
          JOIN public.enrollments oe
            ON oe.course_id = se.course_id
@@ -2437,16 +2435,27 @@ pub async fn grade_summary_observed_courses(
           AND oe.associated_user_id = $2
           AND oe.type = 'ObserverEnrollment'
           AND oe.workflow_state <> 'deleted'
-         JOIN public.courses c ON c.id = se.course_id
-         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
          WHERE se.user_id = $2
            AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-           AND se.workflow_state IN ('active', 'completed')
-           AND c.workflow_state IN ('available', 'completed')
-         ORDER BY c.id ASC",
+           AND se.workflow_state IN ('active', 'completed')",
     )
     .bind(observer_id)
     .bind(student_id)
+    .fetch_all(pool)
+    .await?;
+    sqlx::query_as(
+        "SELECT c.id, c.name, c.enrollment_term_id,
+                COALESCE(
+                    (SELECT gpg.id FROM public.grading_period_groups gpg
+                     WHERE gpg.course_id = c.id AND gpg.workflow_state = 'active' LIMIT 1),
+                    (SELECT et.grading_period_group_id FROM public.enrollment_terms et
+                     WHERE et.id = c.enrollment_term_id)
+                ) AS grading_period_group_id
+         FROM public.courses c
+         WHERE c.id = ANY($1)
+           AND c.workflow_state IN ('available', 'completed')",
+    )
+    .bind(&ids)
     .fetch_all(pool)
     .await
 }

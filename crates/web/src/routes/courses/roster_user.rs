@@ -352,7 +352,8 @@ pub(super) async fn page(
         "roster",
         "roster",
         membership_type.as_deref(),
-        None,
+        // `asset_display_name`: an Enrollment shows its user's name
+        user.name.as_deref(),
         req.ctx.clock.now_naive(),
     )
     .await;
@@ -387,7 +388,7 @@ pub(super) async fn page(
             Crumb::link(&short_name, format!("/courses/{cid}/users/{target}")),
         ],
         active_tab: Some("people"),
-        body_classes: vec!["not-editing"],
+        body_classes: if profiles { vec!["not-editing"] } else { Vec::new() },
         student_view_button,
         // `known_user` is a `MessageableUser` record: its `as_json` keeps the integer id
         raw_env_keys: if own { vec!["PROFILE.known_user"] } else { vec![] },
@@ -415,7 +416,7 @@ async fn name_partial(
     out.push_str(&format!(
         "<tr>\n<th>Full Name:</th>\n<td class=\"name\">{}</td>\n</tr>\n<tr>\n<th>Display Name:</th>\n<td class=\"short_name\">{}</td>\n</tr>\n<tr>\n<th>Sortable Name:</th>\n<td class=\"sortable_name\">{}</td>\n</tr>\n",
         esc(user.name.as_deref().unwrap_or("")),
-        esc(user.short_name.as_deref().unwrap_or("")),
+        esc(user.short_name.as_deref().or(user.name.as_deref()).unwrap_or("")),
         esc(user.sortable_name.as_deref().unwrap_or("")),
     ));
     if avatars {

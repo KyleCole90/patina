@@ -1309,13 +1309,13 @@ async fn roster_user_page(
     };
     let ctx = CourseShell::load(&req, &shell, cid, super::roster_user::RIGHTS).await?;
     if !ctx.can("read_roster") {
-        // `authorized_action(@context, @current_user, :read_roster)`
+        // `authorized_action(@context, @current_user, :read_roster)`, before any `js_env`
         return crate::routes::discussions::pages::render_course_unauthorized(
             &req,
             &shell,
             ctx,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
         )
         .await;
     }

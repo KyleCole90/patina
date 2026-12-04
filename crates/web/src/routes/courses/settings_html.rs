@@ -595,7 +595,15 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     let opts = LoadOpts { any_root: true, k5: true, horizon: true, time_zone: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, cid, SETTINGS_COURSE_RIGHTS, opts).await?;
     if !ctx.can("read_as_admin") {
-        return Err(Fallback("courses#settings not authorized"));
+        // `authorized_action`, before any `js_env`
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
+        )
+        .await;
     }
 
     let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;

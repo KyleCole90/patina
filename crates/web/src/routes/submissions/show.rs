@@ -672,7 +672,8 @@ async fn submission_show_action(
         if is_anon {
             return Err(Fallback("anonymous_submissions#show unauthorized"));
         }
-        // `return render_unauthorized_action unless @submission.can_view_details?(@current_user)`
+        // `return render_unauthorized_action unless @submission.can_view_details?(@current_user)`,
+        // before any `js_env`
         if invitation_notice_pending(&shell, cid) {
             return Err(Fallback("submissions#show unauthorized enrollment invitation notice"));
         }
@@ -681,7 +682,7 @@ async fn submission_show_action(
             &shell,
             course_shell,
             &headers,
-            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+            crate::routes::discussions::pages::CourseUnauthOpts { js_env_from_view: true, ..Default::default() },
         )
         .await;
     }
