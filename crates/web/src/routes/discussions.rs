@@ -9,7 +9,7 @@ mod announcements;
 pub(crate) mod edit_page;
 mod group_edit;
 mod group_show;
-mod llm_summary;
+pub(crate) mod llm_summary;
 pub(crate) mod module_action;
 mod entry_create;
 pub(crate) mod topic_stream;

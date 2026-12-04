@@ -1657,7 +1657,7 @@ pub async fn course_tool_proxy_accept_update(
 }
 
 /// The request line and headers, for the ErrorReport a raise writes.
-pub(super) fn parts_snapshot(req: &Request) -> Parts {
+pub(crate) fn parts_snapshot(req: &Request) -> Parts {
     let mut b = Request::builder().method(req.method().clone()).uri(req.uri().clone()).version(req.version());
     if let Some(h) = b.headers_mut() {
         *h = req.headers().clone();

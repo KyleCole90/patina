@@ -187,6 +187,12 @@ enum CredsLookup {
     Present(BedrockCreds),
 }
 
+/// `false` where `SmartSearch.bedrock_client` is nil: no `bedrock_creds`
+/// in the Rails credentials. Present credentials are left to Rails.
+pub(crate) fn bedrock_creds_missing() -> Result<bool, Fallback> {
+    Ok(matches!(load_bedrock_creds()?, CredsLookup::Missing))
+}
+
 /// Read `bedrock.yml` dynamic setting and `Rails.application.credentials.bedrock_creds`
 /// the way `InstLLMHelper.client` + `Canvas::AwsCredentialProvider` read them.
 fn load_bedrock_creds() -> Result<CredsLookup, Fallback> {

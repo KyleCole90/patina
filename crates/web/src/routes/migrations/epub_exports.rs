@@ -103,7 +103,7 @@ async fn fail_stuck_epub_exports(
     Ok(())
 }
 
-async fn serialize_epub_export(
+pub(super) async fn serialize_epub_export(
     call: &Call,
     export: &EpubExportRow,
     progress: Option<&ProgressRow>,

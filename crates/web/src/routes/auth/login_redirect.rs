@@ -101,6 +101,21 @@ pub(crate) fn cache_buster(xhr: bool, res: Response) -> Response {
     if xhr { res } else { no_cache(res) }
 }
 
+/// Outside `/api` a `RecordNotFound` renders the HTML 404 page whatever the
+/// format: a read-only action's 404 goes to Rails for it.
+pub(crate) fn web_not_found(res: Response) -> Result<Response, crate::api::Fallback> {
+    if res.status() == axum::http::StatusCode::NOT_FOUND {
+        return Err(crate::api::Fallback("404 page outside /api"));
+    }
+    Ok(res)
+}
+
+/// [`cache_buster`] for an answer the action rendered: a before_action's
+/// refusal (an error status here) halts the chain before the after_action.
+pub(crate) fn cache_buster_after_action(xhr: bool, res: Response) -> Response {
+    if res.status().as_u16() < 400 { cache_buster(xhr, res) } else { res }
+}
+
 fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Response, Fallback> {
     if req.ctx.login.is_some() {
         return Err(Fallback("redirect_to_login with a login"));

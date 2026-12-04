@@ -326,15 +326,16 @@ pub(super) async fn account_offline_web_export_enabled(
     Ok(found)
 }
 
-async fn offline_web_exports_page(req: Req, raw_course: String, referer: bool) -> Result<Response, Fallback> {
-    let Ok(cid) = raw_course.parse::<i64>() else {
-        return Err(Fallback("courses#offline_web_exports non-numeric course_id"));
-    };
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, &["participate_as_student", "read_as_admin"]).await?;
-    let pool = req.ctx.app.db.default_pool();
-    let acct_enabled = account_offline_web_export_enabled(pool, ctx.course.account_id).await?;
-    let course_full = cdb::course_by_id(pool, cid)
+/// `WebZipExportHelper#course_allow_web_export_download?`'s two halves:
+/// `@context.account.enable_offline_web_export?` and the course's own
+/// setting, which defaults to the account's.
+pub(crate) async fn offline_web_export_enabled(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    account_id: i64,
+) -> Result<(bool, bool), Fallback> {
+    let acct_enabled = account_offline_web_export_enabled(pool, account_id).await?;
+    let course_full = cdb::course_by_id(pool, course_id)
         .await?
         .ok_or(Fallback("courses#offline_web_exports course missing"))?;
     let cset = canvas_policy::facts::Settings::parse(course_full.settings.as_deref());
@@ -343,6 +344,17 @@ async fn offline_web_exports_page(req: Req, raw_course: String, referer: bool) -
     } else {
         acct_enabled
     };
+    Ok((acct_enabled, course_enabled))
+}
+
+async fn offline_web_exports_page(req: Req, raw_course: String, referer: bool) -> Result<Response, Fallback> {
+    let Ok(cid) = raw_course.parse::<i64>() else {
+        return Err(Fallback("courses#offline_web_exports non-numeric course_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, &["participate_as_student", "read_as_admin"]).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let (acct_enabled, course_enabled) = offline_web_export_enabled(pool, cid, ctx.course.account_id).await?;
     let allow_user = ctx.can("participate_as_student") || ctx.can("read_as_admin");
     if !(acct_enabled && course_enabled && allow_user) {
         return super::fuc_tail::render_404_message(&req, &shell, ctx, referer).await;
