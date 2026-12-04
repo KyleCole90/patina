@@ -383,11 +383,7 @@ async fn create_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if !matches!(resolved.ctx_ref, ContextRef::Account(_))
-        && cdb::has_any_notification(pool, &["New Event Created"]).await?
-    {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
+    let new_event = super::events_api::plan_new_event_created(&call, resolved.ctx_ref, viewer_id).await?;
 
     let now = call.ctx.clock.now_naive();
     let temp = CalendarEventRow {
@@ -503,6 +499,9 @@ async fn create_action(
         },
     )
     .await?;
+    if let Some(b) = &new_event {
+        b.send(&call, &created, now).await.map_err(Fallback::after_write)?;
+    }
     let _ = cdb::touch_context(pool, resolved.ctx_ref.context_type(), resolved.ctx_ref.id(), now).await;
 
     if json_fmt {
@@ -573,11 +572,7 @@ async fn update_action(
     if let Some(why) = has_complex_cal_params(ce_pairs) {
         return Err(Fallback(why));
     }
-    if event.context_type != "Account"
-        && cdb::has_any_notification(pool, &["Event Date Changed"]).await?
-    {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
+    let date_changed = super::events_api::plan_event_date_changed(&call, &raw_id).await?;
 
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
     let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
@@ -661,6 +656,9 @@ async fn update_action(
         event.user_id = Some(viewer_id);
     }
     let updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    if let Some(b) = &date_changed {
+        b.send(&call.ctx).await.map_err(Fallback::after_write)?;
+    }
     let _ = cdb::touch_context(pool, &updated.context_type, updated.context_id, now).await;
 
     let mem_type = cwdb::context_membership_type(
