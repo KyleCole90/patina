@@ -101,7 +101,11 @@ pub(super) async fn reject_fake_student(call: &Call) -> Result<i64, Result<Respo
         .await
         .map_err(|e| Err(crate::api::raised::db_err(e)))?;
     if is_fake {
-        return Err(Err(Fallback("reject_student_view_student")));
+        // `reject_student_view_student`: the JSON 401; a web page goes to Rails
+        if !call.ctx.api {
+            return Err(Err(Fallback("reject_student_view_student web")));
+        }
+        return Err(Ok(crate::routes::accounts::unauthorized(call)));
     }
     Ok(login.user.id)
 }

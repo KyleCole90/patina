@@ -562,7 +562,7 @@ pub(crate) async fn reject_student_view(call: &Call) -> Result<Option<Response>,
     if let Some(login) = &call.ctx.login {
         let pool = call.ctx.app.db.default_pool();
         if adb::user_is_fake_student(pool, login.user.id).await? {
-            return Err(Fallback("student view student rejected"));
+            return Ok(Some(unauthorized(call)));
         }
     }
     Ok(None)
@@ -1269,7 +1269,7 @@ pub(crate) async fn page_account_id(
     headers: &axum::http::HeaderMap,
 ) -> Result<Result<i64, Response>, Fallback> {
     if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return crate::routes::users::reject_student_view_page(req, shell, headers).await.map(Err);
     }
     if raw == "self" {
         return Ok(Ok(shell.root.id));

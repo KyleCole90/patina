@@ -101,8 +101,11 @@ async fn conversations_web_index(State(app): State<AppState>, req: Request) -> R
 
 /// `GET /inbox` (`context#inbox`): `redirect_to conversations_url, status: :moved_permanently`.
 async fn context_inbox(State(app): State<AppState>, req: Request) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, |r| async move {
-        reject_fake_student(&r).await?;
+        if let Some(res) = reject_fake_student(&r, &headers).await? {
+            return Ok(res);
+        }
         let mut res = crate::redirect::found(&format!("{}/conversations", r.base_url()));
         *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
         Ok(crate::routes::auth::login_redirect::no_cache(res))
@@ -110,22 +113,26 @@ async fn context_inbox(State(app): State<AppState>, req: Request) -> Response {
     .await
 }
 
-/// `reject_student_view_student` renders the unauthorized page, which isn't ported here.
-async fn reject_fake_student(r: &crate::page::Req) -> Result<(), Fallback> {
+/// `reject_student_view_student`: the 401 page with the Student View message.
+async fn reject_fake_student(r: &crate::page::Req, headers: &axum::http::HeaderMap) -> Result<Option<Response>, Fallback> {
     let me = r.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
     let pool = r.ctx.app.db.default_pool();
     let (prefs, student_view) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
     if student_view && Settings::parse(prefs.as_deref()).truthy("fake_student") {
-        return Err(Fallback("student view user"));
+        let shell = crate::page::Shell::load(r).await?;
+        return crate::routes::users::reject_student_view_page(r, &shell, headers).await.map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// `GET /conversations/<scope>`: `conversations#index` with `redirect_scope`,
 /// after `require_user`, `reject_student_view_student` and `infer_scope`.
 async fn scope_redirect(State(app): State<AppState>, req: Request, scope: &'static str) -> Response {
+    let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
-        reject_fake_student(&r).await?;
+        if let Some(res) = reject_fake_student(&r, &headers).await? {
+            return Ok(res);
+        }
         if r.params.get("filter_mode").is_some_and(|m| m != "or" && m != "and") {
             return Err(Fallback("conversations#index invalid filter_mode"));
         }

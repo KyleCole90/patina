@@ -20,11 +20,17 @@ use crate::page::{self, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 pub async fn inbox_index(app: AppState, req: Request) -> Response {
-    page::serve(app, req, inbox_index_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| inbox_index_page(req, headers)).await
 }
 
-async fn inbox_index_page(mut req: Req) -> Result<Response, Fallback> {
-    if let Some(scope) = req.params.get("redirect_scope") {
+async fn inbox_index_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    let fake = match me {
+        Some(me) => crate::auth::is_fake_student(req.ctx.app.db.default_pool(), me).await?,
+        None => false,
+    };
+    if let Some(scope) = req.params.get("redirect_scope").filter(|_| !fake) {
         let loc = format!("/conversations?scope={}", crate::api::params::cgi_escape(scope));
         let mut res = (StatusCode::FOUND, "").into_response();
         res.headers_mut().insert(
@@ -39,7 +45,7 @@ async fn inbox_index_page(mut req: Req) -> Result<Response, Fallback> {
     let shell = Shell::load_allow_embed(&req).await?;
     // reject_student_view_student
     if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
     }
     let pool = req.ctx.app.db.default_pool();
     if inbox_store::shard_count(pool).await? > 1 {

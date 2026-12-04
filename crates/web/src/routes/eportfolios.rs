@@ -175,6 +175,9 @@ async fn web_export(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         web_export_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -266,6 +269,9 @@ macro_rules! api_handler {
                     return Ok(call.error(ApiError::Unauthenticated));
                 }
                 let e = Env::new(&call, true, false).await?;
+                if let Some(res) = e.reject_student_view().await? {
+                    return Ok(res);
+                }
                 $action(&e, params).await
             })
             .await
@@ -293,6 +299,9 @@ async fn web_create(State(app): State<AppState>, req: Request) -> Response {
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, true, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         web_create_action(&e).await.map(|r| e.finish(r))
     })
     .await
@@ -310,6 +319,9 @@ async fn web_show(
     let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
         let mut e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         e.session_ep_ids = session_eportfolio_ids(&call, &headers)?.map(|(_, ids)| ids);
         web_show_action(&e, params).await.map(|r| e.finish(r))
     })
@@ -330,6 +342,9 @@ async fn web_update(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         web_update_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -349,6 +364,9 @@ async fn web_destroy(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         web_destroy_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -365,6 +383,9 @@ async fn web_recent_submissions(
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         web_recent_submissions_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -384,6 +405,9 @@ async fn cat_index(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         cat_index_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -403,6 +427,9 @@ async fn cat_create(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         cat_create_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -422,6 +449,9 @@ async fn cat_show(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         cat_show_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -441,6 +471,9 @@ async fn cat_update(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         cat_update_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -460,6 +493,9 @@ async fn cat_destroy(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         cat_destroy_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -479,6 +515,9 @@ async fn cat_pages(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         cat_pages_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -498,6 +537,9 @@ async fn entry_create(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         entry_create_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -517,6 +559,9 @@ async fn entry_update(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         entry_update_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -536,6 +581,9 @@ async fn entry_destroy(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         entry_destroy_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -556,6 +604,9 @@ async fn web_method_override(
                 return Err(Fallback("eportfolio HTML form"));
             }
             let e = Env::new(&call, false, xhr).await?;
+            if let Some(res) = e.reject_student_view().await? {
+                return Ok(e.finish(res));
+            }
             web_destroy_html(&e, params, &headers).await
         })
         .await;
@@ -567,6 +618,9 @@ async fn web_method_override(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         match method.as_deref() {
             Some("put") | Some("patch") => web_update_action(&e, params).await.map(|r| e.finish(r)),
             Some("delete") => web_destroy_action(&e, params).await.map(|r| e.finish(r)),
@@ -591,6 +645,9 @@ async fn cat_method_override(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         match method.as_deref() {
             Some("put") | Some("patch") => cat_update_action(&e, params).await.map(|r| e.finish(r)),
             Some("delete") => cat_destroy_action(&e, params).await.map(|r| e.finish(r)),
@@ -615,6 +672,9 @@ async fn entry_method_override(
             return Ok(web_unauthenticated(&call));
         }
         let e = Env::new(&call, false, xhr).await?;
+        if let Some(res) = e.reject_student_view().await? {
+            return Ok(e.finish(res));
+        }
         match method.as_deref() {
             Some("put") | Some("patch") => entry_update_action(&e, params).await.map(|r| e.finish(r)),
             Some("delete") => entry_destroy_action(&e, params).await.map(|r| e.finish(r)),
@@ -681,6 +741,17 @@ impl<'a> Env<'a> {
         apply_cache_buster(res, self.xhr, self.call.ctx.api)
     }
 
+    /// `reject_student_view_student` (the first before_action after
+    /// `require_user`): the 401 for a Student View user.
+    async fn reject_student_view(&self) -> Result<Option<Response>, Fallback> {
+        if let Some(me) = self.me()
+            && canvas_db::auth_rows::user_is_fake_student(self.pool, me).await?
+        {
+            return Ok(Some(self.unauthorized()));
+        }
+        Ok(None)
+    }
+
     fn me(&self) -> Option<i64> {
         self.call.ctx.login.as_ref().map(|l| l.user.id)
     }
@@ -732,9 +803,8 @@ impl<'a> Env<'a> {
             let is_fake = PolicyFlags::new(&self.call.ctx.app.flags)
                 .settle(&fenv, |flags| Policy::new(&facts, flags, now).fake_student(UserId(me)))
                 .await?;
-            if is_fake {
-                return Err(Fallback("student view user"));
-            }
+            // `reject_student_view_student` answered in each handler
+            debug_assert!(!is_fake, "a handler skipped reject_student_view");
         }
         Ok(facts)
     }

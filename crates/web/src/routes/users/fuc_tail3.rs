@@ -51,7 +51,7 @@ async fn update(call: Call, json_format: bool, xhr: bool) -> Outcome {
     }
     // `reject_student_view_student`
     if Settings::parse(user.preferences.as_deref()).truthy("fake_student") {
-        return Err(Fallback("profile#update_profile student view user"));
+        return crate::routes::modules::web_unauthorized(&call, true);
     }
     if call.params.has("user_services") || text(&call, "link_urls").is_some() || call.params.value("link_urls").is_some() {
         return Err(Fallback("profile#update_profile links or user services"));

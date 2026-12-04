@@ -306,7 +306,12 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         .await
         .map_err(crate::api::raised::db_err)?
     {
-        return Err(Fallback("reject_student_view_student"));
+        // `reject_student_view_student`: the JSON 401 (the web forms
+        // reach here only as JSON)
+        if !call.ctx.api {
+            return crate::routes::modules::web_unauthorized(call, true);
+        }
+        return Ok(crate::routes::accounts::unauthorized(call));
     }
 
     let Some(target_user_id) = get_target_user(call, web_user_id.as_deref(), actor_id).await? else {
@@ -590,7 +595,12 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
         .await
         .map_err(crate::api::raised::db_err)?
     {
-        return Err(Fallback("reject_student_view_student"));
+        // `reject_student_view_student`: the JSON 401 (the web forms
+        // reach here only as JSON)
+        if !call.ctx.api {
+            return crate::routes::modules::web_unauthorized(call, true);
+        }
+        return Ok(crate::routes::accounts::unauthorized(call));
     }
 
     let Some(ps_id) = parse_local_id(&raw_id)? else {

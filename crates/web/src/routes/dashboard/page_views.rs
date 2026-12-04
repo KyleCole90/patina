@@ -43,12 +43,17 @@ pub async fn dashboard_redirect(State(app): State<AppState>, req: Request) -> Re
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    page::serve(app, req, move |req| dashboard_redirect_action(req, cookie_hdr)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| dashboard_redirect_action(req, cookie_hdr, headers)).await
 }
 
-async fn dashboard_redirect_action(mut req: Req, cookie_hdr: Option<String>) -> Outcome {
+async fn dashboard_redirect_action(mut req: Req, cookie_hdr: Option<String>, headers: axum::http::HeaderMap) -> Outcome {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `reject_student_view_student` on `users#user_dashboard`
+    if shell.fake_student() {
+        return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
+    }
     let pool = req.ctx.app.db.default_pool();
     let root_id = shell.root.id;
     let flag_env = Env {
@@ -102,10 +107,11 @@ pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Respon
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    crate::routes::auth::login_redirect::serve_user(app, req, move |req| user_dashboard_action(req, cookie_hdr)).await
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| user_dashboard_action(req, cookie_hdr, headers)).await
 }
 
-async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>) -> Outcome {
+async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers: axum::http::HeaderMap) -> Outcome {
     // Allow clean `GET /`, `/?login_success=1` (when pseudonym present), and
     // `/?registration_success=1` (when user is not `pre_registered`).
     let mut has_reg_success = false;
@@ -136,7 +142,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>) -> Outc
     let shell = Shell::load_k5_observed_tz(&req, None, cookie_hdr.as_deref()).await?;
     // `reject_student_view_student` on `users#user_dashboard`
     if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
     }
     let k5 = shell.k5_user;
     let pool = req.ctx.app.db.default_pool();

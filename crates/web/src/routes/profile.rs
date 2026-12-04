@@ -13,7 +13,8 @@ use crate::api::Fallback;
 use crate::page::{self, Crumb, Page, Req, Shell, nav};
 
 pub async fn communication(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, communication_page).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| communication_page(req, headers)).await
 }
 
 pub async fn past_global_announcements(State(app): State<AppState>, req: Request) -> Response {
@@ -25,7 +26,7 @@ const PUSH_CATEGORIES: &str = "announcement,appointment_availability,appointment
 calendar,conversation_message,course_content,discussion_mention,reported_reply,due_date,grading,\
 invitation,student_appointment_signups,submission_comment,discussion,discussion_entry";
 
-async fn communication_page(mut req: Req) -> Result<Response, Fallback> {
+async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     // `require_password_session`
     if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
         return Err(Fallback("require_password_session"));
@@ -34,7 +35,7 @@ async fn communication_page(mut req: Req) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     // reject_student_view_student
     if shell.fake_student() {
-        return Err(Fallback("student view user"));
+        return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
     }
     let pool = req.ctx.app.db.default_pool();
     // `@current_user.used_feature(:cc_prefs)` saves the user the first time
