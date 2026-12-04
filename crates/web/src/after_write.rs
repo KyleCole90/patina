@@ -27,6 +27,8 @@ struct State {
     raised: Option<(String, String)>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
     error_at: Option<crate::page::error_pages::ErrorAt>,
+    /// The controller never runs `get_context`: no `t=`/`i=` meta.
+    no_context: bool,
 }
 
 tokio::task_local! {
@@ -48,6 +50,11 @@ pub(crate) fn note_error_at(at: crate::page::error_pages::ErrorAt) {
 
 pub(crate) fn take_error_at() -> Option<crate::page::error_pages::ErrorAt> {
     STATE.try_with(|s| s.borrow_mut().error_at.take()).ok().flatten()
+}
+
+/// For a controller without `get_context`: its report has no `@context`.
+pub(crate) fn note_no_context() {
+    let _ = STATE.try_with(|s| s.borrow_mut().no_context = true);
 }
 
 /// The first error behind a request's `AFTER_WRITE`.
@@ -227,9 +234,9 @@ async fn report(
     parts: &Parts,
     body: Body,
 ) -> Result<Option<i64>, canvas_db::Error> {
-    let Ok((who, raised)) = STATE.try_with(|s| {
+    let Ok((who, raised, no_context)) = STATE.try_with(|s| {
         let s = s.borrow();
-        (s.who.clone(), s.raised.clone())
+        (s.who.clone(), s.raised.clone(), s.no_context)
     }) else {
         return Ok(None);
     };
@@ -241,7 +248,9 @@ async fn report(
         .get::<crate::request_context::RequestContext>();
     let path_params = error_report::route_path_parameters(parts);
     let mut meta = rc.map(|rc| rc.meta()).unwrap_or_default();
-    meta.push_str(&context_meta(&path_params));
+    if !no_context {
+        meta.push_str(&context_meta(&path_params));
+    }
     let controller = path_params
         .iter()
         .find(|(k, _)| k == "controller")
