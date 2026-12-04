@@ -175,7 +175,14 @@ impl Target {
 
     /// An account that must exist, as a hook reaches it.
     pub async fn account(env: &Env<'_>, id: i64) -> Result<Target, EvalError> {
-        Target::load(env, ContextRef::Account(id))
+        Target::existing(env, ContextRef::Account(id)).await
+    }
+
+    /// A context whose row the caller already read this request. Accounts
+    /// and courses are only soft-deleted and their account ids are foreign
+    /// keys, so the row is gone only after a hard delete mid-request.
+    pub async fn existing(env: &Env<'_>, context: ContextRef) -> Result<Target, EvalError> {
+        Target::load(env, context)
             .await?
             .ok_or(EvalError::Db(canvas_db::Error::RowNotFound))
     }
