@@ -74,6 +74,27 @@ pub fn root_field_pos(doc: &str, name: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// `raise GraphQL::ExecutionError, message` in root field `field`, which is
+/// null. In a mutation it also rolls back what the field wrote
+/// (`PostgresTimeoutFieldExtension` runs each mutation in a transaction), so
+/// answer it before any write.
+pub fn root_field_error(req: &super::GqlRequest, field: &str, message: &str) -> super::Outcome {
+    let (line, column) =
+        root_field_pos(&req.raw_query, field).ok_or(crate::api::Fallback("graphql: error location"))?;
+    let mut data = Map::new();
+    data.insert(field.into(), Value::Null);
+    Ok(req.call.json(execution_error_response(message, line, column, &[field], data)))
+}
+
+/// `legacyNode(type: Module)` of an id with no row: `GraphQLNodeLoader`
+/// hands `nil` to `AssociationLoader`, which raises (Rails' 500).
+pub fn missing_module() -> crate::api::Fallback {
+    crate::api::Fallback::after_write(crate::after_write::RubyError {
+        class: "NoMethodError",
+        message: "undefined method 'association' for nil".into(),
+    })
+}
+
 /// graphql-ruby's answer when `node(id:)` gets an id that isn't base64.
 pub fn node_invalid_input(doc: &str, relay_id: &str) -> Option<Value> {
     field_invalid_input(doc, "node", relay_id)
