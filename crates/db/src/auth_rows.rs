@@ -437,6 +437,16 @@ pub async fn list_user_generated_tokens(
     .await
 }
 
+/// `access_token.activate!`: `pending` to `active`.
+pub async fn activate_access_token(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.access_tokens SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
 pub async fn find_access_token_by_id_for_user(
     pool: &PgPool,
     user_id: i64,

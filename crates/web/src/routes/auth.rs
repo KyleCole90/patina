@@ -63,6 +63,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/users/{user_id}/user_generated_tokens.json",
             ported(get(tokens::user_generated_tokens)),
         )
+        .route("/profile/tokens/{id}/activate", ported(post(tokens::activate)))
         .route(
             "/api/v1/users/{user_id}/tokens",
             ported(post(tokens::create)),

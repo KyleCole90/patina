@@ -105,6 +105,67 @@ pub async fn method_override(
     .await
 }
 
+/// `POST /profile/tokens/:id/activate` (`tokens#activate`) outside `/api`:
+/// the context is the current user, so the token is always theirs. Its
+/// error pages are HTML (login redirect, 404), so only a logged-in JSON
+/// request is served here.
+pub async fn activate(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    let json = req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.starts_with("application/json"));
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve(app, req, move |call| async move {
+        let res = activate_action(call, id, json, xhr).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
+}
+
+async fn activate_action(call: Call, raw_id: String, json: bool, xhr: bool) -> Outcome {
+    if call.ctx.login.is_none() || !json {
+        return Err(Fallback("tokens#activate login redirect or HTML format"));
+    }
+    let (_current, _logged_in, target_user_id) = match load_token_ctx(&call, "self").await? {
+        Ok(ids) => ids,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(token) = find_token_for_user(pool, target_user_id, &raw_id).await? else {
+        return Err(Fallback("tokens#activate 404 page"));
+    };
+    // `@context.access_tokens` holds only active and pending tokens
+    if token.workflow_state == "deleted" {
+        return Err(Fallback("tokens#activate 404 page"));
+    }
+    if token.workflow_state != "pending" {
+        // `render json: errors, status: :bad_request`: the action rendered
+        // it, so the after_action `cache_buster` still runs
+        let mut res = call.json(json!({ "errors": { "token": ["is already active"] } }));
+        *res.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+        return Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res));
+    }
+    // `activate!` saves with validations: a token whose `purpose` or scopes
+    // the save would change or refuse goes to Rails first
+    if token.purpose.as_deref().is_none_or(str::is_empty) || !parse_yaml_string_array(token.scopes.as_deref()).is_empty() {
+        return Err(Fallback("tokens#activate purpose or scopes validation"));
+    }
+    let default_key_id = db::default_developer_key(pool).await.map_err(crate::api::raised::db_err)?.map(|k| k.id);
+    let now = call.ctx.clock.now_naive();
+    db::activate_access_token(pool, token.id, now).await.map_err(crate::api::raised::db_err)?;
+    let token = find_token_for_user(pool, target_user_id, &token.id.to_string())
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?
+        .ok_or(Fallback::AFTER_WRITE)?;
+    Ok(call.json(token_json(&token, default_key_id.unwrap_or(-1), None, now)))
+}
+
 /// Shared `TokensController` before_actions:
 /// `require_registered_user`, `get_context`, `require_password_session`.
 async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i64, i64), Response>, Fallback> {
