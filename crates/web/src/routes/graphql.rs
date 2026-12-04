@@ -48,6 +48,7 @@ use serde_json::{Map, Value};
 
 use super::ported;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::activity::{ActivitySlot, PendingActivity};
 use crate::{AppState, Source};
 
 pub(crate) type Outcome = Result<Response, Fallback>;
@@ -68,7 +69,50 @@ async fn execute(State(app): State<AppState>, req: Request) -> Response {
         let hdr = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
         LoginRedirectHeaders { cookie: hdr(header::COOKIE), referer: hdr(header::REFERER) }
     };
-    api::serve_json(app, req, move |call| execute_action(call, accept_json, raw)).await
+    let activity = req.extensions().get::<ActivitySlot>().cloned();
+    api::serve_json(app, req, move |call| execute_action(call, accept_json, raw, activity)).await
+}
+
+/// `GraphQLController#get_context`: for `CreateDiscussionEntry` the topic's
+/// course or group is `@context`, so a 2xx answer records the course
+/// enrollment's activity (`update_enrollment_last_activity_at`).
+async fn subject_context(call: &Call, variables: &Map<String, Value>, slot: Option<ActivitySlot>) -> Result<(), Fallback> {
+    if call.params.get("operationName") != Some("CreateDiscussionEntry") {
+        return Ok(());
+    }
+    // `DiscussionTopic.where(id:)` casts the raw variable
+    let id = match variables.get("discussionTopicId") {
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<i64>().ok(),
+        Some(Value::Number(n)) => n.as_i64(),
+        _ => None,
+    }
+    .ok_or(Fallback("graphql: CreateDiscussionEntry subject id"))?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some((context_type, context_id)) =
+        canvas_db::graphql_w17_discussions::topic_context(pool, id).await.map_err(raised::db_err)?
+    else {
+        return Ok(());
+    };
+    let (Some(login), true) = (call.ctx.login.as_ref(), context_type == "Course") else {
+        // a group's membership isn't an `Enrollment`; `api_find(Group.active)`
+        // and other contexts are Rails'
+        return match context_type.as_str() {
+            "Group" if canvas_db::graphql_w17_discussions::group_active(pool, context_id).await.map_err(raised::db_err)? => Ok(()),
+            "Course" => Ok(()),
+            _ => Err(Fallback("graphql: CreateDiscussionEntry subject context")),
+        };
+    };
+    // `api_find(Course.active, ...)`
+    if !canvas_db::graphql_w17_discussions::course_active(pool, context_id).await.map_err(raised::db_err)? {
+        return Err(Fallback("graphql: CreateDiscussionEntry subject context"));
+    }
+    let enrollment = canvas_db::recent_activity::find_context_enrollment(pool, context_id, login.user.id)
+        .await
+        .map_err(raised::db_err)?;
+    if let (Some(enrollment), Some(slot)) = (enrollment, slot) {
+        slot.set(PendingActivity { enrollment, clock: call.ctx.clock });
+    }
+    Ok(())
 }
 
 /// Request headers `redirect_to_login` reads (the session cookie and, for a
@@ -143,7 +187,12 @@ pub(crate) async fn flag_env(call: &Call) -> Result<Env<'_>, Fallback> {
     })
 }
 
-async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders) -> Outcome {
+async fn execute_action(
+    call: Call,
+    accept_json: bool,
+    raw: LoginRedirectHeaders,
+    activity: Option<ActivitySlot>,
+) -> Outcome {
     // 1. Auth gate matching `GraphQLController#require_auth?` + `require_user`.
     if call.ctx.login.is_none() {
         // When `graphql_persisted_queries` is enabled on the domain root account,
@@ -189,6 +238,7 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
         .unwrap_or_default();
 
     let variables = extract_variables(&call)?;
+    subject_context(&call, &variables, activity).await?;
     let hash = doc::request_hash(&query);
 
     let gql = GqlRequest {

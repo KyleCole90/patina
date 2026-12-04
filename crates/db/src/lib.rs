@@ -67,6 +67,7 @@ pub mod graphql_discussions;
 pub mod graphql_grading;
 pub mod graphql_wave6;
 pub mod graphql_wave7;
+pub mod graphql_w17_discussions;
 pub mod graphql_wave10;
 pub mod graphql_people;
 pub mod groups_collab_store;
