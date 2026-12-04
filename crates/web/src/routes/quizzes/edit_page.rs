@@ -903,7 +903,7 @@ fn render_edit_content(a: EditContentArgs<'_>) -> String {
            <p class=\"explanation\">Quiz IP filters are a way to limit access to quizzes to\n\
          computers in a specified IP range.  Filters can be a comma-separated\n\
          list of addresses, or an address followed by a mask\n\
-         (\"192.168.217.1\", \"192.168.217.1/24\" or \"192.168.217.1/255.255.255.0\").</p>\n\
+         (&quot;192.168.217.1&quot;, &quot;192.168.217.1/24&quot; or &quot;192.168.217.1/255.255.255.0&quot;).</p>\n\
            <p class=\"searching_message\">Retrieving Filters...</p>\n\
            <table class=\"filters\" style=\"display: none;\">\n\
              <tbody>\n\
@@ -1557,7 +1557,9 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     // Blank / template partials required by `quizzes.js`
     render_question_teaser_blank(out, cid, qid);
     render_display_question(out, cid, qid, None, false, None, a.locks);
-    render_display_answer(out, None, None, "select_answer", "radio", false);
+    // `render :partial => "display_answer", :object => nil`: a blank
+    // `QuestionType`, so no answer type and no entry type
+    render_display_answer(out, None, None, "", "", false);
     render_form_answer_template(out);
     render_form_question_template(out, a.locks);
     render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf, a.locks, None);
@@ -1943,13 +1945,14 @@ pub(super) fn render_display_question(
                          html_cls: &str,
                          txt: &str,
                          html: &str| {
+        // `hidden(include_style: true)`
         let hide_box = if txt.is_empty() && html.is_empty() {
-            " style=\"display: none;\""
+            " style='display:none;'"
         } else {
             ""
         };
         let hide_txt = if !html.is_empty() {
-            " style=\"display: none;\""
+            " style='display:none;'"
         } else {
             ""
         };
@@ -1990,7 +1993,7 @@ pub(super) fn render_display_question(
     push_qcomment(
         out,
         "question_neutral_comment",
-        "Students will see this comment once they've answered the question",
+        "Students will see this comment once they&#39;ve answered the question",
         "neutral_comments_header",
         "General answer comments",
         "neutral_comments",
@@ -2299,45 +2302,45 @@ pub(super) fn render_display_answer(
     let sel_hide = if answer_type == "select_answer" {
         ""
     } else {
-        " style=\"display: none;\""
+        " style='display:none;'"
     };
     let short_hide = if answer_type == "short_answer" {
         ""
     } else {
-        " style=\"display: none;\""
+        " style='display:none;'"
     };
     let match_hide = if answer_type == "matching_answer" {
         ""
     } else {
-        " style=\"display: none;\""
+        " style='display:none;'"
     };
     let exact_hide = if number_type == "exact" {
         ""
     } else {
-        " style=\"display: none;\""
+        " style='display:none;'"
     };
     let prec_hide = if number_type == "precision" {
         ""
     } else {
-        " style=\"display: none;\""
+        " style='display:none;'"
     };
     let range_hide = if number_type == "range" {
         ""
     } else {
-        " style=\"display: none;\""
+        " style='display:none;'"
     };
     let text_hide = if !html.is_empty() {
-        " style=\"display: none;\""
+        " style='display:none;'"
     } else {
         ""
     };
     let left_hide = if !left_html.is_empty() {
-        " style=\"display: none;\""
+        " style='display:none;'"
     } else {
         ""
     };
     let left_html_hide = if left_html.is_empty() {
-        " style=\"display: none;\""
+        " style='display:none;'"
     } else {
         ""
     };
@@ -2350,7 +2353,7 @@ pub(super) fn render_display_answer(
     let has_comment = !comments_html.is_empty() || !comment_text.is_empty();
     let comment_empty = if has_comment { "" } else { "empty" };
     let comment_txt_hide = if !comments_html.is_empty() {
-        " style=\"display: none;\""
+        " style='display:none;'"
     } else {
         ""
     };
@@ -2400,7 +2403,7 @@ pub(super) fn render_display_answer(
            <div class=\"numerical_range_answer answer_type\"{range_hide}>\n\
              Between <span class=\"answer_range_start\">{}</span> and <span class=\"answer_range_end\">{}</span>\n\
            </div>\n\
-           <div class=\"numerical_range_answer answer_type\" style=\"display: none;\">\n\
+           <div class=\"numerical_range_answer answer_type\" style='display:none;'>\n\
              <span class=\"answer_equation\"></span>\n\
              <span class=\"margin\" style=\"display: none;\">margin of error <span style=\"font-size: 0.8em;\">+/-</span> <span class=\"answer_tolerance\"></span></span>\n\
            </div>\n\
@@ -2468,7 +2471,8 @@ pub(super) fn render_question_group(
         .unwrap_or_else(|| "new".to_string());
     let gid_url = group
         .map(|g| g.id.to_string())
-        .unwrap_or_else(|| "{{ id }}".to_string());
+        // `context_url(..., "{{ id }}")` escapes the placeholder
+        .unwrap_or_else(|| "%7B%7B%20id%20%7D%7D".to_string());
     let name = group
         .and_then(|g| g.name.as_deref())
         .unwrap_or("Group");
@@ -2496,7 +2500,7 @@ pub(super) fn render_question_group(
         "<div class=\"pull-left\">\n\
            <input type=\"hidden\" name=\"quiz_group[assessment_question_bank_id]\" class=\"bank_id\"/>\n\
            <h2 class=\"group_display name\">{}</h2>\n\
-           <input name=\"quiz_group[name]\" aria-label=\"Group Name\" type=\"text\" value=\"{}\" class=\"group_edit\" />\n\
+           <input name=\"quiz_group[name]\" aria-label=Group Name type=\"text\" value=\"Group Name\" class=\"group_edit\" value=\"{}\"/>\n\
            <span class=\"group_display\">\n\
              Pick <span class=\"pick_count\">{pick_count}</span> questions, <span class=\"question_points\">{qpts}</span> pts per question\n\
            </span>\n\
@@ -2527,7 +2531,7 @@ pub(super) fn render_question_group(
          {group_links}\
          <div class=\"clear\"></div>\n\
          <div class=\"button-container\">\n\
-           <button type=\"button\" class=\"group_edit cancel_button btn btn-small\">Cancel</button>\n\
+           <button type=\"button\" class=\"group_edit cancel_button btn btn-small\"/>Cancel</button>\n\
            <button type=\"submit\" class=\"group_edit submit_button btn btn-small btn-primary\">Update</button>\n\
          </div>\n\
          <div style=\"display: none;\">\n\
@@ -2722,7 +2726,10 @@ Students will see the question followed by a small text box to type their answer
     <div tabindex="0" class="missing_word_question_survey_quiz_explanation explanation subheader">Define text to go before and after the dropdown and build a set of possible answers.</div>
     <div tabindex="0" class="multiple_choice_question_explanation explanation subheader">Enter your question and multiple answers, then select the one correct answer.</div>
     <div tabindex="0" class="true_false_question_explanation explanation subheader">Enter your question text, then select if True or False is the correct answer.</div>
-    <div tabindex="0" class="short_answer_question_explanation explanation subheader"><p>Enter your question text, then define all possible correct answers for the blank.<br />Students will see the question followed by a small text box to type their answer.</p></div>
+    <div tabindex="0" class="short_answer_question_explanation explanation subheader">
+      Enter your question text, then define all possible correct answers for the blank.<br/>
+Students will see the question followed by a small text box to type their answer.
+    </div>
     <div tabindex="0" class="fill_in_multiple_blanks_question_explanation explanation subheader">Enter your question, specifying where each blank should go.  Then define the possible correct answer for each blank.  Students must type correct answers into text boxes at each blank.</div>
     <div tabindex="0" class="multiple_answers_question_explanation explanation subheader">This question will show a checkbox next to each answer, and the student must select ALL the answers you mark as correct.</div>
     <div tabindex="0" class="multiple_dropdowns_question_explanation explanation subheader">Enter your question, specifying where each dropdown should go.  Then define possible answers for each dropdown, with one correct answer per dropdown.</div>
@@ -2732,18 +2739,18 @@ Students will see the question followed by a small text box to type their answer
     <div tabindex="0" class="missing_word_question_explanation explanation subheader">Define text to go before and after the dropdown.  Build a set of possible answers and select one correct answer.</div>
     <div tabindex="0" class="essay_question_explanation explanation subheader">Students will be given a text field to compose their answer.</div>
     <div tabindex="0" class="file_upload_question_explanation explanation subheader">Students will be able to upload a file for their answer.</div>
-    <div tabindex="0" class="text_only_question_explanation explanation subheader">This "question" will not be scored, but can be useful for introducing a set of related questions.</div>
+    <div tabindex="0" class="text_only_question_explanation explanation subheader">This &quot;question&quot; will not be scored, but can be useful for introducing a set of related questions.</div>
     <b class="question_header">Question:</b>
     <div tabindex="0" class="equation_header">
       <div class="equation_subheader">
         You can define variables by typing variable names surrounded by brackets<br/>
-        (i.e. "What is 5 plus [x]?")
+        (i.e. &quot;What is 5 plus [x]?&quot;)
         <a href="#" class="help_with_equations_link">Need help?</a>
       </div>
     </div>
     <div tabindex="0" class="multi_answer_sets multi_answer_sets_subheader">
       In the box below, every place you want to show an answer box, type a reference word (no spaces) surrounded by brackets<br/>
-      (i.e. "Roses are [color1], violets are [color2]")
+      (i.e. &quot;Roses are [color1], violets are [color2]&quot;)
     </div>
     <div class="form-control question-text" style="text-align: center;">
       <div id="#question_text_message">
@@ -2791,7 +2798,7 @@ Students will see the question followed by a small text box to type their answer
       </div>
       <div class="equation_header variables_specified">
         Formula Definition
-        <div class="equation_subheader">Next you'll need to write the formula or formulas used to compute the correct answer.  Just use the same variable names listed above.</div>
+        <div class="equation_subheader">Next you&#39;ll need to write the formula or formulas used to compute the correct answer.  Just use the same variable names listed above.</div>
       </div>
       <div class="equation_content variables_specified">
         <input type="text" class="supercalc" style="width: 300px;"/>
@@ -2969,7 +2976,7 @@ pub(super) fn render_find_question_from_bank(out: &mut String, cid: i64, qid: i6
              </div>\n\
              <div class=\"form-control points\">\n\
                <label class=\"bold form-control__label\" for=\"found_question_group_points\">Points per question<span aria-hidden=\"true\" class=\"asterisk\"> *</span></label>\n\
-               <div><input class=\"form-control__input form-control__input--without-margin float_value\" required=\"true\" id=\"found_question_group_points\" aria-describedby=\"question_group_points_message\" type=\"text\" style=\"width: 50px; margin-bottom: 0px;\" name=\"quiz_group[question_points]\" /></div>\n\
+               <div><input class=\"form-control__input form-control__input--without-margin\" required=\"true\" id=\"found_question_group_points\" aria-describedby=\"question_group_points_message\" type=\"text\" style=\"width: 50px; margin-bottom: 0px;\" class=\"float_value\" name=\"quiz_group[question_points]\" /></div>\n\
                <div class=\"form-control__message input-message__container hidden\"><i class=\"input-message__icon icon-warning icon-Solid\" aria-hidden=\"true\"></i><span id=\"question_group_points_message\" class=\"input-message__text\"></span></div>\n\
              </div>\n\
            </div>\n\
@@ -3022,13 +3029,13 @@ r##"<div id="help_with_equations_dialog" style="display: none;">
         <tr><td><pre>value = 5*(6+7)</pre></td><td><pre style="font-weight: bold;"> = 65</pre></td></tr>
         <tr><td><pre>value + 6</pre></td><td><pre style="font-weight: bold;"> = 71</pre></td></tr>
       </table>
-      For this set of formulas, the final answer is 71.  However, there are no predefined variables, so all students would have the same question with the same answer. See the "variables" tab for more information on variables.
+      For this set of formulas, the final answer is 71.  However, there are no predefined variables, so all students would have the same question with the same answer. See the &quot;variables&quot; tab for more information on variables.
     </div>
     <div id="variables">
-      You can also define variables in your question text using brackets ("What is [a] + [b]?").  For every variable, you'll see an "Example Value" based on the variable settings.  This allows you to check your math and make sure the formulas work.
-      For example, if your question was "What is [a] + 5?" then you'd be asked to define the variable "a".  If the example value for "a" were 5.2, you could write:
+      You can also define variables in your question text using brackets (&quot;What is [a] + [b]?&quot;).  For every variable, you&#39;ll see an &quot;Example Value&quot; based on the variable settings.  This allows you to check your math and make sure the formulas work.
+      For example, if your question was &quot;What is [a] + 5?&quot; then you&#39;d be asked to define the variable &quot;a&quot;.  If the example value for &quot;a&quot; were 5.2, you could write:
       <table><tr><td><pre>a + 5</pre></td><td><pre style='font-weight: bold;'> = 10.2</pre></td></tr></table>
-      With this formula you can generate any number of solution sets, with a different value of "a" in each set.  One student might see the question, "What is 5.2 + 5?" and another might see "What is 9 + 5?".
+      With this formula you can generate any number of solution sets, with a different value of &quot;a&quot; in each set.  One student might see the question, &quot;What is 5.2 + 5?&quot; and another might see &quot;What is 9 + 5?&quot;.
     </div>
     <div id="functions">
       In addition to variables, there are also a collection of helper functions you can use to generate useful values.  For example:

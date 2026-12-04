@@ -1743,8 +1743,11 @@ async fn build_legacy_rubrics_page(
         let mut action_btns = String::new();
         if can_manage_rubrics {
             if can_update {
-                action_btns.push_str(
-                    "<a href=\"#\" class=\"edit_rubric_link Button button-sidebar-wide\"><i class=\"icon-edit\" aria-hidden=\"true\" style=\"margin-right: 7px;\"></i> Edit Rubric</a>\n",
+                // only the instui_nav header gives the icons a margin
+                let icon_style = if instui_nav { " style=\"margin-right: 7px;\"" } else { "" };
+                let _ = writeln!(
+                    action_btns,
+                    "<a href=\"#\" class=\"edit_rubric_link Button button-sidebar-wide\"><i class=\"icon-edit\" aria-hidden=\"true\"{icon_style}></i> Edit Rubric</a>"
                 );
             } else {
                 action_btns.push_str(
@@ -1753,9 +1756,10 @@ async fn build_legacy_rubrics_page(
             }
             if can_delete {
                 let del_style = if instui_nav { " style=\"margin-left: 12px\"" } else { "" };
+                let icon_style = if instui_nav { " style=\"margin-right: 7px;\"" } else { "" };
                 let _ = writeln!(
                     action_btns,
-                    "<a href=\"#\"{del_style} class=\"delete_rubric_link Button button-sidebar-wide\"><i class=\"icon-trash\" aria-hidden=\"true\" style=\"margin-right: 7px;\"></i> Delete Rubric</a>"
+                    "<a href=\"#\"{del_style} class=\"delete_rubric_link Button button-sidebar-wide\"><i class=\"icon-trash\" aria-hidden=\"true\"{icon_style}></i> Delete Rubric</a>"
                 );
             }
         }
