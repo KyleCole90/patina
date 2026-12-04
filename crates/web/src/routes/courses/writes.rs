@@ -159,8 +159,13 @@ pub async fn web_update(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"))
         || id.ends_with(".json");
-    api::serve_json(app, req, move |call| {
-        web_update_action(call, id, is_post, headers, accept_json, lang)
+    // `cache_buster` (an `after_action`) skips XHRs
+    let xhr = headers
+        .get("x-requested-with")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest"));
+    api::serve_json(app, req, move |call| async move {
+        let res = web_update_action(call, id, is_post, headers, accept_json, lang).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
     })
     .await
 }
@@ -444,9 +449,6 @@ async fn run_course_update(
             return Err(Fallback("course update complex field root_account_id"));
         }
     }
-    if get_str("locale").is_some_and(|s| !s.is_empty() && s != "en") {
-        return Err(Fallback("course update complex field locale"));
-    }
 
     let pool = call.ctx.app.db.default_pool();
     let (blueprint, blueprint_errors) = match plan_blueprint(pool, &mut perm, &course, me, cm).await? {
@@ -557,14 +559,6 @@ async fn run_course_update(
     let mut unchanged_fields = fields.clone();
     unchanged_fields.settings_yaml = course.settings.clone().unwrap_or_default();
 
-    if cm.contains_key("locale") {
-        // Non-English locale fell back above; blank sets nil, "en" sets Some("en").
-        let next = get_str("locale").filter(|s| !s.is_empty());
-        if fields.locale != next {
-            audit_changes.insert("locale".into(), json!([fields.locale, next]));
-            fields.locale = next;
-        }
-    }
     let mut syllabus_changed = false;
     if cm.contains_key("syllabus_body") && (new_syllabus.is_some() || get_str("syllabus_body").is_some_and(|s| s.is_empty())) {
         let next = match (cm.get("syllabus_body"), &new_syllabus) {
@@ -684,6 +678,15 @@ async fn run_course_update(
         if fields.license != next {
             audit_changes.insert("license".into(), json!([fields.license, next]));
             fields.license = saved;
+        }
+    }
+    // after `license` in `course_permitted_params`, the order `changes` keeps
+    if cm.contains_key("locale") {
+        // blank sets nil; `validates_locale` checks a changed one below
+        let next = get_str("locale").filter(|s| !s.is_empty());
+        if fields.locale != next {
+            audit_changes.insert("locale".into(), json!([fields.locale, next]));
+            fields.locale = next;
         }
     }
 
@@ -1468,6 +1471,16 @@ async fn run_course_update(
 
     for attr in too_long {
         push_too_long(&mut errors, attr);
+    }
+    // `validates_locale allow_nil: true`: inclusion in `I18n.available_locales`, when changed
+    if let Some(l) = fields.locale.as_deref()
+        && fields.locale != course.locale
+        && !crate::api::locale::available(l)
+    {
+        errors.insert(
+            "locale".into(),
+            json!([{ "attribute": "locale", "message": "is not included in the list", "type": "inclusion" }]),
+        );
     }
     if !errors.is_empty() {
         if !api_req && !accept_json {
