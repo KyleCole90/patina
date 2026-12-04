@@ -189,10 +189,10 @@ fn dashboard_env(shell: &Shell) -> Result<Vec<(String, Value)>, Fallback> {
     Ok(out)
 }
 
-pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response, Fallback> {
-    // the bare layout is the borderless one inside `<body class="bare-layout">`
-    let bare = page.bare;
-    page.borderless_lti |= bare;
+/// The layout's refusals that depend only on the request and the shell.
+/// Every [`Shell`] constructor runs this, so a handler meets them before its
+/// first write and [`render`] never falls back on them after one.
+pub(crate) async fn preflight(req: &Req, shell: &Shell) -> Result<(), Fallback> {
     let a = assets::get().map_err(Fallback)?;
     // The forwarding frame's JWT is signed with the lti_platform_storage
     // credential, or the JWT key when it's unset (as in test), and its
@@ -204,20 +204,93 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
         return Err(Fallback("layout feature flag"));
     }
-    // `brand_config_account` is the context's account, which the shell
-    // didn't resolve
-    if shell.brand_flags.is_some() && page.context.is_some() {
-        return Err(Fallback("brand account below the root"));
-    }
     let ua = req.user_agent.as_deref().unwrap_or_default().to_ascii_lowercase();
     if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
         return Err(Fallback("mobile_device?"));
     }
-    let dashboard_env = dashboard_env(shell)?;
+    dashboard_env(shell)?;
     let pool = req.ctx.app.db.default_pool();
     if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("deferred_js_bundles"));
     }
+    rce_auto_save_max_age_ms(pool).await?;
+    fonts(a)?;
+    for zone in [shell.time_zone.clone(), crate::i18n::bigeasy_locale(&shell.locale).to_string()] {
+        a.url_for(&format!("timezone/{zone}.js")).ok_or(Fallback("timezone js"))?;
+    }
+    head_assets(req, shell, a)?;
+    if shell.prefs.truthy("show_bouncing_channel_message") && req.params.get("embed") == Some("true") {
+        return Err(Fallback("bouncing channel notice outside the layout"));
+    }
+    // a page with no context lists them
+    if shell.lists_top_navigation_tools() {
+        user_top_navigation_tools(req, shell).await?;
+    }
+    Ok(())
+}
+
+/// A context page's half of [`preflight`]: `brand_config_account` is the
+/// context's account, which the shell didn't resolve, and a group's theme
+/// editor preview notice.
+pub(crate) fn preflight_context(req: &Req, shell: &Shell, group: bool) -> Result<(), Fallback> {
+    if shell.brand_flags.is_some() {
+        return Err(Fallback("brand account below the root"));
+    }
+    let editing = req.params.get("editing_brand_config").is_some();
+    if group && shell.brand_preview && req.params.get("previewing_from_themeeditor").is_none() && !editing {
+        return Err(Fallback("theme editor preview notice in a context"));
+    }
+    Ok(())
+}
+
+/// `ENV.CONTEXT_TIMEZONE`'s script, for a context shell that sets it.
+pub(crate) fn preflight_zone(zone: &str) -> Result<(), Fallback> {
+    let a = assets::get().map_err(Fallback)?;
+    a.url_for(&format!("timezone/{zone}.js")).ok_or(Fallback("timezone js"))?;
+    Ok(())
+}
+
+async fn rce_auto_save_max_age_ms(pool: &canvas_db::PgPool) -> Result<i64, Fallback> {
+    Ok(match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
+        Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
+        None => 86_400_000,
+    })
+}
+
+fn fonts(a: &assets::Assets) -> Result<Vec<String>, Fallback> {
+    ["Regular", "Bold", "Italic"]
+        .iter()
+        .map(|w| a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2")).ok_or(Fallback("font")))
+        .collect()
+}
+
+/// The stylesheets and icons every layout links.
+fn head_assets(req: &Req, shell: &Shell, a: &assets::Assets) -> Result<(String, String, String, String), Fallback> {
+    let variant = shell.css_variant(false);
+    let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
+    let common_css = a.css_url("common", &variant).map_err(Fallback)?;
+    if shell.brand.as_ref().is_some_and(|b| b.value("ic-brand-favicon").is_some() || b.value("ic-brand-apple-touch-icon").is_some()) {
+        return Err(Fallback("brand config favicon"));
+    }
+    let apple_touch_icon = a.url_for("images/apple-touch-icon.png").ok_or(Fallback("apple touch icon"))?;
+    let favicon = a
+        .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
+        .ok_or(Fallback("favicon"))?;
+    Ok((fonts_css, common_css, apple_touch_icon, favicon))
+}
+
+pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response, Fallback> {
+    // the bare layout is the borderless one inside `<body class="bare-layout">`
+    let bare = page.bare;
+    page.borderless_lti |= bare;
+    // only the application layout sets badge counts
+    let badge_write = page.context.as_mut().and_then(|c| c.course.as_mut()).and_then(|c| c.badge_write.take());
+    let badge_write = badge_write.filter(|_| !page.borderless_lti && !page.mobile_embed);
+    // write-safety: `preflight` refused these when the shell loaded
+    let a = assets::get().map_err(Fallback)?;
+    // write-safety: `preflight`
+    let dashboard_env = dashboard_env(shell)?;
+    let pool = req.ctx.app.db.default_pool();
     // `@context` is the page's. `set_page_view`'s page view: its id and update
     // url go in the page, and `users#user_dashboard` turns page views
     // off for pingdom after generating one.
@@ -240,10 +313,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         }
         _ => None,
     };
-    let rce_age = match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
-        Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
-        None => 86_400_000,
-    };
+    // write-safety: `preflight`
+    let rce_age = rce_auto_save_max_age_ms(pool).await?;
     let key = req.ctx.app.encryption_keys.current();
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
     let immersive_reader = page.immersive_reader_page
@@ -266,12 +337,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let tours = shell.flag(Owner::Root, "product_tours");
     let hc = shell.flag(Owner::User, "high_contrast");
     let variant = shell.css_variant(false);
+    // write-safety: each use is annotated
     let missing = |what| Fallback(what);
 
     super::rce::apply_rcs_test_host(req, shell, page.context.as_ref(), &mut page.env).await?;
     let user_context = page.context.is_none()
         && (page.user_current_context.is_some() || page.env.contains_key("current_context"));
     let user_top_nav_tools = if user_context && shell.lists_top_navigation_tools() {
+        // write-safety: `preflight` listed them
         Some(user_top_navigation_tools(req, shell).await?)
     } else {
         None
@@ -287,6 +360,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         user_top_nav_tools,
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
     })
+    // write-safety: a page shape its handler always builds (not data)
     .map_err(Fallback)?;
     if let Some(cc) = page.user_current_context.take() {
         page.context_features.get_or_insert([false, false]);
@@ -314,6 +388,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             }
         }
         if extra.is_some() {
+            // write-safety: `env::base` always has RAILS_ENVIRONMENT
             return Err(Fallback("js_env order"));
         }
         js_env = out;
@@ -469,17 +544,17 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .chain(tutorials_enabled.then_some("new_user_tutorials"))
         .chain(blueprint.map(|_| "blueprint_courses"))
     {
+        // write-safety: the handler's own bundle names, the same for every request
         css.push(a.css_url(b, &variant).map_err(Fallback)?);
     }
     if !css.is_empty() && std::env::var("DISABLE_CSS_TRANSITIONS").as_deref().unwrap_or("1") == "1" && req.ctx.app.test_mode {
+        // write-safety: a bundle every build has
         css.push(a.css_url("disable_transitions", &variant).map_err(Fallback)?);
     }
-    let fonts = ["Regular", "Bold", "Italic"]
-        .iter()
-        .map(|w| a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2")).ok_or(missing("font")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let user_zone = a
-        .url_for(&format!("timezone/{}.js", shell.time_zone))
+    // write-safety: `preflight`
+    let fonts = fonts(a)?;
+    let user_zone = a.url_for(&format!("timezone/{}.js", shell.time_zone))
+        // write-safety: `preflight`
         .ok_or(missing("timezone js"))?;
     let mut head_scripts = vec![shell.brand_url(a, "js", false)];
     if !js_env_off {
@@ -487,10 +562,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
             head_scripts.push(
                 a.url_for(&format!("timezone/{ctx_tz}.js"))
+                    // write-safety: a course shell checked its zone (`preflight_zone`);
+                    // the other pages that set CONTEXT_TIMEZONE write nothing
                     .ok_or(missing("timezone js"))?,
             );
         }
         let bigeasy = crate::i18n::bigeasy_locale(&shell.locale);
+        // write-safety: `preflight`
         head_scripts.push(a.url_for(&format!("timezone/{bigeasy}.js")).ok_or(missing("locale js"))?);
         // `include_head_js`: the moment locale's chunks, unless English
         let moment = crate::i18n::moment_locale(&shell.locale);
@@ -588,15 +666,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let path = shell.fullpath.as_str();
     let title = page.title.unwrap_or_else(|| crate::i18n::t(locale, "layouts.head.default_page_title", "Canvas LMS", &[]));
     let header_title = page.header_title.unwrap_or_else(|| title.clone());
-    let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
-    let common_css = a.css_url("common", &variant).map_err(Fallback)?;
-    if shell.brand.as_ref().is_some_and(|b| b.value("ic-brand-favicon").is_some() || b.value("ic-brand-apple-touch-icon").is_some()) {
-        return Err(Fallback("brand config favicon"));
-    }
-    let apple_touch_icon = a.url_for("images/apple-touch-icon.png").ok_or(missing("apple touch icon"))?;
-    let favicon = a
-        .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
-        .ok_or(missing("favicon"))?;
+    // write-safety: `preflight`
+    let (fonts_css, common_css, apple_touch_icon, favicon) = head_assets(req, shell, a)?;
     // `shared/_static_notices`: the theme editor preview notice, naming
     // `Context.get_account(@context) || @domain_root_account`
     // (`editing_brand_config` names no account: the theme-preview page)
@@ -611,6 +682,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         let account_id = match &page.context {
             None => shell.root.id,
             Some(c) if c.group.is_none() => c.account_id,
+            // write-safety: `preflight_context` refused a group page
             Some(_) => return Err(Fallback("theme editor preview notice in a context")),
         };
         theme_preview_note = if account_id == shell.root.id {
@@ -618,6 +690,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         } else {
             let row = canvas_db::accounts_rows::find_account(req.ctx.app.db.default_pool(), account_id)
                 .await?
+                // write-safety: the context's own account, read when its shell loaded
                 .ok_or(Fallback("theme editor preview notice in a context"))?;
             canvas_policy::facts::Settings::parse(row.settings.as_deref()).truthy("sub_account_includes")
         };
@@ -626,8 +699,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         None
     };
     // `shared/_static_notices`: `show_bouncing_channel_message?`
-    let bouncing_notice = shell.prefs.truthy("show_bouncing_channel_message");
-    if bouncing_notice && (bare || page.borderless_lti || page.mobile_embed) {
+    // (the bare and borderless layouts render no static notices)
+    let bouncing_notice = shell.prefs.truthy("show_bouncing_channel_message") && !page.borderless_lti;
+    if bouncing_notice && page.mobile_embed {
+        // write-safety: `preflight` refused `embed=true`, which every mobile_embed page has
         return Err(Fallback("bouncing channel notice outside the layout"));
     }
     // `microfrontend_overrides`: the session's, while the Setting allows them
@@ -785,8 +860,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         })
         .map_err(|e| {
             tracing::error!("layout template: {e:#}");
+            // write-safety: the compiled-in template, the same for every request
             Fallback("layout template error")
         })?;
+    // `set_badge_counts_for` in the application layout: the request's last
+    // fallback is behind it
+    if let Some(w) = badge_write {
+        w.apply(pool).await?;
+    }
 
     let mut res = (StatusCode::OK, html).into_response();
     let h = res.headers_mut();

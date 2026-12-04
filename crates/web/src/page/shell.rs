@@ -702,6 +702,7 @@ impl Shell {
                 (shell.k5_user, shell.k5_classic_font) = (k5, classic);
             }
         }
+        super::layout::preflight(req, &shell).await?;
         Ok(shell)
     }
 
@@ -811,7 +812,7 @@ impl Shell {
         let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
         let brand_preview = session_brand.is_some();
         let brand = super::brand::resolve(pool, root.id, session_brand.as_ref().map(|m| m.as_deref()), false).await?;
-        Ok(Shell {
+        let shell = Shell {
             user,
             email: None,
             prefs: Settings::parse(None),
@@ -850,7 +851,9 @@ impl Shell {
             global_nav_tools: vec![],
             user_nav_tools: vec![],
             visited_tabs: None,
-        })
+        };
+        super::layout::preflight(req, &shell).await?;
+        Ok(shell)
     }
 
     async fn load_k5_account_lists(

@@ -57,6 +57,10 @@ pub struct CourseEnv {
     pub features: Vec<(&'static str, Value)>,
     /// `badge_counts.submissions`; nobody logged in has none.
     pub badge: Option<i32>,
+    /// The `ContentParticipationCount` row `set_badge_counts_for` creates or
+    /// refreshes. Rails writes it while the layout renders, so
+    /// [`super::render`] writes it after its last fallback.
+    pub badge_write: Option<super::context::BadgeWrite>,
     /// `@context_enrollment&.observer?`: renders `#observer-picker-mountpoint`.
     pub observer_picker: bool,
     /// `show_blueprint_button?`: `MasterTemplate.is_master_course?`.

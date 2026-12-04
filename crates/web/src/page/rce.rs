@@ -200,9 +200,11 @@ pub async fn apply_rcs_test_host(
 
     let (context_type, context_id, usage_rights_required, can_create_pages) = match ctx_asset {
         Some(s) if s.starts_with("course_") => {
+            // write-safety: the context the page loaded (asset string, row, group parent)
             let cid: i64 = s["course_".len()..].parse().map_err(|_| Fallback("rcs course_id"))?;
             let course = db::course_env(pool, cid)
                 .await?
+                // write-safety: the context the page loaded (asset string, row, group parent)
                 .ok_or(Fallback::NOT_FOUND)?;
             let chain = db::account_chain_settings(pool, course.account_id).await?;
             let usage_rights = course_inherited_bool(
@@ -254,16 +256,19 @@ pub async fn apply_rcs_test_host(
             (Some("Course"), Some(cid.to_string()), usage_rights, can_create_pages)
         }
         Some(s) if s.starts_with("account_") => {
+            // write-safety: the context the page loaded (asset string, row, group parent)
             let aid: i64 = s["account_".len()..].parse().map_err(|_| Fallback("rcs account_id"))?;
             let chain = db::account_chain_settings(pool, aid).await?;
             let usage_rights = account_inherited_bool(&chain, "usage_rights_required", false);
             (Some("Account"), Some(aid.to_string()), usage_rights, false)
         }
         Some(s) if s.starts_with("group_") => {
+            // write-safety: the context the page loaded (asset string, row, group parent)
             let gid: i64 = s["group_".len()..].parse().map_err(|_| Fallback("rcs group_id"))?;
             let (group_ctx_type, group_ctx_id, wiki_id): (Option<String>, Option<i64>, Option<i64>) =
                 db::group_context_wiki(pool, gid)
                     .await?
+                    // write-safety: the context the page loaded (asset string, row, group parent)
                     .ok_or(Fallback("rcs group row"))?;
             // `tool_context = context.is_a?(Group) ? context.context : context`
             let mut accounts = vec![AccountId(shell.root.id), AccountId(shell.site_admin)];
@@ -272,6 +277,7 @@ pub async fn apply_rcs_test_host(
                 (Some("Course"), Some(cid)) => {
                     let course = db::course_env(pool, cid)
                         .await?
+                        // write-safety: the context the page loaded (asset string, row, group parent)
                         .ok_or(Fallback::NOT_FOUND)?;
                     let chain = db::account_chain_settings(pool, course.account_id).await?;
                     accounts.push(AccountId(course.account_id));
@@ -283,6 +289,7 @@ pub async fn apply_rcs_test_host(
                     accounts.push(AccountId(aid));
                     account_inherited_bool(&chain, "usage_rights_required", false)
                 }
+                // write-safety: the context the page loaded (asset string, row, group parent)
                 _ => return Err(Fallback("rcs group context type")),
             };
             // `context.wiki_id && context.wiki.grants_right?(user, :create_page)`

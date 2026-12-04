@@ -246,9 +246,10 @@ impl CourseShell {
 
     /// The badge a `defer_badge` load skipped.
     pub async fn set_badge(&mut self, req: &Req, shell: &Shell) -> Result<(), Fallback> {
-        let badge = badge_for(req, shell, self.course.id, self.env.is_student).await?;
+        let (badge, badge_write) = badge_for(req, shell, self.course.id, self.env.is_student).await?;
         if let Some(c) = self.env.course.as_mut() {
             c.badge = badge;
+            c.badge_write = badge_write;
         }
         Ok(())
     }
@@ -280,6 +281,7 @@ impl CourseShell {
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
         let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, time_zone: allow_tz, defer_badge } = opts;
+        super::layout::preflight_context(req, shell, false)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -294,6 +296,7 @@ impl CourseShell {
             return Err(Fallback("horizon or homeroom course"));
         }
         let course_zone = crate::routes::calendar::tz::CalTz::resolve(course.time_zone.as_deref())?;
+        super::layout::preflight_zone(&course_zone.iana)?;
         if !allow_tz && !course_zone.is_utc() {
             return Err(Fallback("course time zone"));
         }
@@ -439,7 +442,7 @@ impl CourseShell {
             && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
         // `@set_badge_counts` comes from get_context; courses#show sets it
         // only once authorized (`defer_badge`, then `set_badge`)
-        let badge = if defer_badge { None } else { badge_for(req, shell, id, is_student).await? };
+        let (badge, badge_write) = if defer_badge { (None, None) } else { badge_for(req, shell, id, is_student).await? };
         let account_chain = chain(&facts, course.account_id);
         let is_admin = facts.account_users.iter().any(|au| {
             au.active && au.user == UserId(me) && account_chain.contains(&au.account.0)
@@ -487,6 +490,7 @@ impl CourseShell {
                 ping_url: format!("{}/api/v1/courses/{id}/ping", shell.base_url),
                 features,
                 badge,
+                badge_write,
                 observer_picker: is_observer,
                 master_course: is_master,
                 blueprint,
@@ -688,6 +692,7 @@ impl AccountShell {
         allow_tz: bool,
         borderless: bool,
     ) -> Result<AccountShell, Fallback> {
+        super::layout::preflight_context(req, shell, false)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -985,6 +990,7 @@ impl GroupShell {
         extra: &[&'static str],
         any_root: bool,
     ) -> Result<GroupShell, Fallback> {
+        super::layout::preflight_context(req, shell, true)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let group = db::group(pool, id).await?.ok_or(Fallback("group row"))?;
@@ -1852,36 +1858,50 @@ fn bedrock_client_present() -> Result<bool, Fallback> {
 
 /// `set_badge_counts_for`, for a user: Rails creates the row on a first visit
 /// and refreshes stale non-zero rows after the 30-minute TTL. `@set_badge_counts`
-/// is set only for an HTML request.
-async fn badge_for(req: &Req, shell: &Shell, id: i64, is_student: bool) -> Result<Option<i32>, Fallback> {
+/// is set only for an HTML request. Reads only: the row is written by
+/// [`BadgeWrite::apply`] once the layout renders, as Rails does.
+async fn badge_for(
+    req: &Req,
+    shell: &Shell,
+    id: i64,
+    is_student: bool,
+) -> Result<(Option<i32>, Option<BadgeWrite>), Fallback> {
     if shell.anonymous || !req.html_format {
-        return Ok(None);
+        return Ok((None, None));
     }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
-    Ok(Some(match db::badge_count(pool, id, me).await? {
-            Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
-            Some(b) => {
-                let count = if is_student {
-                    db::unread_submission_count(pool, id, me).await?
-                } else {
-                    0
-                };
-                if count != b.unread_count {
-                    // write-safety: badge count refresh; Rails' rerun writes the same
-                    db::update_badge_count(pool, id, me, count, now).await?;
-                }
-                count
-            }
-            None => {
-                let count = if is_student {
-                    db::unread_submission_count(pool, id, me).await?
-                } else {
-                    0
-                };
-                db::upsert_badge_count(pool, id, me, count, shell.root.id, now).await?;
-                count
-            }
-        }))
+    let write = |count, insert| BadgeWrite { course: id, user: me, count, root_account: shell.root.id, now, insert };
+    Ok(match db::badge_count(pool, id, me).await? {
+        Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => (Some(b.unread_count), None),
+        Some(b) => {
+            let count = if is_student { db::unread_submission_count(pool, id, me).await? } else { 0 };
+            (Some(count), (count != b.unread_count).then(|| write(count, false)))
+        }
+        None => {
+            let count = if is_student { db::unread_submission_count(pool, id, me).await? } else { 0 };
+            (Some(count), Some(write(count, true)))
+        }
+    })
+}
+
+/// A `Submission` `ContentParticipationCount` row to create or refresh.
+pub struct BadgeWrite {
+    course: i64,
+    user: i64,
+    count: i32,
+    root_account: i64,
+    now: chrono::NaiveDateTime,
+    insert: bool,
+}
+
+impl BadgeWrite {
+    pub async fn apply(&self, pool: &canvas_db::PgPool) -> Result<(), canvas_db::Error> {
+        if self.insert {
+            db::upsert_badge_count(pool, self.course, self.user, self.count, self.root_account, self.now).await
+        } else {
+            db::update_badge_count(pool, self.course, self.user, self.count, self.now).await
+        }
+    }
 }
