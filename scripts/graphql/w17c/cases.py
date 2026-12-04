@@ -83,3 +83,41 @@ def gd(s):
 
 
 SETS["gd"] = gd
+
+
+# GetDiscussionsQuery (context_modules_v2), as ui sends it; on seed_nf.rb.
+DISCUSSIONS_DOC = """
+  query GetDiscussionsQuery($courseId: ID!, $searchTerm: String, $after: String) {
+    course: legacyNode(_id: $courseId, type: Course) {
+      ... on Course {
+        discussionsConnection(first: 25, after: $after, filter: {searchTerm: $searchTerm}) {
+          nodes {
+            _id
+            id
+            title
+            published
+          }
+          pageInfo {
+            hasNextPage
+            hasPreviousPage
+            endCursor
+            startCursor
+          }
+        }
+      }
+    }
+  }
+"""
+
+
+def dq(s):
+    out = []
+    for who in WHO:
+        for term in (None, "T"):
+            body = json.dumps({"operationName": "GetDiscussionsQuery", "query": DISCUSSIONS_DOC,
+                               "variables": {"courseId": str(s["c1"]), "searchTerm": term, "after": None}})
+            out.append(Case(f"GetDiscussionsQuery {term} {who}", "/api/graphql", who, "POST", H, None, False, None, body))
+    return out
+
+
+SETS["dq"] = dq

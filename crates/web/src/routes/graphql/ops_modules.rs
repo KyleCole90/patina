@@ -1296,13 +1296,7 @@ async fn get_discussions(req: &GqlRequest) -> Outcome {
         return null_legacy_node(req, "course");
     };
 
-    let can_admin = course_has_any_right(
-        req,
-        &facts,
-        course.id,
-        &["read_as_admin", "manage_forum"],
-    )
-    .await?;
+    let can_admin = course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
     let search_like = var_str(&req.variables, "searchTerm")
         .filter(|s| !s.is_empty())
         .map(gdb::wildcard_like);
