@@ -14,6 +14,7 @@
 #   N=8          workers (at most 14, one redis db each)
 #   FILE_TIMEOUT=5400  seconds before a spec file is killed
 #   SUITE=rust/oracle/check-suite.txt  run only the example ids listed there
+#   CANVAS_BUILD_PROFILE=gate  cargo profile for the rust-mode binary (or release)
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit
 run=${1:?usage: parallel-specs.sh <run> <stock|external|rust> [files]}
@@ -176,9 +177,10 @@ trap 'teardown; exit 130' INT TERM
 
 # one Rust binary per run, so a rebuild elsewhere can't change it mid-run
 if [[ $mode == rust && ! -x $dir/canvas-server ]]; then
+  profile=${CANVAS_BUILD_PROFILE:-gate}
   (cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
-    mise exec rust@stable -- cargo build --quiet --release --target x86_64-unknown-linux-musl -p canvas-server) &&
-    cp rust/target/x86_64-unknown-linux-musl/release/canvas-server "$dir/canvas-server" ||
+    scripts/cargo-slot.sh nice mise exec rust@stable -- cargo build --quiet --profile "$profile" --target x86_64-unknown-linux-musl -p canvas-server &&
+    cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/$profile/canvas-server" "../$dir/canvas-server") ||
     { echo "could not build the Rust server" >&2; exit 1; }
   git rev-parse HEAD >"$dir/canvas-server.rev"
 fi

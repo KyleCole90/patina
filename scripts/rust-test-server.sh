@@ -5,7 +5,10 @@
 # or its secrets changed. Prints the value to export for spec runs. `--stop` removes it.
 # CANVAS_RUST_SERVER_NAME and CANVAS_RUST_UPSTREAM override the defaults;
 # CANVAS_RUST_SERVER_ARGS adds `docker compose run` args (a slot's DB env).
-# CANVAS_RUST_BIN runs that prebuilt binary (repo path) instead of building.
+# CANVAS_RUST_BIN runs that prebuilt binary instead of building.
+# CANVAS_BUILD_PROFILE picks the cargo profile: gate (default, incremental,
+# minutes per edit) or release. Set CARGO_TARGET_DIR to one stable dir per
+# worker so incremental builds reuse it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 name=${CANVAS_RUST_SERVER_NAME:-canvas-rust-test-server}
@@ -25,9 +28,10 @@ fi
 target=x86_64-unknown-linux-musl
 bin=${CANVAS_RUST_BIN:-}
 if [[ -z $bin ]]; then
+  profile=${CANVAS_BUILD_PROFILE:-gate}
   (cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
-    scripts/cargo-slot.sh nice mise exec rust@stable -- cargo build --quiet --release --target $target -p canvas-server)
-  bin=rust/target/$target/release/canvas-server
+    scripts/cargo-slot.sh nice mise exec rust@stable -- cargo build --quiet --profile "$profile" --target $target -p canvas-server)
+  bin=$(cd rust && realpath "${CARGO_TARGET_DIR:-target}/$target/$profile/canvas-server")
 fi
 sha=$( (cat "$bin" rust/config/test-mode.env; echo "${CANVAS_RUST_SERVER_ARGS:-}") | sha256sum | cut -c1-16)
 
@@ -41,7 +45,7 @@ if [[ "$running" != "true $sha $upstream" ]]; then
   # shellcheck disable=SC2086
   docker compose run -d --rm --no-deps --name "$name" ${CANVAS_RUST_SERVER_ARGS:-} \
     --label "canvas.rust.sha=$sha" --label "canvas.rust.upstream=$upstream" \
-    -v "$PWD/$bin:/usr/local/bin/canvas-server:ro" \
+    -v "$(realpath "$bin"):/usr/local/bin/canvas-server:ro" \
     -e CANVAS_TEST_SERVER_MODE=1 -e CANVAS_UPSTREAM="$upstream" -e PORT=$port \
     --env-from-file rust/config/test-mode.env \
     --entrypoint /usr/local/bin/canvas-server web >/dev/null

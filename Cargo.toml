@@ -15,3 +15,15 @@ members = [
 [workspace.package]
 edition = "2024"
 publish = false
+
+# Worker gate builds (rust-test-server.sh, parallel-specs.sh, gate4.sh):
+# incremental, so a one-line edit rebuilds in minutes instead of the
+# release profile's full canvas-web rebuild. opt-level 1 keeps async
+# frames small enough for musl's 2 MiB thread stacks (opt-level 0
+# overflowed on course pages). CANVAS_BUILD_PROFILE=release for release.
+[profile.gate]
+inherits = "dev"
+opt-level = 1
+debug = 0
+incremental = true
+codegen-units = 256
