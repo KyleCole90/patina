@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ModPerm, Outcome, accept_language, check_english, find_course, module_items_visible_to,
     modules_visible_to, parse_id, web_json, web_status_json,
-    web_unauthorized,
+    web_unauthorized, web_unauthorized_in,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -98,7 +98,7 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
         })
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let modules_perf = perm
@@ -1381,7 +1381,7 @@ async fn estimated_duration_info_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let modules_perf = perm
@@ -1515,7 +1515,7 @@ async fn master_course_info_action(
         })
         .await?;
     if !can_read_admin {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let is_child = mdb::is_child_course(pool, course.id).await?;

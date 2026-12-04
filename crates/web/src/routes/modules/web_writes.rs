@@ -15,7 +15,7 @@ use super::web_actions::{
 };
 use super::{
     ModPerm, Outcome, check_english, course_has_course_paces_setting, find_course, parse_id,
-    redirect_302, require_web_user, wants_json, web_json, web_unauthorized,
+    redirect_302, require_web_user, wants_json, web_json, web_unauthorized, web_unauthorized_in,
 };
 use crate::api::params::Param;
 use crate::api::{ApiError, Call, Fallback};
@@ -85,7 +85,7 @@ pub(crate) async fn create_module_action(
         .await?;
     let is_json = wants_json(accept.as_deref());
     if !can_create {
-        return web_unauthorized(&call, is_json);
+        return web_unauthorized_in(&call, is_json, course.id);
     }
     let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
     // Rails saves a blank name (no presence validation here); not modeled.
@@ -227,7 +227,7 @@ pub(crate) async fn reorder_modules_action(
         })
         .await?;
     if !can_update {
-        return web_unauthorized(&call, is_json);
+        return web_unauthorized_in(&call, is_json, course.id);
     }
     let Some(raw_order) = call.params.get("order") else {
         return Err(Fallback("context_modules#reorder missing order"));
@@ -385,7 +385,7 @@ pub(crate) async fn reorder_items_action(
         .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
         .await?;
     if !can_update {
-        return web_unauthorized(&call, wants_json(accept.as_deref()));
+        return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
     // Saved tags run `update_course_pace_module_items`, which only acts on published paces.
     let paces = course_has_course_paces_setting(&course);
@@ -659,7 +659,7 @@ pub(crate) async fn update_module_action(
         .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
         .await?;
     if !can_update {
-        return web_unauthorized(&call, wants_json(accept.as_deref()));
+        return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
     if call.params.has("publish") || call.params.has("unpublish") {
         return Err(Fallback("context_modules#update publish or unpublish"));

@@ -437,6 +437,15 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     res
 }
 
+/// [`web_unauthorized`] in course `course_id`: HTML gets the 401 page.
+pub(crate) fn web_unauthorized_in(call: &Call, json_format: bool, course_id: i64) -> Result<Response, Fallback> {
+    if !json_format {
+        let at = crate::page::error_pages::ErrorAt::new("Course", course_id, Some("modules"));
+        return Err(Fallback::unauthorized_at(at));
+    }
+    web_unauthorized(call, true)
+}
+
 pub(crate) fn web_unauthorized(call: &Call, json_format: bool) -> Result<Response, Fallback> {
     if !json_format {
         return Err(Fallback("web unauthorized response"));

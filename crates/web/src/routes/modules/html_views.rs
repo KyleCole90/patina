@@ -35,7 +35,7 @@ use super::html_fragments::{
 use super::{
     ModPerm, Outcome, accept_language, check_english, course_conditional_release_enabled,
     da_filter_user_ids, find_course, modules_visible_to, parse_id, require_web_user, ruby_array,
-    web_json, web_status_json, web_unauthorized,
+    web_json, web_status_json, web_unauthorized, web_unauthorized_in,
 };
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Page as ApiPage};
@@ -440,7 +440,7 @@ async fn items_html_action(
     let (can_read, is_student, can_view, can_add, can_edit, can_delete, can_direct_share, can_view_grades, can_manage_grades, can_read_as_admin, rqd_extra_admin) =
         eval_fragment_rights(&mut perm, course.id, me).await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
@@ -530,7 +530,7 @@ async fn bulk_items_html_action(
     let (can_read, is_student, can_view, can_add, can_edit, can_delete, can_direct_share, can_view_grades, can_manage_grades, can_read_as_admin, rqd_extra_admin) =
         eval_fragment_rights(&mut perm, course.id, me).await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let raw_mod_ids = ruby_array(&call.params, "module_ids");
@@ -696,7 +696,7 @@ async fn module_html_action(
     let (can_read, is_student, can_view, can_add, can_edit, can_delete, can_direct_share, can_view_grades, can_manage_grades, can_read_as_admin, rqd_extra_admin) =
         eval_fragment_rights(&mut perm, course.id, me).await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;

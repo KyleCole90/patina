@@ -1,6 +1,7 @@
 //! `PUT /courses/:course_id/modules/items/:id` and `POST` with `_method=put|patch`
 //! (`ContextModulesController#update_item`).
 
+use crate::page::error_pages::ErrorAt;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::modules_rows::{self as mdb, ContentTagRow, CourseRow};
 use canvas_db::pages_store::{self as pdb, UpdateWikiPage, WikiPageRow};
@@ -11,7 +12,7 @@ use chrono::{Datelike, NaiveDateTime, Timelike};
 use super::web_actions::content_tag_as_json;
 use super::{
     ModPerm, Outcome, check_english, course_has_course_paces_setting, find_course,
-    is_horizon_course, parse_id, require_web_user, wants_json, web_json, web_unauthorized,
+    is_horizon_course, parse_id, require_web_user, wants_json, web_json, web_unauthorized, web_unauthorized_in,
 };
 use crate::api::params::Param;
 use crate::api::{Call, Fallback};
@@ -138,10 +139,10 @@ pub(crate) async fn update_item_action(
                 && !t.deleted()
         })
     else {
-        return Err(Fallback("context_modules#update_item tag not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, Some("modules"))));
     };
     let Some(cm_id) = tag.context_module_id else {
-        return Err(Fallback("context_modules#update_item tag not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, Some("modules"))));
     };
     let scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
@@ -153,7 +154,7 @@ pub(crate) async fn update_item_action(
         .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
         .await?;
     if !can_update {
-        return web_unauthorized(&call, wants_json(accept.as_deref()));
+        return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
     let me = me.ok_or(Fallback("update_item without user"))?;
 

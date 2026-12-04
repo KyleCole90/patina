@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ModPerm, Outcome, accept_header, accept_language, check_english, find_course,
     modules_visible_to, no_content, parse_id, redirect_302,
-    require_web_user, wants_json, web_json, web_status_json, web_unauthorized,
+    require_web_user, wants_json, web_json, web_status_json, web_unauthorized, web_unauthorized_in,
 };
 use super::web_writes;
 use crate::AppState;
@@ -181,7 +181,7 @@ pub(super) async fn destroy_module_action(
         .await?;
     let is_json = wants_json(accept.as_deref());
     if !can_delete {
-        return web_unauthorized(&call, is_json);
+        return web_unauthorized_in(&call, is_json, course.id);
     }
     let now = call.ctx.clock.now_naive();
     let deleted = super::api_modules::destroy_module_db(&call, &course, &cm, me, now).await?;
@@ -267,7 +267,7 @@ pub(super) async fn remove_item_action(
         .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
         .await?;
     if !can_update {
-        return web_unauthorized(&call, true);
+        return web_unauthorized_in(&call, true, course.id);
     }
     let now = call.ctx.clock.now_naive();
     let deleted = super::api_items::destroy_tag_db(&call, &course, cm_id, &tag, me, now).await?;
@@ -449,7 +449,7 @@ async fn show_module_action(
         .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     if !wants_json(accept.as_deref()) {
@@ -488,7 +488,7 @@ async fn toggle_collapse_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     if !call.params.has("collapse") {
@@ -612,7 +612,7 @@ async fn toggle_collapse_all_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     if !call.params.has("collapse") {
@@ -676,7 +676,7 @@ async fn progressions_action(
         })
         .await?;
     if !can_read {
-        return web_unauthorized(&call, is_json);
+        return web_unauthorized_in(&call, is_json, course.id);
     }
 
     let modules_perf = perm
@@ -828,10 +828,10 @@ async fn item_redirect_action(
         })
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     // Evaluate progression for logged-in user and uncollapse if collapsed.
@@ -929,7 +929,7 @@ async fn module_redirect_action(
         })
         .await?;
     if !can_read {
-        return web_unauthorized(&call, false);
+        return web_unauthorized_in(&call, false, course.id);
     }
 
     let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;

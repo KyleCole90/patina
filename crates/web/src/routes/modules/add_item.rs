@@ -22,7 +22,7 @@ use super::web_actions::content_tag_as_json;
 use super::{
     ModPerm, Outcome, check_english, encryption_key, find_course,
     jwt_encryption_key, map_unported, parse_id, require_web_user, wants_json, web_json,
-    web_status_json, web_unauthorized,
+    web_status_json, web_unauthorized, web_unauthorized_in,
 };
 use crate::api::{ApiError, Call, Fallback};
 
@@ -115,7 +115,7 @@ pub(crate) async fn add_item_action(
         })
         .await?;
     if !allowed {
-        return web_unauthorized(&call, wants_json(accept.as_deref()));
+        return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
     let me = me.ok_or(Fallback("add_item without user"))?;
     let p = |k: &str| call.params.get(&format!("item[{k}]"));
