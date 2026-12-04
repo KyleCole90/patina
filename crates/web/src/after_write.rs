@@ -25,6 +25,8 @@ struct State {
     who: Option<(Option<i64>, i64, Option<String>)>,
     /// `exception.class.name` and the report's message.
     raised: Option<(String, String)>,
+    /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
+    error_at: Option<crate::page::error_pages::ErrorAt>,
 }
 
 tokio::task_local! {
@@ -38,6 +40,14 @@ pub async fn scope<F: std::future::Future>(f: F) -> F::Output {
 
 pub(crate) fn note_who(user_id: Option<i64>, account_id: i64, session_id: Option<String>) {
     let _ = STATE.try_with(|s| s.borrow_mut().who = Some((user_id, account_id, session_id)));
+}
+
+pub(crate) fn note_error_at(at: crate::page::error_pages::ErrorAt) {
+    let _ = STATE.try_with(|s| s.borrow_mut().error_at = Some(at));
+}
+
+pub(crate) fn take_error_at() -> Option<crate::page::error_pages::ErrorAt> {
+    STATE.try_with(|s| s.borrow_mut().error_at.take()).ok().flatten()
 }
 
 /// The first error behind a request's `AFTER_WRITE`.
@@ -85,28 +95,23 @@ fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
     ("RuntimeError".into(), format!("{debug:?}"))
 }
 
-/// `ActiveRecord`'s exception class and `PG`'s for a SQLSTATE.
-fn classes(code: &str) -> (&'static str, &'static str) {
-    match code {
-        "23505" => ("ActiveRecord::RecordNotUnique", "PG::UniqueViolation"),
-        "23503" => ("ActiveRecord::InvalidForeignKey", "PG::ForeignKeyViolation"),
-        "23502" => ("ActiveRecord::NotNullViolation", "PG::NotNullViolation"),
-        "23514" => ("ActiveRecord::StatementInvalid", "PG::CheckViolation"),
-        "40P01" => ("ActiveRecord::Deadlocked", "PG::TRDeadlockDetected"),
-        "40001" => (
-            "ActiveRecord::SerializationFailure",
-            "PG::TRSerializationFailure",
-        ),
-        "22001" => (
-            "ActiveRecord::ValueTooLong",
-            "PG::StringDataRightTruncation",
-        ),
-        "22003" => ("ActiveRecord::RangeError", "PG::NumericValueOutOfRange"),
-        "57014" => ("ActiveRecord::QueryCanceled", "PG::QueryCanceled"),
-        "55P03" => ("ActiveRecord::LockWaitTimeout", "PG::LockNotAvailable"),
-        "P0001" => ("ActiveRecord::StatementInvalid", "PG::RaiseException"),
-        _ => ("ActiveRecord::StatementInvalid", "PG::Error"),
-    }
+/// `ActiveRecord`'s exception class (`PostgreSQLAdapter#translate_exception`)
+/// and the pg gem's for a SQLSTATE.
+fn classes(code: &str) -> (&'static str, String) {
+    let ar = match code {
+        "23505" => "ActiveRecord::RecordNotUnique",
+        "23503" => "ActiveRecord::InvalidForeignKey",
+        "22001" => "ActiveRecord::ValueTooLong",
+        "22003" => "ActiveRecord::RangeError",
+        "23502" => "ActiveRecord::NotNullViolation",
+        "40001" => "ActiveRecord::SerializationFailure",
+        "40P01" => "ActiveRecord::Deadlocked",
+        "42P04" => "ActiveRecord::DatabaseAlreadyExists",
+        "55P03" => "ActiveRecord::LockWaitTimeout",
+        "57014" => "ActiveRecord::QueryCanceled",
+        _ => "ActiveRecord::StatementInvalid",
+    };
+    (ar, format!("PG::{}", crate::pg_classes::pg_class(code)))
 }
 
 /// `CodeOwnership.for_backtrace`, read as the team owning the action's

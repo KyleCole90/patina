@@ -1,13 +1,13 @@
 //! `require_quiz` raising `RecordNotFound` on the classic quiz pages.
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::HeaderMap;
 use axum::response::Response;
-use serde_json::{Map, json};
+use serde_json::Map;
 
 use crate::api::Fallback;
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
+use crate::page::error_pages::{NotFound, render_not_found};
 use crate::page::{self, CourseShell, Page, Req, Shell};
-use crate::routes::auth::session_cookie::SessionHash;
 
 /// The action whose `require_quiz` raised: which `before_action`s ran first
 /// and what the layout reads from `params[:controller]`/`params[:action]`.
@@ -34,58 +34,20 @@ pub(super) async fn quiz_not_found(
     headers: &HeaderMap,
     before: Before,
 ) -> Result<Response, Fallback> {
-    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    // `send_broken_content!` reads the referer
-    if hv(header::REFERER).is_some() {
-        return Err(Fallback("quizzes 404 error page referer"));
-    }
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("quizzes 404 error page session state"));
-    }
-    let accept = hv(header::ACCEPT).unwrap_or("*/*");
-    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
-        return Err(Fallback("quizzes 404 error page format"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
     let rce = matches!(before, Before::Show | Before::Edit);
     let rights: &[&'static str] = if rce { &["manage_files_add", "manage_files_edit", "use_student_view"] } else { &[] };
     let ctx = CourseShell::load_any_root(req, shell, course_id, rights).await?;
-    let mut env = Map::new();
     let student_view_button =
         (before == Before::Show && ctx.can("use_student_view")).then(|| format!("/courses/{course_id}/student_view/1"));
-    if rce {
-        env = Box::pin(course_rce_env(req, shell, &ctx)).await?;
-    }
-    let now_ts = req.ctx.clock.now().timestamp();
-    let mut sess = match req.ctx.session {
-        Some(_) => SessionHash::from_headers_with_expiry(key, headers, now_ts, req.ctx.session_expire_after),
-        None => SessionHash::default(),
-    };
-    env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
-    let mut p = ctx.page(Page {
-        title: Some("Page Not Found".into()),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        env,
+    let env = if rce { Box::pin(course_rce_env(req, shell, &ctx)).await? } else { Map::new() };
+    let nf = NotFound {
+        layout: Some(Box::new(move |p| {
+            ctx.page(Page { legacy_math: before == Before::Edit, student_view_button, ..p })
+        })),
         active_tab: (before != Before::NoTab).then_some("quizzes"),
-        legacy_math: before == Before::Edit,
-        student_view_button,
-        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
-        ..Page::default()
-    });
-    // `clear_crumbs`
-    p.crumbs.clear();
-    p.crumb_ids.clear();
-    p.context_crumbs = 0;
-    let mut res = page::render(req, shell, p).await?;
-    *res.status_mut() = StatusCode::NOT_FOUND;
-    sess.delete("flash");
-    let h = res.headers_mut();
-    // the rescue renders outside the action's caching headers
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.remove(header::PRAGMA);
-    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
-    Ok(res)
+        env,
+    };
+    render_not_found(req, Some(shell), headers, nf).await
 }
 
 /// A quiz id `ActiveRecord` casts to nil (no leading digits): `find` raises.
@@ -115,38 +77,11 @@ pub(super) async fn course_not_found(req: &Req, headers: &HeaderMap, before: Bef
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));
     }
-    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    if hv(header::REFERER).is_some() {
-        return Err(Fallback("quizzes 404 error page referer"));
-    }
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("quizzes 404 error page session state"));
-    }
-    let accept = hv(header::ACCEPT).unwrap_or("*/*");
-    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
-        return Err(Fallback("quizzes 404 error page format"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
-    let shell = Shell::load(req).await?;
-    let mut p = Page {
-        title: Some("Page Not Found".into()),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
-        legacy_math: before == Before::Edit,
-        ..Page::default()
+    let nf = NotFound {
+        layout: Some(Box::new(move |p| Page { legacy_math: before == Before::Edit, ..p })),
+        ..NotFound::default()
     };
-    p.env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
-    let now_ts = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now_ts, req.ctx.session_expire_after);
-    let mut res = page::render(req, &shell, p).await?;
-    *res.status_mut() = StatusCode::NOT_FOUND;
-    sess.delete("flash");
-    let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.remove(header::PRAGMA);
-    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
-    Ok(res)
+    render_not_found(req, None, headers, nf).await
 }
 
 /// `authorized_action` refusing a quiz page: `render_unauthorized_action`'s 401 page in the

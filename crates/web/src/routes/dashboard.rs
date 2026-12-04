@@ -504,7 +504,8 @@ pub(crate) async fn read_all_nicknames(
     match pref_hash_get(prefs, "course_nicknames") {
         None | Some(Yaml::Nil) => Ok(map),
         Some(Yaml::Symbol(s)) if s == "external" => {
-            for row in db::list_pref_values(pool, user_id, "course_nicknames").await? {
+            // `get_preference` reads the row as Rails does: a failing read is Rails' 500
+            for row in db::list_pref_values(pool, user_id, "course_nicknames").await.map_err(crate::api::raised::db_err)? {
                 let Some(sk) = row.sub_key.as_deref() else { continue };
                 let cid: i64 = sk
                     .trim_matches('"')

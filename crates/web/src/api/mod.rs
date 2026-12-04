@@ -57,6 +57,26 @@ impl Fallback {
     /// instead, as Rails does when the same statement raises.
     pub const AFTER_WRITE: Fallback = Fallback("error after a write");
 
+    /// `RecordNotFound` before any write: [`crate::proxy::forward_parts`]
+    /// renders Rails' 404 itself (`page::error_pages::rescue`).
+    pub const NOT_FOUND: Fallback = Fallback("RecordNotFound");
+
+    /// `render_unauthorized_action` before any write, rendered like
+    /// [`Fallback::NOT_FOUND`].
+    pub const UNAUTHORIZED: Fallback = Fallback("render_unauthorized_action");
+
+    /// [`Fallback::NOT_FOUND`] in `at`'s context: `.ok_or_else(|| Fallback::not_found_at(..))`.
+    pub fn not_found_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
+        crate::after_write::note_error_at(at);
+        Fallback::NOT_FOUND
+    }
+
+    /// [`Fallback::UNAUTHORIZED`] in `at`'s context.
+    pub fn unauthorized_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
+        crate::after_write::note_error_at(at);
+        Fallback::UNAUTHORIZED
+    }
+
     /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
     pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
         tracing::error!(error = ?e, "error after a write");

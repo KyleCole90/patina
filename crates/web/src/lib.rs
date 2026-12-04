@@ -2,6 +2,7 @@
 //! request goes to Rails through `proxy`, unchanged.
 
 mod after_write;
+mod pg_classes;
 pub mod api;
 mod browser_support;
 mod canvas_http;

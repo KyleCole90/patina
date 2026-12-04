@@ -50,6 +50,9 @@ pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) 
     if why == crate::api::Fallback::AFTER_WRITE.0 {
         return crate::after_write::respond(app, &parts, body).await;
     }
+    if let Some(why) = crate::page::error_pages::rescued(why) {
+        return Box::pin(crate::page::error_pages::rescue(app, parts, body, why)).await;
+    }
     tracing::info!(fallback = why, method = %parts.method, path = parts.uri.path());
     send(&app.upstream, Request::from_parts(parts, body)).await
 }

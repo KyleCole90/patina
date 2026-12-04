@@ -268,14 +268,36 @@ pub async fn exception_page(
 }
 
 /// `rescue_action_in_public` for a `RecordNotFound` an HTML action raised
-/// before it had a context (`get_context` found no such course): no
-/// `ErrorReport` (404s write none), `session[:last_error_id] = nil`, and
-/// `shared/errors/404_message` in the application layout, or for an XHR
-/// `render_xhr_exception`'s JSON.
+/// before it had a context (`get_context` found no such course): the 404 page
+/// in the application layout. See [`render_not_found`].
 pub async fn not_found_page(
     req: &crate::page::Req,
     headers: &axum::http::HeaderMap,
     active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    render_not_found(req, None, headers, NotFound { active_tab, ..NotFound::default() }).await
+}
+
+/// What the action had set up when its `find` raised `RecordNotFound`.
+#[derive(Default)]
+pub struct NotFound<'a> {
+    /// `@context`'s layout (`CourseShell::page`, say). `None`: no context.
+    pub layout: Option<Box<dyn FnOnce(crate::page::Page) -> crate::page::Page + Send + 'a>>,
+    pub active_tab: Option<&'static str>,
+    /// The `js_env` the `before_action`s set (`rce_js_env`).
+    pub env: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `rescue_action_in_public` for `RecordNotFound`: no `ErrorReport` (404s
+/// write none), `session[:last_error_id] = nil`, `clear_crumbs`, and
+/// `shared/errors/404_message` in the application layout, or for an XHR
+/// `render_xhr_exception`'s JSON. `shell` is the one the action loaded,
+/// else it's loaded here.
+pub async fn render_not_found(
+    req: &crate::page::Req,
+    shell: Option<&crate::page::Shell>,
+    headers: &axum::http::HeaderMap,
+    nf: NotFound<'_>,
 ) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
@@ -306,29 +328,43 @@ pub async fn not_found_page(
         if !(accept.contains("text/html") || accept.starts_with("*/*")) {
             return Err(Fallback("404 page format"));
         }
-        let shell = match req.ctx.login {
-            Some(_) => crate::page::Shell::load(req).await?,
-            None => crate::page::Shell::load_anonymous(req).await?,
+        let loaded;
+        let shell = match shell {
+            Some(s) => s,
+            None => {
+                loaded = match req.ctx.login {
+                    Some(_) => crate::page::Shell::load(req).await?,
+                    None => crate::page::Shell::load_anonymous(req).await?,
+                };
+                &loaded
+            }
         };
         let l = shell.locale.as_str();
         let mut p = crate::page::Page {
             title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            active_tab,
+            active_tab: nf.active_tab,
+            env: nf.env,
             content: format!(
-                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>",
+                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
                 crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
             ),
             ..Default::default()
         };
+        if let Some(layout) = nf.layout {
+            p = layout(p);
+        }
         // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
         p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
-        let mut res = crate::page::render(req, &shell, p).await?;
+        // `clear_crumbs`
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.context_crumbs = 0;
+        let mut res = crate::page::render(req, shell, p).await?;
         *res.status_mut() = StatusCode::NOT_FOUND;
         let h = res.headers_mut();
-        // the rescue skips `cache_buster`
-        h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        // the rescue renders outside the action's caching headers
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         h.remove(header::PRAGMA);
         res
@@ -339,53 +375,178 @@ pub async fn not_found_page(
     Ok(res)
 }
 
-/// [`not_found_page`] for a `RecordNotFound` raised after `@context` was set
-/// (the context exists, a record under it doesn't): the 404 message in the
-/// context's layout. `p` is the page as the `before_action`s left it: the
-/// context (`CourseShell::page` and the like), their `js_env`, the active
-/// tab. The rescue clears the crumbs. HTML only; anything else falls back.
+/// [`render_not_found`] for a `RecordNotFound` raised after `@context` was set:
+/// `p` is the page as the `before_action`s left it (the context's layout,
+/// their `js_env`, the active tab).
 pub async fn not_found_in_context(
     req: &crate::page::Req,
     shell: &crate::page::Shell,
     headers: &axum::http::HeaderMap,
-    mut p: crate::page::Page,
+    p: crate::page::Page,
 ) -> Result<Response, Fallback> {
+    let layout = move |base: crate::page::Page| crate::page::Page {
+        title: base.title,
+        js_bundles: base.js_bundles,
+        css_bundles: base.css_bundles,
+        content: base.content,
+        ..p
+    };
+    render_not_found(req, Some(shell), headers, NotFound { layout: Some(Box::new(layout)), ..NotFound::default() }).await
+}
+
+/// Where an action stood when it raised `RecordNotFound` or called
+/// `render_unauthorized_action`: its `@context` and active tab. A handler with
+/// no page request (a [`crate::api::Call`] one) hands this over with
+/// [`Fallback::not_found_at`] or [`Fallback::unauthorized_at`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ErrorAt {
+    /// `@context` as (`"Course"`, id); `None` for no context, or the viewer
+    /// on the 401 page (bare `/files/:id`).
+    pub ctx: Option<(&'static str, i64)>,
+    pub tab: Option<&'static str>,
+    /// The action never called `js_env` (no cookie consent script in `<head>`).
+    pub js_env_from_view: bool,
+    /// The login redirect keeps the controller's `no-store` (files).
+    pub login_no_store: bool,
+    /// The 401 page itself is cached as `no-cache` (`discussion_entries#show`).
+    pub page_no_cache: bool,
+    /// `@context` is nil (an action whose `get_context` found no context
+    /// param): the 401 page has no context, rather than the viewer's.
+    pub no_context: bool,
+}
+
+impl ErrorAt {
+    /// `@context` `kind` (`"Course"`, `"Group"`, ...) `id` under `tab`, with
+    /// no `js_env` before the refusal.
+    pub fn new(kind: &'static str, id: i64, tab: Option<&'static str>) -> ErrorAt {
+        ErrorAt { ctx: Some((kind, id)), tab, js_env_from_view: true, ..ErrorAt::default() }
+    }
+}
+
+/// `render_unauthorized_action` as HTML: nobody logged in goes to the login
+/// page; anyone else gets `shared/unauthorized` in `at`'s context (or the
+/// viewer's, with none).
+pub(crate) async fn render_unauthorized(
+    mut req: crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    use crate::page::{CourseShell, Page, Shell};
+    use crate::routes::auth::login_redirect;
+    use crate::routes::groups_collab::pages as gp;
     use axum::http::HeaderValue;
-    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    if hv(header::REFERER).is_some() {
-        return Err(Fallback("404 page with a referer"));
+    let ErrorAt { ctx, tab, js_env_from_view, login_no_store, page_no_cache, no_context } = at;
+    if req.ctx.login.is_none() {
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        let res = login_redirect::unauthorized_to_login(&req, cookie);
+        return if login_no_store { res.map(login_redirect::no_cache) } else { res };
     }
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("404 page session state"));
+    req.ctx.localized = true;
+    let req = &req;
+    let shell = Shell::load(req).await?;
+    let mut res = match ctx {
+        None if no_context => gp::render_unauthorized_no_context(req, &shell, headers).await,
+        // bare `/files/:id/...`: `get_context` makes the viewer the context
+        None => {
+            let me = req.ctx.login.as_ref().map_or(0, |l| l.user.id);
+            gp::render_unauthorized_user_context(req, &shell, headers, me).await
+        }
+        Some(("Course", id)) => {
+            let course = CourseShell::load(req, &shell, id, &[]).await?;
+            let opts = crate::routes::discussions::pages::CourseUnauthOpts { active_tab: tab, js_env_from_view, ..Default::default() };
+            crate::routes::discussions::pages::render_course_unauthorized(req, &shell, course, headers, opts).await
+        }
+        Some(("Group", id)) => {
+            let group = crate::page::GroupShell::load(req, &shell, id, &[]).await?;
+            let public = group.group.is_public.unwrap_or(false).then(|| group.group.name.clone().unwrap_or_default());
+            gp::render_unauthorized_page(
+                req,
+                &shell,
+                headers,
+                Box::new(move |p| Page { js_env_from_view, ..group.page(p) }),
+                public.as_deref(),
+                tab,
+                false,
+            )
+            .await
+        }
+        Some(("User", id)) => {
+            let pool = req.ctx.app.db.default_pool();
+            let Some(user) = canvas_db::users::profile(pool, id).await? else {
+                return Err(Fallback("files unauthorized page missing user"));
+            };
+            gp::render_unauthorized_in_user(req, &shell, headers, id, user.short_name(), tab).await
+        }
+        Some(("Account", id)) => gp::render_unauthorized_in_account(req, &shell, headers, id, tab).await,
+        Some(_) => Err(Fallback("files unauthorized page outside a known context")),
+    }?;
+    if page_no_cache && res.status() == StatusCode::UNAUTHORIZED {
+        let h = res.headers_mut();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.remove(header::PRAGMA);
     }
-    let accept = hv(header::ACCEPT).unwrap_or("*/*");
-    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
-        return Err(Fallback("404 page format"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
-    let l = shell.locale.as_str();
-    p.title = Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]));
-    p.js_bundles = vec!["not_found_index"];
-    p.css_bundles = vec!["not_found_index"];
-    p.content = format!(
-        "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
-        crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
-    );
-    p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
-    // `clear_crumbs`
-    p.crumbs.clear();
-    p.crumb_ids.clear();
-    p.context_crumbs = 0;
-    let mut res = crate::page::render(req, shell, p).await?;
-    *res.status_mut() = StatusCode::NOT_FOUND;
-    let h = res.headers_mut();
-    h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.remove(header::PRAGMA);
-    sess.delete("flash");
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
     Ok(res)
+}
+
+/// The 404 page in `at`'s context, after the action's `get_context`.
+async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::HeaderMap, at: ErrorAt) -> Result<Response, Fallback> {
+    use crate::page::{AccountShell, CourseShell, GroupShell, Shell};
+    let shell = match req.ctx.login {
+        Some(_) => Shell::load(req).await?,
+        None => Shell::load_anonymous(req).await?,
+    };
+    let layout: Option<Box<dyn FnOnce(crate::page::Page) -> crate::page::Page + Send>> = match at.ctx {
+        None => None,
+        Some(("Course", id)) => {
+            let c = CourseShell::load_any_root(req, &shell, id, &[]).await?;
+            Some(Box::new(move |p| c.page(p)))
+        }
+        Some(("Group", id)) => {
+            let g = GroupShell::load_any_root(req, &shell, id, &[]).await?;
+            Some(Box::new(move |p| g.page(p)))
+        }
+        Some(("Account", id)) => {
+            let a = AccountShell::load_any_root(req, &shell, id, &[]).await?;
+            Some(Box::new(move |p| a.page(p)))
+        }
+        Some(_) => return Err(Fallback("404 page outside a known context")),
+    };
+    render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
+}
+
+/// `why` as the sentinel [`rescue`] answers, if it is one.
+pub(crate) fn rescued(why: &str) -> Option<&'static str> {
+    [Fallback::NOT_FOUND.0, Fallback::UNAUTHORIZED.0].into_iter().find(|s| *s == why)
+}
+
+/// [`Fallback::NOT_FOUND`] and [`Fallback::UNAUTHORIZED`] from any handler:
+/// Rails' answer, rendered from the request's head and body, at the
+/// [`ErrorAt`] the handler noted. Anything the page can't cover goes to Rails
+/// with the body intact.
+pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'static str) -> Response {
+    use axum::response::IntoResponse;
+    let at = crate::after_write::take_error_at().unwrap_or_default();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let not_found = why == Fallback::NOT_FOUND.0;
+    if parts.uri.path().starts_with("/api/") {
+        // `rescue_action_in_api`; a refusal needs the user, so it's a page request
+        if not_found {
+            return crate::api::ApiError::NotFound.render(crate::api::Encoding::from_headers(&parts.headers));
+        }
+        return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API unauthorized sentinel").await;
+    }
+    let headers = parts.headers.clone();
+    crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
+        if not_found {
+            return render_not_found_at(&req, &headers, at).await;
+        }
+        let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
+        if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+            return Err(Fallback("unauthorized page format"));
+        }
+        render_unauthorized(req, &headers, at).await
+    })
+    .await
 }

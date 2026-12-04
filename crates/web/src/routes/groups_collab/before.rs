@@ -130,51 +130,12 @@ pub(crate) async fn context_not_found(
     req: &Req,
     shell: &crate::page::Shell,
     headers: &HeaderMap,
-    wrap: impl FnOnce(crate::page::Page) -> crate::page::Page,
+    wrap: impl FnOnce(crate::page::Page) -> crate::page::Page + Send,
     active_tab: Option<&'static str>,
 ) -> Result<Response, Fallback> {
-    use axum::http::{HeaderValue, StatusCode};
-    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    // `send_broken_content!` reads the referer
-    if hv(header::REFERER).is_some() {
-        return Err(Fallback("404 page with a referer"));
-    }
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
-        return Err(Fallback("404 page session state"));
-    }
-    let accept = hv(header::ACCEPT).unwrap_or("*/*");
-    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
-        return Err(Fallback("404 page format"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
-    let l = shell.locale.as_str();
-    let heading = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
-    let mut p = wrap(crate::page::Page {
-        title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        active_tab,
-        content: format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n</div>\n</div>\n"
-        ),
-        ..Default::default()
-    });
-    p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
-    // `clear_crumbs`
-    p.crumbs.clear();
-    p.crumb_ids.clear();
-    p.context_crumbs = 0;
-    let now = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
-    let mut res = crate::page::render(req, shell, p).await?;
-    *res.status_mut() = StatusCode::NOT_FOUND;
-    sess.delete("flash");
-    let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.remove(header::PRAGMA);
-    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
-    Ok(res)
+    use crate::page::error_pages::{NotFound, render_not_found};
+    render_not_found(req, Some(shell), headers, NotFound { layout: Some(Box::new(wrap)), active_tab, ..NotFound::default() })
+        .await
 }
 
 /// An id as `find` casts it under Switchman (`integral_id_for`): only a

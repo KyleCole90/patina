@@ -5068,28 +5068,15 @@ fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Option<&Heade
     );
 }
 
-/// A [`Call`] handler's `render_unauthorized_action` for an HTML request:
-/// the response carries this, and [`serve_file`] serves the request again as
-/// a page (the login redirect, or the unauthorized page in its context).
-#[derive(Clone, Copy)]
-struct UnauthorizedPage {
-    ctx: Option<(&'static str, i64)>,
-    tab: Option<&'static str>,
-    /// The action never called `js_env` (no cookie consent script in `<head>`).
-    js_env_from_view: bool,
-    /// The login redirect keeps the controller's `no-store` (files).
-    login_no_store: bool,
-    /// The page itself is cached as `no-cache` (`discussion_entries#show`).
-    page_no_cache: bool,
-}
+use crate::page::error_pages::ErrorAt as UnauthorizedPage;
 
 fn unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, page_no_cache: false })
+    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false })
 }
 
 /// [`unauthorized_page_marker`] for `folders#show` (no active tab).
 fn folder_unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, page_no_cache: false })
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false })
 }
 
 /// [`unauthorized_page_marker`] for an action outside `files` that refuses
@@ -5102,12 +5089,12 @@ pub(crate) fn unauthorized_page_marker_tab(
     tab: Option<&'static str>,
     login_no_store: bool,
 ) -> Response {
-    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, page_no_cache: false })
+    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, page_no_cache: false, no_context: false })
 }
 
 /// [`unauthorized_page_marker_tab`] whose page is cached as `no-cache`.
 pub(crate) fn unauthorized_page_marker_no_cache(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true })
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true, no_context: false })
 }
 
 fn marker(page: UnauthorizedPage) -> Response {
@@ -5148,73 +5135,18 @@ pub(crate) async fn render_unauthorized_marker(
     page
 }
 
-/// `render_unauthorized_action` as HTML: nobody logged in goes to the login
-/// page; anyone else gets `shared/unauthorized` in the course or group (or
-/// with no context). Account and user contexts go to Rails.
+/// [`crate::page::error_pages::render_unauthorized`] for a GET, as a page.
 async fn unauthorized_html(
     app: AppState,
     parts: axum::http::request::Parts,
     marked: UnauthorizedPage,
 ) -> Response {
-    let UnauthorizedPage { ctx, tab, js_env_from_view, login_no_store, page_no_cache } = marked;
-    use crate::page::{CourseShell, Page, Shell};
-    use crate::routes::auth::login_redirect;
     let headers = parts.headers.clone();
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let req = Request::from_parts(parts, axum::body::Body::empty());
-    let mut res = crate::page::serve(app, req, move |mut req| async move {
-        if req.ctx.login.is_none() {
-            let res = login_redirect::unauthorized_to_login(&req, cookie.as_deref());
-            return if login_no_store { res.map(login_redirect::no_cache) } else { res };
-        }
-        req.ctx.localized = true;
-        let shell = Shell::load(&req).await?;
-        match ctx {
-            // bare `/files/:id/...`: `get_context` makes the viewer the context
-            None => {
-                let me = req.ctx.login.as_ref().map_or(0, |l| l.user.id);
-                crate::routes::groups_collab::pages::render_unauthorized_user_context(&req, &shell, &headers, me).await
-            }
-            Some(("Course", id)) => {
-                let course = CourseShell::load(&req, &shell, id, &[]).await?;
-                let opts = crate::routes::discussions::pages::CourseUnauthOpts { active_tab: tab, js_env_from_view, ..Default::default() };
-                crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, course, &headers, opts).await
-            }
-            Some(("Group", id)) => {
-                let group = crate::page::GroupShell::load(&req, &shell, id, &[]).await?;
-                let public = group.group.is_public.unwrap_or(false).then(|| group.group.name.clone().unwrap_or_default());
-                crate::routes::groups_collab::pages::render_unauthorized_page(
-                    &req,
-                    &shell,
-                    &headers,
-                    Box::new(move |p| Page { js_env_from_view, ..group.page(p) }),
-                    public.as_deref(),
-                    tab,
-                    false,
-                )
-                .await
-            }
-            Some(("User", id)) => {
-                let pool = req.ctx.app.db.default_pool();
-                let Some(user) = canvas_db::users::profile(pool, id).await? else {
-                    return Err(Fallback("files unauthorized page missing user"));
-                };
-                crate::routes::groups_collab::pages::render_unauthorized_in_user(&req, &shell, &headers, id, user.short_name(), tab)
-                    .await
-            }
-            Some(("Account", id)) => {
-                crate::routes::groups_collab::pages::render_unauthorized_in_account(&req, &shell, &headers, id, tab).await
-            }
-            Some(_) => Err(Fallback("files unauthorized page outside a known context")),
-        }
+    crate::page::serve(app, req, move |req| async move {
+        crate::page::error_pages::render_unauthorized(req, &headers, marked).await
     })
-    .await;
-    if page_no_cache && res.status() == axum::http::StatusCode::UNAUTHORIZED {
-        let h = res.headers_mut();
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        h.remove(header::PRAGMA);
-    }
-    res
+    .await
 }
 
 async fn file_download_with_cors(
