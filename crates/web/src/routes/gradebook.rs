@@ -21,6 +21,7 @@ mod settings_and_filters;
 mod update_submission;
 mod uploads;
 pub(crate) use pages::build_grading_periods_json;
+pub(crate) use pages::restrict_quantitative_data;
 
 use axum::Router;
 use axum::response::Response;
