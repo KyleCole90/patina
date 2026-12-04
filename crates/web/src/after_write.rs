@@ -60,6 +60,14 @@ pub(crate) fn note_error(e: &dyn Any, debug: &dyn std::fmt::Debug) {
     });
 }
 
+/// A Ruby exception Rails raises on the same input, by class and message,
+/// for `Fallback::after_write(RubyError { .. })`.
+#[derive(Debug)]
+pub(crate) struct RubyError {
+    pub class: &'static str,
+    pub message: String,
+}
+
 /// The class and `ErrorReport` message Rails would have for `e`.
 fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
     let sql = e.downcast_ref::<canvas_db::Error>().or_else(|| match e
@@ -83,6 +91,9 @@ fn describe(e: &dyn Any, debug: &dyn std::fmt::Debug) -> (String, String) {
         }
         let (ar, pg_class) = classes(&p.code);
         return (ar.to_string(), format!("{pg_class}: {pg} caused by {pg}"));
+    }
+    if let Some(r) = e.downcast_ref::<RubyError>() {
+        return (r.class.to_string(), r.message.clone());
     }
     if let Some(e) = e.downcast_ref::<canvas_core::yaml::Error>() {
         return (e.ruby_class().to_string(), e.ruby_message());
