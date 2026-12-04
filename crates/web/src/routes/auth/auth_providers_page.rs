@@ -142,7 +142,7 @@ fn display_name(auth_type: &str) -> &'static str {
         "microsoft" => "Microsoft",
         "openid_connect" => "OpenID Connect",
         "saml" => "SAML",
-        "saml_idp_discovery" => "SAML IdP Discovery",
+        "saml_idp_discovery" => "SAML IdP Discovery Service",
         _ => "SSO",
     }
 }
@@ -270,7 +270,8 @@ fn new_stub_ap(auth_type: &str, account_id: i64) -> AuthProviderRow {
         auth_username: None,
         auth_crypted_password: None,
         auth_password_salt: None,
-        auth_over_tls: None,
+        // the column default
+        auth_over_tls: Some("start_tls".to_string()),
         log_in_url: None,
         log_out_url: None,
         identifier_format: if auth_type == "saml" {
@@ -287,7 +288,12 @@ fn new_stub_ap(auth_type: &str, account_id: i64) -> AuthProviderRow {
         parent_registration: false,
         jit_provisioning: false,
         metadata_uri: None,
-        settings: "{}".to_string(),
+        // SAML's `after_initialize` signs with RSA-SHA256 by default
+        settings: if auth_type == "saml" {
+            format!("{{\"sig_alg\":\"{SAML_RSA_SHA256}\"}}")
+        } else {
+            "{}".to_string()
+        },
         internal_ca: None,
         verify_tls_cert_opt_in: false,
         created_at: chrono::NaiveDateTime::default(),
@@ -300,8 +306,13 @@ async fn index_page(
     account_id_raw: String,
     cookie_hdr: Option<HeaderValue>,
 ) -> Result<Response, Fallback> {
-    // Rails order: require_context, then require_root_account_management
-    // (sub-account -> account url), then authorized_action.
+    // Rails order: ApplicationController's require_user, require_context,
+    // then require_root_account_management (sub-account -> account url),
+    // then authorized_action.
+    if req.ctx.login.is_none() {
+        let cookie = cookie_hdr.as_ref().and_then(|v| v.to_str().ok());
+        return super::login_redirect::redirect_to_login(&req, cookie);
+    }
     let Some(account) = resolve_account(&req.ctx, &account_id_raw).await? else {
         return Err(Fallback("auth_providers account not found"));
     };
@@ -312,10 +323,6 @@ async fn index_page(
             account.id
         )));
     }
-    if req.ctx.login.is_none() {
-        return Err(Fallback("auth_providers unauthenticated"));
-    }
-
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account.id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
@@ -331,7 +338,6 @@ async fn index_page(
     // `ldap_validate_tls_cert_help_text_format` is dated, keep rendering cleanly (all handled).
     let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(cookie_hdr.as_ref());
     let base_url = req.base_url();
-    let host = &req.host;
 
     let mut flag_acc_ids = vec![account.id];
     if shell.site_admin != account.id {
@@ -361,6 +367,21 @@ async fn index_page(
             true
         })
         .collect();
+
+    // `globally_configured?` providers hide their credential fields and
+    // read settings from the plugin
+    for plugin in ["apple", "clever", "facebook", "github", "google_drive", "linked_in", "microsoft"] {
+        if canvas_db::modules_rows::plugin_setting_enabled(pool, plugin).await? {
+            return Err(Fallback("auth_providers globally configured plugin"));
+        }
+    }
+    // `saml_default_entity_id_for_account(persist: true)` saves the account
+    // for an existing SAML provider
+    let saml_setting = super::account_setting_str(account.settings.as_deref(), "saml_entity_id");
+    if saml_setting.is_none() && configs.iter().any(|c| c.auth_type.as_deref() == Some("saml")) {
+        return Err(Fallback("auth_providers saml entity id persist"));
+    }
+    let saml_entity_id = saml_setting.unwrap_or_else(|| format!("http://{}/saml2", shell.default_host));
 
     let sso_options: Vec<Value> = new_auth_types
         .iter()
@@ -443,36 +464,37 @@ async fn index_page(
     ));
 
     // ---- SSO Settings form ----
-    let login_handle = account_setting_str(account.settings.as_deref(), "login_handle_name")
-        .unwrap_or_default();
-    let change_pw_url = account_setting_str(account.settings.as_deref(), "change_password_url")
-        .unwrap_or_default();
-    let discovery_url = account_setting_str(account.settings.as_deref(), "auth_discovery_url")
-        .unwrap_or_default();
-    let unknown_user_url = account_setting_str(account.settings.as_deref(), "unknown_user_url")
-        .unwrap_or_default();
-    let login_help_url = account_setting_str(account.settings.as_deref(), "login_help_url")
-        .unwrap_or_default();
+    let login_handle = account_setting_str(account.settings.as_deref(), "login_handle_name");
+    let change_pw_url = account_setting_str(account.settings.as_deref(), "change_password_url");
+    let discovery_url = account_setting_str(account.settings.as_deref(), "auth_discovery_url");
+    let unknown_user_url = account_setting_str(account.settings.as_deref(), "unknown_user_url");
+    let login_help_url = account_setting_str(account.settings.as_deref(), "login_help_url");
     let discovery_active =
         account_setting_bool(account.settings.as_deref(), "discovery_page_active", false);
     let csrf_esc = html_escape(&masked_csrf);
+    // form_for adds the token only under forgery protection
+    let sso_csrf = if req.ctx.csrf.protect {
+        format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />")
+    } else {
+        String::new()
+    };
 
     content.push_str("<h2>SSO Settings</h2>\n<div class=\"content-box\">\n  <div class=\"grid-row\">\n    <div class=\"col-xs-12 col-lg-11 off-lg-1\">\n");
     content.push_str(&format!(
-        "      <form class=\"ic-Form ic-Form--horizontal\" id=\"edit_sso_settings\" action=\"/accounts/{}/sso_settings\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" /><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n",
+        "      <form class=\"ic-Form ic-Form--horizontal\" id=\"edit_sso_settings\" action=\"/accounts/{}/sso_settings\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />{sso_csrf}\n",
         account.id
     ));
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_handle_name\">Login Label</label>\n          <input placeholder=\"Login\" class=\"ic-Input\" aria-describedby=\"login_handle_name_description\" type=\"text\" value=\"{}\" name=\"sso_settings[login_handle_name]\" id=\"sso_settings_login_handle_name\" />\n          <div class=\"ic-Form-help-text\" id=\"login_handle_name_description\">The label used for unique login identifiers. Examples: Login, Username, Student ID, etc.</div>\n        </div>\n",
-        html_escape(&login_handle)
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_handle_name\">Login Label</label>\n          <input placeholder=\"Login\" class=\"ic-Input\" aria-describedby=\"login_handle_name_description\" type=\"text\" {}name=\"sso_settings[login_handle_name]\" id=\"sso_settings_login_handle_name\" />\n          <div class=\"ic-Form-help-text\" id=\"login_handle_name_description\">The label used for unique login identifiers. Examples: Login, Username, Student ID, etc.</div>\n        </div>\n",
+        value_attr(login_handle.as_deref())
     ));
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_change_password_url\">Forgot Password URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"change_password_url_description\" type=\"text\" value=\"{}\" name=\"sso_settings[change_password_url]\" id=\"sso_settings_change_password_url\" />\n          <div class=\"ic-Form-help-text\" id=\"change_password_url_description\">Leave blank for default Canvas behavior</div>\n        </div>\n",
-        html_escape(&change_pw_url)
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_change_password_url\">Forgot Password URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"change_password_url_description\" type=\"text\" {}name=\"sso_settings[change_password_url]\" id=\"sso_settings_change_password_url\" />\n          <div class=\"ic-Form-help-text\" id=\"change_password_url_description\">Leave blank for default Canvas behavior</div>\n        </div>\n",
+        value_attr(change_pw_url.as_deref())
     ));
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_auth_discovery_url\">Discovery URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"auth_discovery_url_description\" type=\"text\" value=\"{}\" name=\"sso_settings[auth_discovery_url]\" id=\"sso_settings_auth_discovery_url\" />\n          <div class=\"ic-Form-help-text\" id=\"auth_discovery_url_description\">Enter an external URL where users can choose how to log in. This page should direct users to a specific Canvas authentication provider (e.g., /login/saml/3). If left blank, Canvas defaults to your first listed authentication method.</div>\n        </div>\n",
-        html_escape(&discovery_url)
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_auth_discovery_url\">Discovery URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"auth_discovery_url_description\" type=\"text\" {}name=\"sso_settings[auth_discovery_url]\" id=\"sso_settings_auth_discovery_url\" />\n          <div class=\"ic-Form-help-text\" id=\"auth_discovery_url_description\">Enter an external URL where users can choose how to log in. This page should direct users to a specific Canvas authentication provider (e.g., /login/saml/3). If left blank, Canvas defaults to your first listed authentication method.</div>\n        </div>\n",
+        value_attr(discovery_url.as_deref())
     ));
     if discovery_allowed {
         content.push_str(&format!(
@@ -481,13 +503,13 @@ async fn index_page(
     }
     if needs_unknown_user_url {
         content.push_str(&format!(
-            "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_unknown_user_url\">Unknown User URL</label>\n          <input placeholder=\"{base_url}/login\" class=\"ic-Input\" aria-describedby=\"unknown_user_url_description\" type=\"text\" value=\"{}\" name=\"sso_settings[unknown_user_url]\" id=\"sso_settings_unknown_user_url\" />\n          <div class=\"ic-Form-help-text\" id=\"unknown_user_url_description\">The url to redirect to when an authenticated user is not found in Canvas.</div>\n        </div>\n",
-            html_escape(&unknown_user_url)
+            "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_unknown_user_url\">Unknown User URL</label>\n          <input placeholder=\"{base_url}/login\" class=\"ic-Input\" aria-describedby=\"unknown_user_url_description\" type=\"text\" {}name=\"sso_settings[unknown_user_url]\" id=\"sso_settings_unknown_user_url\" />\n          <div class=\"ic-Form-help-text\" id=\"unknown_user_url_description\">The url to redirect to when an authenticated user is not found in Canvas.</div>\n        </div>\n",
+            value_attr(unknown_user_url.as_deref())
         ));
     }
     content.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_help_url\">Login Help URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"login_help_url_description\" type=\"text\" value=\"{}\" name=\"sso_settings[login_help_url]\" id=\"sso_settings_login_help_url\" />\n          <div class=\"ic-Form-help-text\" id=\"login_help_url_description\">A URL to help users who are having trouble logging in. If set, a &#39;Trouble logging in?&#39; link will appear on the login page.</div>\n        </div>\n",
-        html_escape(&login_help_url)
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"sso_settings_login_help_url\">Login Help URL</label>\n          <input class=\"ic-Input\" aria-describedby=\"login_help_url_description\" type=\"text\" {}name=\"sso_settings[login_help_url]\" id=\"sso_settings_login_help_url\" />\n          <div class=\"ic-Form-help-text\" id=\"login_help_url_description\">A URL to help users who are having trouble logging in. If set, a &#39;Trouble logging in?&#39; link will appear on the login page.</div>\n        </div>\n",
+        value_attr(login_help_url.as_deref())
     ));
     content.push_str(
         "        <div class=\"ic-Form-actions\">\n          <button name=\"button\" type=\"submit\" class=\"Button Button--primary\">Save</button>\n        </div>\n      </form>\n    </div>\n  </div>\n</div>\n",
@@ -530,8 +552,8 @@ async fn index_page(
                 &account,
                 &configs,
                 &base_url,
-                host,
-                &csrf_esc,
+                &saml_entity_id,
+                &sso_csrf,
                 mfa_settings,
                 password_complexity,
                 verify_ldap_certs,
@@ -550,8 +572,8 @@ async fn index_page(
             &account,
             &configs,
             &base_url,
-            host,
-            &csrf_esc,
+            &saml_entity_id,
+            &sso_csrf,
             mfa_settings,
             password_complexity,
             verify_ldap_certs,
@@ -578,6 +600,8 @@ async fn index_page(
         instui_topnav: true,
         content,
         right_side: Some(right),
+        // the action calls `js_env` only for the discovery page; the view does otherwise
+        js_env_from_view: !discovery_allowed,
         ..Page::default()
     });
     let mut res = page::render(&req, &shell, page).await?;
@@ -595,8 +619,8 @@ fn render_aac_form(
     account: &AuthAccountRow,
     configs: &[AuthProviderRow],
     base_url: &str,
-    host: &str,
-    csrf_esc: &str,
+    saml_entity_id: &str,
+    csrf_input: &str,
     mfa_settings: &str,
     password_complexity: bool,
     verify_ldap_certs: bool,
@@ -626,22 +650,21 @@ fn render_aac_form(
 
     if is_new {
         out.push_str(&format!(
-            "<div class=\"content-box auth-form-container--new\" id=\"{t}_form\" style=\"display: none;\">\n"
+            "<div class=\"content-box auth-form-container--new\" id=\"{t}_form\" style='display:none;'>\n"
         ));
     } else {
         out.push_str("<div class=\"content-box auth-form-container--new\" id=\"\">\n");
     }
     out.push_str("  <div class=\"grid-row\">\n    <div class=\"col-xs-12 col-lg-11 off-lg-1\">\n");
     out.push_str(&format!(
-        "      <form id=\"{form_id}\" class=\"ic-Form-group ic-Form-group--horizontal authentication_provider_form\" action=\"{}\" accept-charset=\"UTF-8\" method=\"post\">",
+        "      <form class=\"ic-Form-group ic-Form-group--horizontal authentication_provider_form\" id=\"{form_id}\" action=\"{}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />",
         html_escape(&action_url)
     ));
     if !is_new {
         out.push_str("<input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />");
     }
-    out.push_str(&format!(
-        "<input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
-    ));
+    out.push_str(csrf_input);
+    out.push('\n');
     out.push_str(&format!(
         "        <input value=\"{t}\" autocomplete=\"off\" type=\"hidden\" name=\"authentication_provider[auth_type]\" />\n"
     ));
@@ -668,12 +691,12 @@ fn render_aac_form(
                 let qs: String = form_urlencoded::Serializer::new(String::new())
                     .append_pair("iss", iss)
                     .finish();
-                format!("{base_url}/login/{t}?{qs}")
+                format!("/login/{t}?{qs}")
             } else {
-                format!("{base_url}/login/{t}/{}", ap.id)
+                format!("/login/{t}/{}", ap.id)
             }
         } else {
-            format!("{base_url}/login/{t}")
+            format!("/login/{t}")
         };
         out.push_str(&format!(
             "        <p>You can log in directly with this provider by going to {}</p>\n",
@@ -686,61 +709,73 @@ fn render_aac_form(
         "canvas" => render_canvas_fields(out, ap, &suffix, &settings, mfa_settings, password_complexity),
         "cas" => render_cas_fields(out, ap, &suffix),
         "ldap" => render_ldap_fields(out, ap, &suffix, verify_ldap_certs, ldap_help_text),
-        "saml" => render_saml_fields(out, ap, &suffix, &settings, base_url, host),
+        "saml" => render_saml_fields(out, ap, &suffix, &settings, base_url, saml_entity_id),
         "saml_idp_discovery" => {
-            let val = html_escape(ap.log_in_url.as_deref().unwrap_or(""));
+            out.push_str("        <p>Provide the URL to your SAML IdP Discovery Service that conforms to the <em>urn:oasis:names:tc:SAML:profiles:SSO:idp-discovery-protocol</em> protocol. Additional SAML providers must also be configured to follow the response from the discovery service.</p>\n");
             out.push_str(&format!(
-                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"discovery_service_url_{suffix}\">Discovery Service URL</label>\n          <input class=\"ic-Input\" id=\"discovery_service_url_{suffix}\" type=\"text\" value=\"{val}\" name=\"authentication_provider[discovery_service_url]\" />\n        </div>\n"
+                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"discovery_service_url_{suffix}\">Discovery Service URL</label>\n          <input class=\"ic-Input\" id=\"discovery_service_url_{suffix}\" type=\"text\" {}name=\"authentication_provider[discovery_service_url]\" />\n        </div>\n",
+                value_attr(ap.log_in_url.as_deref())
             ));
         }
         "openid_connect" => render_oidc_fields(out, ap, &suffix, &settings, base_url),
         "apple" => {
-            let cid = html_escape(s_str(&settings, "client_id"));
             out.push_str(&format!(
-                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"client_id_{suffix}\">Service ID</label>\n          <input class=\"ic-Input\" id=\"client_id_{suffix}\" type=\"text\" value=\"{cid}\" name=\"authentication_provider[client_id]\" />\n        </div>\n"
+                "        <p>You will need to create a Service ID <a href=\"https://developer.apple.com/account/resources/identifiers/list/serviceId\">Apple Developer Console</a>. Enable Sign in with Apple, and add {base_url}/login/oauth2/callback as a return URL. Enter the Identifier here.</p>\n"
             ));
+            text_field(out, "Service ID", "client_id", &suffix, s_opt(&settings, "client_id"), "");
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "clever" => {
-            render_oauth2_fields(out, &settings, &suffix);
-            let did = html_escape(s_str(&settings, "district_id"));
             out.push_str(&format!(
-                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"district_id_{suffix}\">District ID</label>\n          <input class=\"ic-Input\" id=\"district_id_{suffix}\" type=\"text\" value=\"{did}\" name=\"authentication_provider[district_id]\" />\n        </div>\n"
+                "        <p>You will need to <a href=\"http://apps.clever.com/signup\">register an application on Clever</a>. You should configure {base_url}/login/clever/callback as the Redirect URL. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
             ));
+            render_oauth2_fields(out, &settings, &suffix);
+            out.push_str("        <p>To restrict to users from a specific Clever district, enter the district&#39;s Clever ID here. This is required for Clever Instant Login to work in a multi-tenant environment.</p>\n");
+            text_field(out, "District ID", "district_id", &suffix, s_opt(&settings, "district_id"), "");
+            out.push_str("        <p>Note that some attributes may not be populated for all users at Clever.</p>\n");
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "facebook" => {
-            let aid = html_escape(s_str(&settings, "app_id"));
             out.push_str(&format!(
-                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"app_id_{suffix}\">App ID</label>\n          <input class=\"ic-Input\" id=\"app_id_{suffix}\" type=\"text\" value=\"{aid}\" name=\"authentication_provider[app_id]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"app_secret_{suffix}\">App Secret</label>\n          <input class=\"ic-Input\" id=\"app_secret_{suffix}\" type=\"password\" name=\"authentication_provider[app_secret]\" />\n        </div>\n"
+                "        <p>You will need to create a <a href=\"https://developers.facebook.com/\">new app on Facebook</a>, and enable Client OAuth Login in Advanced Settings. You should configure {base_url}/login/oauth2/callback as the Valid OAuth redirect URI. After you save your app, make a note of the App ID and App Secret, and enter them here.</p>\n"
+            ));
+            text_field(out, "App ID", "app_id", &suffix, s_opt(&settings, "app_id"), "");
+            out.push_str(&format!(
+                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"app_secret_{suffix}\">App Secret</label>\n          <input class=\"ic-Input\" id=\"app_secret_{suffix}\" type=\"password\" name=\"authentication_provider[app_secret]\" />\n        </div>\n"
             ));
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
         "github" => {
-            let dom = html_escape(s_str(&settings, "domain"));
             out.push_str(&format!(
-                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"domain_{suffix}\">Domain</label>\n          <input placeholder=\"github.com\" class=\"ic-Input\" id=\"domain_{suffix}\" type=\"text\" value=\"{dom}\" name=\"authentication_provider[domain]\" />\n        </div>\n"
+                "        <p>You will need to <a href=\"https://github.com/settings/developers\">register an application on GitHub</a>. You should configure {base_url}/login/oauth2/callback as the Authorization callback URL. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
+            ));
+            text_field(out, "Domain", "domain", &suffix, s_opt(&settings, "domain"), "placeholder=\"github.com\" ");
+            render_oauth2_fields(out, &settings, &suffix);
+            render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
+            render_jit_field(out, ap.jit_provisioning, &suffix);
+        }
+        "google" => {
+            out.push_str(&format!(
+                "        <p>You will need to create a web application in the <a href=\"https://console.developers.google.com/\">Google Developer Console</a>. You should add {base_url}/login/oauth2/callback as a redirect URI. After you create your app, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
+            ));
+            render_oauth2_fields(out, &settings, &suffix);
+            out.push_str("        <p>To restrict to users from specific Google Apps domains, enter the domain(s) here as a comma separated list. To restrict to a Google Apps user in general, you can enter &#39;*&#39;.</p>\n");
+            text_field(out, "Google Apps Domain", "hosted_domain", &suffix, s_opt(&settings, "hosted_domain"), "placeholder=\"school.edu\" ");
+            render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
+            render_jit_field(out, ap.jit_provisioning, &suffix);
+        }
+        "linkedin" => {
+            out.push_str(&format!(
+                "        <p>You will need to <a href=\"https://www.linkedin.com/secure/developer\">register an application on LinkedIn</a>. You should add {base_url}/login/oauth2/callback as an OAuth 2.0 authorized redirect URL, and set the Application Status to Live After you create your application, make a note of the Client ID and Client Secret, and enter them here.</p>\n"
             ));
             render_oauth2_fields(out, &settings, &suffix);
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
-        "google" | "linkedin" => {
-            render_oauth2_fields(out, &settings, &suffix);
-            if t == "google" {
-                let hd = html_escape(s_str(&settings, "hosted_domain"));
-                out.push_str(&format!(
-                    "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"hosted_domain_{suffix}\">Hosted Domain</label>\n          <input class=\"ic-Input\" id=\"hosted_domain_{suffix}\" type=\"text\" value=\"{hd}\" name=\"authentication_provider[hosted_domain]\" />\n        </div>\n"
-                ));
-            }
-            render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
-            render_jit_field(out, ap.jit_provisioning, &suffix);
-        }
         "microsoft" => {
-            let aid = html_escape(s_str(&settings, "application_id"));
             let tenants = settings
                 .get("tenants")
                 .and_then(Value::as_array)
@@ -752,9 +787,18 @@ fn render_aac_form(
                 })
                 .unwrap_or_default();
             out.push_str(&format!(
-                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"application_id_{suffix}\">Application ID</label>\n          <input class=\"ic-Input\" id=\"application_id_{suffix}\" type=\"text\" value=\"{aid}\" name=\"authentication_provider[application_id]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"application_secret_{suffix}\">Application Secret</label>\n          <input class=\"ic-Input\" id=\"application_secret_{suffix}\" type=\"password\" name=\"authentication_provider[application_secret]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"tenants_{suffix}\">Tenants</label>\n          <input class=\"ic-Input\" id=\"tenants_{suffix}\" value=\"{}\" placeholder=\"00000000-0000-0000-0000-000000000000,11111111-1111-1111-1111-111111111111\" type=\"text\" name=\"authentication_provider[tenants]\" />\n        </div>\n",
+                "        <p>You will need to register a <a href=\"https://portal.azure.com/\">new app with Microsoft</a> under <code>App registrations</code>. You should configure {base_url}/login/oauth2/callback as the Redirect URI. After you save your app, make a note of the Application ID and Secret, and enter them here.</p>\n"
+            ));
+            text_field(out, "Application ID", "application_id", &suffix, s_opt(&settings, "application_id"), "");
+            out.push_str(&format!(
+                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"application_secret_{suffix}\">Application Secret</label>\n          <input class=\"ic-Input\" id=\"application_secret_{suffix}\" type=\"password\" name=\"authentication_provider[application_secret]\" />\n        </div>\n"
+            ));
+            out.push_str("        <p>To restrict to users of specific Entra ID instances, enter the tenant GUID(s) here, separated by commas. You can specify <code>microsoft</code> to allow personal Microsoft accounts. If your Entra ID is configured to allow guest users from other tenants, you can specify <code>guests</code> to allow them without specifically naming their tenant.</p>\n");
+            out.push_str(&format!(
+                "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"tenants_{suffix}\">Tenants</label>\n          <input class=\"ic-Input\" id=\"tenants_{suffix}\" value=\"{}\" placeholder=\"00000000-0000-0000-0000-000000000000,11111111-1111-1111-1111-111111111111\" type=\"text\" name=\"authentication_provider[tenants]\" />\n        </div>\n",
                 html_escape(&tenants)
             ));
+            out.push_str("        <p>Note that all login attributes from Entra ID logins are potentially modifiable with the exception of <code>tid</code> and <code>oid</code>. To ensure user accounts cannot be compromised, you should only use an attribute besides <code>tid+oid</code> if you are certain it cannot be changed by users in all of your allowed Entra ID tenants.</p>\n");
             render_login_attr_dropdown(out, t, ap.login_attribute.as_deref(), &suffix);
             render_jit_field(out, ap.jit_provisioning, &suffix);
         }
@@ -871,7 +915,7 @@ fn render_canvas_fields(
     };
     let chk = |want: &str| if self_reg == want { " checked=\"checked\"" } else { "" };
     out.push_str(&format!(
-        "        <div class=\"ic-Form-control ic-Form-control--radio\">\n          <span id=\"self-registration-label\" class=\"ic-Label\">Self Registration</span>\n          <div role=\"radiogroup\" aria-labelledby=\"self-registration-label\">\n            <div class=\"ic-Radio\">\n              <input id=\"self_registration_none_{suffix}\"{} type=\"radio\" value=\"none\" name=\"authentication_provider[self_registration]\" />\n              <label for=\"self_registration_none_{suffix}\" class=\"ic-Label\">Disabled</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"self_registration_all_{suffix}\"{} type=\"radio\" value=\"all\" name=\"authentication_provider[self_registration]\" />\n              <label for=\"self_registration_all_{suffix}\" class=\"ic-Label\">All Account Types</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"self_registration_observers_{suffix}\"{} type=\"radio\" value=\"observer\" name=\"authentication_provider[self_registration]\" />\n              <label for=\"self_registration_observers_{suffix}\" class=\"ic-Label\">Observer Accounts Only</label>\n            </div>\n          </div>\n          <div class=\"ic-Checkbox-group\">\n",
+        "        <div class=\"ic-Form-control ic-Form-control--radio\">\n          <span id=\"self-registration-label\" class=\"ic-Label\">Self Registration</span>\n          <div role=\"radiogroup\" aria-labelledby=\"self-registration-label\">\n            <div class=\"ic-Radio\">\n              <input id=\"self_registration_none_{suffix}\" type=\"radio\" value=\"none\"{} name=\"authentication_provider[self_registration]\" />\n              <label for=\"self_registration_none_{suffix}\" class=\"ic-Label\">Disabled</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"self_registration_all_{suffix}\" type=\"radio\" value=\"all\"{} name=\"authentication_provider[self_registration]\" />\n              <label for=\"self_registration_all_{suffix}\" class=\"ic-Label\">All Account Types</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"self_registration_observers_{suffix}\" type=\"radio\" value=\"observer\"{} name=\"authentication_provider[self_registration]\" />\n              <label for=\"self_registration_observers_{suffix}\" class=\"ic-Label\">Observer Accounts Only</label>\n            </div>\n          </div>\n          <div class=\"ic-Checkbox-group\">\n",
         chk("none"),
         chk("all"),
         chk("observer")
@@ -894,10 +938,7 @@ fn render_canvas_fields(
 }
 
 fn render_cas_fields(out: &mut String, ap: &AuthProviderRow, suffix: &str) {
-    let val = html_escape(ap.auth_base.as_deref().unwrap_or(""));
-    out.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_base_{suffix}\">CAS URL</label>\n          <input class=\"ic-Input\" id=\"auth_base_{suffix}\" type=\"text\" value=\"{val}\" name=\"authentication_provider[auth_base]\" />\n        </div>\n"
-    ));
+    text_field(out, "CAS URL", "auth_base", suffix, ap.auth_base.as_deref(), "");
     render_jit_field(out, ap.jit_provisioning, suffix);
 }
 
@@ -908,14 +949,19 @@ fn render_ldap_fields(
     verify_ldap_certs: bool,
     ldap_help_text: Option<&str>,
 ) {
-    let host_v = html_escape(ap.auth_host.as_deref().unwrap_or(""));
-    let port_v = ap.auth_port.map(|p| p.to_string()).unwrap_or_default();
-    let base_v = html_escape(ap.auth_base.as_deref().unwrap_or(""));
-    let filter_v = html_escape(ap.auth_filter.as_deref().unwrap_or(""));
-    let ident_v = html_escape(ap.identifier_format.as_deref().unwrap_or(""));
+    let host_v = value_attr(ap.auth_host.as_deref());
+    let port_s = ap.auth_port.map(|p| p.to_string());
+    let port_v = value_attr(port_s.as_deref());
+    let base_v = value_attr(ap.auth_base.as_deref());
+    let filter_v = value_attr(ap.auth_filter.as_deref());
+    let ident_v = value_attr(ap.identifier_format.as_deref());
     let ca_v = html_escape(ap.internal_ca.as_deref().unwrap_or(""));
-    let user_v = html_escape(ap.auth_username.as_deref().unwrap_or(""));
-    let tls = ap.auth_over_tls.as_deref();
+    let user_v = value_attr(ap.auth_username.as_deref());
+    let tls = match ap.auth_over_tls.as_deref() {
+        None | Some("" | "false" | "f" | "0") => verify_ldap_certs.then_some("simple_tls"),
+        Some("true" | "t" | "1" | "simple_tls") => Some("simple_tls"),
+        other => other,
+    };
     let start_chk = if tls == Some("start_tls") { " checked=\"checked\"" } else { "" };
     let simple_chk = if tls == Some("simple_tls") { " checked=\"checked\"" } else { "" };
     let verify_dis = if verify_ldap_certs { " disabled=\"disabled\"" } else { "" };
@@ -926,15 +972,15 @@ fn render_ldap_fields(
     };
 
     out.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_host_{suffix}\">Host</label>\n          <input class=\"ic-Input\" id=\"auth_host_{suffix}\" type=\"text\" value=\"{host_v}\" name=\"authentication_provider[auth_host]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_port_{suffix}\">Port</label>\n          <input class=\"ic-Input\" style=\"width: 50px;\" id=\"auth_port_{suffix}\" type=\"text\" value=\"{port_v}\" name=\"authentication_provider[auth_port]\" />\n        </div>\n        <fieldset class=\"ic-Fieldset ic-Fieldset--radio-checkbox\">\n          <legend class=\"ic-Legend\">TLS</legend>\n          <div class=\"ic-Form-control ic-Form-control--radio\">\n            <div class=\"ic-Radio\">\n              <input id=\"start_tls_{suffix}\"{start_chk} type=\"radio\" value=\"start_tls\" name=\"authentication_provider[auth_over_tls]\" />\n              <label for=\"start_tls_{suffix}\" class=\"ic-Label\">Start TLS</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"simple_tls_{suffix}\"{simple_chk} type=\"radio\" value=\"simple_tls\" name=\"authentication_provider[auth_over_tls]\" />\n              <label for=\"simple_tls_{suffix}\" class=\"ic-Label\">Simple TLS</label>\n            </div>\n"
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_host_{suffix}\">Host</label>\n          <input class=\"ic-Input\" id=\"auth_host_{suffix}\" type=\"text\" {host_v}name=\"authentication_provider[auth_host]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_port_{suffix}\">Port</label>\n          <input class=\"ic-Input\" style=\"width: 50px;\" id=\"auth_port_{suffix}\" type=\"text\" {port_v}name=\"authentication_provider[auth_port]\" />\n        </div>\n        <fieldset class=\"ic-Fieldset ic-Fieldset--radio-checkbox\">\n          <legend class=\"ic-Legend\">TLS</legend>\n          <div class=\"ic-Form-control ic-Form-control--radio\">\n            <div class=\"ic-Radio\">\n              <input id=\"start_tls_{suffix}\" type=\"radio\" value=\"start_tls\"{start_chk} name=\"authentication_provider[auth_over_tls]\" />\n              <label for=\"start_tls_{suffix}\" class=\"ic-Label\">Start TLS</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"simple_tls_{suffix}\" type=\"radio\" value=\"simple_tls\"{simple_chk} name=\"authentication_provider[auth_over_tls]\" />\n              <label for=\"simple_tls_{suffix}\" class=\"ic-Label\">Simple TLS</label>\n            </div>\n"
     ));
     if tls.is_none() {
         out.push_str(&format!(
-            "            <div class=\"ic-Radio\">\n              <input id=\"no_tls_{suffix}\" checked=\"checked\" type=\"radio\" value=\"false\" name=\"authentication_provider[auth_over_tls]\" />\n              <label for=\"no_tls_{suffix}\" class=\"ic-Label\">No TLS</label>\n            </div>\n"
+            "            <div class=\"ic-Radio\">\n              <input id=\"no_tls_{suffix}\" type=\"radio\" value=\"false\" checked=\"checked\" name=\"authentication_provider[auth_over_tls]\" />\n              <label for=\"no_tls_{suffix}\" class=\"ic-Label\">No TLS</label>\n            </div>\n"
         ));
     }
     out.push_str(&format!(
-        "          </div>\n        </fieldset>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_base_{suffix}\">Base</label>\n          <input class=\"ic-Input\" id=\"auth_base_{suffix}\" type=\"text\" value=\"{base_v}\" name=\"authentication_provider[auth_base]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_filter_{suffix}\">Filter</label>\n          <input class=\"ic-Input\" id=\"auth_filter_{suffix}\" type=\"text\" value=\"{filter_v}\" name=\"authentication_provider[auth_filter]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"identifier_format_{suffix}\">Login Attribute</label>\n          <input class=\"ic-Input\" id=\"identifier_format_{suffix}\" type=\"text\" value=\"{ident_v}\" name=\"authentication_provider[identifier_format]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"internal_ca_{suffix}\">Internal Certificate Authority (CA)</label>\n          <textarea style=\"display: none;\" id=\"internal_ca_{suffix}\" name=\"authentication_provider[internal_ca]\">{ca_v}</textarea>\n          <div id=\"internal-ca-select-{suffix}\" style=\"flex: 1\"></div>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"verify_tls_cert_opt_in_{suffix}\">Verify TLS Certificate</label>\n          <input name=\"authentication_provider[verify_tls_cert_opt_in]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input class=\"verify_tls_cert_opt_in_checkbox\"{verify_dis}{verify_chk} id=\"verify_tls_cert_opt_in_{suffix}\" type=\"checkbox\" value=\"1\" name=\"authentication_provider[verify_tls_cert_opt_in]\" />\n"
+        "          </div>\n        </fieldset>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_base_{suffix}\">Base</label>\n          <input class=\"ic-Input\" id=\"auth_base_{suffix}\" type=\"text\" {base_v}name=\"authentication_provider[auth_base]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_filter_{suffix}\">Filter</label>\n          <input class=\"ic-Input\" id=\"auth_filter_{suffix}\" type=\"text\" {filter_v}name=\"authentication_provider[auth_filter]\" />\n          <div class=\"ic-Form-help-text\">Use <code>{{{{login}}}}</code> as a placeholder for the username supplied by the user. For example: <code>(sAMAccountName={{{{login}}}})</code></div>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"identifier_format_{suffix}\">Login Attribute</label>\n          <input class=\"ic-Input\" id=\"identifier_format_{suffix}\" type=\"text\" {ident_v}name=\"authentication_provider[identifier_format]\" />\n          <div class=\"ic-Form-help-text\">The LDAP attribute to use to look up the Canvas login. Leave blank to use the username supplied by the user.</div>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"internal_ca_{suffix}\">Internal Certificate Authority (CA)</label>\n          <textarea style=\"display: none;\" id=\"internal_ca_{suffix}\" name=\"authentication_provider[internal_ca]\">{ca_v}</textarea>\n          <div id=\"internal-ca-select-{suffix}\" style=\"flex: 1\"></div>\n          <div class=\"ic-Form-help-text\">If your LDAP server presents a certificate issued by an untrusted, internal root CA, you <strong>must</strong> upload your root CA in order for Canvas to trust it when connecting.</div>\n          <div class=\"ic-Form-help-text\"><strong>Warning</strong>: Using an internal root CA is less secure, and increases the risk of compromise. We strongly recommend using certificates issued by a trusted certificate authority, instead.</div>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"verify_tls_cert_opt_in_{suffix}\">Verify TLS Certificate</label>\n          <input name=\"authentication_provider[verify_tls_cert_opt_in]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input class=\"verify_tls_cert_opt_in_checkbox\"{verify_dis}{verify_chk} id=\"verify_tls_cert_opt_in_{suffix}\" type=\"checkbox\" value=\"1\" name=\"authentication_provider[verify_tls_cert_opt_in]\" />\n"
     ));
     if let Some(help) = ldap_help_text {
         out.push_str(&format!(
@@ -942,7 +988,7 @@ fn render_ldap_fields(
         ));
     }
     out.push_str(&format!(
-        "        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_username_{suffix}\">Username</label>\n          <input class=\"ic-Input\" id=\"auth_username_{suffix}\" type=\"text\" value=\"{user_v}\" name=\"authentication_provider[auth_username]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_password_{suffix}\">Password</label>\n          <input class=\"ic-Input\" id=\"auth_password_{suffix}\" type=\"password\" name=\"authentication_provider[auth_password]\" />\n        </div>\n"
+        "        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_username_{suffix}\">Username</label>\n          <input class=\"ic-Input\" id=\"auth_username_{suffix}\" type=\"text\" {user_v}name=\"authentication_provider[auth_username]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"auth_password_{suffix}\">Password</label>\n          <input class=\"ic-Input\" id=\"auth_password_{suffix}\" type=\"password\" name=\"authentication_provider[auth_password]\" />\n        </div>\n"
     ));
     render_jit_field(out, ap.jit_provisioning, suffix);
 }
@@ -953,20 +999,15 @@ fn render_saml_fields(
     suffix: &str,
     settings: &Map<String, Value>,
     base_url: &str,
-    host: &str,
+    saml_entity_id: &str,
 ) {
-    let entity_id = ap
-        .entity_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("http://{host}/saml2"));
+    let entity_id = saml_entity_id;
     let _ = base_url;
-    let meta = html_escape(ap.metadata_uri.as_deref().unwrap_or(""));
-    let idp_eid = html_escape(ap.idp_entity_id.as_deref().unwrap_or(""));
-    let login_u = html_escape(ap.log_in_url.as_deref().unwrap_or(""));
-    let logout_u = html_escape(ap.log_out_url.as_deref().unwrap_or(""));
-    let fp = html_escape(ap.certificate_fingerprint.as_deref().unwrap_or(""));
+    let meta = value_attr(ap.metadata_uri.as_deref());
+    let idp_eid = value_attr(ap.idp_entity_id.as_deref());
+    let login_u = value_attr(ap.log_in_url.as_deref());
+    let logout_u = value_attr(ap.log_out_url.as_deref());
+    let fp = value_attr(ap.certificate_fingerprint.as_deref());
     let login_attr = html_escape(ap.login_attribute.as_deref().unwrap_or("NameID"));
     let strip_dom = if s_bool(settings, "strip_domain_from_login_attribute", false) {
         " checked=\"checked\""
@@ -981,11 +1022,11 @@ fn render_saml_fields(
     let sig_alg = settings.get("sig_alg").and_then(Value::as_str);
 
     out.push_str(&format!(
-        "        <p>The Canvas SAML Entity ID is <a href=\"{0}\">{0}</a>, and the Service Provider metadata is available at that URL.</p>\n",
+        "        <p>The Canvas SAML Entity ID is <a href=\"{0}\">{0}</a>, and the Service Provider metadata is available at that URL.</p>\n        <p>Provide a URI to your IdP&#39;s metadata to automatically populate the other fields. If your school is part of InCommon or the UK Access Management Federation, specify urn:mace:incommon or http://ukfederation.org.uk, respectively, for the metadata URI, and also provide your school&#39;s entity ID.</p>\n",
         html_escape(&entity_id)
     ));
     out.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"metadata_uri_{suffix}\">IdP Metadata URI</label>\n          <input class=\"ic-Input\" id=\"metadata_uri_{suffix}\" type=\"text\" value=\"{meta}\" name=\"authentication_provider[metadata_uri]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"idp_entity_id_{suffix}\">IdP Entity ID</label>\n          <input class=\"ic-Input\" id=\"idp_entity_id_{suffix}\" type=\"text\" value=\"{idp_eid}\" name=\"authentication_provider[idp_entity_id]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"log_in_url_{suffix}\">Log On URL</label>\n          <input class=\"ic-Input\" id=\"log_in_url_{suffix}\" type=\"text\" value=\"{login_u}\" name=\"authentication_provider[log_in_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"log_out_url_{suffix}\">Log Out URL</label>\n          <input class=\"ic-Input\" id=\"log_out_url_{suffix}\" type=\"text\" value=\"{logout_u}\" name=\"authentication_provider[log_out_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"certificate_fingerprint_{suffix}\">Certificate Fingerprint</label>\n          <input class=\"ic-Input\" id=\"certificate_fingerprint_{suffix}\" type=\"text\" value=\"{fp}\" name=\"authentication_provider[certificate_fingerprint]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"login_attributes_{suffix}\">Login Attribute</label>\n          <input class=\"ic-Input\" id=\"login_attributes_{suffix}\" list=\"saml_login_attributes\" type=\"text\" value=\"{login_attr}\" name=\"authentication_provider[login_attribute]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"strip_domain_from_login_attribute_{suffix}\">Strip Domain From Login Attribute Value</label>\n          <input name=\"authentication_provider[strip_domain_from_login_attribute]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input class=\"strip_domain_from_login_attribute_checkbox\" id=\"strip_domain_from_login_attribute_{suffix}\" type=\"checkbox\" value=\"1\"{strip_dom} name=\"authentication_provider[strip_domain_from_login_attribute]\" />\n        </div>\n"
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"metadata_uri_{suffix}\">IdP Metadata URI</label>\n          <input class=\"ic-Input\" id=\"metadata_uri_{suffix}\" type=\"text\" {meta}name=\"authentication_provider[metadata_uri]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"idp_entity_id_{suffix}\">IdP Entity ID</label>\n          <input class=\"ic-Input\" id=\"idp_entity_id_{suffix}\" type=\"text\" {idp_eid}name=\"authentication_provider[idp_entity_id]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"log_in_url_{suffix}\">Log On URL</label>\n          <input class=\"ic-Input\" id=\"log_in_url_{suffix}\" type=\"text\" {login_u}name=\"authentication_provider[log_in_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"log_out_url_{suffix}\">Log Out URL</label>\n          <input class=\"ic-Input\" id=\"log_out_url_{suffix}\" type=\"text\" {logout_u}name=\"authentication_provider[log_out_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"certificate_fingerprint_{suffix}\">Certificate Fingerprint</label>\n          <input class=\"ic-Input\" id=\"certificate_fingerprint_{suffix}\" type=\"text\" {fp}name=\"authentication_provider[certificate_fingerprint]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"login_attributes_{suffix}\">Login Attribute</label>\n          <input class=\"ic-Input\" id=\"login_attributes_{suffix}\" list=\"saml_login_attributes\" type=\"text\" value=\"{login_attr}\" name=\"authentication_provider[login_attribute]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"strip_domain_from_login_attribute_{suffix}\">Strip Domain From Login Attribute Value</label>\n          <input name=\"authentication_provider[strip_domain_from_login_attribute]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input class=\"strip_domain_from_login_attribute_checkbox\" id=\"strip_domain_from_login_attribute_{suffix}\" type=\"checkbox\" value=\"1\"{strip_dom} name=\"authentication_provider[strip_domain_from_login_attribute]\" />\n        </div>\n"
     ));
 
     out.push_str(&format!(
@@ -998,7 +1039,8 @@ fn render_saml_fields(
     out.push_str("          </select>\n        </div>\n");
 
     out.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"requested_authn_context_{suffix}\">Authentication Context</label>\n          <select class=\"ic-Input\" id=\"requested_authn_context_{suffix}\" name=\"authentication_provider[requested_authn_context]\">\n            <option value=\"\">No Value</option>\n"
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"requested_authn_context_{suffix}\">Authentication Context</label>\n          <select class=\"ic-Input\" id=\"requested_authn_context_{suffix}\" name=\"authentication_provider[requested_authn_context]\">\n            <option{} value=\"\">No Value</option>\n",
+        if authn_ctx.is_empty() { " selected=\"selected\"" } else { "" }
     ));
     for &c in SAML_AUTHN_CONTEXTS {
         let sel = if authn_ctx == c { " selected=\"selected\"" } else { "" };
@@ -1010,7 +1052,7 @@ fn render_saml_fields(
     let sha1 = if sig_alg == Some(SAML_RSA_SHA1) { " checked=\"checked\"" } else { "" };
     let sha256 = if sig_alg == Some(SAML_RSA_SHA256) { " checked=\"checked\"" } else { "" };
     out.push_str(&format!(
-        "        <fieldset class=\"ic-Fieldset ic-Fieldset--radio-checkbox\">\n          <legend class=\"ic-Legend\">Message Signing</legend>\n          <div class=\"ic-Form-control ic-Form-control--radio\">\n            <div class=\"ic-Radio\">\n              <input id=\"no_sig_alg_{suffix}\"{no_sig} type=\"radio\" value=\"false\" name=\"authentication_provider[sig_alg]\" />\n              <label for=\"no_sig_alg_{suffix}\" class=\"ic-Label\">Not Signed</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"rsa_sha1_{suffix}\"{sha1} type=\"radio\" value=\"{SAML_RSA_SHA1}\" name=\"authentication_provider[sig_alg]\" />\n              <label for=\"rsa_sha1_{suffix}\" class=\"ic-Label\">RSA-SHA1</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"rsa_sha256_{suffix}\"{sha256} type=\"radio\" value=\"{SAML_RSA_SHA256}\" name=\"authentication_provider[sig_alg]\" />\n              <label for=\"rsa_sha256_{suffix}\" class=\"ic-Label\">RSA-SHA256</label>\n            </div>\n          </div>\n        </fieldset>\n"
+        "        <fieldset class=\"ic-Fieldset ic-Fieldset--radio-checkbox\">\n          <legend class=\"ic-Legend\">Message Signing</legend>\n          <div class=\"ic-Form-control ic-Form-control--radio\">\n            <p>The algorithm to use for signing AuthnRequest, LogoutRequest, and LogoutResponse messages sent to the IdP.</p>\n            <div class=\"ic-Radio\">\n              <input id=\"no_sig_alg_{suffix}\" type=\"radio\" value=\"false\"{no_sig} name=\"authentication_provider[sig_alg]\" />\n              <label for=\"no_sig_alg_{suffix}\" class=\"ic-Label\">Not Signed</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"rsa_sha1_{suffix}\" type=\"radio\" value=\"{SAML_RSA_SHA1}\"{sha1} name=\"authentication_provider[sig_alg]\" />\n              <label for=\"rsa_sha1_{suffix}\" class=\"ic-Label\">RSA-SHA1</label>\n            </div>\n            <div class=\"ic-Radio\">\n              <input id=\"rsa_sha256_{suffix}\" type=\"radio\" value=\"{SAML_RSA_SHA256}\"{sha256} name=\"authentication_provider[sig_alg]\" />\n              <label for=\"rsa_sha256_{suffix}\" class=\"ic-Label\">RSA-SHA256</label>\n            </div>\n          </div>\n        </fieldset>\n        <div class=\"ic-Form-control\">\n        </div>\n"
     ));
     render_jit_field(out, ap.jit_provisioning, suffix);
 }
@@ -1020,37 +1062,42 @@ fn render_oidc_fields(
     ap: &AuthProviderRow,
     suffix: &str,
     settings: &Map<String, Value>,
-    _base_url: &str,
+    base_url: &str,
 ) {
+    out.push_str(&format!(
+        "        <p><p>To configure an OpenID Connect provider you need the authorize and token urls, and obtain a Client ID and Client Secret.</p>\n<p>If the provider can configure valid callback or redirect URIs, use {base_url}/login/oauth2/callback. To enable back channel logout, configure the provider&#39;s <code>backchannel_logout_uri</code> to use {base_url}/login/openid_connect/logout, and preferably set <code>backchannel_logout_session_required</code> to <code>true</code> if the provider supports it.</p></p>\n"
+    ));
     render_oauth2_fields(out, settings, suffix);
-    let disc = html_escape(ap.metadata_uri.as_deref().unwrap_or(""));
-    let iss = html_escape(ap.idp_entity_id.as_deref().unwrap_or(""));
-    let auth_u = html_escape(s_str(settings, "authorize_url"));
-    let tok_u = html_escape(s_str(settings, "token_url"));
-    let auth_m = s_str(settings, "token_endpoint_auth_method");
-    let end_u = html_escape(ap.log_out_url.as_deref().unwrap_or(""));
-    let ui_u = html_escape(s_str(settings, "userinfo_endpoint"));
-    let scope = html_escape(s_str(settings, "scope"));
-    let jwks = html_escape(s_str(settings, "jwks_uri"));
-    let la = html_escape(ap.login_attribute.as_deref().unwrap_or(""));
+    let disc = value_attr(ap.metadata_uri.as_deref());
+    let iss = value_attr(ap.idp_entity_id.as_deref());
+    let auth_u = value_attr(s_opt(settings, "authorize_url"));
+    let tok_u = value_attr(s_opt(settings, "token_url"));
+    // `token_endpoint_auth_method` defaults to client_secret_post
+    let auth_m = s_opt(settings, "token_endpoint_auth_method").unwrap_or("client_secret_post");
+    let end_u = value_attr(ap.log_out_url.as_deref());
+    let ui_u = value_attr(s_opt(settings, "userinfo_endpoint"));
+    let scope = value_attr(s_opt(settings, "scope"));
+    let jwks = value_attr(s_opt(settings, "jwks_uri"));
+    // `value: aac.raw_login_attribute`
+    let la = value_attr(ap.login_attribute.as_deref());
 
     out.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"discovery_url_{suffix}\">Discovery URL</label>\n          <input class=\"ic-Input\" id=\"discovery_{suffix}\" type=\"text\" value=\"{disc}\" name=\"authentication_provider[discovery_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"issuer_{suffix}\">Issuer Identifier</label>\n          <input class=\"ic-Input\" id=\"issuer_{suffix}\" type=\"text\" value=\"{iss}\" name=\"authentication_provider[issuer]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"authorize_url_{suffix}\">Authorize URL</label>\n          <input class=\"ic-Input\" id=\"authorize_url_{suffix}\" type=\"text\" value=\"{auth_u}\" name=\"authentication_provider[authorize_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"token_url_{suffix}\">Token URL</label>\n          <input class=\"ic-Input\" id=\"token_url_{suffix}\" type=\"text\" value=\"{tok_u}\" name=\"authentication_provider[token_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"token_endpoint_auth_method_{suffix}\">Token Endpoint Authentication Method</label>\n          <select class=\"ic-Input\" id=\"token_endpoint_auth_method_{suffix}\" name=\"authentication_provider[token_endpoint_auth_method]\">\n"
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"discovery_url_{suffix}\">Discovery URL</label>\n          <input class=\"ic-Input\" id=\"discovery_{suffix}\" type=\"text\" {disc}name=\"authentication_provider[discovery_url]\" />\n          <p>The Discovery URL is a JSON document that contains the OpenID Connect provider&#39;s configuration. If provided, Issuer Identity, Authorize URL, Token URL, Token Endpoint Authentication Method, End Session Endpoint, UserInfo Endpoint, and JWKS URI will be auto-populated, and will be periodically refreshed to ensure the configuration is up-to-date.</p>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"issuer_{suffix}\">Issuer Identifier</label>\n          <input class=\"ic-Input\" id=\"issuer_{suffix}\" type=\"text\" {iss}name=\"authentication_provider[issuer]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"authorize_url_{suffix}\">Authorize URL</label>\n          <input class=\"ic-Input\" id=\"authorize_url_{suffix}\" type=\"text\" {auth_u}name=\"authentication_provider[authorize_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"token_url_{suffix}\">Token URL</label>\n          <input class=\"ic-Input\" id=\"token_url_{suffix}\" type=\"text\" {tok_u}name=\"authentication_provider[token_url]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"token_endpoint_auth_method_{suffix}\">Token Endpoint Authentication Method</label>\n          <select class=\"ic-Input\" id=\"token_endpoint_auth_method_{suffix}\" name=\"authentication_provider[token_endpoint_auth_method]\">\n"
     ));
     for m in ["client_secret_basic", "client_secret_post"] {
         let sel = if auth_m == m { " selected=\"selected\"" } else { "" };
         out.push_str(&format!("            <option{sel} value=\"{m}\">{m}</option>\n"));
     }
     out.push_str(&format!(
-        "          </select>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"end_session_endpoint_{suffix}\">End Session Endpoint</label>\n          <input class=\"ic-Input\" id=\"end_session_endpoint_{suffix}\" type=\"text\" value=\"{end_u}\" name=\"authentication_provider[end_session_endpoint]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"userinfo_endpoint_{suffix}\">UserInfo Endpoint</label>\n          <input class=\"ic-Input\" id=\"userinfo_endpoint_{suffix}\" type=\"text\" value=\"{ui_u}\" name=\"authentication_provider[userinfo_endpoint]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"scope_{suffix}\">Scope</label>\n          <input class=\"ic-Input\" id=\"scope_{suffix}\" type=\"text\" value=\"{scope}\" name=\"authentication_provider[scope]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"jwks_uri_{suffix}\">JWKS URI</label>\n          <input class=\"ic-Input\" id=\"jwks_uri_{suffix}\" type=\"text\" value=\"{jwks}\" name=\"authentication_provider[jwks_uri]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"login_attribute_{suffix}\">Login Attribute</label>\n          <input class=\"ic-Input\" id=\"login_attribute_{suffix}\" value=\"{la}\" placeholder=\"sub\" type=\"text\" name=\"authentication_provider[login_attribute]\" />\n        </div>\n"
+        "          </select>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"end_session_endpoint_{suffix}\">End Session Endpoint</label>\n          <input class=\"ic-Input\" id=\"end_session_endpoint_{suffix}\" type=\"text\" {end_u}name=\"authentication_provider[end_session_endpoint]\" />\n          <p>If the provider can configure valid <code>post_logout_redirect_uris</code>, use {base_url}/login.</p>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"userinfo_endpoint_{suffix}\">UserInfo Endpoint</label>\n          <input class=\"ic-Input\" id=\"userinfo_endpoint_{suffix}\" type=\"text\" {ui_u}name=\"authentication_provider[userinfo_endpoint]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"scope_{suffix}\">Scope</label>\n          <input class=\"ic-Input\" id=\"scope_{suffix}\" type=\"text\" {scope}name=\"authentication_provider[scope]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"jwks_uri_{suffix}\">JWKS URI</label>\n          <input class=\"ic-Input\" id=\"jwks_uri_{suffix}\" type=\"text\" {jwks}name=\"authentication_provider[jwks_uri]\" />\n          <p>The JWKS URI provides the public keys used to verify the signature of ID tokens unless they are signed with an HMAC algorithm using the <code>client_secret</code> as a key.</p>\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"login_attribute_{suffix}\">Login Attribute</label>\n          <input {la}placeholder=\"sub\" class=\"ic-Input\" id=\"login_attribute_{suffix}\" type=\"text\" name=\"authentication_provider[login_attribute]\" />\n        </div>\n"
     ));
     render_jit_field(out, ap.jit_provisioning, suffix);
 }
 
 fn render_oauth2_fields(out: &mut String, settings: &Map<String, Value>, suffix: &str) {
-    let cid = html_escape(s_str(settings, "client_id"));
+    text_field(out, "Client ID", "client_id", suffix, s_opt(settings, "client_id"), "");
     out.push_str(&format!(
-        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"client_id_{suffix}\">Client ID</label>\n          <input class=\"ic-Input\" id=\"client_id_{suffix}\" type=\"text\" value=\"{cid}\" name=\"authentication_provider[client_id]\" />\n        </div>\n        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"client_secret_{suffix}\">Client Secret</label>\n          <input class=\"ic-Input\" id=\"client_secret_{suffix}\" type=\"password\" name=\"authentication_provider[client_secret]\" />\n        </div>\n"
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"client_secret_{suffix}\">Client Secret</label>\n          <input class=\"ic-Input\" id=\"client_secret_{suffix}\" type=\"password\" name=\"authentication_provider[client_secret]\" />\n        </div>\n"
     ));
 }
 
@@ -1059,6 +1106,8 @@ fn render_login_attr_dropdown(out: &mut String, auth_type: &str, selected: Optio
     out.push_str(&format!(
         "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"login_attributes_{suffix}\">Login Attribute</label>\n          <select class=\"ic-Input\" id=\"login_attributes_{suffix}\" name=\"authentication_provider[login_attribute]\">\n"
     ));
+    // `login_attribute` falls back to the class's first attribute
+    let selected = selected.or(opts.first().copied());
     for &o in opts {
         let sel = if selected == Some(o) { " selected=\"selected\"" } else { "" };
         out.push_str(&format!("            <option{sel} value=\"{o}\">{o}</option>\n"));
@@ -1090,7 +1139,7 @@ fn render_federated_attributes(
     let prov_td_cls = if jit { "" } else { " federated_attributes_none" };
 
     out.push_str(&format!(
-        "        <div class=\"federated_attributes\">\n          <h4>Federated Attributes</h4>\n          <table class=\"ic-Table\" style=\"{tbl_style}\">\n            <thead><tr><th scope=\"col\">Canvas Attribute</th><th scope=\"col\">Provider Attribute</th><th scope=\"col\" style=\"{prov_th_style}\" class=\"provisioning_only_column\">Provisioning Only</th><th scope=\"col\">Autoconfirm</th><td scope=\"col\">&nbsp;</td></tr></thead>\n            <tbody>\n"
+        "        <div class=\"federated_attributes\">\n          <h4>Federated Attributes</h4>\n          <p>Federated attributes are information sent from your authentication provider that can be used to automatically update corresponding information for users in Canvas each time they log in.</p>\n          <table class=\"ic-Table\" style=\"{tbl_style}\">\n            <thead>\n              <th scope=\"col\">Canvas Attribute</th>\n              <th scope=\"col\">Provider Attribute</th>\n              <th scope=\"col\" style=\"{prov_th_style}\" class=\"provisioning_only_column\">Provisioning Only<a class=\"icon-info\" tabindex=\"0\" data-tooltip='{{\"tooltipClass\":\"popover popover-padded\", \"position\":\"right\"}}' title= \"If an attribute is marked as provisioning only, then it will only be used when Just in Time Provisioning creates a new user, and will not be kept up to date each time the user logs in.\"><span class=\"screenreader-only\">What does Provisioning Only mean?</span></a></th>\n              <th scope=\"col\">Autoconfirm<a class=\"icon-info\" tabindex=\"0\" data-tooltip='{{\"tooltipClass\":\"popover popover-padded\", \"position\":\"right\"}}' title= \"If the email attribute is not set to autoconfirm, users will be sent an email to confirm ownership of their email address. This should only be enabled if you are confident that your authentication provider is providing email addresses that are both valid and not user-provided (or that have already had their ownership confirmed).\"><span class=\"screenreader-only\">What does Autoconfirm mean?</span></a></td>\n              <td scope=\"col\">&nbsp;</td>\n            </thead>\n            <tbody>\n"
     ));
     if let Some(m) = fed {
         for (canvas_attr, cfg) in m {
@@ -1146,9 +1195,10 @@ fn render_federated_attributes(
         "              <tr style=\"display: none\" class=\"attribute_template\" data-idsuffix=\"{suffix}\">\n                <th scope=\"row\" class=\"canvas_attribute\"><span class=\"canvas_attribute_name\"></span></th>\n                <td class=\"provider_attribute_column\"><label class=\"ic-Label screenreader-only\">Provider Attribute</label>"
     ));
     match rec {
-        None => out.push_str("<input type=\"text\" />"),
+        // `text_field_tag(nil)`
+        None => out.push_str("<input type=\"text\" id=\"\" />"),
         Some(opts) => {
-            out.push_str("<select class=\"ic-Input\">");
+            out.push_str(&format!("<select id=\"aacfa__attribute_{suffix}\" class=\"ic-Input\">"));
             for &o in opts {
                 out.push_str(&format!("<option value=\"{o}\">{o}</option>"));
             }
@@ -1180,4 +1230,21 @@ fn render_federated_attributes(
         out.push_str("          <input type='hidden' name='authentication_provider[federated_attributes]' value='' class='no_federated_attributes'>\n");
     }
     out.push_str("        </div>\n");
+}
+
+/// `f.text_field`: a nil value leaves out the `value` attribute.
+fn value_attr(v: Option<&str>) -> String {
+    v.map_or_else(String::new, |v| format!("value=\"{}\" ", html_escape(v)))
+}
+
+fn s_opt<'a>(m: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    m.get(key).and_then(Value::as_str)
+}
+
+/// `f.label` + `f.text_field attr, <extra>class: 'ic-Input', id: "<attr>_<suffix>"`.
+fn text_field(out: &mut String, label: &str, attr: &str, suffix: &str, value: Option<&str>, extra: &str) {
+    out.push_str(&format!(
+        "        <div class=\"ic-Form-control\">\n          <label class=\"ic-Label\" for=\"{attr}_{suffix}\">{label}</label>\n          <input {extra}class=\"ic-Input\" id=\"{attr}_{suffix}\" type=\"text\" {}name=\"authentication_provider[{attr}]\" />\n        </div>\n",
+        value_attr(value)
+    ));
 }
