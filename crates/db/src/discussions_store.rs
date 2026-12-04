@@ -3019,6 +3019,7 @@ pub async fn user_unfiled_folder_id(pool: &PgPool, user_id: i64) -> Result<Optio
 }
 
 #[allow(clippy::too_many_arguments)]
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
 pub async fn log_asset_access(
     pool: &PgPool,
     user_id: i64,
@@ -3032,54 +3033,71 @@ pub async fn log_asset_access(
     membership_type: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
-        "SELECT id, view_score FROM public.asset_user_accesses \
-         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
-         ORDER BY id ASC LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(context_id)
-    .bind(context_type)
-    .bind(asset_code)
-    .fetch_optional(pool)
-    .await?;
-
-    if let Some((id, view_score)) = existing {
-        sqlx::query(
-            "UPDATE public.asset_user_accesses \
-             SET view_score = $2, last_access = $3, updated_at = $3, \
-                 membership_type = COALESCE(membership_type, $4) \
-             WHERE id = $1",
+    let pool = pool.clone();
+    let context_type = context_type.to_owned();
+    let asset_code = asset_code.to_owned();
+    let asset_category = asset_category.to_owned();
+    let asset_group_code = asset_group_code.to_owned();
+    let display_name = display_name.map(str::to_owned);
+    let membership_type = membership_type.map(str::to_owned);
+    crate::asset_access::after_answer(async move {
+        let pool = &pool;
+        let context_type = context_type.as_str();
+        let asset_code = asset_code.as_str();
+        let asset_category = asset_category.as_str();
+        let asset_group_code = asset_group_code.as_str();
+        let display_name = display_name.as_deref();
+        let membership_type = membership_type.as_deref();
+        let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+            "SELECT id, view_score FROM public.asset_user_accesses \
+             WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+             ORDER BY id ASC LIMIT 1",
         )
-        .bind(id)
-        .bind(view_score.unwrap_or(0.0) + 1.0)
-        .bind(now)
-        .bind(membership_type)
-        .execute(pool)
-        .await
-        .map(|_| crate::asset_access::record(id, false))
-    } else {
-        sqlx::query_scalar::<_, i64>(
-            "INSERT INTO public.asset_user_accesses \
-             (asset_code, asset_group_code, user_id, context_id, context_type, \
-              last_access, created_at, updated_at, asset_category, view_score, \
-              action_level, display_name, membership_type, root_account_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10) RETURNING id",
-        )
-        .bind(asset_code)
-        .bind(asset_group_code)
         .bind(user_id)
         .bind(context_id)
         .bind(context_type)
-        .bind(now)
-        .bind(asset_category)
-        .bind(crate::asset_access::display_name(asset_code, display_name))
-        .bind(membership_type)
-        .bind(root_account_id)
-        .fetch_one(pool)
-        .await
-        .map(|id| crate::asset_access::record(id, false))
-    }
+        .bind(asset_code)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some((id, view_score)) = existing {
+            sqlx::query(
+                "UPDATE public.asset_user_accesses \
+                 SET view_score = $2, last_access = $3, updated_at = $3, \
+                     membership_type = COALESCE(membership_type, $4) \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(view_score.unwrap_or(0.0) + 1.0)
+            .bind(now)
+            .bind(membership_type)
+            .execute(pool)
+            .await
+            .map(|_| crate::asset_access::record(id, false))
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO public.asset_user_accesses \
+                 (asset_code, asset_group_code, user_id, context_id, context_type, \
+                  last_access, created_at, updated_at, asset_category, view_score, \
+                  action_level, display_name, membership_type, root_account_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10) RETURNING id",
+            )
+            .bind(asset_code)
+            .bind(asset_group_code)
+            .bind(user_id)
+            .bind(context_id)
+            .bind(context_type)
+            .bind(now)
+            .bind(asset_category)
+            .bind(crate::asset_access::display_name(asset_code, display_name))
+            .bind(membership_type)
+            .bind(root_account_id)
+            .fetch_one(pool)
+            .await
+            .map(|id| crate::asset_access::record(id, false))
+        }
+    })
+    .await
 }
 
 pub async fn topic_module_sequence_tag(
@@ -3435,6 +3453,7 @@ pub async fn count_root_entries_before(
 // ---------------------------------------------------------------------------
 
 /// `Course#require_assignment_group`: creates default `"Assignments"` group if none active.
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_course_assignment_group(
     pool: &PgPool,
     course_id: i64,
@@ -4821,6 +4840,7 @@ pub async fn context_module_tags_for_contents(
 
 /// `log_asset_access(asset, category, group, "participate")` as `AssetUserAccess#log`
 /// records it: view and participate scores both bump, `action_level` becomes participate.
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
 pub async fn log_asset_participate(
     pool: &PgPool,
     user_id: i64,
@@ -4834,48 +4854,65 @@ pub async fn log_asset_participate(
     membership_type: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let updated: Option<i64> = sqlx::query_scalar(
-        "UPDATE public.asset_user_accesses \
-         SET view_score = COALESCE(view_score, 0) + 1, \
-             participate_score = COALESCE(participate_score, 0) + 1, \
-             action_level = 'participate', last_access = $5, updated_at = $5, \
-             membership_type = COALESCE(membership_type, $6) \
-         WHERE id = (SELECT id FROM public.asset_user_accesses \
-                     WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
-                     ORDER BY id ASC LIMIT 1) RETURNING id",
-    )
-    .bind(user_id)
-    .bind(context_id)
-    .bind(context_type)
-    .bind(asset_code)
-    .bind(now)
-    .bind(membership_type)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(id) = updated {
-        crate::asset_access::record(id, true);
-        return Ok(());
-    }
-    sqlx::query_scalar::<_, i64>(
-        "INSERT INTO public.asset_user_accesses \
-         (asset_code, asset_group_code, user_id, context_id, context_type, \
-          last_access, created_at, updated_at, asset_category, view_score, participate_score, \
-          action_level, display_name, membership_type, root_account_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 1.0, 'participate', $8, $9, $10) RETURNING id",
-    )
-    .bind(asset_code)
-    .bind(asset_group_code)
-    .bind(user_id)
-    .bind(context_id)
-    .bind(context_type)
-    .bind(now)
-    .bind(asset_category)
-    .bind(crate::asset_access::display_name(asset_code, display_name))
-    .bind(membership_type)
-    .bind(root_account_id)
-    .fetch_one(pool)
+    let pool = pool.clone();
+    let context_type = context_type.to_owned();
+    let asset_code = asset_code.to_owned();
+    let asset_category = asset_category.to_owned();
+    let asset_group_code = asset_group_code.to_owned();
+    let display_name = display_name.map(str::to_owned);
+    let membership_type = membership_type.map(str::to_owned);
+    crate::asset_access::after_answer(async move {
+        let pool = &pool;
+        let context_type = context_type.as_str();
+        let asset_code = asset_code.as_str();
+        let asset_category = asset_category.as_str();
+        let asset_group_code = asset_group_code.as_str();
+        let display_name = display_name.as_deref();
+        let membership_type = membership_type.as_deref();
+        let updated: Option<i64> = sqlx::query_scalar(
+            "UPDATE public.asset_user_accesses \
+             SET view_score = COALESCE(view_score, 0) + 1, \
+                 participate_score = COALESCE(participate_score, 0) + 1, \
+                 action_level = 'participate', last_access = $5, updated_at = $5, \
+                 membership_type = COALESCE(membership_type, $6) \
+             WHERE id = (SELECT id FROM public.asset_user_accesses \
+                         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+                         ORDER BY id ASC LIMIT 1) RETURNING id",
+        )
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(asset_code)
+        .bind(now)
+        .bind(membership_type)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = updated {
+            crate::asset_access::record(id, true);
+            return Ok(());
+        }
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO public.asset_user_accesses \
+             (asset_code, asset_group_code, user_id, context_id, context_type, \
+              last_access, created_at, updated_at, asset_category, view_score, participate_score, \
+              action_level, display_name, membership_type, root_account_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 1.0, 'participate', $8, $9, $10) RETURNING id",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(crate::asset_access::display_name(asset_code, display_name))
+        .bind(membership_type)
+        .bind(root_account_id)
+        .fetch_one(pool)
+        .await
+        .map(|id| crate::asset_access::record(id, true))
+    })
     .await
-    .map(|id| crate::asset_access::record(id, true))
 }
 
 /// `StreamItem.delete_all_for(topic, topic)` (`item.destroy` with its instances).

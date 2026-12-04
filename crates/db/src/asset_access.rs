@@ -5,7 +5,11 @@ tokio::task_local! {
     /// asset user access a handler logged, which `log_participation` links
     /// to the request's page view.
     static ACCESSED: std::cell::Cell<Option<Accessed>>;
+    /// Asset user access writes waiting for the request's answer.
+    static DEFERRED: std::cell::RefCell<Vec<Write>>;
 }
+
+type Write = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), sqlx::Error>> + Send>>;
 
 /// The row `AssetUserAccess.log` wrote and whether its level was
 /// `participate` or `submit`.
@@ -15,15 +19,44 @@ pub struct Accessed {
     pub participated: bool,
 }
 
-/// Runs `f` with an empty accessed-asset slot; returns its output and the
-/// last access a writer recorded inside it.
-pub async fn scope<F: std::future::Future>(f: F) -> (F::Output, Option<Accessed>) {
+/// Runs `f` with an empty accessed-asset slot; returns its output, the
+/// last access a writer recorded inside it, and the first error of the
+/// [`after_answer`] writes. Those run after `f`, and only when `answered`
+/// says Rust answered its output itself.
+pub async fn scope<F: std::future::Future>(
+    f: F,
+    answered: impl FnOnce(&F::Output) -> bool,
+) -> (F::Output, Option<Accessed>, Option<sqlx::Error>) {
     ACCESSED
-        .scope(std::cell::Cell::new(None), async {
+        .scope(std::cell::Cell::new(None), DEFERRED.scope(std::cell::RefCell::new(vec![]), async {
             let out = f.await;
-            (out, ACCESSED.with(|c| c.get()))
-        })
+            let writes = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+            let mut error = None;
+            if answered(&out) {
+                for w in writes {
+                    if let Err(e) = w.await {
+                        error.get_or_insert(e);
+                    }
+                }
+            }
+            (out, ACCESSED.with(|c| c.get()), error)
+        }))
         .await
+}
+
+/// `AssetUserAccess.log` runs in Rails' `log_page_view` after_action: once
+/// the action answered. Inside a [`scope`] the write waits for the answer and
+/// is dropped when the request goes to Rails, which logs its own; outside
+/// one it runs now.
+pub async fn after_answer(
+    write: impl std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'static,
+) -> Result<(), sqlx::Error> {
+    let mut write = Some(Box::pin(write) as Write);
+    let _ = DEFERRED.try_with(|d| d.borrow_mut().push(write.take().expect("write")));
+    match write {
+        Some(w) => w.await,
+        None => Ok(()),
+    }
 }
 
 /// Notes the row a writer logged, for the request's page view.
@@ -34,6 +67,7 @@ pub fn record(id: i64, participated: bool) {
 /// `AssetUserAccess#log` for `log_asset_access(asset, category, group, "submit")`:
 /// participate_score bumps, view_score doesn't, action_level becomes participate.
 #[allow(clippy::too_many_arguments)]
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
 pub async fn log_submit(
     pool: &sqlx::PgPool,
     user_id: i64,
@@ -45,61 +79,74 @@ pub async fn log_submit(
     title: Option<&str>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.asset_user_accesses
-         WHERE user_id = $1 AND asset_code = $2 AND context_type = 'Course' AND context_id = $3
-         ORDER BY id ASC LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(asset_code)
-    .bind(course_id)
-    .fetch_optional(pool)
-    .await?;
-    // `membership_type ||= @context_membership.class`
-    let membership_type = crate::courses_rows::first_course_enrollment_type(pool, course_id, user_id).await?;
-    let id: i64 = match existing {
-        Some(id) => {
-            sqlx::query(
-                "UPDATE public.asset_user_accesses
-                 SET participate_score = COALESCE(participate_score, 0) + 1, action_level = 'participate',
-                     last_access = $2, updated_at = $2,
-                     asset_category = COALESCE(asset_category, $3), asset_group_code = COALESCE(asset_group_code, $4),
-                     membership_type = COALESCE(membership_type, $5)
-                 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(now)
-            .bind(asset_category)
-            .bind(asset_group_code)
-            .bind(membership_type.as_deref())
-            .execute(pool)
-            .await?;
-            id
-        }
-        None => {
-            sqlx::query_scalar(
-                "INSERT INTO public.asset_user_accesses
-                   (asset_code, asset_group_code, user_id, context_id, context_type, last_access,
-                    created_at, updated_at, asset_category, participate_score, action_level,
-                    display_name, membership_type, root_account_id)
-                 VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1, 'participate', $7, $8, $9)
-                 RETURNING id",
-            )
-            .bind(asset_code)
-            .bind(asset_group_code)
-            .bind(user_id)
-            .bind(course_id)
-            .bind(now)
-            .bind(asset_category)
-            .bind(display_name(asset_code, title))
-            .bind(membership_type.as_deref())
-            .bind(root_account_id)
-            .fetch_one(pool)
-            .await?
-        }
-    };
-    record(id, true);
-    Ok(())
+    let pool = pool.clone();
+    let asset_code = asset_code.to_owned();
+    let asset_category = asset_category.to_owned();
+    let asset_group_code = asset_group_code.to_owned();
+    let title = title.map(str::to_owned);
+    crate::asset_access::after_answer(async move {
+        let pool = &pool;
+        let asset_code = asset_code.as_str();
+        let asset_category = asset_category.as_str();
+        let asset_group_code = asset_group_code.as_str();
+        let title = title.as_deref();
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.asset_user_accesses
+             WHERE user_id = $1 AND asset_code = $2 AND context_type = 'Course' AND context_id = $3
+             ORDER BY id ASC LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(asset_code)
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?;
+        // `membership_type ||= @context_membership.class`
+        let membership_type = crate::courses_rows::first_course_enrollment_type(pool, course_id, user_id).await?;
+        let id: i64 = match existing {
+            Some(id) => {
+                sqlx::query(
+                    "UPDATE public.asset_user_accesses
+                     SET participate_score = COALESCE(participate_score, 0) + 1, action_level = 'participate',
+                         last_access = $2, updated_at = $2,
+                         asset_category = COALESCE(asset_category, $3), asset_group_code = COALESCE(asset_group_code, $4),
+                         membership_type = COALESCE(membership_type, $5)
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(now)
+                .bind(asset_category)
+                .bind(asset_group_code)
+                .bind(membership_type.as_deref())
+                .execute(pool)
+                .await?;
+                id
+            }
+            None => {
+                sqlx::query_scalar(
+                    "INSERT INTO public.asset_user_accesses
+                       (asset_code, asset_group_code, user_id, context_id, context_type, last_access,
+                        created_at, updated_at, asset_category, participate_score, action_level,
+                        display_name, membership_type, root_account_id)
+                     VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1, 'participate', $7, $8, $9)
+                     RETURNING id",
+                )
+                .bind(asset_code)
+                .bind(asset_group_code)
+                .bind(user_id)
+                .bind(course_id)
+                .bind(now)
+                .bind(asset_category)
+                .bind(display_name(asset_code, title))
+                .bind(membership_type.as_deref())
+                .bind(root_account_id)
+                .fetch_one(pool)
+                .await?
+            }
+        };
+        record(id, true);
+        Ok(())
+    })
+    .await
 }
 
 /// `log_asset_access(@assignment, "assignments", nil, "submit")`.

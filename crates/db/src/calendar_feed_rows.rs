@@ -118,6 +118,7 @@ pub async fn context_user_names(
 
 /// `AssetUserAccess.log(user, user, { code:, category: "calendar", group_code: "other" })`
 /// with the user as context; `root_account_id` comes from the logged asset.
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
 pub async fn log_user_asset_access(
     pool: &PgPool,
     user_id: i64,
@@ -125,42 +126,49 @@ pub async fn log_user_asset_access(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
-        "SELECT id, view_score FROM public.asset_user_accesses
-         WHERE user_id = $1 AND context_id = $1 AND context_type = 'User' AND asset_code = $2
-         ORDER BY id LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(asset_code)
-    .fetch_optional(pool)
-    .await?;
-    if let Some((id, view_score)) = existing {
-        sqlx::query(
-            "UPDATE public.asset_user_accesses
-             SET view_score = $2, last_access = $3, updated_at = $3,
-                 action_level = CASE WHEN action_level = 'participate' THEN action_level ELSE 'view' END
-             WHERE id = $1",
+    let pool = pool.clone();
+    let asset_code = asset_code.to_owned();
+    crate::asset_access::after_answer(async move {
+        let pool = &pool;
+        let asset_code = asset_code.as_str();
+        let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+            "SELECT id, view_score FROM public.asset_user_accesses
+             WHERE user_id = $1 AND context_id = $1 AND context_type = 'User' AND asset_code = $2
+             ORDER BY id LIMIT 1",
         )
-        .bind(id)
-        .bind(view_score.unwrap_or(0.0) + 1.0)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map(|_| crate::asset_access::record(id, false))
-    } else {
-        sqlx::query_scalar::<_, i64>(
-            "INSERT INTO public.asset_user_accesses
-                (asset_code, asset_group_code, user_id, context_id, context_type,
-                 last_access, created_at, updated_at, asset_category, view_score,
-                 action_level, root_account_id)
-             VALUES ($1, 'other', $2, $2, 'User', $3, $3, $3, 'calendar', 1.0, 'view', $4) RETURNING id",
-        )
-        .bind(asset_code)
         .bind(user_id)
-        .bind(now)
-        .bind(root_account_id)
-        .fetch_one(pool)
-        .await
-        .map(|id| crate::asset_access::record(id, false))
-    }
+        .bind(asset_code)
+        .fetch_optional(pool)
+        .await?;
+        if let Some((id, view_score)) = existing {
+            sqlx::query(
+                "UPDATE public.asset_user_accesses
+                 SET view_score = $2, last_access = $3, updated_at = $3,
+                     action_level = CASE WHEN action_level = 'participate' THEN action_level ELSE 'view' END
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(view_score.unwrap_or(0.0) + 1.0)
+            .bind(now)
+            .execute(pool)
+            .await
+            .map(|_| crate::asset_access::record(id, false))
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO public.asset_user_accesses
+                    (asset_code, asset_group_code, user_id, context_id, context_type,
+                     last_access, created_at, updated_at, asset_category, view_score,
+                     action_level, root_account_id)
+                 VALUES ($1, 'other', $2, $2, 'User', $3, $3, $3, 'calendar', 1.0, 'view', $4) RETURNING id",
+            )
+            .bind(asset_code)
+            .bind(user_id)
+            .bind(now)
+            .bind(root_account_id)
+            .fetch_one(pool)
+            .await
+            .map(|id| crate::asset_access::record(id, false))
+        }
+    })
+    .await
 }

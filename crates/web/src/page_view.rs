@@ -5,9 +5,10 @@
 //!
 //! [`layer`] puts a [`Slot`] in the request's extensions and runs the route
 //! inside [`canvas_db::asset_access::scope`], so the asset user access a
-//! handler logs is the page view's `asset_user_access_id`. `Ctx::build`
-//! fills in the logged-in user; a handler may name `@context` or turn page
-//! views off. A proxied request is left to Rails, which logs its own.
+//! handler logs is the page view's `asset_user_access_id`, written once the
+//! handler answered. `Ctx::build` fills in the logged-in user; a handler may
+//! name `@context` or turn page views off. A proxied request is left to
+//! Rails, which logs its own.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -178,7 +179,12 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let path = req.uri().path().to_string();
     let user_request_param = req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some("user_request")));
 
-    let (mut res, accessed) = canvas_db::asset_access::scope(next.run(req)).await;
+    // a proxied request's asset user access is Rails' to log
+    let (mut res, accessed, aua_error) =
+        canvas_db::asset_access::scope(next.run(req), |res| res.extensions().get::<Proxied>().is_none()).await;
+    if let Some(e) = aua_error {
+        tracing::error!(error = ?e, "asset user access");
+    }
     if res.extensions().get::<Proxied>().is_some() {
         return res;
     }

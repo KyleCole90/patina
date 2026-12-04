@@ -720,6 +720,7 @@ pub async fn insert_course_audit_record(
     Ok(true)
 }
 
+// write-safety: `user.touch`; Rails' rerun touches it again
 pub async fn touch_user(
     conn: &mut PgConnection,
     user_id: i64,
@@ -1691,6 +1692,7 @@ pub async fn log_course_context_access(
 }
 
 /// `AssetUserAccess.log` for a plain course view (e.g. `home:course_123`).
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
 pub async fn log_course_asset_access(
     pool: &PgPool,
     user_id: i64,
@@ -1703,52 +1705,67 @@ pub async fn log_course_asset_access(
     display_name: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
-        "SELECT id, view_score FROM public.asset_user_accesses
-         WHERE user_id = $1 AND context_id = $2 AND context_type = 'Course' AND asset_code = $3
-         ORDER BY id ASC LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(course_id)
-    .bind(asset_code)
-    .fetch_optional(pool)
-    .await?;
-
-    if let Some((id, view_score)) = existing {
-        sqlx::query(
-            "UPDATE public.asset_user_accesses
-             SET view_score = $2, last_access = $3, updated_at = $3,
-                 membership_type = COALESCE(membership_type, $4)
-             WHERE id = $1",
+    let pool = pool.clone();
+    let asset_code = asset_code.to_owned();
+    let asset_category = asset_category.to_owned();
+    let asset_group_code = asset_group_code.to_owned();
+    let membership_type = membership_type.map(str::to_owned);
+    let display_name = display_name.map(str::to_owned);
+    crate::asset_access::after_answer(async move {
+        let pool = &pool;
+        let asset_code = asset_code.as_str();
+        let asset_category = asset_category.as_str();
+        let asset_group_code = asset_group_code.as_str();
+        let membership_type = membership_type.as_deref();
+        let display_name = display_name.as_deref();
+        let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+            "SELECT id, view_score FROM public.asset_user_accesses
+             WHERE user_id = $1 AND context_id = $2 AND context_type = 'Course' AND asset_code = $3
+             ORDER BY id ASC LIMIT 1",
         )
-        .bind(id)
-        .bind(view_score.unwrap_or(0.0) + 1.0)
-        .bind(now)
-        .bind(membership_type)
-        .execute(pool)
-        .await
-        .map(|_| crate::asset_access::record(id, false))
-    } else {
-        sqlx::query_scalar::<_, i64>(
-            "INSERT INTO public.asset_user_accesses
-                (asset_code, asset_group_code, user_id, context_id, context_type,
-                 last_access, created_at, updated_at, asset_category, view_score,
-                 action_level, display_name, membership_type, root_account_id)
-             VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1.0, 'view', $7, $8, $9) RETURNING id",
-        )
-        .bind(asset_code)
-        .bind(asset_group_code)
         .bind(user_id)
         .bind(course_id)
-        .bind(now)
-        .bind(asset_category)
-        .bind(crate::asset_access::display_name(asset_code, display_name))
-        .bind(membership_type)
-        .bind(root_account_id)
-        .fetch_one(pool)
-        .await
-        .map(|id| crate::asset_access::record(id, false))
-    }
+        .bind(asset_code)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some((id, view_score)) = existing {
+            sqlx::query(
+                "UPDATE public.asset_user_accesses
+                 SET view_score = $2, last_access = $3, updated_at = $3,
+                     membership_type = COALESCE(membership_type, $4)
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(view_score.unwrap_or(0.0) + 1.0)
+            .bind(now)
+            .bind(membership_type)
+            .execute(pool)
+            .await
+            .map(|_| crate::asset_access::record(id, false))
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO public.asset_user_accesses
+                    (asset_code, asset_group_code, user_id, context_id, context_type,
+                     last_access, created_at, updated_at, asset_category, view_score,
+                     action_level, display_name, membership_type, root_account_id)
+                 VALUES ($1, $2, $3, $4, 'Course', $5, $5, $5, $6, 1.0, 'view', $7, $8, $9) RETURNING id",
+            )
+            .bind(asset_code)
+            .bind(asset_group_code)
+            .bind(user_id)
+            .bind(course_id)
+            .bind(now)
+            .bind(asset_category)
+            .bind(crate::asset_access::display_name(asset_code, display_name))
+            .bind(membership_type)
+            .bind(root_account_id)
+            .fetch_one(pool)
+            .await
+            .map(|id| crate::asset_access::record(id, false))
+        }
+    })
+    .await
 }
 
 // ============================================================================
@@ -4274,6 +4291,7 @@ pub async fn insert_course_account_associations(
     Ok(())
 }
 
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
 pub async fn ensure_default_assignment_group(
     conn: &mut PgConnection,
     course_id: i64,
