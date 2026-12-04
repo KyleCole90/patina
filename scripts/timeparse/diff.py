@@ -5,7 +5,8 @@ on one seed: Rails twice (to find fields that differ between Rails runs) and
 Rust once. A write case snapshots the seeded DB once, restores it before each
 side (Rails and Rust), and compares the rows its `rows` SQL selects."""
 import json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
-sys.path.insert(0, __file__.rsplit("/", 1)[0])
+# CASES_DIR: another gate's cases.py (rust/scripts/fault-gate)
+sys.path.insert(0, os.environ.get("CASES_DIR") or __file__.rsplit("/", 1)[0])
 import cases as C
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
