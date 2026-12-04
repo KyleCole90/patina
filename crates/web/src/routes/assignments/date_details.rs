@@ -298,10 +298,7 @@ async fn check_wiki_page_manage_assign_to(
 ) -> Result<bool, Fallback> {
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let wscope = WikiScope {
         users: me.map(UserId).into_iter().collect(),
         accounts: vec![AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)],

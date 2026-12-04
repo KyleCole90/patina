@@ -190,10 +190,7 @@ async fn redirect_inner(
             ("groups", group.id, wiki_id)
         }
     };
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,
@@ -259,10 +256,7 @@ async fn front_page_inner(mut req: Req, raw_course: String) -> Result<Response, 
         return Err(Fallback("course state or horizon/homeroom"));
     }
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,
@@ -616,10 +610,7 @@ async fn course_show_inner(
     let wiki = ensure_course_wiki(pool, &course, now).await?;
     let wid = wiki.id;
     course.wiki_id = Some(wid);
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,

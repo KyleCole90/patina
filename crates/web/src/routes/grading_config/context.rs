@@ -185,10 +185,7 @@ impl<'a> Perms<'a> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
         let user = call.ctx.login.as_ref().map(|l| l.user.id);
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let mut accounts: Vec<AccountId> = ctx.chain.iter().map(|a| AccountId(a.id)).collect();
         accounts.push(AccountId(site_admin));
         accounts.push(AccountId(call.ctx.domain_root_account.id));

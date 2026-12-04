@@ -2464,10 +2464,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     }
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
 
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -3978,10 +3975,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
     }
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_gs = chain.last().and_then(|a| a.grading_standard_id);
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let default_acct_gs_flag =
         flag_enabled(&call, ContextRef::Account(site_admin), "default_account_grading_scheme")
             .await?;

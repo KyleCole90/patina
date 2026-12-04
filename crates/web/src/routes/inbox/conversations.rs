@@ -484,10 +484,7 @@ pub(crate) async fn create_recipient_ids(
     bulk_message: bool,
 ) -> Result<Option<Vec<i64>>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let mut ab = AddressBook::load(call, me, &[], &[]).await?;
     let recipients = normalize_recipients(
         call,
@@ -523,10 +520,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
 
     let forwarded_ids_raw = param_array(params, "forwarded_message_ids");
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
         .ok_or(Fallback("root account row"))?;
@@ -1200,10 +1194,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
         .ok_or(Fallback("root account row"))?;
@@ -1561,10 +1552,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({})));
     }
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let mut ab = AddressBook::load(&call, me, &[], &[]).await?;
     let recipients = match normalize_recipients(
         &call,
@@ -1894,10 +1882,7 @@ pub async fn delete_for_all(call: Call, raw_id: String, lang: Option<String>) ->
     };
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
 
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -1948,10 +1933,7 @@ pub async fn deleted_index(call: Call, lang: Option<String>) -> Outcome {
     };
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     if !inbox_store::user_is_site_admin(pool, me, site_admin).await? {
         return Ok(call.error(ApiError::Unauthorized));
     }
@@ -2005,10 +1987,7 @@ pub async fn restore_message(call: Call, lang: Option<String>) -> Outcome {
     };
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     if !inbox_store::user_is_site_admin(pool, me, site_admin).await? {
         return Ok(call.error(ApiError::Unauthorized));
     }

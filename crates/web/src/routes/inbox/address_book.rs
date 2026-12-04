@@ -158,10 +158,7 @@ impl AddressBook {
     ) -> Result<AddressBook, Fallback> {
         let pool = call.ctx.app.db.default_pool();
         let now = call.ctx.clock.now_naive();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
 
         // Feature flag check: temporary_enrollments
         let fenv = Env {
@@ -1186,10 +1183,7 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
     let mut ab = AddressBook::load(&call, me, &extra_courses, &extra_groups).await?;
 
     // Check `restrict_student_access` feature flag
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -2614,10 +2608,7 @@ pub(crate) async fn search_for_graphql(
     }
 
     let mut ab = AddressBook::load(call, me, &extra_courses, &extra_groups).await?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("graphql: no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = Env {
         pool,
         registry: &call.ctx.app.flags,

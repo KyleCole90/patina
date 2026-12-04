@@ -666,10 +666,7 @@ async fn planner_items_action(
     let ungraded_only = filter.as_deref() == Some("ungraded_todo_items");
 
     // Check `planner_submittable_completion_filter` feature flag on site_admin if filtering by completion
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let flag_env = Env {
         pool,
         registry: &call.ctx.app.flags,

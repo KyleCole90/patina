@@ -2240,10 +2240,7 @@ pub(crate) async fn recent_activity_html(
     let pool = call.ctx.app.db.default_pool();
     let is_observing = target_user != me;
     let root_id = call.ctx.domain_root_account.id;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = Env {
         pool,
         registry: &call.ctx.app.flags,

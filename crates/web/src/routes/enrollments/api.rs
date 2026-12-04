@@ -308,10 +308,7 @@ async fn render_enrollments_json(
         .map(|(&cid, _)| cid)
         .collect();
     if !fgo_cids.is_empty() {
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let fenv = canvas_flags::Env {
             pool,
             registry: &call.ctx.app.flags,

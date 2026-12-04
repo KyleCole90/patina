@@ -547,10 +547,7 @@ async fn annotation_notification_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let gscope = GroupScope {
         users: vec![UserId(viewer)],
         accounts: vec![AccountId(site_admin)],

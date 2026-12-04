@@ -286,10 +286,7 @@ pub(crate) async fn map_courses_for_menu_parts(
     let positions = read_pref_map(pool, user_id, &prefs, "dashboard_positions").await?;
     let nicknames = read_all_nicknames(pool, user_id, &prefs).await?;
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id_at(app, now).await?;
     let scope = GroupScope {
         users: vec![UserId(user_id)],
         accounts: vec![AccountId(site_admin), AccountId(domain_root_id)],

@@ -272,10 +272,7 @@ async fn authorize_account(call: &Call, account_id: i64, rights: &[&str]) -> Res
     };
     let me = UserId(login.user.id);
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let scope = Scope {
         users: vec![me],
         accounts: vec![AccountId(account_id), AccountId(site_admin)],

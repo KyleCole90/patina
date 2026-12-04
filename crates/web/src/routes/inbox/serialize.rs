@@ -272,10 +272,7 @@ pub async fn conversation_message_json(
     let has_media_id = msg.media_comment_id.as_deref().is_some_and(|s| !s.is_empty());
 
     let (attachments_json, media_comment_val) = if !att_ids.is_empty() || has_media_id {
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let domain_root = call.ctx.domain_root_account.id;
         let fenv = Env {
             pool,
@@ -854,10 +851,7 @@ pub async fn replies_locked_for(
     }
 
     // `!context.grants_any_right?(user, :send_messages, :send_messages_all)`
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let scope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)],

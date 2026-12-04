@@ -650,10 +650,7 @@ async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool,
 
 pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin account"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = FlagEnv {
         pool,
         registry: &call.ctx.app.flags,

@@ -215,10 +215,7 @@ impl<'a> Perm<'a> {
     ) -> Result<Perm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         if let Some(u) = call.ctx.login.as_ref().map(|l| UserId(l.user.id)) {
             if !group_scope.users.contains(&u) {
                 group_scope.users.push(u);

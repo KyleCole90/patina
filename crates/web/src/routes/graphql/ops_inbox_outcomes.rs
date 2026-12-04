@@ -2653,11 +2653,7 @@ async fn replies_locked_for(
         }
     }
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await
-        .map_err(|_| Fallback("graphql: site_admin lookup"))?
-        .ok_or(Fallback("graphql: no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let scope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![
@@ -2760,11 +2756,7 @@ impl<'a> GqlPerm<'a> {
     ) -> Result<GqlPerm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await
-            .map_err(|_| Fallback("graphql: site_admin lookup"))?
-            .ok_or(Fallback("graphql: no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         if let Some(u) = call.ctx.login.as_ref().map(|l| UserId(l.user.id)) {
             if !group_scope.users.contains(&u) {
                 group_scope.users.push(u);
@@ -5552,11 +5544,7 @@ async fn get_address_book_recipients(
 
     // Optional sisId when @include(if: true)
     let sis_by_user: HashMap<i64, String> = if include_sis {
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await
-            .map_err(|_| Fallback("graphql: site_admin lookup"))?
-            .ok_or(Fallback("graphql: no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&req.call.ctx).await?;
         let fenv = Env {
             pool,
             registry: &req.call.ctx.app.flags,

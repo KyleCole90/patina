@@ -108,10 +108,7 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         return Err(Fallback("api_user_content brand overrides"));
     }
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = Env {
         pool,
         registry: &app.flags,
@@ -732,10 +729,7 @@ async fn association_creation_enabled(req: &Req<'_>) -> Result<bool, Fallback> {
     let app = &req.ctx.app;
     let pool = app.db.default_pool();
     let root = req.ctx.domain_root_account.id;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
     let fenv = Env {
         pool,
         registry: &app.flags,
@@ -899,10 +893,7 @@ async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str
     let app = &req.ctx.app;
     let pool = app.db.default_pool();
     let root = req.ctx.domain_root_account.id;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
     let fenv = Env {
         pool,
         registry: &app.flags,

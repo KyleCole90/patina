@@ -64,7 +64,7 @@ pub(crate) async fn conferences_require_config(
     if !canvas_db::groups_collab_store::enabled_conference_plugins(pool).await?.is_empty() {
         return Ok(None);
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+    let site_admin = crate::site_admin::id(&req.ctx).await?;
     let env = canvas_flags::Env {
         pool,
         registry: &req.ctx.app.flags,

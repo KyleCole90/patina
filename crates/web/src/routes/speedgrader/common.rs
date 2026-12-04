@@ -199,10 +199,7 @@ impl<'a> SgPerm<'a> {
     ) -> Result<SgPerm<'a>, Fallback> {
         let app = &ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(ctx).await?;
         let mut scope = scope.clone();
         scope
             .accounts

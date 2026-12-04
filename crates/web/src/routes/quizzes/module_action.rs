@@ -28,10 +28,7 @@ async fn load_perm<'a>(
 ) -> Result<ModPerm<'a>, Fallback> {
     let app = &ctx.app;
     let pool = app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(ctx).await?;
     let scope = GroupScope {
         users: vec![UserId(user_id)],
         courses: vec![CourseId(course_id)],

@@ -277,10 +277,7 @@ async fn prologue(call: &Call) -> Result<Result<Vec<String>, Response>, Fallback
     if plugins.is_empty() {
         return Err(Fallback("conferences require_config redirect"));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     if super::feature_enabled(call, canvas_db::feature_flags::ContextRef::Account(site_admin), "conference_selection_lti_placement")
         .await?
     {

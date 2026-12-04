@@ -284,10 +284,7 @@ pub(crate) async fn authorize_course(call: &Call, course: &CourseRow, rights: &[
     };
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let scope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)],

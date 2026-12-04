@@ -441,7 +441,7 @@ async fn account_tabs_action(
     if account.workflow_state != "active" {
         return Ok(call.error(ApiError::NotFound));
     }
-    let site_admin = site_admin_id(pool).await?;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
     if root != call.ctx.domain_root_account.id || account.id == site_admin {
         return Err(Fallback("account outside domain root"));
@@ -679,7 +679,7 @@ pub(crate) async fn compute_course_tabs(
     if k5_subject && !allow_k5 {
         return Err(Fallback("canvas for elementary tabs"));
     }
-    let site_admin = site_admin_id(pool).await?;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let conference_lti =
         flag_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await?;
     if ndb::unported_tab_sources_for(pool, "Course", course.id, &chain_ids, conference_lti).await? {
@@ -789,10 +789,6 @@ pub(crate) async fn compute_course_tabs(
     Ok(Some((true, tabs)))
 }
 
-async fn site_admin_id(pool: &canvas_db::PgPool) -> Result<i64, Fallback> {
-    Ok(canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id)
-}
-
 /// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation` tools
 /// whose `required_permissions` the user has on the root, and
 /// `visibility: admins` ones only for an LTI administrator.
@@ -803,7 +799,7 @@ async fn user_tool_tabs(call: &Call, root: i64, me: i64) -> Result<Vec<ToolTab>,
     if !all.iter().any(|t| in_root(t) && t.placements.iter().any(|p| p == "user_navigation")) {
         return Ok(vec![]);
     }
-    let site_admin = site_admin_id(pool).await?;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let gate = ToolGate {
         deployments: if flag_enabled(call, ContextRef::Account(root), "lti_registrations_next").await? {
             Some(ndb::available_deployment_ids(pool, &[format!("a{root}.")]).await?)

@@ -48,10 +48,7 @@ impl<'a> CwCalPerm<'a> {
     ) -> Result<CwCalPerm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let mut scope = scope.clone();
         scope
             .accounts
@@ -365,10 +362,7 @@ pub(crate) async fn render_assignment_events_for_user(
     let now = call.ctx.clock.now_naive();
 
     // Check `calendar_events_api_pagination_enhancements` feature flag (off by default).
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let flag_env = Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -707,10 +701,7 @@ pub(crate) async fn show_assignment_event(
     let courses_vec = cdb::courses_by_ids(pool, &[stub.context_id]).await?;
     let course_row = courses_vec.first();
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let flag_env = Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -1557,10 +1548,7 @@ pub(crate) async fn feed_assignments(
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let flag_env = Env {
         pool,
         registry: &call.ctx.app.flags,

@@ -682,10 +682,7 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     if enabled_types.is_empty() {
         return Err(Fallback("conferences require_config redirect"));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let lti_placement = feature_enabled(
         &call,
         ContextRef::Account(site_admin),
@@ -861,10 +858,7 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     if enabled_types.is_empty() {
         return Ok(call.json(json!({ "conferences": [] })));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let lti_placement = feature_enabled(
         &call,
         ContextRef::Account(site_admin),
@@ -1027,7 +1021,7 @@ pub async fn recording_ready(
         if plugins.iter().any(|p| p.name == "big_blue_button") {
             return Err(Fallback("conference recording_ready plugin JWT"));
         }
-        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         if feature_enabled(&call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
             return Err(Fallback("conference_selection_lti_placement enabled"));
         }
@@ -1104,7 +1098,7 @@ pub(crate) async fn calendar_event_conferences_json(
     }) {
         return Err(Fallback("BigBlueButton preload_recordings"));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     if feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
         return Err(Fallback("conference_selection_lti_placement enabled"));
     }

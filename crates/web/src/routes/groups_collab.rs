@@ -673,10 +673,7 @@ pub(crate) async fn find_account(call: &Call, raw: &str) -> Result<Result<Accoun
     let acc = match raw {
         "self" => gdb::find_account(pool, call.ctx.domain_root_account.id).await?,
         "site_admin" => {
-            let sa = canvas_db::accounts::special(pool, "site_admin")
-                .await?
-                .ok_or(Fallback("no site admin"))?
-                .id;
+            let sa = crate::site_admin::id(&call.ctx).await?;
             gdb::find_account(pool, sa).await?
         }
         "default" => {
@@ -757,10 +754,7 @@ pub(crate) async fn feature_enabled(
 ) -> Result<bool, Fallback> {
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let env = FlagEnv {
         pool,
         registry: &app.flags,

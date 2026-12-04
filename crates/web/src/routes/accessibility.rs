@@ -888,10 +888,7 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
     }
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin_id = crate::site_admin::id(&call.ctx).await?;
     let aid = match raw_account.as_str() {
         "self" => call.ctx.domain_root_account.id,
         "site_admin" => site_admin_id,

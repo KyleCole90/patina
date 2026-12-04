@@ -506,10 +506,7 @@ async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fal
         .await?
         .pop()
         .ok_or(Fallback("calendar feed course row"))?;
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let env = Env {
         pool,
         registry: &call.ctx.app.flags,

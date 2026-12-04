@@ -360,10 +360,7 @@ async fn assignment_jsons(
     let mut rows = AssignmentRows::load(pool, &need, root, now).await?;
     crate::user_content::prerender_assignments(call, &mut rows, Some(viewer)).await;
     let (mut gscope, cw_scope) = rows.policy_scopes(Some(viewer), root);
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     gscope.accounts.push(AccountId(site_admin));
     let mut facts = load_groups(pool, &gscope).await?;
     load_coursework(pool, &mut facts, &cw_scope).await?;

@@ -590,10 +590,7 @@ impl<'a> ModPerm<'a> {
         tag_ids: &[i64],
     ) -> Result<ModPerm<'a>, Fallback> {
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id_at(app, clock.now_naive()).await?;
         scope
             .accounts
             .extend([AccountId(site_admin), AccountId(domain_root_account_id)]);

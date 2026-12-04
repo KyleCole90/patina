@@ -1161,10 +1161,7 @@ pub async fn complete_upload_finish(
     };
     let arows = AttachmentRows::load(pool, &need, domain_root).await?;
     let mut scope = arows.policy_scope(viewer, domain_root);
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     scope.accounts.push(AccountId(site_admin));
     let facts = load_files(pool, &scope).await?;
     let env = Env {
@@ -1951,10 +1948,7 @@ pub fn md5_hex(input: &[u8]) -> String {
 
 async fn check_folder_right(call: &Call, folder_id: i64, right: &str) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = FilesScope {
         users: viewer.into_iter().map(UserId).collect(),

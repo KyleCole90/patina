@@ -513,7 +513,7 @@ pub(crate) async fn view_action(
             ResolvedContext::Course(c) => c.account_id,
             ResolvedContext::Group(g) => g.account_id,
         };
-        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         ddb::mobile_brand_overrides(pool, account_id, site_admin).await?.map_err(Fallback)?
     };
 

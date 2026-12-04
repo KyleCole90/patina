@@ -500,10 +500,7 @@ impl<'a> CwPerm<'a> {
     ) -> Result<CwPerm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let mut scope = scope.clone();
         scope
             .accounts

@@ -1177,10 +1177,7 @@ async fn render_todo_items_with(
     let include_grading_counts = fixed_course_id.is_none() && includes.iter().any(|s| s == "grading_counts");
     let include_ungraded_quizzes = includes.iter().any(|s| s == "ungraded_quizzes");
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let grading_metrics = include_grading_counts
         && account_flag_enabled(call, site_admin, domain_root, "educator_dashboard").await?;
 
@@ -1647,10 +1644,7 @@ async fn todo_item_count_action(call: Call) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
 
     let grading_cids = manage_grades_course_ids(&call, me).await?;
     let student_cids = db::participating_student_course_ids(pool, me).await?;
@@ -1780,10 +1774,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
     cal_events.truncate(20);
 
     // Upcoming assignments (check if sub-assignments or peer-review sub-assignments exist)
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let cp_cids = checkpoint_enabled_courses(&call, site_admin, &course_ids).await?;
     if !cp_cids.is_empty()
         && !db::upcoming_assignment_ids(pool, &cp_cids, now, end_at, "SubAssignment")

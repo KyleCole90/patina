@@ -190,7 +190,7 @@ fn unescape(s: &str) -> Option<String> {
 
 async fn safe_files_jti(call: &Call) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let env = canvas_flags::Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -201,7 +201,7 @@ async fn safe_files_jti(call: &Call) -> Result<bool, Fallback> {
     let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(site_admin))
         .await
         .map_err(crate::api::raised::db_err)?
-        .ok_or(Fallback("no site admin"))?;
+        .ok_or(Fallback("site admin deleted mid-request"))?;
     env.feature_enabled(&target, "safe_files_jti").await.map_err(crate::api::raised::db_err)
 }
 

@@ -825,10 +825,7 @@ async fn serialize_batches_with_preflight(
             domain_root,
         )
         .await?;
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let mut fscope = arows.policy_scope(me, domain_root);
         fscope.accounts.push(AccountId(site_admin));
         let facts = load_files(pool, &fscope).await?;

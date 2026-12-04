@@ -330,10 +330,7 @@ async fn web_update_action(
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let root_id = account.resolved_root_account_id();
 
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin_id = crate::site_admin::id(&call.ctx).await?;
     let is_site_admin = account.id == site_admin_id;
 
     let scope = GroupScope {

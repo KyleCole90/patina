@@ -1878,10 +1878,7 @@ async fn build_fragment_env_from_call(
 > {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let site_admin = perm
-        .env
-        .site_admin_id
-        .ok_or(Fallback("no site admin"))?;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
 

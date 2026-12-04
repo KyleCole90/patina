@@ -123,10 +123,7 @@ async fn check_conf_config(call: &Call, json: bool) -> Result<Result<Vec<String>
     if plugins.is_empty() {
         return Err(Fallback("conferences require_config redirect"));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     if feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
         return Err(Fallback("conference_selection_lti_placement enabled"));
     }

@@ -687,10 +687,7 @@ pub(crate) async fn create(
     }
 
     // Check root account default_discussion_options flag & react_discussions_post flag
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = canvas_flags::Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -1373,10 +1370,7 @@ pub(crate) async fn update(
         }
     }
 
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let fenv = canvas_flags::Env {
         pool,
         registry: &call.ctx.app.flags,
