@@ -8,7 +8,7 @@
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use canvas_db::polls_ai as db;
 
@@ -18,10 +18,68 @@ use crate::api::{self, ApiError, Fallback};
 use crate::routes::ported;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/v1/courses/{course_id}/smartsearch",
-        ported(get(search)),
-    )
+    Router::new()
+        .route("/api/v1/courses/{course_id}/smartsearch", ported(get(search)))
+        .route("/api/v1/courses/{course_id}/smartsearch/log", ported(get(log)))
+        .route("/api/v1/courses/{course_id}/smartsearch/index_status", ported(get(index_status)))
+}
+
+/// `require_context` for these two actions, which skip `require_user`:
+/// `api_find(Course.active, params[:course_id])`.
+async fn active_course(call: &crate::api::Call, raw: &str) -> Result<Option<db::CourseRow>, Fallback> {
+    let id = parse_id(raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    Ok(db::find_course(pool, id).await?.filter(|c| c.workflow_state != "deleted"))
+}
+
+/// `SmartSearchController#log`: the params only go to the request log.
+async fn log(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| async move {
+        // a logged-out request is refused before the context lookup
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        if active_course(&call, &course_id).await?.is_none() {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+    })
+    .await
+}
+
+/// `SmartSearchController#index_status`: unauthorized unless
+/// `smart_search_available?`, which needs the `:smart_search` flag and a
+/// Bedrock client. With the flag on, Rails' Bedrock lookup decides.
+async fn index_status(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let Some(course) = active_course(&call, &course_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let pool = call.ctx.app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let env = canvas_flags::Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id: site_admin,
+            domain_root_account_id: Some(call.ctx.domain_root_account.id),
+            local: call.ctx.app.test_mode,
+        };
+        let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
+            .await
+            .map_err(|_| Fallback("smart_search index_status flag"))?;
+        let on = match target {
+            Some(t) => env.feature_enabled(&t, "smart_search").await.map_err(|_| Fallback("smart_search index_status flag"))?,
+            None => false,
+        };
+        if on && !crate::routes::discussions::llm_summary::bedrock_creds_missing()? {
+            return Err(Fallback("smart_search index_status Bedrock client"));
+        }
+        Ok(call.error(ApiError::Unauthorized))
+    })
+    .await
 }
 
 async fn search(
