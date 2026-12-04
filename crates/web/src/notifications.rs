@@ -636,3 +636,139 @@ pub(crate) fn rubric_assessment_submission_reminder(
         from_name: Some(course_name.to_string()),
     }
 }
+
+/// What `appointment_group_published` shows: an individual-signup group in one
+/// course.
+pub(crate) struct AppointmentGroupMsg<'a> {
+    pub ag_id: i64,
+    pub title: &'a str,
+    pub start_at: Option<chrono::NaiveDateTime>,
+    pub end_at: Option<chrono::NaiveDateTime>,
+    /// `contexts_for_user(user)` names joined.
+    pub courses: &'a str,
+    /// `available_slots(current_only: true)` when the group limits participants.
+    pub available_slots: Option<i64>,
+}
+
+/// `date_string(start_at, end_at, :no_words)` in UTC (`TextHelper.date_string`).
+fn date_range_no_words(start: Option<chrono::NaiveDateTime>, end: Option<chrono::NaiveDateTime>, now: chrono::NaiveDateTime) -> String {
+    let Some(s) = start else { return String::new() };
+    let day = |d: chrono::NaiveDateTime| d.date().and_hms_opt(0, 0, 0).unwrap_or(d);
+    let sd = crate::i18n::date_string("en", day(s), now);
+    match end.map(day) {
+        Some(e) if e != day(s) => crate::i18n::t(
+            "en",
+            "time.ranges.different_days",
+            "%{start_date_and_time} to %{end_date_and_time}",
+            &[("start_date_and_time", &sd), ("end_date_and_time", &crate::i18n::date_string("en", e, now))],
+        ),
+        _ => sd,
+    }
+}
+
+/// `appointment_group_published.email.erb` and `.email.html.erb`.
+pub(crate) fn appointment_group_published(base: &str, m: &AppointmentGroupMsg, now: chrono::NaiveDateTime) -> Rendered {
+    let link = format!("{base}/appointment_groups/{}", m.ag_id);
+    let dates = date_range_no_words(m.start_at, m.end_at, now);
+    let sentence = format!("Time slots for \"{}\" are now available for signup.", m.title);
+    let mut body = format!(
+        "\n{sentence}\n\nAppointment details:\nDate(s): {dates}\nSignup Type: Individual\nCourse: {}\n",
+        m.courses
+    );
+    if let Some(n) = m.available_slots {
+        body.push_str(&format!("Available time slots: {n}\n"));
+    }
+    body.push_str(&format!("\nSign up for a time slot at the following link: {link}\n"));
+    let row = |indent: &str, label: &str, value: &str| {
+        format!(
+            "{indent}<tr>\n{indent}    <td style=\"padding-right: 10px;\" valign=\"top\">{label}:</td>\n{indent}    <td valign=\"top\">{}</td>\n{indent}</tr>\n",
+            html_escape(value)
+        )
+    };
+    let mut inner = format!(
+        "\n<p>{}</p>\n\n<p><strong>Appointment Details:</strong></p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        html_escape(&sentence)
+    );
+    inner.push_str(&row("    ", "Date(s)", &dates));
+    inner.push_str(&row("    ", "Signup Type", "Individual"));
+    inner.push_str(&row("    ", "Course", m.courses));
+    if let Some(n) = m.available_slots {
+        inner.push_str(&row("      ", "Available time slots", &n.to_string()));
+    }
+    inner.push_str("</table>\n");
+    let footer = format!("<a href=\"{}\">\n    Sign up for a time slot\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("Appointment \"{}\" is available for signup ({})", m.title, m.courses),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(m.courses.to_string()),
+    }
+}
+
+/// `appointment_reserved_by_user` (to an instructor who can read the
+/// reservation) and `appointment_reserved_for_user` (to the participant), for a
+/// user appointment group.
+pub(crate) fn appointment_reserved(
+    base: &str,
+    m: &ReservationMsg,
+    reservation_id: i64,
+    by_user: bool,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    let link = format!("{base}/appointment_groups/{}?event_id={reservation_id}", m.ag_id);
+    let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
+    let sentence = if by_user {
+        format!("{} has signed up for \"{}\".", m.updating_user, m.title)
+    } else {
+        format!("{} has signed you up for \"{}\".", m.updating_user, m.title)
+    };
+    let mut body = format!(
+        "\n{sentence}\n\nAppointment details:\nDate/time: {when}\nAttendee: {a}\nCourse: {c}\n",
+        a = m.attendee,
+        c = m.courses
+    );
+    if let Some(n) = m.available_slots {
+        body.push_str(&format!("Available time slots: {n}\n"));
+    }
+    if by_user {
+        body.push_str(&format!("\nView the appointment at the following link: {link}\n"));
+    } else {
+        body.push_str(&format!("\nSign up for a different time slot at the following link: {link}\n"));
+    }
+    let row = |indent: &str, label: &str, value: &str| {
+        format!(
+            "{indent}<tr>\n{indent}    <td style=\"padding-right: 10px;\" valign=\"top\">{label}:</td>\n{indent}    <td valign=\"top\">{}</td>\n{indent}</tr>\n",
+            html_escape(value)
+        )
+    };
+    let mut inner = format!(
+        "\n<p>{}</p>\n\n<p><strong>Appointment Details:</strong></p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        html_escape(&sentence)
+    );
+    inner.push_str(&row("    ", "Date/time", &when));
+    inner.push_str(&row("      ", "Attendee", m.attendee));
+    inner.push_str(&row("    ", "Course", m.courses));
+    if let Some(n) = m.available_slots {
+        inner.push_str(&row("      ", "Available time slots", &n.to_string()));
+    }
+    inner.push_str("</table>\n");
+    let footer = if by_user {
+        format!("<a href=\"{}\">\n    View the appointment\n  </a>", html_escape(&link))
+    } else {
+        format!("<a href=\"{}\">\n    Sign up for a different time slot\n  </a>", html_escape(&link))
+    };
+    let subject = if by_user {
+        format!("User signed up for \"{}\" ({})", m.title, m.courses)
+    } else {
+        format!("You have been signed up for \"{}\"", m.title)
+    };
+    Rendered {
+        subject,
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        // `asset.context`: the participant
+        from_name: Some(m.attendee.to_string()),
+    }
+}

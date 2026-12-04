@@ -588,3 +588,27 @@ pub async fn series_head_id(pool: &PgPool, series_uuid: &str) -> Result<Option<i
     .fetch_optional(pool)
     .await
 }
+
+/// `participating_students_by_date + participating_observers_by_date` for one
+/// course, each user once (enrollment id order, as [`course_participants_by_date`]).
+pub async fn course_students_and_observers_by_date(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT e.user_id, e.type = 'ObserverEnrollment' \
+         FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' AND es.state = 'active' \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment', 'ObserverEnrollment') \
+         ORDER BY e.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<i64> = Vec::new();
+    for observers in [false, true] {
+        for (u, o) in &rows {
+            if *o == observers && !out.contains(u) {
+                out.push(*u);
+            }
+        }
+    }
+    Ok(out)
+}

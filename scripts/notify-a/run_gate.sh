@@ -36,4 +36,10 @@ q() { docker exec canvas-lms-postgres-1 psql -U postgres -d canvas_test_$SLOT -A
 a=$(echo "$out" | grep '^IDS a' | cut -d' ' -f3-); b=$(echo "$out" | grep '^IDS b' | cut -d' ' -f3-)
 side a $a > /tmp/gate-$name-a.txt; side b $b > /tmp/gate-$name-b.txt
 if diff /tmp/gate-$name-a.txt /tmp/gate-$name-b.txt; then echo "DB rows identical ($(wc -l < /tmp/gate-$name-a.txt) lines)"; else echo "DB rows DIFF"; status=1; fi
+if declare -F heap_order >/dev/null; then
+  for sd in a b; do
+    h=$(heap_order $sd); m=$(echo "$h" | sed -n 1p); u=$(echo "$h" | sed -n 2p)
+    if [ "$m" = "$u" ]; then echo "heap order $sd: messages follow users ($m)"; else echo "heap order $sd DIFF: messages $m, users $u"; status=1; fi
+  done
+fi
 exit $status

@@ -336,6 +336,72 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 // create
 // ============================================================================
 
+/// `appointment_group_published` for a group created published, planned before
+/// its writes: an individual-signup group in one available course.
+struct AgPublished {
+    n: canvas_db::notify_store::Notification,
+    plan: canvas_db::notify_store::Plan,
+    root_account_id: i64,
+    course_name: String,
+}
+
+impl AgPublished {
+    async fn send(&self, call: &Call, ag: &AppointmentGroupRow, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+        use canvas_db::notify_store as ns;
+        let pool = call.ctx.app.db.default_pool();
+        let available_slots = match ag.participants_per_appointment {
+            Some(ppa) => Some(ns::available_slots_current(pool, ag.id, ppa, now, 0).await?),
+            None => None,
+        };
+        let base = crate::notifications::base_url(&call.ctx);
+        let msg = crate::notifications::AppointmentGroupMsg {
+            ag_id: ag.id,
+            title: ag.title.as_deref().unwrap_or(""),
+            start_at: ag.start_at,
+            end_at: ag.end_at,
+            courses: &self.course_name,
+            available_slots,
+        };
+        let r = crate::notifications::appointment_group_published(&base, &msg, now);
+        let rendered = vec![r; self.plan.deliveries.len()];
+        ns::write(pool, &self.n, &self.plan, "AppointmentGroup", ag.id, Some(self.root_account_id), &rendered, now).await?;
+        Ok(())
+    }
+}
+
+async fn plan_ag_published(
+    call: &Call,
+    courses: &[canvas_db::calendar_rows::CourseCalRow],
+    has_sub_contexts: bool,
+) -> Result<Option<AgPublished>, Fallback> {
+    use canvas_db::notify_store as ns;
+    let pool = call.ctx.app.db.default_pool();
+    if !cdb::has_any_notification(pool, &["Appointment Group Published"]).await? {
+        return Ok(None);
+    }
+    let [course] = courses else {
+        return Err(Fallback("calendar broadcast notifications"));
+    };
+    if has_sub_contexts {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+    // `contexts.any?(&:available?)`; `possible_participants` reads published contexts
+    if !ns::course_available(pool, course.id).await? {
+        return Ok(None);
+    }
+    let users = ns::course_students_and_observers_by_date(pool, course.id).await?;
+    let root_account_id = course.root_account_id;
+    let Some((n, plan)) = crate::notifications::plan(pool, "Appointment Group Published", &users, root_account_id).await? else {
+        return Ok(None);
+    };
+    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
+        return Err(Fallback("calendar broadcast time zone"));
+    }
+    let course_name = ns::names(pool, "courses", &[course.id]).await?.pop().unwrap_or_default();
+    Ok(Some(AgPublished { n, plan, root_account_id, course_name }))
+}
+
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -344,11 +410,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if call.params.boolean("appointment_group[publish]")
-        && cdb::has_any_notification(pool, &["Appointment Group Published"]).await?
-    {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
 
     let context_codes = param_strings(&call.params, "appointment_group[context_codes]");
     if context_codes.is_empty() {
@@ -554,6 +615,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         ag_row.end_at = new_slots.iter().map(|(_, e)| *e).max();
     }
 
+    let published = if publish { plan_ag_published(&call, &courses, !ag_sub_rows.is_empty()).await? } else { None };
     let inserted = cdb::insert_appointment_group(pool, &ag_row, now).await?;
     for c in &courses {
         cdb::insert_appointment_group_context(
@@ -612,6 +674,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         )
         .await?;
         created_slots.push(slot);
+    }
+    // the group's after_save broadcast, once its autosaved appointments exist
+    if let Some(b) = &published {
+        b.send(&call, &inserted, now).await.map_err(Fallback::after_write)?;
     }
 
     let (data, mut perm2) =
