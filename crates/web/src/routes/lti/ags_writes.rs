@@ -35,10 +35,19 @@ pub async fn destroy(State(app): State<AppState>, Path((course_id, id)): Path<(S
 /// One permitted attribute: absent, or given (maybe `nil`).
 type Given<T> = Option<Option<T>>;
 
+/// A given `scoreMaximum` as the float column casts it.
+#[derive(Clone, Copy)]
+enum Score {
+    Num(f64),
+    /// A string `Kernel.Float` rejects: `to_f` passes `presence`, the raw
+    /// value fails `numericality`.
+    NotANumber,
+}
+
 /// `line_item_params`, typed as the columns cast them. Anything ActiveRecord
 /// would cast in a way not modeled here falls back.
 struct LiParams {
-    score_maximum: Given<f64>,
+    score_maximum: Given<Score>,
     label: Given<String>,
     tag: Given<String>,
     resource_id: Given<String>,
@@ -73,14 +82,21 @@ fn line_item_params(call: &ServiceCall) -> Result<LiParams, Fallback> {
     let score_maximum = match call.params.value("scoreMaximum") {
         None => None,
         Some(Param::Null) => Some(None),
-        Some(Param::Num(s)) => Some(Some(s.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?)),
+        Some(Param::Num(s)) => Some(Some(Score::Num(s.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?))),
         Some(Param::Str(s)) => {
             let t = s.trim();
-            // a plain decimal casts and validates the same; anything else may not
-            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') {
+            if t.is_empty() {
+                // a blank string casts to nil
+                Some(None)
+            } else if t.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') {
+                // a plain decimal casts and validates the same
+                Some(Some(Score::Num(t.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?)))
+            } else if t.bytes().any(|b| !(b.is_ascii_digit() || b"._xX+-eE".contains(&b))) {
+                // no `Kernel.Float` form (hex, underscores, exponents) can hold it
+                Some(Some(Score::NotANumber))
+            } else {
                 return Err(Fallback("AGS line item non-numeric scoreMaximum"));
             }
-            Some(Some(t.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?))
         }
         Some(_) => return Err(Fallback("AGS line item scoreMaximum type")),
     };
@@ -107,17 +123,46 @@ impl LiParams {
         }
     }
 
-    /// `validates :score_maximum, :label, presence`, `numericality`: an
-    /// invalid record raises `RecordInvalid`, which isn't modeled.
-    fn validated(&self, a: LineItemAttrs, score: Option<f64>) -> Result<LineItemAttrs, Fallback> {
-        let Some(score) = score.filter(|s| s.is_finite()) else {
-            return Err(Fallback("AGS line item invalid scoreMaximum"));
-        };
-        if a.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
-            return Err(Fallback("AGS line item blank label"));
+    /// `validates :score_maximum, :label, :assignment, presence` then
+    /// `validates :score_maximum, numericality`: the attributes, or the
+    /// errors `RecordInvalid` reports, in that order.
+    fn validated(&self, a: LineItemAttrs, score: Option<Score>) -> Result<Result<LineItemAttrs, Vec<FieldError>>, Fallback> {
+        let mut errors = Vec::new();
+        if score.is_none() {
+            errors.push(("score_maximum", BLANK));
         }
-        Ok(LineItemAttrs { score_maximum: score, ..a })
+        if a.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
+            errors.push(("label", BLANK));
+        }
+        match score {
+            Some(Score::Num(s)) if errors.is_empty() => {
+                if !s.is_finite() {
+                    return Err(Fallback("AGS line item invalid scoreMaximum"));
+                }
+                return Ok(Ok(LineItemAttrs { score_maximum: s, ..a }));
+            }
+            Some(Score::Num(_)) => {}
+            None | Some(Score::NotANumber) => errors.push(("score_maximum", NOT_A_NUMBER)),
+        }
+        Ok(Err(errors))
     }
+}
+
+/// One `RecordInvalid` error: the attribute, and its message and type.
+type FieldError = (&'static str, (&'static str, &'static str));
+const BLANK: (&str, &str) = ("can't be blank", "blank");
+const NOT_A_NUMBER: (&str, &str) = ("is not a number", "not_a_number");
+
+/// `RecordInvalid` in the API: 422 with `Api::Errors::Reporter.to_hash`
+/// (no ErrorReport; the transaction rolled back every write).
+fn record_invalid(errors: &[FieldError]) -> Response {
+    let list: Vec<serde_json::Value> = errors
+        .iter()
+        .map(|(f, (m, c))| serde_json::json!({ "field": f, "message": m, "error_code": c }))
+        .collect();
+    let mut res = (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "errors": list }).to_string()).into_response();
+    res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json; charset=utf-8"));
+    res
 }
 
 fn attrs_of(li: &LineItem) -> LineItemAttrs {
@@ -183,8 +228,11 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
     };
     let p = line_item_params(call)?;
     let before = attrs_of(&li);
-    let score = p.score_maximum.unwrap_or(Some(before.score_maximum));
-    let after = p.validated(p.apply(before.clone()), score)?;
+    let score = p.score_maximum.unwrap_or(Some(Score::Num(before.score_maximum)));
+    let after = match p.validated(p.apply(before.clone()), score)? {
+        Ok(a) => a,
+        Err(errors) => return Ok(record_invalid(&errors)),
+    };
     // `update_assignment!` saves the assignment when a mapped param is present
     let mapped_present = p.label.as_ref().is_some_and(|v| v.as_ref().is_some_and(|s| !s.trim().is_empty()))
         || p.score_maximum.is_some_and(|v| v.is_some())
@@ -233,13 +281,60 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> R
     }
     let p = line_item_params(call)?;
     let empty = LineItemAttrs { score_maximum: 0.0, label: None, tag: None, resource_id: None, start_date_time: None, end_date_time: None };
-    let attrs = p.validated(p.apply(empty), p.score_maximum.flatten())?;
+    let applied = p.apply(empty);
+    // `Assignment.create!` validates first: a blank (changed) name fails `title`
+    if p.label.as_ref().is_some_and(|l| l.as_deref().is_some_and(|l| l.trim().is_empty())) {
+        if matches!(p.score_maximum, Some(Some(Score::Num(s))) if !(0.0..=1_000_000_000.0).contains(&s)) {
+            return Err(Fallback("AGS line item create points_possible validation"));
+        }
+        assignment_checks(call, &adv, &applied, 0.0).await?;
+        return Ok(record_invalid(&[("title", BLANK)]));
+    }
+    let attrs = match p.validated(applied.clone(), p.score_maximum.flatten())? {
+        Ok(a) => a,
+        Err(errors) => {
+            // the assignment saved (then rolled back): its other validations passed
+            let score = match p.score_maximum.flatten() {
+                Some(Score::Num(s)) => s,
+                _ => 0.0,
+            };
+            assignment_checks(call, &adv, &applied, score).await?;
+            return Ok(record_invalid(&errors));
+        }
+    };
     let asg = create_assignment(call, &adv, &attrs).await?;
     let now = call.clock.now().naive_utc();
     let id = rows::insert_line_item(&call.pool, asg, adv.course.root_account_id, adv.dk_global, &attrs, now).await?;
     let li = rows::active(&call.pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let body = serialize(call, &li, host, raw_course_id, false).await?;
     Ok(json_with(StatusCode::CREATED, &body, MIME_TYPE))
+}
+
+/// The assignment validations the port doesn't run: each falls back, before
+/// any write. `score` is the `points_possible` the assignment would get.
+async fn assignment_checks(call: &ServiceCall, adv: &Advantage, a: &LineItemAttrs, score: f64) -> Result<store::CourseWriteMeta, Fallback> {
+    let pool = &call.pool;
+    let course = &adv.course;
+    if a.label.as_deref().unwrap_or_default().chars().count() > 255 {
+        return Err(Fallback("AGS line item create name length validation"));
+    }
+    if !(0.0..=1_000_000_000.0).contains(&score) {
+        return Err(Fallback("AGS line item create points_possible validation"));
+    }
+    if let (Some(u), Some(d)) = (a.start_date_time, a.end_date_time)
+        && u > d
+    {
+        return Err(Fallback("AGS line item create date ordering validation"));
+    }
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("AGS line item create grading periods"));
+    }
+    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
+    if acct_chain.iter().filter_map(|a| a.settings.as_deref()).any(|s| s.contains("require_due_date") || s.contains("max_assignment_name_length")) {
+        return Err(Fallback("AGS line item create account due date/name setting"));
+    }
+    Ok(cmeta)
 }
 
 /// `Assignment.create!(context:, name: label, points_possible:
@@ -262,27 +357,9 @@ async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttr
         return Err(Fallback("AGS line item create non-UTC time zone"));
     }
     let title = a.label.as_deref().unwrap_or_default();
-    if title.chars().count() > 255 {
-        return Err(Fallback("AGS line item create name length validation"));
-    }
-    if !(0.0..=1_000_000_000.0).contains(&a.score_maximum) {
-        return Err(Fallback("AGS line item create points_possible validation"));
-    }
-    if let (Some(u), Some(d)) = (a.start_date_time, a.end_date_time)
-        && u > d
-    {
-        return Err(Fallback("AGS line item create date ordering validation"));
-    }
-    let cmeta = store::course_write_meta(pool, course.id).await?;
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("AGS line item create grading periods"));
-    }
+    let cmeta = assignment_checks(call, adv, a, a.score_maximum).await?;
     if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
         return Err(Fallback("AGS line item create broadcast notifications"));
-    }
-    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
-    if acct_chain.iter().filter_map(|a| a.settings.as_deref()).any(|s| s.contains("require_due_date") || s.contains("max_assignment_name_length")) {
-        return Err(Fallback("AGS line item create account due date/name setting"));
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let deprioritize = if has_students && call.app.test_mode {
