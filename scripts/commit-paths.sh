@@ -12,9 +12,15 @@
 # holds the lock lands every pending request at once: one commit per request,
 # stacked on HEAD, and one commit-guard.sh build of the top. A full guard
 # build takes minutes under load, so one build per commit left 25 commits
-# queued for an hour in wave 11. If the stack fails, the requests are guarded
-# one at a time, so only a broken request is refused. The shared index is
-# never read, so a commit can't revert another worker's work.
+# queued for an hour in wave 11. If the stack fails, it is split in halves
+# and each half is landed or split again, so a broken request costs about
+# 2*log2(n) guard builds instead of n: landing a failed stack one request at
+# a time kept workers waiting 2h+ in wave 16. The shared index is never
+# read, so a commit can't revert another worker's work.
+# Each request records its requester's pid; the lock holder deletes finished
+# requests whose requester is gone. Requests are refused up front when the
+# queue's disk has under $COMMIT_MIN_FREE_GB (20) GB free: the guard build
+# fails confusingly on a full disk (wave 16).
 set -u
 msg=$1; shift
 [[ -f $msg ]] || { echo "commit-paths: message file $msg not found" >&2; exit 1; }
@@ -31,10 +37,20 @@ base=$(git rev-parse --verify -q "$COMMIT_BASE^{commit}") || { echo "commit-path
 queue=${COMMIT_QUEUE:-/scratch/wt/commit-queue}
 guard=${COMMIT_GUARD:-rust/scripts/commit-guard.sh}
 mkdir -p "$queue"
+min_gb=${COMMIT_MIN_FREE_GB:-20}
+free_gb=$(df -BG --output=avail "$queue" | tail -1 | tr -dc 0-9)
+if (( free_gb < min_gb )); then
+  echo "commit-paths: only $free_gb GB free on $(df --output=target "$queue" | tail -1), and the guard build needs $min_gb GB; delete your /scratch/cargo/* target dirs and finished /scratch/wt worktrees, then retry" >&2
+  exit 1
+fi
 idx=$(mktemp /tmp/commit-paths.XXXXXX); trap 'rm -f "$idx" "$idx".*' EXIT
+
+# starttime PID: the process's start time in clock ticks, empty if it is gone
+starttime() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0; s=${s##*) }; set -- $s; echo "${20}"; }
 
 # snapshot: the paths' changes against HEAD, as `git diff --raw` lines
 req=$(mktemp -d "$queue/req.$(date +%s%N).XXXX")
+echo "$$ $(starttime $$)" >"$req/pid"
 GIT_INDEX_FILE=$idx git read-tree "$tgt" || exit 1
 GIT_INDEX_FILE=$idx git add -A -- "$@" || exit 1
 GIT_INDEX_FILE=$idx git diff --cached --raw --no-abbrev --no-renames "$tgt" >"$req/changes" || exit 1
@@ -74,57 +90,84 @@ apply_req() {
   done < <(sed 's/^://' "$2/changes")
   GIT_INDEX_FILE=$i git write-tree
 }
-# stack BASE REQ...: commit each request on BASE in order; print the top
+# stack BASE REQ...: commit each request on BASE in order; print the top.
+# Each request gets REQ/sha, REQ/conflict or REQ/empty, which land makes
+# final and unstack drops: a conflict or an empty change in a stack that
+# fails its guard may be caused by a request that never lands.
 stack() {
   local base=$1 r tree; shift
   for r in "$@"; do
     if ! tree=$(apply_req "$base" "$r"); then
       [[ -e $r/conflict ]] || return 1
-      mv "$r/conflict" "$r/why"; touch "$r/fail"; continue
+      continue
     fi
     if [[ $tree == $(git rev-parse "$base^{tree}") ]]; then
-      echo "nothing to commit" >"$r/result.tmp"; mv "$r/result.tmp" "$r/nothing"
-      continue
+      echo "nothing to commit" >"$r/empty"; continue
     fi
     base=$(git commit-tree "$tree" -p "$base" -F "$r/msg") || return 1
     echo "$base" >"$r/sha"
   done
   echo "$base"
 }
+unstack() { rm -f "$1/sha" "$1/conflict" "$1/empty"; }
 # land OLD NEW REQ...: move HEAD from OLD to NEW and mark REQs done
 land() {
   local old=$1 new=$2 r; shift 2
   [[ $new == "$old" ]] || git update-ref -m "commit-paths: $(($#)) requests" "$tgt" "$new" "$old" || return 1
-  for r in "$@"; do [[ -e $r/sha ]] && mv "$r/sha" "$r/ok"; done
+  for r in "$@"; do
+    if [[ -e $r/sha ]]; then mv "$r/sha" "$r/ok"
+    elif [[ -e $r/conflict ]]; then mv "$r/conflict" "$r/why"; touch "$r/fail"
+    elif [[ -e $r/empty ]]; then mv "$r/empty" "$r/nothing"
+    fi
+  done
   return 0
+}
+# try REQ...: stack REQs on HEAD and land them if the guard passes; else
+# refuse a lone request, or try each half of the stack in turn
+try() {
+  local head top r h
+  head=$(git rev-parse "$tgt")
+  top=$(stack "$head" "$@") || exit 1
+  if [[ $top == "$head" ]] || "$guard" --commit "$top" "$head" 2>"$idx.why"; then
+    land "$head" "$top" "$@" || exit 1
+  elif (( $# == 1 )); then
+    unstack "$1"; cp "$idx.why" "$1/why"; touch "$1/fail"
+  else
+    echo "commit-paths: the stack of $# failed its guard; trying each half" >&2
+    for r in "$@"; do unstack "$r"; done
+    h=$(( $# / 2 ))
+    try "${@:1:h}"
+    try "${@:h+1}"
+  fi
+}
+done_req() { [[ -e $1/ok || -e $1/fail || -e $1/nothing ]]; }
+# sweep: delete requests nobody will read. A request with a pid is stale
+# once its requester is gone, unless it is ready and still to be landed. One
+# from before pid files is stale an hour after it was finished.
+sweep() {
+  local r p t
+  for r in "$queue"/req.*; do
+    [[ -d $r && $r != "$req" ]] || continue
+    if [[ -s $r/pid ]]; then
+      read -r p t <"$r/pid"
+      [[ -n $t && $(starttime "$p") == "$t" ]] && continue
+      [[ -e $r/ready ]] && ! done_req "$r" && continue
+    else
+      done_req "$r" && [[ -n $(find "$r" -maxdepth 0 -mmin +60) ]] || continue
+    fi
+    rm -rf "$r"
+  done
 }
 
 exec 9>"${COMMIT_LOCK:-/scratch/wt/commit.lock}"
 echo "commit-paths: waiting for the commit lock" >&2
 flock 9
-if [[ ! -e $req/ok && ! -e $req/fail && ! -e $req/nothing ]]; then
+sweep
+if ! done_req "$req"; then
   mapfile -t pending < <(for r in "$queue"/req.*; do
-    [[ -e $r/ready && ! -e $r/ok && ! -e $r/fail && ! -e $r/nothing ]] && echo "$r"; done | sort)
-  head=$(git rev-parse "$tgt")
-  top=$(stack "$head" "${pending[@]}") || exit 1
-  mapfile -t pending < <(for r in "${pending[@]}"; do [[ -e $r/fail ]] || echo "$r"; done)
-  if [[ $top == "$head" ]] || "$guard" --commit "$top" "$head" 2>"$idx.why"; then
-    land "$head" "$top" "${pending[@]}" || exit 1
-  elif (( ${#pending[@]} == 1 )); then
-    rm -f "${pending[0]}/sha"; cp "$idx.why" "${pending[0]}/why"; touch "${pending[0]}/fail"
-  else
-    echo "commit-paths: the stack of ${#pending[@]} failed its guard; landing them one at a time" >&2
-    for r in "${pending[@]}"; do
-      [[ -e $r/nothing || -e $r/fail ]] && continue
-      head=$(git rev-parse "$tgt")
-      one=$(stack "$head" "$r") || exit 1
-      if [[ $one == "$head" ]] || "$guard" --commit "$one" "$head" 2>"$r/why"; then
-        land "$head" "$one" "$r" || exit 1
-      else
-        rm -f "$r/sha"; touch "$r/fail"
-      fi
-    done
-  fi
+    [[ -e $r/ready ]] && ! done_req "$r" && echo "$r"; done | sort)
+  for r in "${pending[@]}"; do unstack "$r"; done
+  try "${pending[@]}"
 fi
 flock -u 9
 
