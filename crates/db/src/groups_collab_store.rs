@@ -1137,7 +1137,9 @@ pub async fn update_group_category(
     sqlx::query_as(&format!(
         "UPDATE public.group_categories SET \
          name = $2, self_signup = $3, self_signup_end_at = $4, group_limit = $5, \
-         auto_leader = $6, sis_source_id = $7, updated_at = $8 \
+         auto_leader = $6, sis_source_id = $7, \
+         updated_at = CASE WHEN (name, self_signup, self_signup_end_at, group_limit, auto_leader, sis_source_id) \
+           IS DISTINCT FROM ($2, $3, $4, $5, $6, $7) THEN $8 ELSE updated_at END \
          WHERE id = $1 RETURNING {GROUP_CAT_COLS}"
     ))
     .bind(id)

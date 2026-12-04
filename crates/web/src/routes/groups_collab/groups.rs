@@ -697,12 +697,7 @@ async fn create_action(
             let Some(cat) = cat else {
                 return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
             };
-            let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-                return Err(Fallback("group category without context"));
-            };
-            let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-                return Ok(call.error(ApiError::NotFound));
-            };
+            let ctx = super::category_context(&call, &cat).await?;
             // check_group_authorization
             let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
             let ok = perm

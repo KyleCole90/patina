@@ -722,6 +722,25 @@ pub(crate) async fn load_context_obj(
     }
 }
 
+/// `@group_category.context`. A category whose context is unset or gone has
+/// none, and `check_group_authorization` then calls `grants_any_right?` on
+/// nil: Rails answers its 500 with an `ErrorReport`. Outside `/api/` that is
+/// Rails' HTML 500 page, which Rust doesn't render.
+pub(crate) async fn category_context(call: &Call, cat: &GroupCategoryRow) -> Result<ContextObj, Fallback> {
+    let ctx = match (cat.context_type.as_deref(), cat.context_id) {
+        (Some(ct), Some(cid)) => load_context_obj(call, ct, cid).await?,
+        _ => None,
+    };
+    match ctx {
+        Some(ctx) => Ok(ctx),
+        None if !call.ctx.api => Err(Fallback("group category without context (HTML 500 page)")),
+        None => Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: "undefined method 'grants_any_right?' for nil".into(),
+        })),
+    }
+}
+
 pub(crate) async fn feature_enabled(
     call: &Call,
     target_ref: ContextRef,
@@ -1049,6 +1068,13 @@ pub(crate) fn validation_error(call: &Call, attr: &str, message: &str, kind: &st
         StatusCode::BAD_REQUEST,
         json!({ "errors": { attr: [{ "attribute": attr, "message": message, "type": kind }] } }),
     ))
+}
+
+/// `render json: @record.errors, status: :bad_request` for errors added
+/// with string messages, in the order the model's validations added them.
+pub(crate) fn validation_errors(call: &Call, errors: &[(&str, String)]) -> Response {
+    let entries: Vec<_> = errors.iter().map(|(a, m)| (*a, m.as_str(), m.as_str())).collect();
+    call.error(ApiError::Json(StatusCode::BAD_REQUEST, crate::api::error::record_errors(&entries)))
 }
 
 pub(crate) fn params_array(call: &Call, name: &str) -> Vec<String> {

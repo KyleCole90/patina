@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ActionCat, ContextObj, GRANULAR_MANAGE_GROUPS, GRANULAR_MANAGE_TAGS, Outcome,
     account_allows_diff_tags, api_prologue, check_context_english, feature_enabled, find_account,
-    find_course, find_group_category, generate_uuid, load_context_obj, local_id, paginate_slice,
+    find_course, find_group_category, generate_uuid, local_id, paginate_slice,
     params_array, random_u64, render_categories_json, render_groups_json, render_users_with_extras,
     strip_ext, viewer_id,
 };
@@ -162,12 +162,7 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let me = viewer_id(&call);
     let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
@@ -201,12 +196,7 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let me = viewer_id(&call);
     let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
@@ -245,12 +235,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let me = viewer_id(&call);
     let pool = call.ctx.app.db.default_pool();
@@ -875,6 +860,40 @@ fn name_fits(name: &str, count: Option<i64>) -> bool {
     name.chars().count() <= max
 }
 
+const GROUP_LIMIT_ERROR: &str = "Must be greater than 1";
+const SELF_SIGNUP_ERROR: &str = "Self-signup may only be enabled for course groups or communities";
+
+/// `validates_each :name` for a changed (or blank) name; `exclude_id` is the
+/// category itself (`other_than`), 0 for a new one.
+async fn name_error(
+    pool: &canvas_db::PgPool,
+    ctx: &ContextObj,
+    name: &str,
+    non_collaborative: bool,
+    create_group_count: Option<i64>,
+    exclude_id: i64,
+) -> Result<Option<String>, Fallback> {
+    if name.trim().is_empty() {
+        return Ok(Some("Name is required".into()));
+    }
+    if !non_collaborative {
+        let reserved = match ctx {
+            ContextObj::Course(_) => matches!(name, "Student Groups" | "Imported Groups"),
+            ContextObj::Account(_) => matches!(name, "Communities" | "Imported Groups"),
+        };
+        if reserved {
+            return Ok(Some(format!("{name} is a reserved name.")));
+        }
+        if gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), name, exclude_id).await? {
+            return Ok(Some(format!("{name} is already in use.")));
+        }
+    }
+    if !name_fits(name, create_group_count) {
+        return Ok(Some("Enter a shorter category name".into()));
+    }
+    Ok(None)
+}
+
 async fn create_action(
     call: Call,
     input: ContextInput,
@@ -955,27 +974,27 @@ async fn create_action(
     }
     require_distributable(&call, &parsed, &ctx, None).await?;
 
-    // Validations matching `app/models/group_category.rb`
+    // Validations of `app/models/group_category.rb`, in its order
     let name = parsed.name.as_deref().unwrap_or("");
-    if name.trim().is_empty() || !name_fits(name, parsed.create_group_count) {
-        return Err(Fallback("group_category validation error (name)"));
+    let mut errors = vec![];
+    if parsed.non_collaborative && gdb::count_course_diff_tags(pool, ctx.id()).await? >= 40 {
+        errors.push(("base", "You have reached the tag limit for this course".to_string()));
     }
-    if !parsed.non_collaborative {
-        let reserved = match &ctx {
-            ContextObj::Course(_) => matches!(name, "Student Groups" | "Imported Groups"),
-            ContextObj::Account(_) => matches!(name, "Communities" | "Imported Groups"),
-        };
-        if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), name, 0).await? {
-            return Err(Fallback("group_category validation error (reserved/duplicate name)"));
-        }
-    } else if gdb::count_course_diff_tags(pool, ctx.id()).await? >= 40 {
-        return Err(Fallback("group_category validation error (tag limit)"));
+    if let Some(e) = name_error(pool, &ctx, name, parsed.non_collaborative, parsed.create_group_count, 0).await? {
+        errors.push(("name", e));
     }
     if parsed.group_limit.is_some_and(|l| l <= 1) {
-        return Err(Fallback("group_category validation error (group_limit)"));
+        errors.push(("group_limit", GROUP_LIMIT_ERROR.to_string()));
     }
     if parsed.self_signup.is_some() && ctx.as_course().is_none() {
-        return Ok(super::validation_error(&call, "enable_self_signup", "Self-signup may only be enabled for course groups or communities", "Self-signup may only be enabled for course groups or communities"));
+        errors.push(("enable_self_signup", SELF_SIGNUP_ERROR.to_string()));
+    }
+    if !errors.is_empty() {
+        let res = super::validation_errors(&call, &errors);
+        return Ok(match web_mode {
+            Some((_, xhr)) => finish_web_resp(res, xhr),
+            None => res,
+        });
     }
 
     let sis_id = call.params.get("sis_group_category_id").filter(|s| !s.is_empty());
@@ -1100,12 +1119,7 @@ async fn update_action(
         Ok(c) => c,
         Err(res) => return Ok(if let Some((_, xhr)) = web_mode { finish_web_resp(res, xhr) } else { res }),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -1155,51 +1169,40 @@ async fn update_action(
     }
     require_distributable(&call, &parsed, &ctx, Some(&cat)).await?;
 
-    // If changing self_signup to "restricted", check has_heterogenous_group?
-    if parsed.self_signup.as_deref() == Some("restricted")
-        && cat.self_signup.as_deref() != Some("restricted")
-    {
-        if let ContextObj::Course(course) = &ctx {
-            if gdb::category_has_heterogenous_group(pool, cat.id, course.id).await? {
-                return Ok(super::validation_error(
-                    &call,
-                    "restrict_self_signup",
-                    "Can't restrict self-signup while a mixed-section group exists in the category",
-                    "Can't restrict self-signup while a mixed-section group exists in the category",
-                ));
-            }
-        }
-    }
-    if parsed.self_signup.is_some()
-        && ctx.as_course().is_none()
-        && cat.role.as_deref() != Some("communities")
-    {
-        return Ok(super::validation_error(&call, "enable_self_signup", "Self-signup may only be enabled for course groups or communities", "Self-signup may only be enabled for course groups or communities"));
-    }
-    if parsed.group_limit.is_some_and(|l| l <= 1) {
-        return Err(Fallback("group_category validation error (group_limit)"));
-    }
-
+    // Validations of `app/models/group_category.rb`, in its order
     let effective_name = parsed
         .name
         .as_deref()
         .or(cat.name.as_deref())
         .unwrap_or("");
-    if effective_name.trim().is_empty() || effective_name.chars().count() > 255 {
-        return Err(Fallback("group_category validation error (name)"));
-    }
     let name_changed = parsed.name.is_some() && parsed.name.as_deref() != cat.name.as_deref();
-    if name_changed && !name_fits(effective_name, parsed.create_group_count) {
-        return Err(Fallback("group_category validation error (name)"));
+    let mut errors = vec![];
+    if name_changed || effective_name.trim().is_empty() {
+        let e = name_error(pool, &ctx, effective_name, cat.non_collaborative, parsed.create_group_count, cat.id).await?;
+        errors.extend(e.map(|e| ("name", e)));
     }
-    if !cat.non_collaborative && parsed.name.is_some() && parsed.name.as_deref() != cat.name.as_deref() {
-        let reserved = match &ctx {
-            ContextObj::Course(_) => matches!(effective_name, "Student Groups" | "Imported Groups"),
-            ContextObj::Account(_) => matches!(effective_name, "Communities" | "Imported Groups"),
-        };
-        if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), effective_name, cat.id).await? {
-            return Err(Fallback("group_category validation error (reserved/duplicate name)"));
+    if parsed.group_limit.is_some_and(|l| l <= 1) {
+        errors.push(("group_limit", GROUP_LIMIT_ERROR.to_string()));
+    }
+    if parsed.self_signup.is_some() && parsed.self_signup != cat.self_signup {
+        if ctx.as_course().is_none() && cat.role.as_deref() != Some("communities") {
+            errors.push(("enable_self_signup", SELF_SIGNUP_ERROR.to_string()));
+        } else if let ContextObj::Course(course) = &ctx
+            && parsed.self_signup.as_deref() == Some("restricted")
+            && gdb::category_has_heterogenous_group(pool, cat.id, course.id).await?
+        {
+            errors.push((
+                "restrict_self_signup",
+                "Can't restrict self-signup while a mixed-section group exists in the category".to_string(),
+            ));
         }
+    }
+    if !errors.is_empty() {
+        let res = super::validation_errors(&call, &errors);
+        return Ok(match web_mode {
+            Some((_, xhr)) => finish_web_resp(res, xhr),
+            None => res,
+        });
     }
 
     if parsed.create_group_count.is_some() && gdb::category_has_active_group_discussions(pool, cat.id).await? {
@@ -1305,12 +1308,7 @@ async fn destroy_action(
         Ok(c) => c,
         Err(res) => return Ok(if let Some((_, xhr)) = web_mode { finish_web_resp(res, xhr) } else { res }),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -1745,10 +1743,11 @@ pub async fn clone_with_name(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| clone_with_name_action(call, cat_id, lang)).await
+    let xhr = req_is_xhr(&req);
+    api::serve_json(app, req, move |call| clone_with_name_action(call, cat_id, lang, xhr)).await
 }
 
-async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>, xhr: bool) -> Outcome {
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -1756,12 +1755,7 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -1775,17 +1769,23 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
     }
 
     let name = call.params.get("name").unwrap_or("");
-    if name.trim().is_empty() || name.chars().count() > 255 {
-        return Err(Fallback("clone_with_name validation error (name)"));
+    if cat.self_signup.is_some() && ctx.as_course().is_none() {
+        // validating a copied self_signup calls `communities_for`, which may create the category
+        return Err(Fallback("clone_with_name account category with self_signup"));
     }
-    if !cat.non_collaborative {
-        let reserved = match &ctx {
-            ContextObj::Course(_) => matches!(name, "Student Groups" | "Imported Groups"),
-            ContextObj::Account(_) => matches!(name, "Communities" | "Imported Groups"),
-        };
-        if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), name, 0).await? {
-            return Err(Fallback("clone_with_name validation error (duplicate/reserved)"));
-        }
+    // `group_category.dup` saved: validations of a new record, in the model's order
+    let mut errors = vec![];
+    if cat.non_collaborative && gdb::count_course_diff_tags(pool, ctx.id()).await? >= 40 {
+        errors.push(("base", "You have reached the tag limit for this course".to_string()));
+    }
+    if let Some(e) = name_error(pool, &ctx, name, cat.non_collaborative, None, 0).await? {
+        errors.push(("name", e));
+    }
+    if cat.group_limit.is_some_and(|l| l <= 1) {
+        errors.push(("group_limit", GROUP_LIMIT_ERROR.to_string()));
+    }
+    if !errors.is_empty() {
+        return Ok(super::validation_errors(&call, &errors));
     }
 
     let groups = gdb::list_category_groups(pool, cat.id).await?;
@@ -1880,12 +1880,8 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
     tx.commit().await?;
 
     // Rails `render json: new_group_category` wraps with `{"group_category": {...}}`
-    let mut res = call.json(json!({ "group_category": category_attributes_json(&new_cat) }));
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    res.headers_mut()
-        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    Ok(res)
+    let res = call.json(json!({ "group_category": category_attributes_json(&new_cat) }));
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
 }
 
 pub async fn assign_unassigned_members(
@@ -1905,12 +1901,7 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let ctx = super::category_context(&call, &cat).await?;
     check_context_english(&call, &ctx).await?;
     let me = viewer_id(&call).expect("require_user");
 
@@ -2010,15 +2001,10 @@ async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-        return Err(Fallback("group category without context"));
-    };
-    if ct != "Course" {
+    let ctx = super::category_context(&call, &cat).await?;
+    if ctx.as_course().is_none() {
         return Err(Fallback("group_category export for non-Course"));
     }
-    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
     check_context_english(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -2037,11 +2023,11 @@ async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(csv_text_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
-    let sections: HashMap<i64, String> = gdb::course_section_names(pool, cid)
+    let sections: HashMap<i64, String> = gdb::course_section_names(pool, ctx.id())
         .await?
         .into_iter()
         .collect();
-    let students = gdb::export_course_students(pool, cid).await?;
+    let students = gdb::export_course_students(pool, ctx.id()).await?;
     let gms = gdb::export_category_memberships(pool, cat.id).await?;
     let groups_exist = !gms.is_empty();
     let gms_by_user: HashMap<i64, _> = gms.into_iter().map(|gm| (gm.user_id, gm)).collect();
@@ -2390,8 +2376,12 @@ async fn serve_import(app: AppState, req: Request, target: ImportTarget) -> Resp
             .await;
         };
         let raw_bytes = bytes.clone();
-        // Hand empty body to serve_json so CSV bytes aren't parsed as form-urlencoded
-        let req = Request::from_parts(parts, axum::body::Body::empty());
+        // Only a form body is params (as in Rails); a CSV body is not.
+        let form = content_type_hdr
+            .to_ascii_lowercase()
+            .starts_with("application/x-www-form-urlencoded");
+        let body = if form { axum::body::Body::from(bytes) } else { axum::body::Body::empty() };
+        let req = Request::from_parts(parts, body);
         api::serve(app, req, move |call| {
             import_action(call, target, lang, None, Some(raw_bytes), content_type_hdr)
         })
@@ -2419,12 +2409,7 @@ async fn import_action(
                 Ok(c) => c,
                 Err(res) => return Ok(res),
             };
-            let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
-                return Err(Fallback("group category without context"));
-            };
-            let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
-                return Ok(call.error(ApiError::NotFound));
-            };
+            let ctx = super::category_context(&call, &cat).await?;
             check_context_english(&call, &ctx).await?;
             let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
             let allowed = perm
