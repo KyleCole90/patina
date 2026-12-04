@@ -326,6 +326,41 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     Ok(no_content())
 }
 
+/// `GradingPeriod`'s validations, in the model's order.
+fn period_errors(
+    title: Option<&str>,
+    start_date: Option<NaiveDateTime>,
+    end_date: Option<NaiveDateTime>,
+    close_date: Option<NaiveDateTime>,
+    overlaps: bool,
+) -> Vec<crate::api::error::RecordError<'static>> {
+    const BLANK: &str = "can't be blank";
+    let mut errors = vec![];
+    if title.is_none_or(|t| t.trim().is_empty()) {
+        errors.push(("title", BLANK, "blank"));
+    }
+    for (attr, v) in [("start_date", start_date), ("end_date", end_date), ("close_date", close_date)] {
+        if v.is_none() {
+            errors.push((attr, BLANK, "blank"));
+        }
+    }
+    if let (Some(s), Some(e)) = (start_date, end_date)
+        && e < s
+    {
+        errors.push(("end_date", "must be after start date", "must be after start date"));
+    }
+    if let (Some(c), Some(e)) = (close_date, end_date)
+        && c < e
+    {
+        errors.push(("close_date", "must be on or after end date", "must be on or after end date"));
+    }
+    if overlaps {
+        const OVERLAP: &str = "Grading period cannot overlap with existing grading periods in group";
+        errors.push(("base", OVERLAP, OVERLAP));
+    }
+    errors
+}
+
 /// Find an active period belonging directly to `ctx` (`inherit: false`).
 async fn find_own_period(pool: &canvas_db::PgPool, ctx: &Context, raw_id: &str) -> Result<Option<(Period, Group)>, Fallback> {
     let id = crate::api::paginate::ruby_to_i(raw_id);
@@ -368,35 +403,41 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
         None => p.title.clone(),
     };
     let start_date = match p_map.get("start_date") {
-        Some(v) => parse_utc(Some(v))?.ok_or(Fallback("blank start_date"))?,
-        None => p.start_date,
+        Some(v) => parse_utc(Some(v))?,
+        None => Some(p.start_date),
     };
     let end_date = match p_map.get("end_date") {
-        Some(v) => parse_utc(Some(v))?.ok_or(Fallback("blank end_date"))?,
-        None => p.end_date,
+        Some(v) => parse_utc(Some(v))?,
+        None => Some(p.end_date),
     };
+    // `adjust_close_date_for_course_period`, then `ensure_close_date`
     let close_date = if g.course_id.is_some() {
         end_date
     } else {
         match p_map.get("close_date") {
-            Some(v) => parse_utc(Some(v))?.unwrap_or(end_date),
-            None => p.close_date.unwrap_or(end_date),
+            Some(v) => parse_utc(Some(v))?.or(end_date),
+            None => p.close_date.or(end_date),
         }
     };
     let weight = match p_map.get("weight") {
         Some(v) => opt_float(Some(v))?.flatten(),
         None => p.weight,
     };
-    if title.as_deref().is_none_or(|t| t.trim().is_empty()) || end_date < start_date || close_date < end_date {
-        return Err(Fallback("grading period validation error"));
-    }
     let siblings = rows::group_active_periods(pool, g.id).await?;
-    let overlaps = siblings.iter().filter(|s| s.id != p.id).any(|s| {
-        trunc_min(s.end_date) > trunc_min(start_date) && trunc_min(s.start_date) < trunc_min(end_date)
-    });
-    if overlaps {
-        return Err(Fallback("grading period overlap validation"));
+    let overlaps = match (start_date, end_date) {
+        (Some(start), Some(end)) => siblings.iter().filter(|s| s.id != p.id).any(|s| {
+            trunc_min(s.end_date) > trunc_min(start) && trunc_min(s.start_date) < trunc_min(end)
+        }),
+        _ => false,
+    };
+    let errors = period_errors(title.as_deref(), start_date, end_date, close_date, overlaps);
+    if !errors.is_empty() {
+        let body = crate::api::error::record_errors(&errors);
+        return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, body)));
     }
+    let (Some(start_date), Some(end_date), Some(close_date)) = (start_date, end_date, close_date) else {
+        unreachable!("period_errors requires the dates");
+    };
     let dates_changed = start_date != p.start_date || end_date != p.end_date;
     let weight_changed = g.weighted == Some(true) && weight != p.weight;
     let shard = canvas_db::default_shard_id(pool).await?;
@@ -490,10 +531,10 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
     let existing = rows::group_active_periods(pool, g.id).await?;
     struct Entry {
         id: Option<i64>,
-        title: String,
-        start_date: NaiveDateTime,
-        end_date: NaiveDateTime,
-        close_date: NaiveDateTime,
+        title: Option<String>,
+        start_date: Option<NaiveDateTime>,
+        end_date: Option<NaiveDateTime>,
+        close_date: Option<NaiveDateTime>,
         weight: Option<f64>,
         dates_or_state_changed: bool,
         weight_changed: bool,
@@ -516,83 +557,92 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
         if pid.is_some() && !rights.update {
             return Ok(unauthorized(call));
         }
-        if let Some(id) = pid {
-            let Some(old) = existing.iter().find(|p| p.id == id) else {
-                return Ok(call.error(ApiError::NotFound));
-            };
-            let title = match opt_string(m.get("title"))? {
-                Some(Some(t)) => t,
-                Some(None) => return Err(Fallback("grading period validation error")),
-                None => old.title.clone().unwrap_or_default(),
-            };
-            let start_date = match m.get("start_date") {
-                Some(v) => parse_utc(Some(v))?.ok_or(Fallback("grading period validation error"))?,
-                None => old.start_date,
-            };
-            let end_date = match m.get("end_date") {
-                Some(v) => parse_utc(Some(v))?.ok_or(Fallback("grading period validation error"))?,
-                None => old.end_date,
-            };
-            let close_date = match m.get("close_date") {
-                Some(v) => parse_utc(Some(v))?.unwrap_or(end_date),
-                None => old.close_date.unwrap_or(end_date),
-            };
-            let weight = match m.get("weight") {
-                Some(v) => opt_float(Some(v))?.flatten(),
-                None => old.weight,
-            };
-            if title.trim().is_empty() || end_date < start_date || close_date < end_date {
-                return Err(Fallback("grading period validation error"));
-            }
-            let dates_or_state_changed = start_date != old.start_date || end_date != old.end_date;
-            let weight_changed = g.weighted == Some(true) && weight != old.weight;
-            entries.push(Entry {
-                id: Some(id),
-                title,
-                start_date,
-                end_date,
-                close_date,
-                weight,
-                dates_or_state_changed,
-                weight_changed,
-            });
-        } else {
-            let title = opt_string(m.get("title"))?.flatten().unwrap_or_default();
-            let start_date = parse_utc(m.get("start_date"))?.ok_or(Fallback("grading period validation error"))?;
-            let end_date = parse_utc(m.get("end_date"))?.ok_or(Fallback("grading period validation error"))?;
-            let close_date = parse_utc(m.get("close_date"))?.unwrap_or(end_date);
-            let weight = opt_float(m.get("weight"))?.flatten();
-            if title.trim().is_empty() || end_date < start_date || close_date < end_date {
-                return Err(Fallback("grading period validation error"));
-            }
-            entries.push(Entry {
-                id: None,
-                title,
-                start_date,
-                end_date,
-                close_date,
-                weight,
-                dates_or_state_changed: true,
-                weight_changed: false,
-            });
-        }
+        let old = match pid {
+            Some(id) => match existing.iter().find(|p| p.id == id) {
+                Some(old) => Some(old),
+                None => return Ok(call.error(ApiError::NotFound)),
+            },
+            None => None,
+        };
+        let title = match opt_string(m.get("title"))? {
+            Some(t) => t,
+            None => old.and_then(|o| o.title.clone()),
+        };
+        let start_date = match m.get("start_date") {
+            Some(v) => parse_utc(Some(v))?,
+            None => old.map(|o| o.start_date),
+        };
+        let end_date = match m.get("end_date") {
+            Some(v) => parse_utc(Some(v))?,
+            None => old.map(|o| o.end_date),
+        };
+        // `ensure_close_date`
+        let close_date = match m.get("close_date") {
+            Some(v) => parse_utc(Some(v))?.or(end_date),
+            None => old.and_then(|o| o.close_date).or(end_date),
+        };
+        let weight = match m.get("weight") {
+            Some(v) => opt_float(Some(v))?.flatten(),
+            None => old.and_then(|o| o.weight),
+        };
+        let (dates_or_state_changed, weight_changed) = match old {
+            Some(o) => (
+                start_date != Some(o.start_date) || end_date != Some(o.end_date),
+                g.weighted == Some(true) && weight != o.weight,
+            ),
+            None => (true, false),
+        };
+        entries.push(Entry {
+            id: pid,
+            title,
+            start_date,
+            end_date,
+            close_date,
+            weight,
+            dates_or_state_changed,
+            weight_changed,
+        });
     }
-    // Check overlaps among submitted entries (mirrors no_overlapping_for_new_periods_validation_errors)
+    // `no_overlapping_for_new_periods_validation_errors`: sorts by start_date
+    // and compares neighbours' minutes, which raises on a missing date
+    if entries.len() > 1 && entries.iter().any(|e| e.start_date.is_none() || e.end_date.is_none()) {
+        return Err(Fallback("grading period validation error (batch date missing)"));
+    }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].start_date);
+    let mut flagged = vec![];
     for pair in order.windows(2) {
-        if trunc_min(entries[pair[1]].start_date) < trunc_min(entries[pair[0]].end_date) {
-            return Err(Fallback("grading period overlap validation"));
+        let (first, second) = (&entries[pair[0]], &entries[pair[1]]);
+        if second.start_date.map(trunc_min) < first.end_date.map(trunc_min) {
+            flagged.push(pair[1]);
         }
     }
-    if entries.len() == 1 {
-        let e = &entries[0];
-        let overlaps = existing.iter().filter(|s| Some(s.id) != e.id).any(|s| {
-            trunc_min(s.end_date) > trunc_min(e.start_date) && trunc_min(s.start_date) < trunc_min(e.end_date)
-        });
-        if overlaps {
-            return Err(Fallback("grading period overlap validation"));
+    // the pair check skips the model's own overlap validation, so it runs
+    // only for a lone period
+    let model_errors = |e: &Entry| {
+        let overlaps = entries.len() == 1
+            && match (e.start_date, e.end_date) {
+                (Some(start), Some(end)) => existing.iter().filter(|s| Some(s.id) != e.id).any(|s| {
+                    trunc_min(s.end_date) > trunc_min(start) && trunc_min(s.start_date) < trunc_min(end)
+                }),
+                _ => false,
+            };
+        period_errors(e.title.as_deref(), e.start_date, e.end_date, e.close_date, overlaps)
+    };
+    // `validation_errors` reruns `invalid?` on every period, which clears the
+    // pair check's errors from the same `errors` objects before rendering
+    let mut listed: Vec<serde_json::Value> = flagged
+        .iter()
+        .map(|&i| crate::api::error::record_errors(&model_errors(&entries[i])))
+        .collect();
+    for e in &entries {
+        let errs = model_errors(e);
+        if !errs.is_empty() {
+            listed.push(crate::api::error::record_errors(&errs));
         }
+    }
+    if !listed.is_empty() {
+        return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": listed }))));
     }
     let root_account_id = rows::group_root_account_id(pool, g.id).await?;
     let shard = canvas_db::default_shard_id(pool).await?;
@@ -603,9 +653,15 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
     let mut tx = pool.begin().await?;
     let mut saved = Vec::with_capacity(entries.len());
     for e in entries {
+        // `period_errors` found every one of these present
+        let (Some(title), Some(start_date), Some(end_date), Some(close_date)) =
+            (e.title.as_deref(), e.start_date, e.end_date, e.close_date)
+        else {
+            unreachable!("validated above");
+        };
         let p = match e.id {
-            Some(id) => rows::update_period(&mut *tx, id, Some(&e.title), e.start_date, e.end_date, e.close_date, e.weight, now).await?,
-            None => rows::insert_period(&mut *tx, g.id, root_account_id, &e.title, e.start_date, e.end_date, e.close_date, e.weight, now).await?,
+            Some(id) => rows::update_period(&mut *tx, id, Some(title), start_date, end_date, close_date, e.weight, now).await?,
+            None => rows::insert_period(&mut *tx, g.id, root_account_id, title, start_date, end_date, close_date, e.weight, now).await?,
         };
         if e.dates_or_state_changed || e.weight_changed {
             for &tid in &active_terms {
