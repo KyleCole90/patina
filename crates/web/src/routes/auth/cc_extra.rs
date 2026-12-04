@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::auth_rows::{self as db, AuthCommChannelRow};
 use canvas_db::comm_channels_extra::{self as cdb, BulkFilter, BulkKind};
 use canvas_policy::ids::{AccountId, UserId};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::communication_channels::{
@@ -25,6 +25,8 @@ use super::{
     resolve_user_id,
 };
 use crate::AppState;
+use crate::page::env_helpers::iso8601_in;
+use crate::routes::calendar::tz::CalTz;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::auth::login_redirect::no_cache;
 
@@ -367,17 +369,16 @@ async fn resolve_account_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallb
     Ok(acct.map(|a| a.id))
 }
 
-fn parse_bulk_ts(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+/// `Time.zone.parse(after) if after` (`CommunicationChannel::BulkActions`),
+/// compared at the microseconds Rails quotes.
+fn parse_bulk_ts(call: &Call, zone: &CalTz, raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(s) = raw else {
         return Ok(None);
     };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(Some(ndt));
-    }
-    Err(Fallback("bulk communication_channels time parse"))
+    // `CommunicationChannelsController` has no `get_context`
+    crate::after_write::note_no_context();
+    let t = crate::time_parse::zone_parse(zone, s, call.ctx.clock.now_naive())?;
+    Ok(t.and_then(|t| t.with_nanosecond(t.nanosecond() / 1000 * 1000)))
 }
 
 fn path_description<'a>(path_type: &str, path: &'a str) -> &'a str {
@@ -435,8 +436,9 @@ async fn bulk_report_action(
         return Ok(call.error(ApiError::Unauthorized));
     }
 
-    let after = parse_bulk_ts(call.params.get("after"))?;
-    let before = parse_bulk_ts(call.params.get("before"))?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let after = parse_bulk_ts(&call, &zone, call.params.get("after"))?;
+    let before = parse_bulk_ts(&call, &zone, call.params.get("before"))?;
     let pattern_owned = call
         .params
         .get("pattern")
@@ -507,13 +509,13 @@ async fn bulk_report_action(
             let pdesc = path_description(eff_type, &r.path);
             match kind {
                 BulkKind::Bounced => {
-                    let bounce_at = r.last_bounce_at.map(fmt_time).unwrap_or_default();
+                    let bounce_at = r.last_bounce_at.map(|t| iso8601_in(&zone, t)).unwrap_or_default();
                     let summary = extract_bounce_summary(r.last_bounce_details.as_deref());
                     let summary_s = summary.as_str().unwrap_or("");
                     write_csv_row(&mut out, &[&uid, uname, &cid, eff_type, pdesc, &bounce_at, summary_s]);
                 }
                 BulkKind::Unconfirmed => {
-                    let created = fmt_time(r.created_at);
+                    let created = iso8601_in(&zone, r.created_at);
                     write_csv_row(&mut out, &[&uid, uname, &cid, eff_type, pdesc, &created]);
                 }
             }
@@ -538,7 +540,7 @@ async fn bulk_report_action(
             let pdesc = path_description(eff_type, &r.path);
             let row_vals = match kind {
                 BulkKind::Bounced => {
-                    let bounce_at = fmt_time_opt(r.last_bounce_at);
+                    let bounce_at = json!(r.last_bounce_at.map(|t| iso8601_in(&zone, t)));
                     let summary = extract_bounce_summary(r.last_bounce_details.as_deref());
                     json!([
                         r.user_id.to_string(),
@@ -557,7 +559,7 @@ async fn bulk_report_action(
                         r.id.to_string(),
                         eff_type,
                         pdesc,
-                        fmt_time(r.created_at),
+                        iso8601_in(&zone, r.created_at),
                     ])
                 }
             };
@@ -588,8 +590,9 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let after = parse_bulk_ts(call.params.get("after"))?;
-    let before = parse_bulk_ts(call.params.get("before"))?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let after = parse_bulk_ts(&call, &zone, call.params.get("after"))?;
+    let before = parse_bulk_ts(&call, &zone, call.params.get("before"))?;
     let raw_pattern = call.params.get("pattern").filter(|s| !s.is_empty());
     let pattern_owned = raw_pattern.map(|s| s.replace('*', "%"));
     let path_type = call.params.get("path_type").filter(|s| !s.is_empty());
