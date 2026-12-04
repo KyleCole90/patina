@@ -119,7 +119,7 @@ impl<'a> Env<'a> {
     fn local_id(&self, raw: &str) -> Result<i64, Fallback> {
         let id = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
         if id.shard() != 0 && id.shard() != self.shard {
-            return Err(Fallback("cross-shard id"));
+            return Ok(id.0);
         }
         Ok(id.local())
     }

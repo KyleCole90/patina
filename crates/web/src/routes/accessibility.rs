@@ -142,9 +142,6 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
 
     // require_context: `api_find(Course.active, params[:course_id])`
     let id = GlobalId::parse(&x.course).ok_or(Fallback("api_find with a non-numeric id"))?;
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let env = Env {
         pool,
@@ -575,9 +572,6 @@ fn param_i64(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
                 return Ok(None);
             }
             let id = GlobalId::parse(s).ok_or(Fallback("non-numeric accessibility id"))?;
-            if id.shard() != 0 {
-                return Err(Fallback("cross-shard id"));
-            }
             Ok(Some(id.0))
         }
         Some(Param::Num(n)) => n.parse::<i64>().map(Some).map_err(|_| Fallback("non-numeric accessibility id")),
@@ -593,9 +587,6 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
         return head(&x, StatusCode::BAD_REQUEST);
     };
     let issue_id = GlobalId::parse(raw_issue).ok_or(Fallback("non-numeric issue_id"))?;
-    if issue_id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let Some(issue) = db::find_issue_by_id(c.env.pool, issue_id.0).await? else {
         return Err(Fallback("preview issue not found"));
     };
@@ -705,9 +696,6 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
     }
 
     let issue_id = GlobalId::parse(&raw_id).ok_or(Fallback("non-numeric issue id"))?;
-    if issue_id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let Some(issue) = db::find_course_issue(c.env.pool, c.course, issue_id.0).await? else {
         return Err(Fallback("issue not found"));
     };
@@ -898,9 +886,6 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
             .id,
         raw => {
             let gid = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard id"));
-            }
             gid.0
         }
     };

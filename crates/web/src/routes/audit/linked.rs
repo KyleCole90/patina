@@ -112,10 +112,7 @@ pub fn parse_api_id(raw: &str) -> Result<ApiId, Fallback> {
     }
     if !s.is_empty() && s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()) {
         if let Some(gid) = GlobalId::parse(s) {
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard id"));
-            }
-            return Ok(ApiId::Numeric(gid.local()));
+            return Ok(ApiId::Numeric(gid.0));
         }
     }
     Ok(ApiId::Invalid)
@@ -125,10 +122,7 @@ pub fn parse_api_id(raw: &str) -> Result<ApiId, Fallback> {
 /// Matches Ruby's `param.to_i` behavior for non-cross-shard IDs: negative or non-numeric -> `None` (404).
 pub fn parse_ar_find_id(raw: &str) -> Result<Option<i64>, Fallback> {
     if let Some(gid) = GlobalId::parse(raw.trim()) {
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard id"));
-        }
-        return Ok(Some(gid.local()));
+        return Ok(Some(gid.0));
     }
     // `String#to_i`: negative or non-numeric never matches a positive bigint PK.
     let n = crate::api::paginate::ruby_to_i(raw);

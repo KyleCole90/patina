@@ -427,9 +427,6 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
         return Err(Fallback("sis or special id lookup"));
     }
     let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(id.0)
 }
 

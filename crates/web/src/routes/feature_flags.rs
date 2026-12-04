@@ -135,9 +135,6 @@ async fn load_context<'a>(
             let Some(id) = GlobalId::parse(raw) else {
                 return Err(Fallback("api_find with a non-numeric id"));
             };
-            if id.shard() != 0 {
-                return Err(Fallback("cross-shard id"));
-            }
             match scope {
                 Scope::Account => ContextRef::Account(id.0),
                 Scope::Course => ContextRef::Course(id.0),

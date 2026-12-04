@@ -547,9 +547,6 @@ pub(super) fn strip_json(raw: &str) -> &str {
 /// Parse a local-shard numeric global ID; non-numeric or cross-shard IDs fall back to Rails.
 pub(super) fn parse_id(raw: &str, _what: &'static str) -> Result<i64, Fallback> {
     let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(id.0)
 }
 

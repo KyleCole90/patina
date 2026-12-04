@@ -188,9 +188,6 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
 /// Parse a local integer ID (falling back on cross-shard or SIS/non-numeric IDs).
 pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
     let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(id.0)
 }
 

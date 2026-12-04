@@ -44,9 +44,6 @@ pub fn parse_id(raw: &str) -> Result<Option<i64>, Fallback> {
     let Some(gid) = GlobalId::parse(s) else {
         return Ok(None);
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(Some(gid.0))
 }
 

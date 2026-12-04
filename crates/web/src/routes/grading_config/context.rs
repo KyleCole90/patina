@@ -132,9 +132,6 @@ pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option
     let Some(id) = GlobalId::parse(raw) else {
         return Err(Fallback("api_find with a non-numeric id"));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
     match which {

@@ -552,7 +552,7 @@ pub(self) async fn local_id(call: &Call, raw: &str) -> Result<i64, Fallback> {
     };
     let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
     if id.shard() != 0 && id.shard() != shard {
-        return Err(Fallback("cross-shard id"));
+        return Ok(id.0);
     }
     Ok(id.local())
 }

@@ -325,9 +325,6 @@ pub(crate) fn parse_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
     let Some(id) = GlobalId::parse(clean) else {
         return Err(Fallback(what));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(id.0)
 }
 

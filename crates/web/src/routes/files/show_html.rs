@@ -23,7 +23,13 @@ pub(super) async fn course_file_show_html(
     Path((cid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| show_page(r, cid, fid)).await
+    let origin = req.headers().get(axum::http::header::ORIGIN).cloned();
+    let mut res = page::serve(app, req, move |r| show_page(r, cid, fid)).await;
+    // `open_limited_cors` runs before the action
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
+    }
+    res
 }
 
 /// `GET /users/:user_id/files/:id` as HTML, for the owner.
@@ -32,7 +38,13 @@ pub(super) async fn user_file_show_html(
     Path((uid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| show_page_in(r, Owner::User, uid, fid)).await
+    let origin = req.headers().get(axum::http::header::ORIGIN).cloned();
+    let mut res = page::serve(app, req, move |r| show_page_in(r, Owner::User, uid, fid)).await;
+    // `open_limited_cors` runs before the action
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        super::apply_limited_cors(res.headers_mut(), origin.as_ref());
+    }
+    res
 }
 
 #[derive(Clone, Copy, PartialEq)]

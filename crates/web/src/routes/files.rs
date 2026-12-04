@@ -739,6 +739,7 @@ fn parse_numeric_id(raw: &str) -> Result<i64, Fallback> {
     let Some(id) = GlobalId::parse(raw) else {
         return Err(Fallback("non-numeric id"));
     };
+    // a missing file's 404 page lacks the course nav Rails renders
     if id.shard() != 0 {
         return Err(Fallback("cross-shard id"));
     }
@@ -5050,7 +5051,7 @@ async fn files_icon_metadata(
 // 3. File Download (`GET /*/files/:file_id/download`)
 // ===========================================================================
 
-fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Option<&HeaderValue>) {
+pub(super) fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Option<&HeaderValue>) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         origin.cloned().unwrap_or_else(|| HeaderValue::from_static("")),

@@ -1662,9 +1662,6 @@ pub(crate) fn strip_json_ext(raw: &str) -> &str {
 pub(crate) fn parse_local_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
     let s = strip_json_ext(raw);
     let id = GlobalId::parse(s).ok_or(Fallback(what))?;
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(id.0)
 }
 

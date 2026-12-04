@@ -330,10 +330,7 @@ pub fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
     let Some(gid) = GlobalId::parse(clean) else {
         return Ok(None);
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
-    Ok(Some(gid.local()))
+    Ok(Some(gid.0))
 }
 
 /// `api_find(User, raw)`: `"self"` -> current_user, numeric -> active user row.

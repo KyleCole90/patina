@@ -608,9 +608,6 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
     let Some(id) = GlobalId::parse(raw) else {
         return Err(Fallback("api_find with a non-numeric id"));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(Some(id.0))
 }
 

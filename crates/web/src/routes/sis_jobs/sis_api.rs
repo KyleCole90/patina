@@ -90,9 +90,6 @@ async fn find_sis_course(call: &Call, raw: &str) -> Result<Result<SisCourseRow, 
             let Some(id) = GlobalId::parse(s) else {
                 return Err(Fallback("api_find course with non-numeric id"));
             };
-            if id.shard() != 0 {
-                return Err(Fallback("cross-shard id"));
-            }
             db::find_sis_course(pool, id.0).await?
         }
     };

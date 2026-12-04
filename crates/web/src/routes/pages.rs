@@ -467,9 +467,6 @@ pub(crate) async fn load_context(
     let Some(id) = GlobalId::parse(raw_id) else {
         return Err(Fallback("api_find with a non-numeric id"));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let pool = call.ctx.app.db.default_pool();
     if call.ctx.login.is_none() {
         // `before_action :require_user` runs before `require_context` and `require_wiki_page`

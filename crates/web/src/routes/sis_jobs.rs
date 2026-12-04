@@ -138,9 +138,6 @@ pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
     let Some(id) = GlobalId::parse(clean) else {
         return Err(Fallback("non-numeric id"));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(id.0)
 }
 
@@ -290,9 +287,6 @@ pub(crate) async fn find_sis_account(call: &Call, raw: &str) -> Result<Result<Si
             let Some(id) = GlobalId::parse(s) else {
                 return Err(Fallback("api_find account with non-numeric id"));
             };
-            if id.shard() != 0 {
-                return Err(Fallback("cross-shard id"));
-            }
             db::find_sis_account(pool, id.0).await?
         }
     };
