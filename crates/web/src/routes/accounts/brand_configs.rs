@@ -11,10 +11,11 @@
 //! Configs with a parent (a branded parent account), image uploads and
 //! sanitized textarea values stay in Rails too.
 
+use crate::page::error_pages::ErrorAt;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
-use canvas_core::id::{GlobalId, IDS_PER_SHARD};
+use canvas_core::id::IDS_PER_SHARD;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::brand_configs_rows as bdb;
 use canvas_jobs::ruby::{self, RubyValue};
@@ -78,21 +79,25 @@ fn esc(s: &str) -> String {
 /// `require_account_context`, `require_account_management` and
 /// `require_account_branding` for the HTML pages.
 async fn page_gate(req: &Req, shell: &Shell, raw: &str) -> Result<(AccountShell, canvas_db::accounts_rows::AccountRow), Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    // `require_account_context`: `api_find(Account.active, id)`
     let account_id = if raw == "self" {
         shell.root.id
     } else {
-        let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric account_id"))?;
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard account_id"));
+        let pool = req.ctx.app.db.default_pool();
+        match crate::api::find::plain_id(raw)? {
+            Some(id) if canvas_db::accounts_rows::find_account(pool, id).await?.is_some_and(|a| a.workflow_state != "deleted") => id,
+            _ => return Err(Fallback::not_found_at(ErrorAt::default())),
         }
-        gid.0
     };
     if account_id == shell.site_admin {
         return Err(Fallback("brand_configs on site_admin"));
     }
     let ctx = AccountShell::load(req, shell, account_id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
-        return Err(Fallback("brand_configs unauthorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account_id, None) }));
     }
     let pool = req.ctx.app.db.default_pool();
     let account = canvas_db::accounts_rows::find_account(pool, account_id)
@@ -259,9 +264,13 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
 /// The account, after `require_account_management` and (unless `destroy`)
 /// `require_account_branding`.
 async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<canvas_db::accounts_rows::AccountRow, Fallback> {
+    // `require_user` answers before `require_account_context`
+    if call.ctx.login.is_none() {
+        return Err(Fallback("brand_configs without a login"));
+    }
     let account = match resolve_account(call, raw).await? {
         Ok(a) => a,
-        Err(_) => return Err(Fallback("brand_configs account not found")),
+        Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
     };
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
@@ -276,7 +285,7 @@ async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<canvas_db::
     };
     let mut perm = Perm::load(call, &scope).await?;
     if !perm.ask(|p| p.grants(p.account(AccountId(account.id)), me.map(UserId), "manage_account_settings")).await? {
-        return Err(Fallback("brand_configs unauthorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
     }
     if branding {
         branding_allowed(pool, &account).await?;
