@@ -485,7 +485,7 @@ pub(crate) async fn render_unauthorized(
     let req = &req;
     let shell = Shell::load(req).await?;
     let mut res = match ctx {
-        None if no_context => gp::render_unauthorized_no_context(req, &shell, headers).await,
+        None if no_context => gp::render_unauthorized_no_context_in_tab(req, &shell, headers, tab).await,
         // bare `/files/:id/...`: `get_context` makes the viewer the context
         None => {
             let me = req.ctx.login.as_ref().map_or(0, |l| l.user.id);

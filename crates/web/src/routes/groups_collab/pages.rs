@@ -1258,6 +1258,17 @@ pub(crate) async fn render_unauthorized_no_context(
     unauthorized_page_inner(req, shell, headers, Box::new(|p| p), None, None, false, false).await
 }
 
+/// [`render_unauthorized_no_context`] for a controller that set `active_tab`
+/// (`files#show` for a quiz submission's file).
+pub(crate) async fn render_unauthorized_no_context_in_tab(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    unauthorized_page_inner(req, shell, headers, Box::new(|p| p), None, active_tab, false, false).await
+}
+
 /// [`render_unauthorized_no_context`] with `@unauthorized_message` set
 /// (`reject_student_view_student`'s message, say).
 pub(crate) async fn render_unauthorized_message(

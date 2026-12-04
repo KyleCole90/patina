@@ -45,6 +45,7 @@ mod w16_b2_folders;
 mod w16_b2_more;
 mod fuc_tail;
 mod account_files;
+mod ctx_files;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -52,6 +53,7 @@ use crate::{AppState, Source};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(ctx_files::routes())
         // rce_next_spec's `<img src='some/image'/>`, resolved at the root or
         // against a page path: no route, so Rails' routing 404
         .route("/some/image", ported(get(super::chrome::routing_not_found_route)))

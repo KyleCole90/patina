@@ -1,0 +1,336 @@
+//! `FilesController` under the contexts no other route covers:
+//! `/assessment_questions/:id/files...` (`get_context` finds the question),
+//! `/quizzes/quiz_submissions/:id/files...` and
+//! `/quiz_statistics/:id/files/:file_id/download` (no `get_context` branch,
+//! so `@context` is nil), and `/assignments/:id/files/:id/download` (the
+//! path starts with `/assignments`, so `@context` is the viewer, exactly as
+//! on `/files/:id/download`).
+//!
+//! With `@context` nil, `require_context` raises `RecordNotFound` ("Context
+//! is required") and `show` reads the file by id alone, as `/files/:id`
+//! does for nobody logged in. A question's own pages render in the
+//! question's context; those go to Rails.
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::HeaderValue;
+use axum::http::header;
+use axum::response::Response;
+use axum::routing::{get, post};
+use canvas_db::files_store as fdb;
+
+use super::{Outcome, file_download_with_cors, full_path_of, parse_numeric_id, render_unauthorized_marker};
+use crate::AppState;
+use crate::api::{self, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
+use crate::routes::ported;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // `POST .../files` is `action_not_found`'s
+        .route("/assessment_questions/{assessment_question_id}/files", get(|s, p, req| index(s, p, req, Kind::Question)))
+        .route("/assessment_questions/{assessment_question_id}/files/folder", ported(get(|s, p, req| react_files(s, p, req, Kind::Question))))
+        .route(
+            "/assessment_questions/{assessment_question_id}/files/folder/{*full_path}",
+            ported(get(|s, p: Path<(String, String)>, req| react_files(s, Path(p.0.0), req, Kind::Question))),
+        )
+        .route("/assessment_questions/{assessment_question_id}/files/search", ported(get(|s, p, req| react_files(s, p, req, Kind::Question))))
+        .route("/assessment_questions/{assessment_question_id}/files/quota", ported(get(|s, p, req| quota(s, p, req, Kind::Question))))
+        .route("/assessment_questions/{assessment_question_id}/files/reorder", ported(post(|s, p, req| reorder(s, p, req, Kind::Question))))
+        .route(
+            "/assessment_questions/{assessment_question_id}/files/{file_id}",
+            ported(
+                get(|s, p, req| show(s, p, req, Kind::Question, Show::Page))
+                    .put(|s, p, req| update(s, p, req, Kind::Question))
+                    .patch(|s, p, req| update(s, p, req, Kind::Question))
+                    .delete(|s, p, req| destroy(s, p, req, Kind::Question)),
+            ),
+        )
+        .route("/assessment_questions/{assessment_question_id}/files/{file_id}/download", ported(get(|s, p, req| show(s, p, req, Kind::Question, Show::Download))))
+        .route("/assessment_questions/{assessment_question_id}/files/{file_id}/preview", ported(get(|s, p, req| show(s, p, req, Kind::Question, Show::Download))))
+        .route("/assessment_questions/{assessment_question_id}/files/{file_id}/inline_view", ported(post(|s, p, req| show(s, p, req, Kind::Question, Show::Inline))))
+        .route("/assessment_questions/{assessment_question_id}/files/{file_id}/{*file_path}", ported(get(|s, p, req| show_relative(s, p, req, Kind::Question))))
+        // `POST .../files` is `action_not_found`'s
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files", get(|s, p, req| index(s, p, req, Kind::Nil)))
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/folder", ported(get(|s, p, req| react_files(s, p, req, Kind::Nil))))
+        .route(
+            "/quizzes/quiz_submissions/{quiz_submission_id}/files/folder/{*full_path}",
+            ported(get(|s, p: Path<(String, String)>, req| react_files(s, Path(p.0.0), req, Kind::Nil))),
+        )
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/search", ported(get(|s, p, req| react_files(s, p, req, Kind::Nil))))
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/quota", ported(get(|s, p, req| quota(s, p, req, Kind::Nil))))
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/reorder", ported(post(|s, p, req| reorder(s, p, req, Kind::Nil))))
+        .route(
+            "/quizzes/quiz_submissions/{quiz_submission_id}/files/{file_id}",
+            ported(
+                get(|s, p, req| show(s, p, req, Kind::Nil, Show::Page))
+                    .put(|s, p, req| update(s, p, req, Kind::Nil))
+                    .patch(|s, p, req| update(s, p, req, Kind::Nil))
+                    .delete(|s, p, req| destroy(s, p, req, Kind::Nil)),
+            ),
+        )
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/{file_id}/download", ported(get(|s, p, req| show(s, p, req, Kind::Nil, Show::Download))))
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/{file_id}/preview", ported(get(|s, p, req| show(s, p, req, Kind::Nil, Show::Download))))
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/{file_id}/inline_view", ported(post(|s, p, req| show(s, p, req, Kind::Nil, Show::Inline))))
+        .route("/quizzes/quiz_submissions/{quiz_submission_id}/files/{file_id}/{*file_path}", ported(get(|s, p, req| show_relative(s, p, req, Kind::Nil))))
+        .route("/assignments/{assignment_id}/files/{id}/download", ported(get(assignment_download)))
+        .route("/quiz_statistics/{quiz_statistics_id}/files/{file_id}/download", ported(get(quiz_statistics_download)))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// `@context` is the `AssessmentQuestion` (or `RecordNotFound`).
+    Question,
+    /// No `get_context` branch: `@context` stays nil.
+    Nil,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Show {
+    Page,
+    Download,
+    Inline,
+}
+
+fn is_json(req: &Request) -> bool {
+    crate::routes::inbox::wants_json(req)
+}
+
+/// `RecordNotFound` before `@context` is set: the 404 page with no context.
+fn not_found() -> Fallback {
+    Fallback::not_found_at(ErrorAt::default())
+}
+
+/// [`not_found`] in `show` and `show_relative`, which set `active_tab` first.
+fn not_found_in_tab() -> Fallback {
+    Fallback::not_found_at(ErrorAt { tab: Some("files"), ..ErrorAt::default() })
+}
+
+/// `require_user` (`redirect_to_login`): the login page, or a JSON 401.
+fn require_user(call: &Call, wants_json: bool) -> Option<Outcome> {
+    if call.ctx.login.is_some() {
+        return None;
+    }
+    if wants_json {
+        return Some(super::web_refuse(call, true, "files require_user"));
+    }
+    Some(Err(Fallback::unauthorized_at(ErrorAt { no_context: true, js_env_from_view: true, login_no_store: false, ..ErrorAt::default() })))
+}
+
+/// `api_find(AssessmentQuestion, params[:assessment_question_id])`.
+async fn question(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
+    let Ok(id) = parse_numeric_id(raw) else {
+        return Err(Fallback("assessment question non-numeric id"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    Ok(fdb::assessment_question_context(pool, id).await?.map(|_| id))
+}
+
+/// `require_context`: the question, or `RecordNotFound` (both kinds).
+async fn require_context(call: &Call, kind: Kind, raw: &str) -> Result<i64, Fallback> {
+    match kind {
+        Kind::Nil => Err(not_found()),
+        Kind::Question => question(call, raw).await?.ok_or_else(not_found),
+    }
+}
+
+/// `index`: `require_context`, then `react_files`, which answers 400 to a
+/// non-HTML format before its `authorized_action`.
+async fn index(State(app): State<AppState>, Path(raw): Path<String>, req: Request, kind: Kind) -> Response {
+    let json = is_json(&req);
+    api::serve(app, req, move |call| async move {
+        let aq = require_context(&call, kind, &raw).await?;
+        if json {
+            let res = (
+                axum::http::StatusCode::BAD_REQUEST,
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8")),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (header::PRAGMA, HeaderValue::from_static("no-cache")),
+                ],
+                "endpoint does not support json",
+            );
+            return Ok(axum::response::IntoResponse::into_response(res));
+        }
+        question_refusal(&call, aq)
+    })
+    .await
+}
+
+/// `react_files` (the route's format is always HTML): `require_context`,
+/// then `authorized_action(@context, :read_files...)`, which a question
+/// never grants.
+async fn react_files(State(app): State<AppState>, Path(raw): Path<String>, req: Request, kind: Kind) -> Response {
+    api::serve(app, req, move |call| async move {
+        let aq = require_context(&call, kind, &raw).await?;
+        question_refusal(&call, aq)
+    })
+    .await
+}
+
+/// `render_unauthorized_action` with the question as `@context`: the login
+/// page for nobody; the 401 page renders in the question's context.
+fn question_refusal(call: &Call, _aq: i64) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, login_no_store: true, ..ErrorAt::default() }));
+    }
+    Err(Fallback("files 401 page in an assessment question"))
+}
+
+/// `quota`: `require_user`, `require_context`, then `authorized_action`
+/// on a new attachment in the question, which it never grants.
+async fn quota(State(app): State<AppState>, Path(raw): Path<String>, req: Request, kind: Kind) -> Response {
+    let json = is_json(&req);
+    api::serve(app, req, move |call| async move {
+        if let Some(res) = require_user(&call, json) {
+            return res;
+        }
+        let aq = require_context(&call, kind, &raw).await?;
+        if json {
+            return super::web_refuse(&call, true, "files#quota");
+        }
+        question_refusal(&call, aq)
+    })
+    .await
+}
+
+/// `reorder`: `require_user`, `require_context`, then `@context.folders`,
+/// which a question doesn't have (`NoMethodError`).
+async fn reorder(State(app): State<AppState>, Path(raw): Path<String>, req: Request, kind: Kind) -> Response {
+    let json = is_json(&req);
+    api::serve(app, req, move |call| async move {
+        if let Some(res) = require_user(&call, json) {
+            return res;
+        }
+        require_context(&call, kind, &raw).await?;
+        Err(Fallback("files#reorder NoMethodError in an assessment question"))
+    })
+    .await
+}
+
+/// `update`: `require_user`, `require_context`, then
+/// `@context.attachments.find(params[:id])`.
+async fn update(State(app): State<AppState>, Path((raw, raw_file)): Path<(String, String)>, req: Request, kind: Kind) -> Response {
+    let json = is_json(&req);
+    api::serve(app, req, move |call| async move {
+        if let Some(res) = require_user(&call, json) {
+            return res;
+        }
+        let aq = require_context(&call, kind, &raw).await?;
+        let id = parse_numeric_id(&raw_file)?;
+        let pool = call.ctx.app.db.default_pool();
+        match fdb::attachment_or_replacement(pool, "AssessmentQuestion", aq, id).await? {
+            Some(_) => Err(Fallback("files#update in an assessment question")),
+            None => Err(not_found()),
+        }
+    })
+    .await
+}
+
+/// `destroy` reads the file by id alone (no `require_context`); only its
+/// HTML answer, a redirect into `@context`'s files, depends on the route.
+async fn destroy(State(app): State<AppState>, Path((_raw, raw_file)): Path<(String, String)>, req: Request, _kind: Kind) -> Response {
+    let json = is_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    if !json {
+        let (parts, body) = req.into_parts();
+        return crate::proxy::forward_parts(&app, parts, body, "files#destroy HTML outside a files context").await;
+    }
+    api::serve_json(app, req, move |call| super::w16_b2_more::web_file_destroy(call, None, raw_file, json, xhr)).await
+}
+
+/// `show_relative`: `require_context`, then a question's own file by id
+/// or `Folder.find_attachment_in_context_with_path`, which calls
+/// `@context.folders` (`NoMethodError`).
+async fn show_relative(
+    State(app): State<AppState>,
+    Path((raw, raw_file, file_path)): Path<(String, String, String)>,
+    req: Request,
+    kind: Kind,
+) -> Response {
+    // `files/:file_id/download.:type` and `file_preview` are routed before
+    // the glob; a format other than HTML renders its errors in that format
+    if (file_path.starts_with("download.") && !file_path.contains('/')) || file_path == "file_preview" {
+        let (parts, body) = req.into_parts();
+        return crate::proxy::forward_parts(&app, parts, body, "files download.:type or file_preview outside a files context").await;
+    }
+    api::serve(app, req, move |call| async move {
+        if kind == Kind::Nil || question(&call, &raw).await?.is_none() {
+            return Err(not_found_in_tab());
+        }
+        Err(Fallback("files#show_relative in an assessment question"))
+    })
+    .await
+}
+
+/// `show` (also `download`, `preview` and `inline_view`). A question's
+/// `get_context` raises for a missing question; a user then reads only the
+/// question's own files, which render in its context.
+async fn show(State(app): State<AppState>, Path((raw, raw_file)): Path<(String, String)>, req: Request, kind: Kind, mode: Show) -> Response {
+    let question_id = (kind == Kind::Question).then_some(raw);
+    file_show(app, req, question_id, raw_file, mode).await
+}
+
+/// `show` with `@context` nil (or a question's, for nobody logged in):
+/// `Attachment.find(params[:id])`, then the download path `/files/:id/download`
+/// takes, except that a 401 page has no context and a viewer's own file never
+/// gets a relative files-domain URL.
+async fn file_show(app: AppState, req: Request, question_id: Option<String>, raw_file: String, mode: Show) -> Response {
+    let download = mode == Show::Download || req.uri().query().unwrap_or("").split('&').any(|kv| {
+        let k = kv.split('=').next().unwrap_or("");
+        k == "download" || k == "preview"
+    });
+    let fullpath = full_path_of(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let origin_hdr = origin.clone();
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    let mut res = api::serve(app.clone(), Request::from_parts(parts, body), move |call| async move {
+        if let Some(raw) = question_id {
+            if question(&call, &raw).await?.is_none() {
+                return Err(not_found_in_tab());
+            }
+            if call.ctx.login.is_some() {
+                return Err(Fallback("files#show in an assessment question"));
+            }
+        }
+        if mode == Show::Inline || !download {
+            return Err(Fallback("files#show page with no context"));
+        }
+        if let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) {
+            let id = parse_numeric_id(&raw_file)?;
+            let pool = call.ctx.app.db.default_pool();
+            if let Some(att) = fdb::attachment_by_id(pool, id).await? {
+                if att.context_type.as_deref() == Some("User") && att.context_id == Some(me) {
+                    return Err(Fallback("files#show viewer's own file with no context"));
+                }
+                if att.file_state.as_deref() == Some("deleted") {
+                    return Err(Fallback("files#show deleted file with no context"));
+                }
+            }
+        }
+        file_download_with_cors(call, None, Some(raw_file), fullpath, origin).await
+    })
+    .await;
+    if let Some(m) = res.extensions_mut().get_mut::<ErrorAt>() {
+        m.ctx = None;
+        m.no_context = true;
+        m.tab = Some("files");
+    }
+    let mut res = render_unauthorized_marker(app, again, res).await;
+    // `open_limited_cors` runs before the action
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        super::apply_limited_cors(res.headers_mut(), origin_hdr.as_ref());
+    }
+    res
+}
+
+/// `/assignments/:assignment_id/files/:id/download`: `/files/:id/download`.
+async fn assignment_download(State(app): State<AppState>, Path((_aid, id)): Path<(String, String)>, req: Request) -> Response {
+    super::file_download(State(app), Path(id), req).await
+}
+
+/// `/quiz_statistics/:quiz_statistics_id/files/:file_id/download`.
+async fn quiz_statistics_download(State(app): State<AppState>, Path((_qs, id)): Path<(String, String)>, req: Request) -> Response {
+    file_show(app, req, None, id, Show::Download).await
+}
