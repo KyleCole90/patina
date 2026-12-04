@@ -43,13 +43,14 @@ if (( free_gb < min_gb )); then
   echo "commit-paths: only $free_gb GB free on $(df --output=target "$queue" | tail -1), and the guard build needs $min_gb GB; delete your /scratch/cargo/* target dirs and finished /scratch/wt worktrees, then retry" >&2
   exit 1
 fi
-idx=$(mktemp /tmp/commit-paths.XXXXXX); trap 'rm -f "$idx" "$idx".*' EXIT
+idx=$(mktemp /tmp/commit-paths.XXXXXX) || { echo "commit-paths: mktemp failed (is /tmp full?)" >&2; exit 1; }
+trap 'rm -f "$idx" "$idx".*' EXIT
 
 # starttime PID: the process's start time in clock ticks, empty if it is gone
 starttime() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0; s=${s##*) }; set -- $s; echo "${20}"; }
 
 # snapshot: the paths' changes against HEAD, as `git diff --raw` lines
-req=$(mktemp -d "$queue/req.$(date +%s%N).XXXX")
+req=$(mktemp -d "$queue/req.$(date +%s%N).XXXX") || { echo "commit-paths: mktemp failed" >&2; exit 1; }
 echo "$$ $(starttime $$)" >"$req/pid"
 GIT_INDEX_FILE=$idx git read-tree "$tgt" || exit 1
 GIT_INDEX_FILE=$idx git add -A -- "$@" || exit 1
