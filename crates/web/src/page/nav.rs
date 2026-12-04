@@ -1203,6 +1203,26 @@ pub fn course_subject_tabs_json(
         .tools
         .iter()
         .map(|t| {
+            if t.lti2 {
+                // `Lti::MessageHandler.lti_apps_tabs`; `js_env` stringifies the `_id` args
+                let asset = format!("lti/message_handler_{}", t.tool_id);
+                return SubjectTab {
+                    id: TabId::MessageHandler(t.tool_id),
+                    label: t.label.clone(),
+                    css_class: asset,
+                    href_sym: "course_basic_lti_launch_request_path",
+                    visibility: None,
+                    external: Some(true),
+                    hidden: Some(false),
+                    target: None,
+                    args: Some(json!({
+                        "message_handler_id": t.tool_id.to_string(),
+                        "resource_link_fragment": "nav",
+                        "course_id": c.id.to_string(),
+                    })),
+                    from_config: false,
+                };
+            }
             let asset = format!("context_external_tool_{}", t.tool_id);
             let mut args = vec![json!(c.id), json!(t.tool_id)];
             if t.blank {
@@ -1322,6 +1342,9 @@ pub fn course_subject_tabs_json(
                 m.insert("id".into(), id_val);
                 m.insert("label".into(), json!(t.label));
                 m.insert("css_class".into(), json!(t.css_class));
+                if matches!(t.id, TabId::MessageHandler(_)) {
+                    m.insert("href".into(), json!(t.href_sym));
+                }
                 m.insert("visibility".into(), t.visibility.map_or(Value::Null, Value::String));
                 m.insert("href".into(), json!(t.href_sym));
                 m.insert("external".into(), json!(true));

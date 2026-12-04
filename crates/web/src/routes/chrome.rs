@@ -461,7 +461,8 @@ fn decode_parent_domain(token: &str, key: &str) -> Result<Option<String>, Fallba
     }
 }
 
-async fn user_roles(
+/// `User#roles(root_account)`.
+pub(crate) async fn user_roles(
     pool: &canvas_db::PgPool,
     user_id: i64,
     root_id: i64,

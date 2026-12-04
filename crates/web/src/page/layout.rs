@@ -269,6 +269,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let missing = |what| Fallback(what);
 
     super::rce::apply_rcs_test_host(req, shell, page.context.as_ref(), &mut page.env).await?;
+    let user_context = page.context.is_none()
+        && (page.user_current_context.is_some() || page.env.contains_key("current_context"));
+    let user_top_nav_tools = if user_context && shell.lists_top_navigation_tools() {
+        Some(user_top_navigation_tools(req, shell).await?)
+    } else {
+        None
+    };
     let mut js_env = env::base(&Inputs {
         shell,
         assets: a,
@@ -276,8 +283,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,
         context: page.context.as_ref(),
-        user_context: page.context.is_none()
-            && (page.user_current_context.is_some() || page.env.contains_key("current_context")),
+        user_context,
+        user_top_nav_tools,
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
     })
     .map_err(Fallback)?;
@@ -945,6 +952,7 @@ pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::Con
         rce_auto_save_max_age_ms: rce_age,
         context,
         user_context: false,
+        user_top_nav_tools: None,
         page_view_update_url: None,
     })
     .map_err(Fallback)?;
@@ -978,4 +986,31 @@ mod tests {
     fn json_is_script_safe() {
         assert_eq!(json_for_html(&json!({"a": "</script>&"})), "{\"a\":\"\\u003c/script\\u003e\\u0026\"}");
     }
+}
+
+/// `external_tools_display_hashes(:top_navigation)` with a user `@context`:
+/// the tools of `User#account` (the first active login's account, else
+/// `Account.default`). A tool whose visibility needs a right on that account
+/// goes to Rails.
+async fn user_top_navigation_tools(req: &Req, shell: &Shell) -> Result<Vec<Value>, Fallback> {
+    let me = canvas_policy::ids::UserId(shell.user.id);
+    let account = shell
+        .facts
+        .pseudonyms
+        .iter()
+        .filter(|p| p.user == me)
+        .find(|p| p.active)
+        .map_or(shell.facts.default_account, |p| p.account)
+        .0;
+    let pool = req.ctx.app.db.default_pool();
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, account).await?;
+    super::rce::top_navigation_tools(
+        pool,
+        &shell.base_url,
+        shell.shard,
+        super::rce::ToolContext::Account(account),
+        &chain,
+        |_| None,
+    )
+    .await
 }

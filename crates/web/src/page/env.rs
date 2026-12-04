@@ -98,6 +98,9 @@ pub struct Inputs<'a> {
     pub context: Option<&'a ContextEnv>,
     /// `@context` is the user (the page sets `ENV.current_context` to them).
     pub user_context: bool,
+    /// `external_tools_display_hashes(:top_navigation)` for a user `@context`
+    /// (`User#account`'s tools), when the root's flag is on and any exists.
+    pub user_top_nav_tools: Option<Vec<Value>>,
     /// `page_view_path(@page_view.id, page_view_token: @page_view.token)`.
     pub page_view_update_url: Option<&'a str>,
 }
@@ -275,10 +278,11 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if s.flag(Owner::Root, "top_navigation_placement") {
         // a course or account page puts its own list over this one; a user
         // `@context` lists the tools of the user's account (`User#account`)
-        if i.user_context && s.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation")) {
-            return Err("top_navigation tools without a course or account");
+        match (&i.user_top_nav_tools, i.user_context && s.lists_top_navigation_tools()) {
+            (Some(t), true) => put("top_navigation_tools", json!(t)),
+            (None, true) => return Err("top_navigation tools without a course or account"),
+            (_, false) => put("top_navigation_tools", json!([])),
         }
-        put("top_navigation_tools", json!([]));
     }
     put("horizon_course", json!(course.is_some_and(|c| c.horizon)));
     if let Some(a) = cx.and_then(|c| c.account.as_ref()) {

@@ -604,6 +604,17 @@ pub(crate) fn course_friendly_name(
 
 /// `render_unauthorized_action` for a request an API-style handler took:
 /// `parts` served again as an HTML page (`shared/unauthorized`, no context).
+/// `require_user` on a page request with nobody logged in:
+/// `redirect_to_login` (a non-HTML format goes to Rails).
+pub(crate) async fn login_page(app: AppState, parts: axum::http::request::Parts) -> Response {
+    let cookie = parts.headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::empty());
+    crate::page::serve(app, req, move |req| async move {
+        crate::routes::auth::login_redirect::redirect_to_login(&req, cookie.as_deref())
+    })
+    .await
+}
+
 pub(crate) async fn unauthorized_page(app: AppState, parts: axum::http::request::Parts) -> Response {
     let headers = parts.headers.clone();
     let req = axum::extract::Request::from_parts(parts, axum::body::Body::empty());

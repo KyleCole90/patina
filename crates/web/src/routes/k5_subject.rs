@@ -235,6 +235,7 @@ pub(crate) async fn course_show_k5_subject(
     cid: i64,
     course: cdb::CourseFull,
     cookie_header: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if shell.locale != "en" {
         return Err(Fallback("k5 subject embeds classic modules in a locale"));
@@ -266,7 +267,9 @@ pub(crate) async fn course_show_k5_subject(
         return Err(Fallback("courses#show differentiation tag converter"));
     }
 
-    let ctx = CourseShell::load_k5(&req, &shell, cid, SHOW_RIGHTS).await?;
+    // courses#show sets badge counts only once authorized
+    let opts = crate::page::context::LoadOpts { k5: true, defer_badge: true, ..Default::default() };
+    let mut ctx = CourseShell::load_opts(&req, &shell, cid, SHOW_RIGHTS, opts).await?;
     if !ctx.elementary_subject() {
         return Err(Fallback("not k5 subject course"));
     }
@@ -276,8 +279,12 @@ pub(crate) async fn course_show_k5_subject(
         return Ok(crate::redirect::found(&format!("/courses/{cid}/settings")));
     }
     if !can_read {
-        return Err(Fallback("courses#show not authorized"));
+        if shell.anonymous {
+            return Err(Fallback("courses#show not authorized"));
+        }
+        return crate::routes::courses::home_html::render_show_unauthorized(&req, &shell, &headers, ctx, &course, false).await;
     }
+    ctx.set_badge(&req, &shell).await?;
 
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -694,7 +701,8 @@ pub(crate) async fn course_show_k5_subject(
             &format!("home:course_{cid}"),
             "home",
             "other",
-            enrollment.as_ref().map(|e| e.r#type.as_str()),
+            // `@context_enrollment.class.to_s`: "NilClass" without one
+            Some(enrollment.as_ref().map_or("NilClass", |e| e.r#type.as_str())),
             Some(&course_name),
             now,
         )
@@ -777,6 +785,21 @@ pub(crate) async fn course_show_k5_subject(
         ..Page::default()
     });
     let mut res = page::render(&req, &shell, page).await?;
+    // `course_overview` reads `@context.wiki`, which creates the course's
+    // wiki on first use (done here, once no Fallback can follow; a new wiki
+    // has no front page, so the overview above is all nil either way)
+    if course.wiki_id.is_none() {
+        canvas_db::pages_store::ensure_wiki_for_context(
+            pool,
+            "Course",
+            cid,
+            course.name.as_deref().unwrap_or(""),
+            course.root_account_id,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
     apply_clear_observer_cookie(&mut res, &obs);
     Ok(res)
 }
@@ -1219,7 +1242,8 @@ pub(crate) async fn course_show_k5_homeroom(
         &format!("home:course_{cid}"),
         "home",
         "other",
-        enrollment.as_ref().map(|e| e.r#type.as_str()),
+        // `@context_enrollment.class.to_s`: "NilClass" without one
+        Some(enrollment.as_ref().map_or("NilClass", |e| e.r#type.as_str())),
         Some(&course_name),
         now,
     )

@@ -5,7 +5,7 @@
 
 mod a11y_rules;
 mod extra_actions;
-mod home_html;
+pub(crate) mod home_html;
 mod html;
 mod invitation;
 mod misc;

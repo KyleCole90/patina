@@ -357,7 +357,7 @@ async fn course_show_page(
             && crate::routes::auth::login_redirect::anon_can_read_course(&req, cid).await?
         {
             let shell = Shell::load_anonymous(&req).await?;
-            return crate::routes::k5_subject::course_show_k5_subject(req, shell, cid, course, cookie_header).await;
+            return crate::routes::k5_subject::course_show_k5_subject(req, shell, cid, course, cookie_header, headers).await;
         }
     }
     let shell = Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?;
@@ -381,6 +381,7 @@ async fn course_show_page(
                 cid,
                 course,
                 cookie_header,
+                headers,
             )
             .await;
         }
@@ -459,56 +460,7 @@ async fn course_show_page(
         return Ok(crate::redirect::found(&format!("/courses/{cid}/settings")));
     }
     if !can_read {
-        // `render :description` for an indexed course; `?invitation=` sets
-        // `@unauthorized_message`
-        if (course.indexed.unwrap_or(false) && course.workflow_state == "available") || req.params.get("invitation").is_some() {
-            return Err(Fallback("courses#show not authorized"));
-        }
-        if invite.is_some() {
-            return Err(Fallback("courses#show not authorized after an invitation"));
-        }
-        // `render_unauthorized_action` shows "Not Yet Available" (with the
-        // observer options set earlier) to someone enrolled in a claimed course
-        if course.workflow_state == "claimed"
-            && shell.facts.enrollments.iter().any(|e| {
-                e.user == shell.me() && e.course == CourseId(cid) && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
-            })
-        {
-            return Err(Fallback("courses#show unpublished course 401"));
-        }
-        // a pending enrollment's "has not started yet" message isn't modeled
-        if shell.facts.enrollments.iter().any(|e| {
-            e.user == shell.me()
-                && e.course == CourseId(cid)
-                && matches!(e.date_state, canvas_policy::facts::DateState::PendingInvited | canvas_policy::facts::DateState::PendingActive)
-        }) {
-            return Err(Fallback("courses#show unauthorized pending enrollment start date"));
-        }
-        // `flash[:notice] = nil`, then `authorized_action(@context, @current_user, :read)`
-        let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
-        let can_add_observee = shell.root_settings.get("self_registration").is_some_and(|v| {
-            matches!(v.as_str(), Some("all" | "observer"))
-        });
-        return crate::routes::groups_collab::pages::render_unauthorized_page(
-            &req,
-            &shell,
-            &headers,
-            Box::new(move |mut p| {
-                p.flash_cleared.push("notice");
-                p.env.insert(
-                    "OBSERVER_OPTIONS".into(),
-                    json!({
-                        "OBSERVED_USERS_LIST": [],
-                        "CAN_ADD_OBSERVEE": can_add_observee,
-                    }),
-                );
-                ctx.page(p)
-            }),
-            public.as_deref(),
-            None,
-            false,
-        )
-        .await;
+        return render_show_unauthorized(&req, &shell, &headers, ctx, &course, invite.is_some()).await;
     }
     ctx.set_badge(&req, &shell).await?;
 
@@ -4123,4 +4075,72 @@ fn invitation_row(
         "<tr class=\"course-list-table-row {}\">\n<div class=\"reminder\">\n<h2><a href=\"/courses/{cid}?invitation={uuid}\">{name}</a></h2>\n<div class=\"body\">\n{body_html}\n{preview}{accept_or_reject}\n<div class=\"button-container\">\n<form action=\"/courses/{cid}/enrollment_invitation\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token}\n<input type=\"hidden\" name=\"invitation\" value=\"{uuid}\" />\n<button type=\"submit\" name=\"accept\" class=\"btn btn-small positive btn-primary\">{accept_btn}</button>\n<button type=\"submit\" name=\"reject\" class=\"btn btn-small reject_button\">{reject_btn}</button>\n</form></div>\n</div>\n</div>\n</tr>\n",
         if unpub_row { "course-list-unpublished-course-row" } else { "" }
     )
+}
+
+/// `courses#show` for someone who can't read the course:
+/// `authorized_action(@context, @current_user, :read)` renders the 401 page
+/// (no badge counts: show sets them only once authorized). Also the K-5
+/// subject home's.
+pub(crate) async fn render_show_unauthorized(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    ctx: CourseShell,
+    course: &cdb::CourseFull,
+    invited: bool,
+) -> Result<Response, Fallback> {
+    let cid = course.id;
+    // `render :description` for an indexed course; `?invitation=` sets
+    // `@unauthorized_message`
+    if (course.indexed.unwrap_or(false) && course.workflow_state == "available") || req.params.get("invitation").is_some() {
+        return Err(Fallback("courses#show not authorized"));
+    }
+    if invited {
+        return Err(Fallback("courses#show not authorized after an invitation"));
+    }
+    // `render_unauthorized_action` shows "Not Yet Available" (with the
+    // observer options set earlier) to someone enrolled in a claimed course
+    if course.workflow_state == "claimed"
+        && shell.facts.enrollments.iter().any(|e| {
+            e.user == shell.me() && e.course == CourseId(cid) && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
+        })
+    {
+        return Err(Fallback("courses#show unpublished course 401"));
+    }
+    // a pending enrollment's "has not started yet" message isn't modeled
+    if shell.facts.enrollments.iter().any(|e| {
+        e.user == shell.me()
+            && e.course == CourseId(cid)
+            && matches!(e.date_state, canvas_policy::facts::DateState::PendingInvited | canvas_policy::facts::DateState::PendingActive)
+    }) {
+        return Err(Fallback("courses#show unauthorized pending enrollment start date"));
+    }
+    // `flash[:notice] = nil`, then `authorized_action(@context, @current_user, :read)`
+    let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
+    let k5_css = ctx.k5_css_bundles(shell);
+    let can_add_observee = shell.root_settings.get("self_registration").is_some_and(|v| {
+        matches!(v.as_str(), Some("all" | "observer"))
+    });
+    crate::routes::groups_collab::pages::render_unauthorized_page(
+        req,
+        shell,
+        headers,
+        Box::new(move |mut p| {
+            // `set_k5_mode` ran before the 401
+            p.css_bundles.splice(0..0, k5_css);
+            p.flash_cleared.push("notice");
+            p.env.insert(
+                "OBSERVER_OPTIONS".into(),
+                json!({
+                    "OBSERVED_USERS_LIST": [],
+                    "CAN_ADD_OBSERVEE": can_add_observee,
+                }),
+            );
+            ctx.page(p)
+        }),
+        public.as_deref(),
+        None,
+        false,
+    )
+    .await
 }

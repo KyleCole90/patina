@@ -417,10 +417,28 @@ pub(crate) async fn render_group_unauthorized(
     instui_topnav: bool,
     halted: bool,
 ) -> Result<Response, Fallback> {
+    render_group_unauthorized_env(req, shell, ctx, headers, env, active_tab, instui_topnav, halted, halted).await
+}
+
+/// [`render_group_unauthorized`] where `js_env_from_view` says whether the
+/// action had called `js_env` (no head `CANVAS_COOKIE_CONSENT_STATE` script
+/// when it hadn't).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_group_unauthorized_env(
+    req: &Req,
+    shell: &Shell,
+    ctx: page::GroupShell,
+    headers: &header::HeaderMap,
+    env: Map<String, Value>,
+    active_tab: Option<&'static str>,
+    instui_topnav: bool,
+    halted: bool,
+    js_env_from_view: bool,
+) -> Result<Response, Fallback> {
     let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
     let wrap = Box::new(move |mut p: Page| {
         p.env = env;
-        p.js_env_from_view = halted;
+        p.js_env_from_view = js_env_from_view;
         ctx.page(p)
     });
     let mut res = crate::routes::groups_collab::pages::render_unauthorized_page(
@@ -651,7 +669,8 @@ async fn group_announcements_index_inner(
     // for the access log, which runs after `ctx.page` takes `ctx`
     let (log_root_account_id, log_has_membership) = (ctx.group.root_account_id, ctx.has_membership_row);
     if !ctx.can("read") {
-        return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), Some("announcements"), false, false)
+        // `authorized_action` runs before any `js_env`
+        return render_group_unauthorized_env(&req, &shell, ctx, &headers, Map::new(), Some("announcements"), false, false, true)
             .await;
     }
     if !ctx.tab_enabled(page::nav::GROUP_TAB_ANNOUNCEMENTS) {
@@ -780,6 +799,7 @@ async fn course_announcements_index_inner(
             &headers,
             CourseUnauthOpts {
                 active_tab: Some("announcements"),
+                js_env_from_view: true,
                 ..Default::default()
             },
         )
