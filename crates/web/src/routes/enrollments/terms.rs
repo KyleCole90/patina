@@ -323,6 +323,11 @@ async fn load_account_for_terms_write(
     lang: Option<&str>,
 ) -> Result<Result<(AccountRow, bool, bool), Response>, Fallback> {
     check_english(call, lang).await?;
+    if !is_api && call.ctx.login.is_none() {
+        // outside `/api`, `require_user` answers a login redirect or a 401
+        // without `WWW-Authenticate`, by format
+        return Err(Fallback("terms write outside /api logged out"));
+    }
     if let Some(res) = require_user(call)? {
         return Ok(Err(res));
     }

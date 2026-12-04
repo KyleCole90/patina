@@ -135,3 +135,43 @@ pub async fn create(call: Call, raw_account: String, lang: Option<String>) -> Ou
     tx.commit().await?;
     Ok(call.enc.render(StatusCode::CREATED, pairing_json(&pairing)))
 }
+
+/// `#index` renders `@temporary_enrollment_pairing`, which it never sets:
+/// `null` after the flag and permission checks.
+pub async fn index(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    if let Err(res) = check_flag_and_auth(&call, &raw_account, MANAGE_TEMP_PERMS, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    Ok(call.json(Value::Null))
+}
+
+/// `GET .../temporary_enrollment_pairings/new`: Rails routes it to `#show`
+/// first, so after the checks `find("new")` is a 404.
+pub async fn new(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    if let Err(res) = check_flag_and_auth(&call, &raw_account, MANAGE_TEMP_PERMS, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    Ok(call.error(ApiError::NotFound))
+}
+
+/// `#destroy`: soft-deletes the pairing, records who did it, 204.
+pub async fn destroy(call: Call, raw_account: String, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Err(res) = check_flag_and_auth(&call, &raw_account, &["temporary_enrollments_delete"], lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let id = local_id(&call, strip_json_suffix(&raw_id)?).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(p) = store::find_pairing(pool, call.ctx.domain_root_account.id, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if p.created_by_id.is_none() {
+        // `validates :created_by, presence: true` fails and nothing renders
+        return Err(Fallback("pairing destroy without created_by"));
+    }
+    let me = call.ctx.login.as_ref().expect("require_user").user.id;
+    store::soft_delete_pairing(pool, p.id, me, call.ctx.clock.now_naive()).await?;
+    Ok(Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(axum::body::Body::empty())
+        .map_err(|_| Fallback::AFTER_WRITE)?)
+}

@@ -66,7 +66,7 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/terms", ported(get(terms_web_index).post(terms_web_create)))
         .route(
             "/accounts/{account_id}/terms/{id}",
-            ported(put(terms_web_update).delete(terms_web_destroy).post(terms_web_method_override)),
+            ported(put(terms_web_update).patch(terms_web_update).delete(terms_web_destroy).post(terms_web_method_override)),
         )
         // Enrollments API
         .route("/api/v1/courses/{course_id}/enrollments", ported(get(enrollments_course_index).post(enrollments_course_create)))
@@ -98,15 +98,19 @@ pub fn routes() -> Router<AppState> {
         // Temporary Enrollment Pairings API
         .route(
             "/api/v1/accounts/{account_id}/temporary_enrollment_pairings",
-            ported(post(pairings_create)),
+            ported(get(pairings_index).post(pairings_create)),
         )
         .route(
             "/api/v1/accounts/{account_id}/temporary_enrollment_pairings.json",
-            ported(post(pairings_create)),
+            ported(get(pairings_index).post(pairings_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/temporary_enrollment_pairings/new",
+            ported(get(pairings_new)),
         )
         .route(
             "/api/v1/accounts/{account_id}/temporary_enrollment_pairings/{id}",
-            ported(get(pairings_show)),
+            ported(get(pairings_show).delete(pairings_destroy)),
         )
 }
 
@@ -329,7 +333,16 @@ async fn terms_web_update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    web_api::serve_json(app, req, move |call| terms::update(call, account, id, false, lang)).await
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    web_api::serve_json(app, req, move |call| async move {
+        let res = terms::update(call, account, id, false, lang).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
 }
 
 async fn terms_api_destroy(
@@ -491,6 +504,25 @@ async fn enrollments_show_temp_status(State(app): State<AppState>, Path(user): P
 async fn pairings_create(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     web_api::serve_json(app, req, move |call| pairings::create(call, account, lang)).await
+}
+
+async fn pairings_index(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve(app, req, move |call| pairings::index(call, account, lang)).await
+}
+
+async fn pairings_new(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve(app, req, move |call| pairings::new(call, account, lang)).await
+}
+
+async fn pairings_destroy(
+    State(app): State<AppState>,
+    Path((account, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve(app, req, move |call| pairings::destroy(call, account, id, lang)).await
 }
 
 async fn pairings_show(

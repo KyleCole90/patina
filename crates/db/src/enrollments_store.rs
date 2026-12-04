@@ -1093,6 +1093,21 @@ pub async fn find_pairing(pool: &PgPool, root_account_id: i64, id: i64) -> Resul
     .await
 }
 
+/// `workflow_state = "deleted"`, `deleted_by = user`, then `save`: a
+/// no-op save writes nothing.
+pub async fn soft_delete_pairing(pool: &PgPool, id: i64, deleted_by_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.temporary_enrollment_pairings SET workflow_state = 'deleted', deleted_by_id = $2, updated_at = $3
+         WHERE id = $1 AND (workflow_state <> 'deleted' OR deleted_by_id IS DISTINCT FROM $2)",
+    )
+    .bind(id)
+    .bind(deleted_by_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
 pub async fn insert_pairing(
     conn: &mut PgConnection,
     root_account_id: i64,
