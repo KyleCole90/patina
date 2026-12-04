@@ -131,6 +131,13 @@ impl Params {
         self
     }
 
+    /// `params` (the body's and the query's, before the path's) as JSON, in
+    /// Rails' key order: what `params.to_json` gives once the action adds
+    /// the path parameters after them.
+    pub fn tree_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.tree.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()
+    }
+
     /// Drops a top-level key (a `_method` a handler already routed on).
     pub fn remove(&mut self, name: &str) {
         self.tree.shift_remove(name);
