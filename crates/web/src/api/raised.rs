@@ -58,8 +58,26 @@ pub fn yaml_err(_: canvas_core::yaml::Error) -> Fallback {
 }
 
 /// `value.as_json` of a value [`yaml`] loaded (`canvas_core::yaml_json`).
+///
+/// A `TimeWithZone` goes to Rails: actions render it in the stored zone or in
+/// the request's (the timetable API answers UTC), which `as_json` can't tell.
 pub fn yaml_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
+    if has_time_with_zone(v) {
+        return Err(Fallback("stored yaml TimeWithZone as json"));
+    }
     v.as_json().map_err(|_| Fallback(YAML_FALLBACK))
+}
+
+fn has_time_with_zone(v: &canvas_core::yaml::Value) -> bool {
+    use canvas_core::yaml::Value as Y;
+    match v {
+        Y::Object { class, .. } if class == "ActiveSupport::TimeWithZone" => true,
+        Y::Array(items) => items.iter().any(has_time_with_zone),
+        Y::Hash(e) | Y::HashWithIndifferentAccess(e) | Y::Object { ivars: e, .. } => {
+            e.iter().any(|(k, v)| has_time_with_zone(k) || has_time_with_zone(v))
+        }
+        _ => false,
+    }
 }
 
 const YAML_FALLBACK: &str = "stored yaml Psych rejects or Rust doesn't model";

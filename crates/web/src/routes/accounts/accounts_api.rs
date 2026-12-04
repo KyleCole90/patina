@@ -2004,35 +2004,8 @@ fn set_setting(entries: &mut Vec<(Yaml, Yaml)>, key: &str, value: Yaml) {
 }
 
 fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
-    Ok(match v {
-        Yaml::Nil => Value::Null,
-        Yaml::Bool(b) => Value::Bool(*b),
-        Yaml::Int(n) => (*n).into(),
-        Yaml::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
-        Yaml::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json(item)?);
-            }
-            Value::Array(out)
-        }
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut map = Map::new();
-            for (k, val) in entries {
-                let ks = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string yaml map key")),
-                };
-                map.insert(ks, yaml_to_json(val)?);
-            }
-            Value::Object(map)
-        }
-        _ => return Err(Fallback("unsupported yaml value for json")),
-    })
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 fn param_to_opt_str(p: &Param) -> Option<String> {

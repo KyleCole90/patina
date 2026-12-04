@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::{self, Value as Yaml};
+use canvas_core::yaml::Value as Yaml;
 use canvas_db::outcomes_rubrics_rows::{
     self as db, RubricAssessmentRow, RubricAssociationRow, RubricRow,
 };
@@ -125,37 +125,8 @@ pub async fn account_download_rubrics(
 }
 
 fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
-    match v {
-        Yaml::Nil => Ok(Value::Null),
-        Yaml::Bool(b) => Ok(json!(b)),
-        Yaml::Int(n) => Ok(json!(n)),
-        Yaml::Float(f) => Ok(json_number_f64(*f)),
-        Yaml::BigDecimal(s) => {
-            let f = yaml::parse_bigdecimal(s).map_err(|_| Fallback("BigDecimal in rubric YAML"))?;
-            Ok(json_number_f64(f))
-        }
-        Yaml::Str(s) | Yaml::Symbol(s) => Ok(Value::String(s.clone())),
-        Yaml::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(yaml_to_json(item)?);
-            }
-            Ok(Value::Array(out))
-        }
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string key in rubric YAML")),
-                };
-                m.insert(key, yaml_to_json(val)?);
-            }
-            Ok(Value::Object(m))
-        }
-        _ => Err(Fallback("unsupported YAML tag in rubric data")),
-    }
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 pub(super) fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {

@@ -24,7 +24,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Facts;
 use canvas_policy::ids::{AccountId, UserId};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::AppState;
 use crate::api::{ApiError, Call, Fallback, Page, Params};
@@ -212,74 +212,8 @@ pub(crate) fn parse_canvas_time(s: &str) -> Option<NaiveDateTime> {
 
 /// Converts a decoded Psych YAML value into a `serde_json::Value`.
 pub(crate) fn yaml_to_json(v: &YVal) -> Result<Value, Fallback> {
-    match v {
-        YVal::Nil => Ok(Value::Null),
-        YVal::Bool(b) => Ok(Value::Bool(*b)),
-        YVal::Int(n) => Ok(Value::Number((*n).into())),
-        YVal::Float(f) => Ok(serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number)),
-        YVal::Str(s) | YVal::Symbol(s) => Ok(Value::String(s.clone())),
-        YVal::Date(d) => Ok(Value::String(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day))),
-        YVal::Time(t) | YVal::DateTime(t) => {
-            if t.utc {
-                Ok(Value::String(format!(
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                    t.year, t.month, t.day, t.hour, t.min, t.sec
-                )))
-            } else {
-                let sign = if t.utc_offset < 0 { '-' } else { '+' };
-                let abs = t.utc_offset.abs();
-                Ok(Value::String(format!(
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}:{:02}",
-                    t.year,
-                    t.month,
-                    t.day,
-                    t.hour,
-                    t.min,
-                    t.sec,
-                    abs / 3600,
-                    (abs % 3600) / 60
-                )))
-            }
-        }
-        YVal::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json(item)?);
-            }
-            Ok(Value::Array(out))
-        }
-        YVal::Hash(entries) | YVal::HashWithIndifferentAccess(entries) => {
-            let mut map = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    YVal::Str(s) | YVal::Symbol(s) => s.clone(),
-                    YVal::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string yaml map key")),
-                };
-                map.insert(key, yaml_to_json(val)?);
-            }
-            Ok(Value::Object(map))
-        }
-        YVal::BigDecimal(s) => {
-            let f = canvas_core::yaml::parse_bigdecimal(s).map_err(|_| Fallback("yaml bigdecimal"))?;
-            Ok(serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number))
-        }
-        // `TimeWithZone#as_json` in UTC (`PostPolicy` progress `posted_at`)
-        YVal::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
-            let get = |ivars: &[(YVal, YVal)], k: &str| {
-                ivars.iter().find(|(n, _)| matches!(n, YVal::Str(s) if s == k)).map(|(_, v)| v.clone())
-            };
-            let zone = match get(ivars, "zone") {
-                Some(YVal::Object { ivars: z, .. }) => get(&z, "name"),
-                _ => None,
-            };
-            match (get(ivars, "utc"), zone) {
-                (Some(utc @ YVal::Time(_)), Some(YVal::Str(z))) if z == "Etc/UTC" || z == "UTC" => yaml_to_json(&utc),
-                _ => Err(Fallback("TimeWithZone outside UTC in yaml")),
-            }
-        }
-        YVal::Binary(_) | YVal::Object { .. } => Err(Fallback("unsupported yaml object")),
-    }
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 /// `Array(params[name])`: a `name[]` list, else the scalar as one item.

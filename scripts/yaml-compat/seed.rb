@@ -48,6 +48,21 @@ m1.update!(prerequisites: [{ id: m0.id, type: "context_module", name: "M0" }],
                                      { id: t_p.id, type: "must_view" }])
 m1.evaluate_for(s1)
 
+if ENV["YAML_BAD"] == "converters"
+  # values the old local yaml_to_json copies fell back on
+  Time.zone = "America/Denver"
+  course.settings = course.settings.merge(timetable_data: {
+    "all" => { weekdays: "Mon,Wed", start_time: "11:30 am", end_time: "12:30 pm",
+               course_start_at: Time.zone.local(2026, 5, 1, 9), course_end_at: Time.zone.local(2026, 6, 1, 9) }
+  })
+  course.save!
+  Time.zone = "UTC"
+  # `settings=` stringifies values, so write the YAML a raw row could hold
+  raw = Psych.dump({ microsoft_sync_tenant: { 1 => Date.new(2025, 1, 2), nil => 1.5, "b" => BigDecimal("2.5"), "t" => Time.utc(2025, 1, 2, 3, 4, 5) } })
+  conn.execute("UPDATE #{Account.quoted_table_name} SET settings = #{conn.quote(raw)} WHERE id = #{root.id}")
+  AccountUser.create!(account: root, user: teacher)
+end
+
 bad = { "disallowed" => "--- !ruby/object:Foo\na: 1\n", "unmodeled" => "--- !!int '12'\n" }[ENV["YAML_BAD"]]
 if bad
   q = conn.quote(bad)

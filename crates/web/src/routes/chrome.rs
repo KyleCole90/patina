@@ -502,29 +502,8 @@ fn yaml_key(k: &YamlVal) -> Option<&str> {
 }
 
 fn yaml_to_json(v: &YamlVal) -> Result<Value, Fallback> {
-    Ok(match v {
-        YamlVal::Nil => Value::Null,
-        YamlVal::Bool(b) => json!(b),
-        YamlVal::Int(n) => json!(n),
-        YamlVal::Float(f) => json!(f),
-        YamlVal::Str(s) | YamlVal::Symbol(s) => json!(s),
-        YamlVal::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json(item)?);
-            }
-            Value::Array(out)
-        }
-        YamlVal::Hash(pairs) | YamlVal::HashWithIndifferentAccess(pairs) => {
-            let mut m = Map::new();
-            for (k, val) in pairs {
-                let ks = yaml_key(k).ok_or(Fallback("custom help links key"))?;
-                m.insert(ks.to_string(), yaml_to_json(val)?);
-            }
-            Value::Object(m)
-        }
-        _ => return Err(Fallback("custom help links value")),
-    })
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 fn is_ruby_blank(v: Option<&Value>) -> bool {

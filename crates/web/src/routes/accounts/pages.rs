@@ -1808,25 +1808,8 @@ async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<
 
 /// A serialized SIS batch column's Ruby value as JSON.
 fn sis_yaml_json(v: &canvas_core::yaml::Value) -> Result<Value, Fallback> {
-    use canvas_core::yaml::Value as Y;
-    Ok(match v {
-        Y::Nil => Value::Null,
-        Y::Bool(b) => json!(b),
-        Y::Int(i) => json!(i),
-        Y::Str(s) | Y::Symbol(s) => json!(s),
-        Y::Array(a) => Value::Array(a.iter().map(sis_yaml_json).collect::<Result<_, _>>()?),
-        Y::Hash(h) | Y::HashWithIndifferentAccess(h) => {
-            let mut m = Map::new();
-            for (k, v) in h {
-                let (Y::Str(key) | Y::Symbol(key)) = k else {
-                    return Err(Fallback("sis_import json non-string key"));
-                };
-                m.insert(key.clone(), sis_yaml_json(v)?);
-            }
-            Value::Object(m)
-        }
-        _ => return Err(Fallback("sis_import json serialized value")),
-    })
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 /// `request.format == :json` as Rails negotiates it: the Accept header counts

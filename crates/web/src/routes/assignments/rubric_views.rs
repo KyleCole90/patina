@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_core::yaml::Value as YamlVal;
 use canvas_db::assignments_store as store;
 use canvas_db::serializer_assignment_rows as adb;
 use canvas_db::speedgrader_rows as sgdb;
@@ -58,37 +58,8 @@ fn format_rubric_num_raw(f: f64) -> String {
 }
 
 fn yaml_to_json(v: &YamlVal) -> Result<Value, Fallback> {
-    match v {
-        YamlVal::Nil => Ok(Value::Null),
-        YamlVal::Bool(b) => Ok(json!(b)),
-        YamlVal::Int(n) => Ok(json!(n)),
-        YamlVal::Float(f) => Ok(json_number_f64(*f)),
-        YamlVal::BigDecimal(s) => {
-            let f = yaml::parse_bigdecimal(s).map_err(|_| Fallback("BigDecimal in rubric YAML"))?;
-            Ok(json_number_f64(f))
-        }
-        YamlVal::Str(s) | YamlVal::Symbol(s) => Ok(Value::String(s.clone())),
-        YamlVal::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(yaml_to_json(item)?);
-            }
-            Ok(Value::Array(out))
-        }
-        YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    YamlVal::Str(s) | YamlVal::Symbol(s) => s.clone(),
-                    YamlVal::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string key in rubric YAML")),
-                };
-                m.insert(key, yaml_to_json(val)?);
-            }
-            Ok(Value::Object(m))
-        }
-        _ => Err(Fallback("unsupported YAML tag in rubric data")),
-    }
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 pub(super) fn decode_rubric_data_pub(raw: Option<&str>) -> Result<Value, Fallback> {

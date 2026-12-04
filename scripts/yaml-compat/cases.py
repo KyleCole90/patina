@@ -37,4 +37,15 @@ def modules(s):
     return out
 
 
-SETS = {"modules": modules}
+def converters(s):
+    c, root = s["course"], s["root"]
+    out = []
+    for who in ["teacher", "s1", "outsider", None]:
+        out += [
+            Case(f"timetable {who}", f"/api/v1/courses/{c}/calendar_events/timetable", who),
+            Case(f"account settings {who}", f"/api/v1/accounts/{root}/settings", who),
+        ]
+    return out
+
+
+SETS = {"modules": modules, "converters": converters}

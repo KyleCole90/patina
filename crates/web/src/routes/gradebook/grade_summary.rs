@@ -2950,38 +2950,8 @@ fn decode_rubric_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
 }
 
 fn yaml_to_json_rubric(v: &Yaml) -> Result<Value, Fallback> {
-    Ok(match v {
-        Yaml::Nil => Value::Null,
-        Yaml::Bool(b) => json!(b),
-        Yaml::Int(n) => json!(n),
-        Yaml::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .ok_or(Fallback("grade_summary rubric non-finite float"))?,
-        Yaml::BigDecimal(s) => {
-            let f = canvas_core::yaml::parse_bigdecimal(s)
-                .map_err(|_| Fallback("grade_summary rubric bigdecimal"))?;
-            serde_json::Number::from_f64(f)
-                .map(Value::Number)
-                .ok_or(Fallback("grade_summary rubric non-finite float"))?
-        }
-        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
-        Yaml::Array(arr) => {
-            Value::Array(arr.iter().map(yaml_to_json_rubric).collect::<Result<_, _>>()?)
-        }
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("grade_summary rubric non-string YAML key")),
-                };
-                m.insert(key, yaml_to_json_rubric(val)?);
-            }
-            Value::Object(m)
-        }
-        _ => return Err(Fallback("grade_summary rubric unsupported YAML")),
-    })
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }
 
 fn rubric_assoc_as_json(

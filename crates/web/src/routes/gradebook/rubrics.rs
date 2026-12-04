@@ -217,27 +217,6 @@ fn record(raw: &str, yaml_col: &str) -> Result<Map<String, Value>, Fallback> {
 }
 
 fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
-    Ok(match v {
-        Yaml::Nil => Value::Null,
-        Yaml::Bool(b) => json!(b),
-        Yaml::Int(n) => json!(n),
-        Yaml::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .ok_or(Fallback("grading_rubrics non-finite float"))?,
-        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
-        Yaml::Array(arr) => Value::Array(arr.iter().map(yaml_to_json).collect::<Result<_, _>>()?),
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("grading_rubrics non-string YAML key")),
-                };
-                m.insert(key, yaml_to_json(val)?);
-            }
-            Value::Object(m)
-        }
-        _ => return Err(Fallback("grading_rubrics unsupported YAML")),
-    })
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(v)
 }

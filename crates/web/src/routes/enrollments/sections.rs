@@ -1021,36 +1021,8 @@ fn normalize_ar_row_json(
 }
 
 fn yaml_to_json(y: &canvas_core::yaml::Value) -> Result<Value, Fallback> {
-    use canvas_core::yaml::Value as Y;
-    Ok(match y {
-        Y::Nil => Value::Null,
-        Y::Bool(b) => Value::Bool(*b),
-        Y::Int(n) => json!(n),
-        Y::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .ok_or(Fallback("non-finite float in ar row"))?,
-        Y::Str(s) | Y::Symbol(s) => Value::String(s.clone()),
-        Y::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for it in items {
-                out.push(yaml_to_json(it)?);
-            }
-            Value::Array(out)
-        }
-        Y::Hash(pairs) | Y::HashWithIndifferentAccess(pairs) => {
-            let mut out = Map::new();
-            for (k, v) in pairs {
-                let ks = match k {
-                    Y::Str(s) | Y::Symbol(s) => s.clone(),
-                    Y::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string yaml key")),
-                };
-                out.insert(ks, yaml_to_json(v)?);
-            }
-            Value::Object(out)
-        }
-        _ => return Err(Fallback("complex yaml value in ar row")),
-    })
+    // `as_json`, as checked against Rails in canvas-core's psych_diff
+    crate::api::raised::yaml_json(y)
 }
 
 /// `POST /api/v1/sections/:id/crosslist/:new_course_id(.json)` and
