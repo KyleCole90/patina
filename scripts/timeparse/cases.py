@@ -78,4 +78,23 @@ def tt(s):
     out.append(Case("timetable logged out", path, None, "POST", h, form, True))
     return out
 
-SETS = {"cc": cc, "tt": tt}
+def feeds(s):
+    out = []
+    for tag, root in [("r1", "root"), ("r2", "root2")]:
+        h = {"X-Canvas-Test-Domain-Root-Account": str(s[root])}
+        paths = [
+            ("announcements", f"/feeds/announcements/enrollment_{s[tag + '_enr']}.atom"),
+            ("groups membership", f"/feeds/groups/group_membership_{s[tag + '_gm']}.atom"),
+            ("groups group", f"/feeds/groups/group_{s[tag + '_group']}.atom"),
+            ("conversations", f"/feeds/conversations/user_{s[tag + '_teacher_uuid']}.atom"),
+            ("forums", f"/feeds/forums/enrollment_{s[tag + '_enr']}.atom"),
+            ("topic entries", f"/feeds/topics/{s[tag + '_topic']}/enrollment_{s[tag + '_enr']}.atom"),
+            ("courses", f"/feeds/courses/enrollment_{s[tag + '_enr']}.atom"),
+            ("users", f"/feeds/users/user_{s[tag + '_student_uuid']}.atom"),
+        ]
+        for who in [None, tag + "_s", tag + "_tz"]:
+            for name, path in paths:
+                out.append(Case(f"{name} {tag} {who}", path, who, "GET", h))
+    return out
+
+SETS = {"cc": cc, "tt": tt, "feeds": feeds}

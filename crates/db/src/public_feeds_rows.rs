@@ -534,6 +534,8 @@ pub struct FeedTopicRow {
     pub lock_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
+    /// `Course#discussion_topics` orders by `position DESC, created_at DESC`.
+    pub position: Option<i32>,
 }
 
 pub async fn context_feed_topics(
@@ -546,7 +548,7 @@ pub async fn context_feed_topics(
     sqlx::query_as(&format!(
         "SELECT t.id, t.title, t.message, u.name AS author_name, (u.id IS NOT NULL) AS author_exists,
                 COALESCE(t.type = 'Announcement', false) AS is_announcement, t.is_section_specific,
-                t.assignment_id, t.require_initial_post, t.unlock_at, t.lock_at, t.created_at, t.updated_at
+                t.assignment_id, t.require_initial_post, t.unlock_at, t.lock_at, t.created_at, t.updated_at, t.position
          FROM public.discussion_topics t LEFT JOIN public.users u ON u.id = t.user_id
          WHERE t.context_type = $1 AND t.context_id = $2 AND {ws}
          ORDER BY t.updated_at ASC, t.id ASC"

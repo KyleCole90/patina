@@ -17,6 +17,7 @@ use canvas_db::public_feeds_rows as fdb;
 use chrono::NaiveDateTime;
 
 use crate::AppState;
+use crate::routes::calendar::tz::CalTz;
 use crate::api::{self, Call, Fallback};
 
 pub(crate) struct AtomEntry {
@@ -46,8 +47,9 @@ pub(crate) fn render_atom_xml(
     feed_id: Option<&str>,
     now: NaiveDateTime,
     entries: &[AtomEntry],
+    zone: &CalTz,
 ) -> Result<Response, Fallback> {
-    let stamp = |t: NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(zone, t);
     let id_val = feed_id.unwrap_or(link);
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
@@ -84,26 +86,10 @@ pub(crate) fn render_atom_xml(
     Ok(res)
 }
 
-async fn check_utc_and_english(call: &Call, lang: Option<&str>) -> Result<(), Fallback> {
+/// English only; `Time.zone` from `set_time_zone`, which ran before the action.
+async fn english_zone(call: &Call, lang: Option<&str>) -> Result<CalTz, Fallback> {
     crate::routes::courses::english(call, lang).await?;
-    let pool = call.ctx.app.db.default_pool();
-    let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
-    if root_tz
-        .as_ref()
-        .and_then(|r| r.default_time_zone.as_deref())
-        .is_some_and(|z| z != "Etc/UTC" && z != "UTC")
-    {
-        return Err(Fallback("public_feed account time zone"));
-    }
-    if let Some(l) = call.ctx.login.as_ref()
-        && canvas_db::auth_rows::find_user(pool, l.user.id)
-            .await?
-            .and_then(|u| u.time_zone)
-            .is_some()
-    {
-        return Err(Fallback("public_feed user time zone"));
-    }
-    Ok(())
+    crate::time_parse::request_zone(&call.ctx).await
 }
 
 /// Resolve `get_feed_context` for `enrollment_<uuid>` or `group_membership_<uuid>`.
@@ -205,7 +191,7 @@ async fn forums_feed_action(
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("forums feed non-atom format"));
     };
-    check_utc_and_english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
     let (ctx_type, ctx_id, user_id, ctx_name) = resolve_feed_ctx(pool, code).await?;
     let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
@@ -239,7 +225,7 @@ async fn forums_feed_action(
             title: format!("{kind_label}: {}", t.title.as_deref().unwrap_or("")),
             author,
             content: t.message.clone().unwrap_or_default(),
-            id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", t.created_at.format("%Y-%m-%d"), t.id),
+            id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
             link: format!("http://{host}/{prefix}/discussion_topics/{}", t.id),
             published: t.created_at,
             updated: t.updated_at,
@@ -261,7 +247,7 @@ async fn forums_feed_action(
             title,
             author,
             content: e.message.clone().unwrap_or_default(),
-            id: format!("tag:{host},{}:/discussion_entries/discussion_entry_{}", e.created_at.format("%Y-%m-%d"), e.id),
+            id: format!("tag:{host},{}:/discussion_entries/discussion_entry_{}", zone.utc_to_local(e.created_at).format("%Y-%m-%d"), e.id),
             link: format!("http://{host}/{prefix}/discussion_topics/{}", e.discussion_topic_id),
             published: e.created_at,
             updated: e.updated_at,
@@ -270,7 +256,7 @@ async fn forums_feed_action(
     items.sort_by_key(|it| it.updated);
     let _ = user_id;
     let link = format!("{}/{prefix}/discussion_topics", call.origin);
-    render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &items)
+    render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &items, &zone)
 }
 
 /// `GET /feeds/topics/{discussion_topic_id}/{feed_code}` (`discussion_entries#public_feed`).
@@ -305,7 +291,7 @@ async fn topic_entries_feed_action(
     let Ok(topic_id) = topic_raw.parse::<i64>() else {
         return Err(Fallback("topic_entries feed non-numeric topic_id"));
     };
-    check_utc_and_english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
     let (ctx_type, ctx_id, user_id, _ctx_name) = resolve_feed_ctx(pool, code).await?;
     let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
@@ -342,7 +328,7 @@ async fn topic_entries_feed_action(
         title: format!("{kind_label}: {}", t.title.as_deref().unwrap_or("")),
         author: t_author,
         content: t.message.clone().unwrap_or_default(),
-        id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", t.created_at.format("%Y-%m-%d"), t.id),
+        id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
         link: format!("http://{host}/{prefix}/discussion_topics/{}", t.id),
         published: t.created_at,
         updated: t.updated_at,
@@ -364,7 +350,7 @@ async fn topic_entries_feed_action(
             title,
             author,
             content: e.message.clone().unwrap_or_default(),
-            id: format!("tag:{host},{}:/discussion_entries/discussion_entry_{}", e.created_at.format("%Y-%m-%d"), e.id),
+            id: format!("tag:{host},{}:/discussion_entries/discussion_entry_{}", zone.utc_to_local(e.created_at).format("%Y-%m-%d"), e.id),
             link: format!("http://{host}/{prefix}/discussion_topics/{}", e.discussion_topic_id),
             published: e.created_at,
             updated: e.updated_at,
@@ -374,7 +360,7 @@ async fn topic_entries_feed_action(
     items.extend(reply_items);
     let _ = user_id;
     let link = format!("{}/{prefix}/discussion_topics/{}", call.origin, t.id);
-    render_atom_xml(&format!("{} Posts Feed", t.title.as_deref().unwrap_or("")), &link, None, now, &items)
+    render_atom_xml(&format!("{} Posts Feed", t.title.as_deref().unwrap_or("")), &link, None, now, &items, &zone)
 }
 
 /// `GET /feeds/courses/{feed_code}` & `/feeds/enrollments/{feed_code}` (`courses#public_feed`).
@@ -402,7 +388,7 @@ async fn courses_feed_action(
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("courses feed non-atom format"));
     };
-    check_utc_and_english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
     let (ctx_type, course_id, user_id, course_name) = resolve_feed_ctx(pool, code).await?;
     if ctx_type != "Course" {
@@ -438,7 +424,7 @@ async fn courses_feed_action(
             title: format!("{kind_label}: {}", t.title.as_deref().unwrap_or("")),
             author,
             content: t.message.clone().unwrap_or_default(),
-            id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", t.created_at.format("%Y-%m-%d"), t.id),
+            id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
             link: format!("http://{host}/courses/{course_id}/discussion_topics/{}", t.id),
             published: t.created_at,
             updated: t.updated_at,
@@ -447,7 +433,7 @@ async fn courses_feed_action(
     items.sort_by_key(|it| it.updated);
     let _ = user_id;
     let link = format!("{}/courses/{course_id}", call.origin);
-    render_atom_xml(&format!("{course_name} Feed"), &link, None, now, &items)
+    render_atom_xml(&format!("{course_name} Feed"), &link, None, now, &items, &zone)
 }
 
 /// `GET /feeds/users/{feed_code}` (`users#public_feed`).
@@ -478,7 +464,7 @@ async fn users_feed_action(
     let Some(uuid) = code.strip_prefix("user_").filter(|u| !u.is_empty()) else {
         return Err(Fallback("users feed non-user code"));
     };
-    check_utc_and_english(&call, lang.as_deref()).await?;
+    let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = fdb::user_by_feed_uuid(pool, uuid).await? else {
         return Err(Fallback("users feed unknown user"));
@@ -493,7 +479,13 @@ async fn users_feed_action(
         if fdb::course_has_non_topic_feed_items(pool, *course_id, Some(cutoff)).await? {
             return Err(Fallback("users feed non-topic items"));
         }
-        let topics = fdb::context_feed_topics(pool, "Course", *course_id, true).await?;
+        let mut topics = fdb::context_feed_topics(pool, "Course", *course_id, true).await?;
+        // The `discussion_topics` association order; RSS::Maker keeps insertion order.
+        // Postgres sorts NULL positions first under DESC.
+        topics.sort_by(|a, b| {
+            let pos = |p: Option<i32>| p.map_or(i64::MAX, i64::from);
+            pos(b.position).cmp(&pos(a.position)).then(b.created_at.cmp(&a.created_at))
+        });
         for t in topics.into_iter().filter(|t| t.updated_at > cutoff) {
             if t.is_section_specific == Some(true) || t.assignment_id.is_some() {
                 return Err(Fallback("users feed section/assignment topic"));
@@ -511,16 +503,15 @@ async fn users_feed_action(
                 title: format!("{kind_label} and {course_name}: {}", t.title.as_deref().unwrap_or("")),
                 author,
                 content: t.message.clone().unwrap_or_default(),
-                id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", t.created_at.format("%Y-%m-%d"), t.id),
+                id: format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(t.created_at).format("%Y-%m-%d"), t.id),
                 link: format!("http://{host}/courses/{course_id}/discussion_topics/{}", t.id),
                 published: t.created_at,
                 updated: t.updated_at,
             });
         }
     }
-    items.sort_by_key(|it| it.updated);
     let link = format!("{}/", call.origin);
     let id = format!("{}/about/{}", call.origin, user.id);
-    render_atom_xml(&format!("{user_name} Feed"), &link, Some(&id), now, &items)
+    render_atom_xml(&format!("{user_name} Feed"), &link, Some(&id), now, &items, &zone)
 }
 

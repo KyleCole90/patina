@@ -5,6 +5,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
+use crate::routes::calendar::tz::CalTz;
 use crate::api::{self, Call, Fallback};
 
 /// `announcements#public_feed` for an `enrollment_<uuid>.atom` code: the
@@ -39,16 +40,8 @@ async fn announcements_feed_action(
     };
     crate::routes::courses::english(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    // `set_time_zone` saw the session's user; times print in that zone
-    let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
-    if root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()).is_some_and(|z| z != "Etc/UTC" && z != "UTC") {
-        return Err(Fallback("announcements feed account time zone"));
-    }
-    if let Some(l) = call.ctx.login.as_ref()
-        && canvas_db::auth_rows::find_user(pool, l.user.id).await?.and_then(|u| u.time_zone).is_some()
-    {
-        return Err(Fallback("announcements feed user time zone"));
-    }
+    // `set_time_zone` ran before the action: the session's user, else the root's
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     // `get_feed_context`: a missing enrollment or unpublished course renders
     // `shared/unauthorized_feed` with its own message
     let Some(e) = fdb::enrollment_by_uuid(pool, uuid).await? else {
@@ -82,7 +75,7 @@ async fn announcements_feed_action(
         .map_err(|_| Fallback("announcements feed policy flags"))?;
 
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
-    let stamp = |t: chrono::NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let stamp = |t: chrono::NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);
     let link = format!("{}/courses/{}/announcements", call.origin, e.course_id);
     let course_name = e.course_name.clone().ok_or(Fallback("announcements feed course without a name"))?;
     let mut out = String::from(
@@ -104,7 +97,7 @@ async fn announcements_feed_action(
         } else {
             "No Author".to_string()
         };
-        let id = format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", a.created_at.format("%Y-%m-%d"), a.id);
+        let id = format!("tag:{host},{}:/discussion_topics/discussion_topic_{}", zone.utc_to_local(a.created_at).format("%Y-%m-%d"), a.id);
         let href = format!("http://{host}/courses/{}/discussion_topics/{}", e.course_id, a.id);
         let title = format!("Announcement: {}", a.title.as_deref().unwrap_or(""));
         out.push_str("  <entry>\n    <author>\n");
@@ -120,7 +113,8 @@ async fn announcements_feed_action(
     out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
     let mut res = out.into_response();
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/atom+xml; charset=utf-8"));
-    Ok(res)
+    // AnnouncementsController runs `cache_buster`.
+    Ok(crate::routes::auth::login_redirect::no_cache(res))
 }
 
 /// libxml's text escaping; control characters it writes as references are refused.
@@ -192,22 +186,8 @@ async fn groups_feed_action(
     };
     crate::routes::courses::english(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
-    if root_tz
-        .as_ref()
-        .and_then(|r| r.default_time_zone.as_deref())
-        .is_some_and(|z| z != "Etc/UTC" && z != "UTC")
-    {
-        return Err(Fallback("groups feed account time zone"));
-    }
-    if let Some(l) = call.ctx.login.as_ref()
-        && canvas_db::auth_rows::find_user(pool, l.user.id)
-            .await?
-            .and_then(|u| u.time_zone)
-            .is_some()
-    {
-        return Err(Fallback("groups feed user time zone"));
-    }
+    // `set_time_zone` ran before the action: the session's user, else the root's
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
 
     let group = if let Some(uuid) = code.strip_prefix("group_membership_").filter(|u| !u.is_empty()) {
         let Some((g, _uid)) = fdb::group_by_membership_uuid(pool, uuid).await? else {
@@ -237,9 +217,11 @@ async fn groups_feed_action(
     };
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let now = call.ctx.clock.now_naive();
-    let stamp = |t: NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);
 
     struct AtomEntry {
+        /// `CalendarEvent#to_atom` passes `.utc` times: `Z` in any zone.
+        utc: bool,
         updated_at: NaiveDateTime,
         published: NaiveDateTime,
         author: String,
@@ -252,29 +234,32 @@ async fn groups_feed_action(
     let mut entries: Vec<AtomEntry> = Vec::new();
 
     for ev in fdb::group_feed_calendar_events(pool, group.id).await? {
+        // `datetime_string` and the `strftime`s print in `Time.zone`
+        let local = |t: NaiveDateTime| zone.utc_to_local(t);
         let dt_str = ev
             .start_at
-            .map(|s| canvas_serializers::locked_for::datetime_string_event(s, now))
+            .map(|s| canvas_serializers::locked_for::datetime_string_event(local(s), local(now)))
             .unwrap_or_default();
         let desc = ev.description.as_deref().unwrap_or("");
         let start_part = ev
             .start_at
-            .map(|s| s.format("%Y-%m-%d-%H-%M").to_string())
+            .map(|s| local(s).format("%Y-%m-%d-%H-%M").to_string())
             .unwrap_or_else(|| "none".to_string());
         let end_part = ev
             .end_at
-            .map(|e| e.format("%Y-%m-%d-%H-%M").to_string())
+            .map(|e| local(e).format("%Y-%m-%d-%H-%M").to_string())
             .unwrap_or_default();
-        let month = ev.start_at.map(|s| s.format("%m").to_string()).unwrap_or_default();
-        let year = ev.start_at.map(|s| s.format("%Y").to_string()).unwrap_or_default();
+        let month = ev.start_at.map(|s| local(s).format("%m").to_string()).unwrap_or_default();
+        let year = ev.start_at.map(|s| local(s).format("%Y").to_string()).unwrap_or_default();
         entries.push(AtomEntry {
+            utc: true,
             updated_at: ev.updated_at,
             published: ev.created_at,
             author: gname.clone(),
             content: format!("{dt_str}<br/>{desc}"),
             id: format!(
                 "tag:{host},{}:/calendar_events/calendar_event_{}_{start_part}_{end_part}",
-                ev.created_at.format("%Y-%m-%d"),
+                zone.utc_to_local(ev.created_at).format("%Y-%m-%d"),
                 ev.id
             ),
             link: format!(
@@ -305,13 +290,14 @@ async fn groups_feed_action(
             "Discussion"
         };
         entries.push(AtomEntry {
+            utc: false,
             updated_at: dt.updated_at,
             published: dt.created_at,
             author,
             content: dt.message.unwrap_or_default(),
             id: format!(
                 "tag:{host},{}:/discussion_topics/discussion_topic_{}",
-                dt.created_at.format("%Y-%m-%d"),
+                zone.utc_to_local(dt.created_at).format("%Y-%m-%d"),
                 dt.id
             ),
             link: format!("http://{host}/groups/{}/discussion_topics/{}", group.id, dt.id),
@@ -322,15 +308,16 @@ async fn groups_feed_action(
     if let Some(wid) = group.wiki_id {
         for wp in fdb::group_feed_wiki_pages(pool, wid).await? {
             entries.push(AtomEntry {
+                utc: false,
                 updated_at: wp.updated_at,
                 published: wp.created_at,
                 author: "Wiki Page".to_string(),
                 content: wp.body.unwrap_or_else(|| "no content".to_string()),
                 id: format!(
                     "tag:{host},{}:/wiki_pages/wiki_page_{}_{}",
-                    wp.created_at.format("%Y-%m-%d"),
+                    zone.utc_to_local(wp.created_at).format("%Y-%m-%d"),
                     wp.id,
-                    wp.updated_at.format("%Y-%m-%d")
+                    zone.utc_to_local(wp.updated_at).format("%Y-%m-%d")
                 ),
                 link: format!("http://{host}/groups/{}/pages/{}", group.id, wp.url),
                 title: format!("Wiki Page, {gname}: {}", wp.title.as_deref().unwrap_or("")),
@@ -354,10 +341,11 @@ async fn groups_feed_action(
         out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&e.content)?));
         out.push_str(&format!("    <id>{}</id>\n", xml_text(&e.id)?));
         out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&e.link)?));
-        out.push_str(&format!("    <published>{}</published>\n", stamp(e.published)));
+        let st = |t| if e.utc { crate::page::env_helpers::iso8601_in(&CalTz::utc(), t) } else { stamp(t) };
+        out.push_str(&format!("    <published>{}</published>\n", st(e.published)));
         out.push_str(&format!("    <title>{}</title>\n", xml_text(&e.title)?));
-        out.push_str(&format!("    <updated>{}</updated>\n", stamp(e.updated_at)));
-        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", stamp(e.updated_at)));
+        out.push_str(&format!("    <updated>{}</updated>\n", st(e.updated_at)));
+        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", st(e.updated_at)));
     }
     out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
 
@@ -404,20 +392,11 @@ async fn conversations_feed_action(
     };
     crate::routes::courses::english(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
-    if root_tz
-        .as_ref()
-        .and_then(|r| r.default_time_zone.as_deref())
-        .is_some_and(|z| z != "Etc/UTC" && z != "UTC")
-    {
-        return Err(Fallback("conversations feed account time zone"));
-    }
+    // `set_time_zone` ran before the action: the session's user, else the root's
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(user) = fdb::user_by_uuid(pool, uuid).await? else {
         return Err(Fallback("conversations feed unknown user"));
     };
-    if user.time_zone.as_deref().is_some_and(|z| z != "Etc/UTC" && z != "UTC") {
-        return Err(Fallback("conversations feed user time zone"));
-    }
 
     let cps = fdb::user_feed_conversations(pool, user.id).await?;
     let mut conv_ids = Vec::with_capacity(cps.len());
@@ -511,7 +490,9 @@ async fn conversations_feed_action(
 
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let now = call.ctx.clock.now_naive();
-    let stamp = |t: NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let stamp = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);
+    // ConversationMessage#to_atom stamps entries with `created_at.utc`.
+    let utc = |t: NaiveDateTime| crate::page::env_helpers::iso8601_in(&CalTz::utc(), t);
     let link = format!("{}/conversations", call.origin);
 
     let mut out = String::from(
@@ -535,7 +516,7 @@ async fn conversations_feed_action(
         let content = format!("<div>{}</div>{add_ctx}", html_escape(body));
         let id = format!(
             "tag:{host},{}:/conversations/conversation_message_{}",
-            m.created_at.format("%Y-%m-%d"),
+            zone.utc_to_local(m.created_at).format("%Y-%m-%d"),
             m.id
         );
         let href = format!("http://{host}/conversations/{}", m.conversation_id);
@@ -544,10 +525,10 @@ async fn conversations_feed_action(
         out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&content)?));
         out.push_str(&format!("    <id>{}</id>\n", xml_text(&id)?));
         out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&href)?));
-        out.push_str(&format!("    <published>{}</published>\n", stamp(m.created_at)));
+        out.push_str(&format!("    <published>{}</published>\n", utc(m.created_at)));
         out.push_str(&format!("    <title>{}</title>\n", xml_text(&title_raw)?));
-        out.push_str(&format!("    <updated>{}</updated>\n", stamp(m.created_at)));
-        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", stamp(m.created_at)));
+        out.push_str(&format!("    <updated>{}</updated>\n", utc(m.created_at)));
+        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", utc(m.created_at)));
     }
     out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
 
