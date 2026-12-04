@@ -4785,45 +4785,6 @@ async fn sync_event_associations(
     a.apply(&crate::user_content::Req::from(call), id).await
 }
 
-/// `Time.zone.parse(time)` for the times a timetable takes ("2:00 pm", "14:30"):
-/// `Some(Some((h, m)))` parsed, `Some(None)` what Ruby can't parse either,
-/// `None` an input this port can't judge.
-fn parse_timetable_time(raw: &str) -> Option<Option<(u32, u32)>> {
-    let t = raw.trim().to_ascii_lowercase();
-    let (body, pm) = if let Some(b) = t.strip_suffix("pm").or_else(|| t.strip_suffix("p.m.")) {
-        (b.trim_end(), Some(true))
-    } else if let Some(b) = t.strip_suffix("am").or_else(|| t.strip_suffix("a.m.")) {
-        (b.trim_end(), Some(false))
-    } else {
-        (t.as_str(), None)
-    };
-    let mut parts = body.split(':');
-    let h = parts.next().and_then(|p| (!p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten());
-    let m = match parts.next() {
-        None => Some(0),
-        Some(p) if p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()) => p.parse::<u32>().ok(),
-        Some(_) => None,
-    };
-    if let (Some(h), Some(m), None) = (h, m, parts.next()) {
-        if m < 60 {
-            match pm {
-                Some(is_pm) if (1..=12).contains(&h) => return Some(Some(((h % 12) + if is_pm { 12 } else { 0 }, m))),
-                None if h < 24 && body.contains(':') => return Some(Some((h, m))),
-                _ => {}
-            }
-        }
-    }
-    // `Date._parse` finds nothing in text with no digits and no month or day names
-    const WORDS: [&str; 19] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-        "sun", "mon", "tue", "wed", "thu", "fri", "sat",
-    ];
-    if !t.bytes().any(|b| b.is_ascii_digit()) && !WORDS.iter().any(|w| t.contains(w)) {
-        return Some(None);
-    }
-    None
-}
-
 /// `CalendarEventsApiController#set_course_timetable` with `Courses::TimetableEventBuilder`.
 async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Option<String>) -> Outcome {
     use canvas_jobs::ruby::{
@@ -4859,14 +4820,12 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
     }
 
     // `Time.zone` (the request's) holds the stored defaults; the course's zone builds events
-    let viewer = cdb::users_by_ids(pool, &[user_id]).await?.pop();
+    let req_tz = crate::time_parse::request_zone(&call.ctx).await?;
     let root_layout = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
-    let root_tz = root_layout.as_ref().and_then(|r| r.default_time_zone.as_deref());
-    let req_tz = CalTz::for_request(viewer.as_ref().and_then(|u| u.time_zone.as_deref()), root_tz)?;
-    if !req_tz.is_utc() {
-        return Err(Fallback("set_course_timetable non-UTC request time zone"));
-    }
-    let course_tz = CalTz::resolve(course.time_zone.as_deref().or(root_tz))?;
+    let root_tz = crate::time_parse::account_zone(root_layout.as_ref().and_then(|r| r.default_time_zone.as_deref()));
+    // `course.time_zone`: its own if `TimeZone[]` knows it, else the root's
+    let course_tz = course.time_zone.as_deref().and_then(crate::time_parse::known_zone).unwrap_or(root_tz);
+    let now = call.ctx.clock.now_naive();
 
     let Some(crate::api::Param::Hash(timetables)) = call.params.value("timetables") else {
         return Err(Fallback("set_course_timetable timetables param"));
@@ -4885,11 +4844,14 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
     struct Timetable {
         fields: Vec<(String, String)>,
         weekdays: Vec<usize>,
-        start: (u32, u32),
-        end: (u32, u32),
+        start: String,
+        end: String,
         location: Option<String>,
         course_start_at: NaiveDateTime,
         course_end_at: NaiveDateTime,
+        /// Which Ruby object the default came from, for Psych's anchors.
+        start_src: String,
+        end_src: String,
     }
     struct Builder {
         key: String,
@@ -4918,7 +4880,7 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
             }
         };
         let mut errors: Vec<&'static str> = Vec::new();
-        let mut parsed: Vec<(Vec<(String, String)>, Option<(u32, u32)>, Option<(u32, u32)>, Option<String>)> = Vec::new();
+        let mut parsed: Vec<(Vec<(String, String)>, Option<String>, Option<String>, Option<String>)> = Vec::new();
         for item in items {
             let crate::api::Param::Hash(h) = item else {
                 return Err(Fallback("set_course_timetable non-hash timetable"));
@@ -4935,14 +4897,12 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
                 fields.push((k.clone(), text.to_string()));
             }
             let get = |k: &str| fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.clone());
-            let st = match get("start_time") {
-                None => None,
-                Some(s) => parse_timetable_time(&s).ok_or(Fallback("set_course_timetable time parse"))?,
+            let valid = |t: &Option<String>| {
+                t.as_deref().filter(|s| matches!(crate::time_parse::zone_parse(&req_tz, s, now), Ok(Some(_))))
+                    .map(str::to_string)
             };
-            let et = match get("end_time") {
-                None => None,
-                Some(s) => parse_timetable_time(&s).ok_or(Fallback("set_course_timetable time parse"))?,
-            };
+            let st = valid(&get("start_time"));
+            let et = valid(&get("end_time"));
             let loc = get("location_name");
             parsed.push((fields, st, et, loc));
         }
@@ -4952,8 +4912,19 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         if !parsed.iter().all(|p| p.2.is_some()) {
             errors.push("invalid end time(s)");
         }
-        let default_start = section.as_ref().and_then(|s| s.2).or(course.start_at).or(term.as_ref().and_then(|t| t.start_at));
-        let default_end = section.as_ref().and_then(|s| s.3).or(course.conclude_at).or(term.as_ref().and_then(|t| t.end_at));
+        // the same attribute read is the same object: `course.start_at` twice is one
+        let pick = |own: Option<NaiveDateTime>, own_key: String, c: Option<NaiveDateTime>, c_key: &str, t: Option<NaiveDateTime>, t_key: &str| {
+            own.map(|v| (v, own_key))
+                .or(c.map(|v| (v, c_key.to_string())))
+                .or(t.map(|v| (v, t_key.to_string())))
+        };
+        let sid = section.as_ref().map_or(0, |s| s.0);
+        let start_pick = pick(section.as_ref().and_then(|s| s.2), format!("section{sid}.start"), course.start_at, "course.start",
+            term.as_ref().and_then(|t| t.start_at), "term.start");
+        let end_pick = pick(section.as_ref().and_then(|s| s.3), format!("section{sid}.end"), course.conclude_at, "course.end",
+            term.as_ref().and_then(|t| t.end_at), "term.end");
+        let default_start = start_pick.as_ref().map(|p| p.0);
+        let default_end = end_pick.as_ref().map(|p| p.0);
         let mut out = Vec::new();
         for (mut fields, st, et, loc) in parsed {
             let raw_wd = fields
@@ -4984,7 +4955,11 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
             }
             // anything missing here has already added an error, so the request answers 400
             if let (Some(s), Some(e), Some(w), Some(cs), Some(ce)) = (st, et, idxs, default_start, default_end) {
-                out.push(Timetable { fields, weekdays: w, start: s, end: e, location: loc, course_start_at: cs, course_end_at: ce });
+                out.push(Timetable {
+                    fields, weekdays: w, start: s, end: e, location: loc, course_start_at: cs, course_end_at: ce,
+                    start_src: start_pick.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+                    end_src: end_pick.as_ref().map(|p| p.1.clone()).unwrap_or_default(),
+                });
             }
         }
         if default_start.is_none() {
@@ -5000,40 +4975,66 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
     }
 
     // `@context.timetable_data = timetable_data; @context.save!`
-    let twz = |t: NaiveDateTime| {
-        let yt = naive_utc_to_yaml_time(t);
-        YVal::Object {
+    // the defaults are `TimeWithZone`s in `Time.zone`. Psych anchors an object
+    // it meets twice: `Time.zone` itself, and a default read from the same
+    // attribute. Anchors are numbered in the order of their first repeat.
+    let occurrences: Vec<&str> =
+        builders.iter().flat_map(|b| b.timetables.iter()).flat_map(|t| [t.start_src.as_str(), t.end_src.as_str()]).collect();
+    let mut anchors: HashMap<String, u32> = HashMap::new();
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut visit = |k: &str, anchors: &mut HashMap<String, u32>| {
+            if !seen.insert(k.to_string()) {
+                let n = anchors.len() as u32 + 1;
+                anchors.entry(k.to_string()).or_insert(n);
+                return false;
+            }
+            true
+        };
+        for k in &occurrences {
+            if visit(k, &mut anchors) {
+                visit("zone", &mut anchors);
+            }
+        }
+    }
+    let mut emitted: HashSet<String> = HashSet::new();
+    let mut twz = |t: NaiveDateTime, src: &str| -> RubyValue {
+        let wrap = |k: &str, v: RubyValue| match anchors.get(k) {
+            Some(&n) => RubyValue::Anchor(n, Box::new(v)),
+            None => v,
+        };
+        if !emitted.insert(src.to_string()) {
+            return RubyValue::Alias(anchors[src]);
+        }
+        let zone = if emitted.insert("zone".into()) {
+            wrap("zone", RubyValue::Object {
+                class: "ActiveSupport::TimeZone".into(),
+                ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str(req_tz.iana.clone()))],
+            })
+        } else {
+            RubyValue::Alias(anchors["zone"])
+        };
+        wrap(src, RubyValue::Object {
             class: "ActiveSupport::TimeWithZone".into(),
             ivars: vec![
-                (YVal::Str("utc".into()), YVal::Time(yt.clone())),
-                (
-                    YVal::Str("zone".into()),
-                    YVal::Object {
-                        class: "ActiveSupport::TimeZone".into(),
-                        ivars: vec![(YVal::Str("name".into()), YVal::Str("Etc/UTC".into()))],
-                    },
-                ),
-                (YVal::Str("time".into()), YVal::Time(yt)),
+                (RubyValue::Str("utc".into()), RubyValue::Time(naive_utc_to_yaml_time(t))),
+                (RubyValue::Str("zone".into()), zone),
+                (RubyValue::Str("time".into()), RubyValue::Time(naive_utc_to_yaml_time(req_tz.utc_to_local(t)))),
             ],
-        }
-    };
-    let data: Vec<(YVal, YVal)> = builders
-        .iter()
-        .map(|b| {
-            let list = b
-                .timetables
-                .iter()
-                .map(|t| {
-                    let mut h: Vec<(YVal, YVal)> =
-                        t.fields.iter().map(|(k, v)| (YVal::Str(k.clone()), YVal::Str(v.clone()))).collect();
-                    h.push((YVal::Str("course_start_at".into()), twz(t.course_start_at)));
-                    h.push((YVal::Str("course_end_at".into()), twz(t.course_end_at)));
-                    YVal::HashWithIndifferentAccess(h)
-                })
-                .collect();
-            (YVal::Str(b.key.clone()), YVal::Array(list))
         })
-        .collect();
+    };
+    let mut data: Vec<(RubyValue, RubyValue)> = Vec::new();
+    for b in &builders {
+        let mut list = Vec::new();
+        for t in &b.timetables {
+            let mut h: Vec<(RubyValue, RubyValue)> =
+                t.fields.iter().map(|(k, v)| (RubyValue::Str(k.clone()), RubyValue::Str(v.clone()))).collect();
+            h.push((RubyValue::Str("course_start_at".into()), twz(t.course_start_at, &t.start_src)));
+            h.push((RubyValue::Str("course_end_at".into()), twz(t.course_end_at, &t.end_src)));
+            list.push(RubyValue::HashWithIndifferentAccess(h));
+        }
+        data.push((RubyValue::Str(b.key.clone()), RubyValue::Array(list)));
+    }
     let mut settings = match course.settings.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => match ryaml::decode(raw).map_err(|_| Fallback("course settings yaml"))? {
             YVal::Hash(h) => h,
@@ -5041,13 +5042,14 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         },
         None => vec![],
     };
-    let key = YVal::Symbol("timetable_data".into());
-    let value = YVal::HashWithIndifferentAccess(data);
+    let mut settings: Vec<(RubyValue, RubyValue)> =
+        settings.into_iter().map(|(k, v)| (RubyValue::from(k), RubyValue::from(v))).collect();
+    let key = RubyValue::Symbol("timetable_data".into());
+    let value = RubyValue::HashWithIndifferentAccess(data);
     match settings.iter_mut().find(|(k, _)| *k == key) {
         Some(slot) => slot.1 = value,
         None => settings.push((key, value)),
     }
-    let now = call.ctx.clock.now_naive();
 
     // `generate_event_hashes` + `process_and_validate_event_hashes`, before any write
     let mut jobs: Vec<(Option<i64>, Vec<RubyValue>)> = Vec::new();
@@ -5057,11 +5059,12 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
             None => format!("course_{course_id}"),
         };
         let mut events: Vec<RubyValue> = Vec::new();
+        let mut zone_emitted = false;
         let mut codes: HashSet<String> = HashSet::new();
         for t in &b.timetables {
             for &wday in &t.weekdays {
-                // `course_start_at.to_date` in `Time.zone` (UTC here)
-                let mut date = t.course_start_at.date();
+                // `course_start_at.to_date` in `Time.zone`
+                let mut date = req_tz.utc_to_local(t.course_start_at).date();
                 let cur = date.weekday().num_days_from_sunday() as i64;
                 let mut offset = wday as i64 - cur;
                 if offset < 0 {
@@ -5069,16 +5072,43 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
                 }
                 date += Duration::days(offset);
                 while date.and_hms_opt(0, 0, 0).expect("midnight") < t.course_end_at {
-                    let start = course_tz.local_to_utc(date.and_hms_opt(t.start.0, t.start.1, 0).expect("time"));
-                    let end = course_tz.local_to_utc(date.and_hms_opt(t.end.0, t.end.1, 0).expect("time"));
+                    // `time_zone.parse("#{current_date} #{start_time}")`; a nil or a
+                    // raise makes Rails 500 after its save, so hand it over unwritten
+                    let at = |time: &str| match crate::time_parse::zone_parse(&course_tz, &format!("{date} {time}"), now) {
+                        Ok(Some(t)) => Ok(t),
+                        _ => Err(Fallback("set_course_timetable event time Rails can't build")),
+                    };
+                    let (start, end) = (at(&t.start)?, at(&t.end)?);
                     if start > t.course_start_at && end < t.course_end_at {
                         let code = format!("{ctx_asset}_{}-{}", start.and_utc().timestamp(), end.and_utc().timestamp());
                         if !codes.insert(code.clone()) {
                             return Err(Fallback("set_course_timetable duplicate event codes"));
                         }
+                        // `TimeWithZone`s in the course's zone, which they all share
+                        let mut ev_twz = |t: NaiveDateTime| {
+                            let zone = if events.is_empty() && !zone_emitted {
+                                zone_emitted = true;
+                                RubyValue::Anchor(1, Box::new(RubyValue::Object {
+                                    class: "ActiveSupport::TimeZone".into(),
+                                    ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str(course_tz.iana.clone()))],
+                                }))
+                            } else {
+                                RubyValue::Alias(1)
+                            };
+                            RubyValue::Object {
+                                class: "ActiveSupport::TimeWithZone".into(),
+                                ivars: vec![
+                                    (RubyValue::Str("utc".into()), RubyValue::Time(naive_utc_to_yaml_time(t))),
+                                    (RubyValue::Str("zone".into()), zone),
+                                    (RubyValue::Str("time".into()), RubyValue::Time(naive_utc_to_yaml_time(course_tz.utc_to_local(t)))),
+                                ],
+                            }
+                        };
+                        let start_v = ev_twz(start);
+                        let end_v = ev_twz(end);
                         let mut h = vec![
-                            (RubyValue::Symbol("start_at".into()), RubyValue::Time(naive_utc_to_yaml_time(start))),
-                            (RubyValue::Symbol("end_at".into()), RubyValue::Time(naive_utc_to_yaml_time(end))),
+                            (RubyValue::Symbol("start_at".into()), start_v),
+                            (RubyValue::Symbol("end_at".into()), end_v),
                         ];
                         if let Some(loc) = &t.location {
                             h.push((RubyValue::Symbol("location_name".into()), RubyValue::Str(loc.clone())));
@@ -5093,7 +5123,7 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
         jobs.push((b.section, events));
     }
 
-    cdb::update_course_settings(pool, course_id, &ryaml::encode(&YVal::Hash(settings)), now).await?;
+    cdb::update_course_settings(pool, course_id, &ryaml::encode_ruby(&RubyValue::Hash(settings)), now).await?;
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let opts = RubyOptions {
         shard_id: shard_id_from_default(default_shard),
@@ -5120,7 +5150,8 @@ async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Op
                 ],
                 "create_or_update_events",
             )
-            .arg(RubyValue::Array(events)),
+            .arg(RubyValue::Array(events))
+            .sender(canvas_jobs::ruby::Sender::Other),
         );
         enqueue_ruby(&mut conn, &job, &opts, now).await.map_err(Fallback::after_write)?;
     }
