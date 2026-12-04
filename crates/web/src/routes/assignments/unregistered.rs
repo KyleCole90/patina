@@ -1773,11 +1773,13 @@ async fn publish_or_unpublish_quizzes_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if call.ctx.login.is_none() {
-        if wants_json {
-            return Ok(unauthorized(&call));
-        }
-        return Err(Fallback("assignments quiz publish unauthenticated"));
+    // `require_user` runs before `require_context`; its HTML login
+    // redirect (warning flash, stored location) is Rails'
+    if call.ctx.login.is_none() && !wants_json {
+        return Err(Fallback("assignments quiz publish logged out html"));
+    }
+    if let Some(res) = crate::routes::courses::require_user(&call)? {
+        return Ok(res);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -1800,7 +1802,7 @@ async fn publish_or_unpublish_quizzes_action(
         .await?;
     if !can_edit {
         if !wants_json {
-            return Err(Fallback("assignments quiz publish unauthorized html"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"))));
         }
         return Ok(unauthorized(&call));
     }
