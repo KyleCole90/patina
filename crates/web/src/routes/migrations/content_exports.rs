@@ -438,7 +438,7 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     };
     let includes = call.params.array("include");
     let inc_refs: Vec<&str> = includes.iter().map(String::as_str).collect();
-    let mut list = serialize_content_exports(&call, &[export], &inc_refs).await?;
+    let mut list = serialize_content_exports(&call, &[export], &inc_refs).await.map_err(Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap()))
 }
 
@@ -985,7 +985,7 @@ async fn update_action(call: Call, course_id_raw: String, id_raw: String) -> Out
     }
 
     let mut list =
-        serialize_content_exports(&call, &[export], &["new_quizzes_export_settings"]).await?;
+        serialize_content_exports(&call, &[export], &["new_quizzes_export_settings"]).await.map_err(Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap()))
 }
 
@@ -1038,7 +1038,7 @@ async fn fail_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) ->
             db::fail_progress(pool, p.id, now).await?;
         }
     }
-    let mut list = serialize_content_exports(&call, &[export], &[]).await?;
+    let mut list = serialize_content_exports(&call, &[export], &[]).await.map_err(Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap()))
 }
 

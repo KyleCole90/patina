@@ -650,6 +650,7 @@ async fn canvas_create_action(
             let _ = db::increment_pseudonym_failed_login(pool, ps.id, now).await;
         }
     } else {
+        // write-safety-reset: no pseudonym matched; nothing above ran
         if has_ldap {
             return Err(Fallback("LDAP JIT/lookup login"));
         }
@@ -726,7 +727,7 @@ async fn canvas_create_action(
             is_json,
             msg,
         )
-        .await;
+        .await.map_err(Fallback::after_write);
     }
 
     let Some((mut ps, needs_rehash)) = matched_pseudonym else {
@@ -941,7 +942,7 @@ async fn canvas_create_action(
     // 11. Determine redirect target with OPEN-REDIRECT PROTECTION
     let redirect_target = if let Some(oauth2_val) = sess.get("oauth2").cloned() {
         oauth2::confirmation_redirect_after_login(&ctx, &mut sess, &oauth2_val, user.id, &origin)
-            .await?
+            .await.map_err(Fallback::after_write)?
     } else if let Some(confirm) = sess.delete("confirm").and_then(|v| v.as_str()) {
         let enrollment = sess.delete("enrollment").and_then(|v| v.as_str());
         let expected_uid = sess.delete("expected_user_id").and_then(|v| v.as_i64());

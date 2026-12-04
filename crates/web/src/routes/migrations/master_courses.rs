@@ -1125,7 +1125,7 @@ async fn queue_migration_action(call: Call, cid: String, tid: String) -> Outcome
         .await
         .map_err(Fallback::after_write)?;
 
-    let users = user_display_map(&call, &mut perm, vec![me_id]).await?;
+    let users = user_display_map(&call, &mut perm, vec![me_id]).await.map_err(Fallback::after_write)?;
     let val = serialize_master_migration(pool, &mut mm, now, &users, None, None).await?;
     Ok(call.json(val))
 }

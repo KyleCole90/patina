@@ -92,6 +92,7 @@ pub(crate) async fn evaluate_existing(
     evaluate_progression(pool, perm, course, cm, prog, None, now).await
 }
 
+// write-safety: a recomputation from the same rows; Rails' rerun finds the progression current
 fn evaluate_progression<'a>(
     pool: &'a canvas_db::PgPool,
     perm: &'a mut ModPerm<'_>,

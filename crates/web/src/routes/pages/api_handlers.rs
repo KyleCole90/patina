@@ -1328,7 +1328,7 @@ async fn perform_save(
         canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), rendered, now).await?;
     }
 
-    let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await?;
+    let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await.map_err(Fallback::after_write)?;
     render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true)
         .await
         .map_err(crate::api::Fallback::after_write)
@@ -1506,7 +1506,7 @@ pub(crate) async fn destroy(
     )
     .await?;
 
-    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[deleted.id]).await?;
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[deleted.id]).await.map_err(Fallback::after_write)?;
     render_single_page(&call, &ctx, &wiki, &deleted, &mut perm, false)
         .await
         .map_err(crate::api::Fallback::after_write)
@@ -1554,7 +1554,7 @@ pub(crate) async fn duplicate(
     }
     let now = call.ctx.clock.now_naive();
     let dup = duplicate_page_rows(&call, &ctx, &wiki, &page, now).await?;
-    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await?;
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await.map_err(Fallback::after_write)?;
     render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false)
         .await
         .map_err(crate::api::Fallback::after_write)
@@ -1582,7 +1582,7 @@ pub(crate) async fn duplicate_page_rows(
         ),
         None => None,
     };
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(|_| Fallback::after_write(Fallback("db tx")))?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, None)
             .await?;
@@ -2053,7 +2053,7 @@ pub(crate) async fn revert(
                 p,
                 &rows,
                 has_brand,
-            )
+            ).map_err(Fallback::after_write)
         })
         .await??;
     Ok(call.json(body))
@@ -2203,7 +2203,7 @@ pub(crate) async fn accessibility_scan(
                 )
                 .await?;
                 tx.commit().await?;
-                return Ok(call.json(a11y_scan_json(&s, &page, &[])?));
+                return Ok(call.json(a11y_scan_json(&s, &page, &[]).map_err(Fallback::after_write)?));
             }
         }
         for iss in &checked {
@@ -2235,7 +2235,7 @@ pub(crate) async fn accessibility_scan(
     };
 
     tx.commit().await?;
-    Ok(call.json(a11y_scan_json(&final_scan, &page, &issues)?))
+    Ok(call.json(a11y_scan_json(&final_scan, &page, &issues).map_err(Fallback::after_write)?))
 }
 
 // ============================================================================
@@ -2355,7 +2355,7 @@ pub(crate) async fn accessibility_queue_scan(
     .await
     .map_err(Fallback::after_write)?;
 
-    Ok(call.json(a11y_scan_json(&scan, &page, &[])?))
+    Ok(call.json(a11y_scan_json(&scan, &page, &[]).map_err(Fallback::after_write)?))
 }
 
 // ============================================================================

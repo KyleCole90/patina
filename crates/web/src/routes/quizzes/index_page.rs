@@ -885,7 +885,7 @@ pub(super) async fn quizzes_web_destroy_action(
         if quiz_deleted.assignment_id.is_some() {
             quiz_deleted.last_assignment_id = quiz_deleted.assignment_id;
         }
-        let mut attrs = super::classic_writes::quiz_ar_attributes(&quiz_deleted)?;
+        let mut attrs = super::classic_writes::quiz_ar_attributes(&quiz_deleted).map_err(Fallback::after_write)?;
         let mut m = Map::new();
         for k in ["context_id", "id", "workflow_state", "deleted_at"] {
             if let Some(v) = attrs.shift_remove(k) {

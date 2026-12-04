@@ -40,12 +40,12 @@ pub(super) async fn apply(call: &Call, course_id: i64, mods: &[i64], student_ids
         }
         relocked.push(id);
         if sdb::lock_module_progressions(pool, id, student_ids).await? > 0 {
-            evaluate_all(call, &course, id, now).await?;
+            evaluate_all(call, &course, id, now).await.map_err(Fallback::after_write)?;
         }
         // `context.context_modules.each { |mod| mod.relock_progressions if is_prerequisite_for?(mod) }`, depth first
         let mut next = Vec::new();
         for m in &all {
-            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml).map_err(Fallback::after_write)?;
             if prereqs.iter().any(|p| p.kind == "context_module" && p.id == id) {
                 next.push(m.id);
             }

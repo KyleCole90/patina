@@ -1659,7 +1659,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             .map_err(crate::api::Fallback::after_write)?;
     }
     if let Some(list) = &create_overrides {
-        super::ops_w12_writes::apply_ungraded_overrides(req, context_id, topic_id, list).await?;
+        super::ops_w12_writes::apply_ungraded_overrides(req, context_id, topic_id, list).await.map_err(Fallback::after_write)?;
         super::ops_w12_writes::version_ungraded_overrides(req, topic_id, &[], now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -1724,7 +1724,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             crate::routes::assignments::checkpoints::create_discussion_checkpoint(
                 &req.call, context_id, root, *asg_id, topic_id, required, c, now,
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
             if c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY {
                 required = c.replies_required;
             }
@@ -2590,11 +2590,11 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
     enqueue_mv_update(pool, topic.id, now).await?;
 
     let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry vanished"));
+        return Err(Fallback::after_write(Fallback("graphql: RestoreDeletedDiscussionEntry vanished")));
     };
-    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await.map_err(Fallback::after_write)?
     else {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry lost read"));
+        return Err(Fallback::after_write(Fallback("graphql: RestoreDeletedDiscussionEntry lost read")));
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));
@@ -3065,7 +3065,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             {
                 return fb("graphql: UpdateDiscussionTopic overrides");
             }
-            super::ops_w12_writes::check_create_ungraded_overrides(req, course.id, list, unlock_at, lock_at).await?;
+            super::ops_w12_writes::check_create_ungraded_overrides(req, course.id, list, unlock_at, lock_at).await.map_err(Fallback::after_write)?;
             (None, Some(list.as_slice()))
         }
         Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
@@ -3358,7 +3358,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             dt.insert("replyToEntryRequiredCount".into(), json!(0));
         }
         if let Some(list) = deferred_ungraded {
-            super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await?;
+            super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await.map_err(Fallback::after_write)?;
         }
     }
     if let (Some(list), Some((plan, _, _))) = (&update_checkpoints, &graded) {
@@ -3378,7 +3378,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     c,
                     now,
                 )
-                .await?;
+                .await.map_err(Fallback::after_write)?;
             } else {
                 let res = crate::routes::assignments::checkpoints::update_discussion_checkpoint(
                     &req.call,
@@ -3390,7 +3390,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     c,
                     now,
                 )
-                .await?;
+                .await.map_err(Fallback::after_write)?;
                 if res.overrides_changed {
                     changed_override_cps.push(res.checkpoint_id);
                 }
@@ -3411,7 +3411,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             &changed_override_cps,
             now,
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
         if aggregate_points {
             canvas_db::checkpoint_writes::aggregate_checkpoint_parent(pool, plan.assignment.id).await.map_err(db_err)?;
         }
@@ -3430,7 +3430,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 c,
                 now,
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
             if c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY {
                 required = c.replies_required;
             }

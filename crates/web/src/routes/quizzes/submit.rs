@@ -293,7 +293,7 @@ async fn create_action(
         let snap = yaml::encode(&params_yaml(&sanitized));
         qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
     }
-    redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)])
+    redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]).map_err(Fallback::after_write)
 }
 
 /// Everything the completion would do that isn't ported goes to Rails before
@@ -513,7 +513,8 @@ async fn complete(
             sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
         )
         .await?
-        .map_err(grade_fallback)?;
+        .map_err(grade_fallback)
+        .map_err(Fallback::after_write)?;
         submission_id = Some(sub.id);
         if row.submission_id != submission_id {
             row = qdb::set_quiz_submission_submission_id(pool, qs.id, sub.id).await?;

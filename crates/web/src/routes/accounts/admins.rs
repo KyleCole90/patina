@@ -554,7 +554,7 @@ async fn create_action(call: Call, raw_account: String, lang: Option<String>) ->
         workflow_state: "active".into(),
         root_account_id: root_id,
     };
-    let mut rendered = render_admins_json(&call, account.id, &[row], &[]).await?;
+    let mut rendered = render_admins_json(&call, account.id, &[row], &[]).await.map_err(Fallback::after_write)?;
     Ok(call.json(rendered.pop().unwrap_or(Value::Null)))
 }
 
@@ -659,7 +659,7 @@ async fn destroy_action(
     .await?;
     admin.workflow_state = "deleted".into();
 
-    let mut rendered = render_admins_json(&call, account.id, &[admin], &[]).await?;
+    let mut rendered = render_admins_json(&call, account.id, &[admin], &[]).await.map_err(Fallback::after_write)?;
     Ok(call.json(rendered.pop().unwrap_or(Value::Null)))
 }
 

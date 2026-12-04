@@ -79,6 +79,7 @@ async fn check_epub_feature(call: &Call, perm: &Perm<'_>) -> Result<bool, Fallba
     Ok(true)
 }
 
+// write-safety: fails stuck exports; Rails' rerun finds them failed
 async fn fail_stuck_epub_exports(
     pool: &canvas_db::PgPool,
     exports: &mut [EpubExportRow],

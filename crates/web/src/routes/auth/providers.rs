@@ -2248,7 +2248,7 @@ async fn restore_action(
     let now = call.ctx.clock.now_naive();
     let restored = canvas_db::auth_admin_rows::restore_auth_provider(pool, account.id, ap.id, now)
         .await
-        .map_err(|_| Fallback("auth_provider restore update"))?;
+        .map_err(|_| Fallback::after_write(Fallback("auth_provider restore update")))?;
     Ok(call.json(aac_json(&restored, &account, false, false)))
 }
 

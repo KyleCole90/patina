@@ -1327,7 +1327,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         .await?;
     }
 
-    let body = serialize_one_override(&call, course.id, asg_id, ov.id).await?;
+    let body = serialize_one_override(&call, course.id, asg_id, ov.id).await.map_err(Fallback::after_write)?;
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
 
@@ -1554,7 +1554,7 @@ async fn update_action(
     let override_changed = !changed_students.is_empty() || !before.same_except_updated_at(&after);
     if override_changed && !relock_mods.is_empty() {
         let only = (!changed_students.is_empty()).then_some(changed_students.as_slice());
-        super::relock::apply(&call, course.id, &relock_mods, only, now).await?;
+        super::relock::apply(&call, course.id, &relock_mods, only, now).await.map_err(Fallback::after_write)?;
     }
 
     if let Some(deprioritize) = test_inline {
@@ -1594,7 +1594,7 @@ async fn update_action(
         .await?;
     }
 
-    let mut body = serialize_one_override(&call, course.id, asg_id, ov_id).await?;
+    let mut body = serialize_one_override(&call, course.id, asg_id, ov_id).await.map_err(Fallback::after_write)?;
     if let (Some(pre), Some(obj)) = (preloaded_students, body.as_object_mut()) {
         if obj.contains_key("student_ids") {
             obj.insert("student_ids".into(), json!(pre));
@@ -2055,7 +2055,7 @@ async fn batch_update_write(
 
     let mut out = Vec::with_capacity(planned.len());
     for (aid, ov, _) in &planned {
-        out.push(serialize_one_override(call, course_id, *aid, ov.id).await?);
+        out.push(serialize_one_override(call, course_id, *aid, ov.id).await.map_err(Fallback::after_write)?);
     }
     Ok(call.json(Value::Array(out)))
 }

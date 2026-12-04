@@ -1696,7 +1696,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     )
     .await?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
-    let mut obj = eportfolio_entry_api_json(&entry)?;
+    let mut obj = eportfolio_entry_api_json(&entry).map_err(Fallback::after_write)?;
     let entry_url = match (cat.slug.as_deref(), entry.slug.as_deref()) {
         (Some(cs), Some(es)) if !cs.is_empty() && !es.is_empty() => {
             Some(format!("/eportfolios/{}/{cs}/{es}", ep.id))
@@ -1790,7 +1790,7 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     )
     .await?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
-    Ok(e.call.json(eportfolio_entry_as_json(&updated)?))
+    Ok(e.call.json(eportfolio_entry_as_json(&updated).map_err(Fallback::after_write)?))
 }
 
 async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
@@ -1807,7 +1807,7 @@ async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Out
         return Err(Fallback("non-API 404 error page"));
     };
     store::delete_entry(e.pool, &entry).await?;
-    Ok(e.call.json(eportfolio_entry_as_json(&entry)?))
+    Ok(e.call.json(eportfolio_entry_as_json(&entry).map_err(Fallback::after_write)?))
 }
 
 /// `EportfolioEntry#parse_content(params)`: builds Psych YAML for `content`.

@@ -146,7 +146,7 @@ pub(crate) async fn create_discussion_checkpoint(
     store::mark_course_progressions_outdated(pool, course_id).await?;
     if call.ctx.app.test_mode {
         let gscope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
-        let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await?;
+        let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await.map_err(Fallback::after_write)?;
         let deprioritize = perm
             .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
             .await?;
@@ -301,7 +301,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
     // the override services run before the checkpoint's own save
     let published = c.c_workflow_state == "published";
     let (touched, overrides_changed) =
-        replace_checkpoint_overrides(pool, course_id, root_account_id, c.id, parent_id, published, &input.overrides, now).await?;
+        replace_checkpoint_overrides(pool, course_id, root_account_id, c.id, parent_id, published, &input.overrides, now).await.map_err(Fallback::after_write)?;
     // `update_assignment`: saves parent when `only_visible_to_overrides` changes
     let (ov_was, _, _, all_day_was, all_day_date_was) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
     let parent_visibility_changed = ov_was != Some(input.only_visible);
@@ -316,10 +316,10 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
             super::submittable::apply(pool, plan, now).await?;
         }
         store::mark_course_progressions_outdated(pool, course_id).await?;
-        recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[parent_id], true, true, now).await?;
+        recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[parent_id], true, true, now).await.map_err(Fallback::after_write)?;
     }
     // `compute_due_dates_and_create_submissions` runs before `checkpoint.save!`
-    recompute_checkpoint_due_dates(call, course_id, root_account_id, c.id, parent_id, now).await?;
+    recompute_checkpoint_due_dates(call, course_id, root_account_id, c.id, parent_id, now).await.map_err(Fallback::after_write)?;
     let changed = lead.len() > 1;
     // the destroys' `touch_assignment` dirties the checkpoint's `updated_at`
     if touched {
@@ -355,7 +355,7 @@ pub(super) async fn update_discussion_checkpoint_with_parent(
     if due_changed || ch.workflow_state.is_some() || ch.only_visible_to_overrides.is_some() {
         store::mark_course_progressions_outdated(pool, course_id).await?;
         if call.ctx.app.test_mode {
-            recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[c.id], true, false, now).await?;
+            recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[c.id], true, false, now).await.map_err(Fallback::after_write)?;
         }
     }
     Ok(CheckpointUpdateResult {
@@ -426,7 +426,7 @@ pub(crate) async fn finish_checkpoint_overrides_slm(
     }
     recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[parent_id], false, true, now).await?;
     for &cid in changed_checkpoint_ids {
-        recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[cid], false, false, now).await?;
+        recompute_slm_for_checkpoint_call(call, course_id, root_account_id, &[cid], false, false, now).await.map_err(Fallback::after_write)?;
     }
     Ok(())
 }
@@ -677,7 +677,7 @@ async fn replace_checkpoint_overrides(
     let mut touched = !doomed.is_empty();
     let mut created = false;
     for o in overrides.iter().filter(|o| o.id.is_some()) {
-        touched |= update_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await?;
+        touched |= update_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await.map_err(Fallback::after_write)?;
     }
     for o in overrides.iter().filter(|o| o.id.is_none()) {
         create_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await.map_err(crate::api::Fallback::after_write)?;
@@ -1033,8 +1033,8 @@ pub(crate) async fn convert_checkpointed_tag_overrides(
             destroy_override(pool, t.id, Some("assignment_id"), now).await?;
         }
     }
-    recompute_checkpoint_due_dates(call, course_id, root_account_id, topic.id, parent_id, now).await?;
-    recompute_checkpoint_due_dates(call, course_id, root_account_id, entry.id, parent_id, now).await
+    recompute_checkpoint_due_dates(call, course_id, root_account_id, topic.id, parent_id, now).await.map_err(Fallback::after_write)?;
+    recompute_checkpoint_due_dates(call, course_id, root_account_id, entry.id, parent_id, now).await.map_err(Fallback::after_write)
 }
 
 fn clone_override(o: &CheckpointOverride) -> CheckpointOverride {

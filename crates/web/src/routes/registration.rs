@@ -184,7 +184,7 @@ async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Res
     let now = req.ctx.clock.now_naive();
     db::confirm_registered_channel(pool, cc.id, user.id, |c| canvas_db::notify_store::default_frequency(c.unwrap_or("")), now)
         .await?
-        .ok_or(Fallback("confirm build_pseudonym_on_confirm"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("confirm build_pseudonym_on_confirm")))?;
     sess.set(
         "flash",
         marshal_hash(vec![
@@ -192,7 +192,7 @@ async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Res
             ("flashes", marshal_hash(vec![("notice", SessionVal::str_utf8("Registration confirmed!"))])),
         ]),
     );
-    let mut res = super::modules::redirect_302(&format!("{}/about/{}", req.base_url(), user.id), true)?;
+    let mut res = super::modules::redirect_302(&format!("{}/about/{}", req.base_url(), user.id), true).map_err(Fallback::after_write)?;
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     Ok(res)
 }

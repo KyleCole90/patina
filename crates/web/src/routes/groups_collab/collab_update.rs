@@ -217,6 +217,7 @@ async fn update(
 
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    // write-safety: `aw` answers AFTER_WRITE once the save above ran
     let shell = Shell::load(&req).await.map_err(aw)?;
     let (ctx_key, id_s) = (if group { "group_id" } else { "course_id" }, raw_id.clone());
     let act = Action {
@@ -233,9 +234,11 @@ async fn update(
         Page::default()
     } else {
         let mut p = if group {
+            // write-safety: `aw` answers AFTER_WRITE once the save above ran
             let g = GroupShell::load(&req, &shell, ctx_id, &[]).await.map_err(aw)?;
             g.page(Page { active_tab: Some("collaborations"), ..Page::default() })
         } else {
+            // write-safety: `aw` answers AFTER_WRITE once the save above ran
             let course = CourseShell::load(&req, &shell, ctx_id, &[]).await.map_err(aw)?;
             course.page(Page { active_tab: Some("collaborations"), ..Page::default() })
         };

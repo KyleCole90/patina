@@ -1027,7 +1027,7 @@ async fn destroy_action(
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let mut ser_perm = ModPerm::load(&call, ser_scope, None, &[cm_id], &[tag.id]).await?;
+    let mut ser_perm = ModPerm::load(&call, ser_scope, None, &[cm_id], &[tag.id]).await.map_err(Fallback::after_write)?;
     let origin = call.origin.clone();
     let obj: Result<Map<String, Value>, Fallback> = ser_perm
         .ask(|p| {
@@ -1053,8 +1053,9 @@ async fn destroy_action(
             })
             .map_err(map_unported)
         })
-        .await?;
-    Ok(call.json(Value::Object(obj?)))
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(call.json(Value::Object(obj.map_err(Fallback::after_write)?)))
 }
 
 /// Shared `ContentTag#destroy` side effects: remove completion requirement, soft-delete tag,
@@ -1351,7 +1352,7 @@ async fn progression_item_action(
                                 super::progression::evaluate_existing(
                                     pool, &mut perm, &course, &cm, updated, now,
                                 )
-                                .await?;
+                                .await.map_err(Fallback::after_write)?;
                             }
                         }
                     }
@@ -1363,7 +1364,7 @@ async fn progression_item_action(
             if is_student {
                 if let Some(prog) =
                     super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now)
-                        .await?
+                        .await.map_err(Fallback::after_write)?
                 {
                     if prog.workflow_state != "locked" {
                         if reqs
@@ -1396,7 +1397,7 @@ async fn progression_item_action(
                                 super::progression::evaluate_existing(
                                     pool, &mut perm, &course, &cm, updated, now,
                                 )
-                                .await?;
+                                .await.map_err(Fallback::after_write)?;
                             }
                             sync_planner_override(pool, &mut perm, &course, uid, &tag, true, now)
                                 .await?;
@@ -1424,7 +1425,7 @@ async fn progression_item_action(
                 super::progression::evaluate_existing(
                     pool, &mut perm, &course, &cm, updated, now,
                 )
-                .await?;
+                .await.map_err(Fallback::after_write)?;
                 if reqs
                     .iter()
                     .any(|r| r.id == tag.id && r.kind == "must_mark_done")

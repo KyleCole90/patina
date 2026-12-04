@@ -1643,7 +1643,7 @@ async fn assign_peer_review_action(
         let raw = store::assessment_request_row_json(pool, ar.id)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let mut row = super::web_actions::ar_row_as_json(&raw)?;
+        let mut row = super::web_actions::ar_row_as_json(&raw).map_err(Fallback::after_write)?;
         row.remove("uuid");
         row.insert("asset_user_name".into(), json!(reviewee.name));
         return Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })));

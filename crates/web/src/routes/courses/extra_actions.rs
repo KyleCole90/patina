@@ -1941,7 +1941,7 @@ async fn student_view_action(
     }
     let fake_id = ensure_test_student(&call, &course).await?;
     let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("courses#student_view missing cookie_key"));
+        return Err(Fallback::after_write(Fallback("courses#student_view missing cookie_key")));
     };
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);

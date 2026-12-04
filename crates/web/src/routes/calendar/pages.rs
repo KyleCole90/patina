@@ -376,6 +376,7 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
             let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, c.id)
                 .await
                 .map_err(Fallback::after_write)?;
+            // write-safety: the new group's callback; Rails' rerun finds the group
             canvas_db::grade_calculator::recompute_final_score(pool, &students, c.id, now, Default::default())
                 .await
                 .map_err(Fallback::after_write)?;

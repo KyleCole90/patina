@@ -120,6 +120,7 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
         // the new group's `group_weight` change runs `update_student_grades`:
         // `recompute_student_scores`, inline outside production
         let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await?;
+        // write-safety: a recomputation from the same rows; Rails' rerun writes the same scores
         canvas_db::grade_calculator::recompute_final_score(
             pool,
             &students,

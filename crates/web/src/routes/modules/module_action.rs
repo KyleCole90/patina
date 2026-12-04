@@ -49,12 +49,14 @@ where
 {
     let (out, events) = ev::collect(f).await;
     if out.is_ok() {
-        run_events(env, &events).await?;
+        // `f` wrote: Rails must not redo it
+        run_events(env, &events).await.map_err(Fallback::after_write)?;
     }
     Ok(out)
 }
 
 /// `assignment.context_module_action(user, action, points)` for each event, in order.
+// write-safety-answered: run only by `with_module_actions_env`, after its write
 pub(crate) async fn run_events(ctx: ActionEnv<'_>, events: &[ModuleEvent]) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     for e in events {
@@ -84,6 +86,7 @@ pub(crate) async fn run_events(ctx: ActionEnv<'_>, events: &[ModuleEvent]) -> Re
 /// `assignment.queue_conditional_release_grade_change_handler?` (the course has
 /// conditional release): a Progress whose job runs `OverrideHandler.handle_grade_change`,
 /// then the module actions the grade's `update_final_score` left to it.
+// write-safety-answered: run only by `with_module_actions_env`, after its write
 async fn queue_conditional_release_handler(
     ctx: ActionEnv<'_>,
     assignment_id: i64,
@@ -138,6 +141,7 @@ async fn queue_conditional_release_handler(
 /// `AbstractAssignment#recalculate_module_progressions(submission_ids)`: modules with a
 /// score requirement on the assignment mark the students' progressions outdated, then
 /// `evaluate_all_progressions` (inline outside production).
+// write-safety-answered: run only by `with_module_actions_env`, after its write
 async fn recalculate_module_progressions(ctx: ActionEnv<'_>, assignment_id: i64, submission_ids: &[i64]) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     let student_ids = ev::submitted_or_graded_user_ids(pool, assignment_id, submission_ids).await?;
@@ -249,6 +253,7 @@ async fn assignment_module_action(
 
 /// `ContextModule#update_for(user, action, tag, points)`.
 #[allow(clippy::too_many_arguments)]
+// write-safety: records a requirement met at most once, then recomputes; Rails' rerun finds it met
 async fn update_for(
     pool: &canvas_db::PgPool,
     perm: &mut ModPerm<'_>,

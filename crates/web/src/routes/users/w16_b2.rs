@@ -109,7 +109,7 @@ pub async fn close_notification(
             .map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
         let stuck_refs: Vec<&str> = stuck_owned.iter().map(String::as_str).collect();
-        let body = super::model_json::user(pool, me, &stuck_refs, false).await?;
+        let body = super::model_json::user(pool, me, &stuck_refs, false).await.map_err(Fallback::after_write)?;
         let mut res = call.json(body);
         apply_cache_buster(&mut res, xhr);
         Ok(res)

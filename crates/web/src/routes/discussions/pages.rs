@@ -2104,6 +2104,7 @@ async fn course_topic_show_inner(
             .next()
             .map(|(_, c)| c as i32)
             .unwrap_or(0);
+        // write-safety: marks the topic read (offset 0); Rails' rerun finds it read
         ddb::upsert_topic_participant(
             pool,
             &TopicParticipantUpsert {

@@ -414,7 +414,7 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
             .await?;
             store::touch_course(&mut *tx, course.id, now).await?;
             tx.commit().await?;
-            return render_written_section(&call, &course, &section, is_api).await;
+            return render_written_section(&call, &course, &section, is_api).await.map_err(Fallback::after_write);
         }
     }
 
@@ -496,7 +496,7 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
     store::touch_course(&mut *tx, course.id, now).await?;
     tx.commit().await?;
 
-    render_written_section(&call, &course, &section, is_api).await
+    render_written_section(&call, &course, &section, is_api).await.map_err(Fallback::after_write)
 }
 
 /// `PUT /api/v1/sections/:id(.json)` and `PUT|PATCH /courses/:course_id/sections/:id`.
@@ -779,7 +779,7 @@ async fn update_in(
     let mut res = if !is_api && !accept_json {
         found(&format!("{}/courses/{}/sections/{}", call.origin, course.id, updated.id))
     } else {
-        render_written_section(&call, &course, &updated, is_api).await?
+        render_written_section(&call, &course, &updated, is_api).await.map_err(Fallback::after_write)?
     };
     if !is_api {
         // `flash[:notice] = t("section_updated", ...)`, whatever the format
@@ -846,7 +846,7 @@ pub async fn destroy(
     store::touch_course(&mut *tx, course.id, now).await?;
     tx.commit().await?;
 
-    render_written_section(&call, &course, &deleted, is_api).await
+    render_written_section(&call, &course, &deleted, is_api).await.map_err(Fallback::after_write)
 }
 
 /// `GET /courses/:course_id/sections/:id/crosslist/confirm/:new_course_id`.
@@ -1112,7 +1112,7 @@ pub async fn crosslist(
     )
     .await?;
 
-    render_written_section(&call, &new_course, &updated, is_api).await
+    render_written_section(&call, &new_course, &updated, is_api).await.map_err(Fallback::after_write)
 }
 
 /// `DELETE /api/v1/sections/:id/crosslist(.json)` and
@@ -1190,7 +1190,7 @@ pub async fn uncrosslist(
     )
     .await?;
 
-    render_written_section(&call, &orig_course, &updated, is_api).await
+    render_written_section(&call, &orig_course, &updated, is_api).await.map_err(Fallback::after_write)
 }
 
 fn course_setting_bool(course: &CourseRow, key: &str) -> bool {

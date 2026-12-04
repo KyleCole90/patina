@@ -279,9 +279,9 @@ async fn set_data_action(call: Call, user_id_raw: String, scope: Option<String>)
             json!({ "message": "no data specified" }),
         )));
     };
-    let data_val = param_to_json(data_param)?;
+    let data_val = param_to_json(data_param).map_err(Fallback::after_write)?;
     let mut root: Value =
-        serde_json::from_str(&cd.data_json).map_err(|_| Fallback("invalid custom_data jsonb"))?;
+        serde_json::from_str(&cd.data_json).map_err(|_| Fallback::after_write(Fallback("invalid custom_data jsonb")))?;
     let keys = scope_keys(scope.as_deref());
     let overwrite = match hash_set_data(&mut root, &keys, data_val) {
         Ok(ow) => ow,

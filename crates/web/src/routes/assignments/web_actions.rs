@@ -471,7 +471,7 @@ async fn delete_peer_review_action(
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     store::delete_assessment_request_by_id(pool, ar.id).await?;
-    let mut row = ar_row_as_json(&raw)?;
+    let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
     row.remove("uuid");
     Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })))
 }
@@ -528,8 +528,8 @@ async fn assign_peer_reviews_action(
         // `render json: request`: each AssessmentRequest under its root, `uuid` excluded
         let mut out = Vec::with_capacity(made.len());
         for id in made {
-            let raw = store::assessment_request_row_json(pool, id).await?.ok_or(Fallback("assign_peer_reviews request row"))?;
-            let mut row = ar_row_as_json(&raw)?;
+            let raw = store::assessment_request_row_json(pool, id).await?.ok_or_else(|| Fallback::after_write(Fallback("assign_peer_reviews request row")))?;
+            let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
             row.remove("uuid");
             out.push(json!({ "assessment_request": row }));
         }
@@ -933,7 +933,7 @@ async fn web_create_assignment_action(
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
-    let mut aperm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let mut aperm = CwPerm::load(&call, &gscope, &cw_scope).await.map_err(Fallback::after_write)?;
     let perms_obj = aperm
         .ask(|p| {
             let a_fact = &p.facts.coursework.assignments[&new_id];
@@ -1229,7 +1229,7 @@ async fn web_create_assignment_group_action(
     let raw = store::assignment_group_row_json(pool, created.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let mut row = ar_row_as_json(&raw)?;
+    let mut row = ar_row_as_json(&raw).map_err(Fallback::after_write)?;
     // `serialize :integration_data, type: Hash` reads nil as {}
     row.insert("integration_data".into(), json!({}));
     if let Some(Value::Number(w)) = row.get("group_weight") {

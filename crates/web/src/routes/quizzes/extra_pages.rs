@@ -132,9 +132,9 @@ async fn submission_files_create_action(
     // Wrap in `{ "attachments": [ ... ] }` matching `api_attachment_preflight_json`.
     let body_bytes = axum::body::to_bytes(outcome.response.into_body(), 1024 * 1024)
         .await
-        .map_err(|_| Fallback("quiz_submission_files read preflight body"))?;
+        .map_err(|_| Fallback::after_write(Fallback("quiz_submission_files read preflight body")))?;
     let inner: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|_| Fallback("quiz_submission_files parse preflight json"))?;
+        .map_err(|_| Fallback::after_write(Fallback("quiz_submission_files parse preflight json")))?;
     Ok(call.json(json!({ "attachments": [inner] })))
 }
 

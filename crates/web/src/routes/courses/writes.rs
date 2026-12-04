@@ -1730,10 +1730,10 @@ async fn run_course_update(
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
     }
     if invalidate_enrollment_states {
-        recalculate_course_enrollment_states(pool, course.id, now).await?;
+        recalculate_course_enrollment_states(pool, course.id, now).await.map_err(Fallback::after_write)?;
     }
 
-    render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await
+    render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await.map_err(Fallback::after_write)
 }
 
 /// simply_versioned on a syllabus change: the original (old body) version
@@ -4043,7 +4043,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
         // then completes the active/invited enrollments, and its state update
         // re-reads that scope after the flip and matches nothing. Then the
         // after_commit enrollment and user touches.
-        recalculate_course_enrollment_states(pool, course.id, now).await?;
+        recalculate_course_enrollment_states(pool, course.id, now).await.map_err(Fallback::after_write)?;
         cdb::complete_course_enrollments(pool, course.id, now).await?;
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
     }

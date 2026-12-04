@@ -254,6 +254,7 @@ async fn execute_action(
     // document hash), then any other document over the fields those
     // documents resolve.
     match dispatch(&gql).await {
+        // write-safety: a dispatcher gives this only before its resolver runs
         Err(Fallback(UNPORTED)) => run_projection(gql).await,
         res => res,
     }
@@ -292,6 +293,7 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
             // write-safety: a mutation's resolver may have written; Rails' answer can't be had now.
             Fallback::after_write(what)
         } else {
+            // write-safety: a query's resolvers make only lazy writes
             Fallback("graphql: projection miss")
         }
     };

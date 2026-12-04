@@ -455,7 +455,7 @@ pub async fn api_create(call: &Call, ctx: &Context) -> Outcome {
         Err(res) => return Ok(res),
     };
     let r = Render::new(call, &mut perms, ctx).await?;
-    Ok(call.json(r.api_json(&Std::read(row)?)))
+    Ok(call.json(r.api_json(&Std::read(row).map_err(Fallback::after_write)?)))
 }
 
 /// The standard `params[:grading_standard_id]` names in `@context.grading_standards`.
@@ -493,7 +493,7 @@ pub async fn api_update(call: &Call, ctx: &Context, raw: &str) -> Outcome {
         Ok(row) => row,
         Err(res) => return Ok(res),
     };
-    Ok(call.json(r.api_json(&Std::read(row)?)))
+    Ok(call.json(r.api_json(&Std::read(row).map_err(Fallback::after_write)?)))
 }
 
 /// `GradingStandard#destroy`: nullify the accounts using it, refuse a used
@@ -510,7 +510,7 @@ async fn destroy(call: &Call, ctx: &Context, r: &Render<'_, '_>, d: &mut Draft) 
     }
     rows::nullify_account_defaults(pool, old.id).await?;
     d.workflow_state = "deleted".into();
-    match save(call, ctx, d).await? {
+    match save(call, ctx, d).await.map_err(Fallback::after_write)? {
         Ok(_) => Ok(None),
         Err(res) => Ok(Some(res)),
     }
@@ -532,8 +532,8 @@ pub async fn api_destroy(call: &Call, ctx: &Context, raw: &str) -> Outcome {
     }
     let row = rows::standard(call.ctx.app.db.default_pool(), d.old.as_ref().expect("persisted").id)
         .await?
-        .ok_or(Fallback("destroyed standard row"))?;
-    Ok(call.json(r.api_json(&Std::read(row)?)))
+        .ok_or_else(|| Fallback::after_write(Fallback("destroyed standard row")))?;
+    Ok(call.json(r.api_json(&Std::read(row).map_err(Fallback::after_write)?)))
 }
 
 /// `grading_standard_params`: `params[:grading_standard].permit(:title,
@@ -588,7 +588,7 @@ pub async fn controller_write(call: &Call, meta: &Meta, ctx: &Context, action: C
             Err(res) => return Ok(finish(call, meta, res)),
         };
         let mut r = Render::new(call, &mut perms, ctx).await?;
-        let body = r.controller_json(&Std::read(row)?, &[]).await?;
+        let body = r.controller_json(&Std::read(row).map_err(Fallback::after_write)?, &[]).await?;
         return Ok(finish(call, meta, call.json(body)));
     }
     let mut r = Render::new(call, &mut perms, ctx).await?;
@@ -621,15 +621,15 @@ pub async fn controller_write(call: &Call, meta: &Meta, ctx: &Context, action: C
         }
         ControllerWrite::Destroy => {
             leading.extend(["workflow_state", "data"]);
-            if let Some(res) = destroy(call, ctx, &r, &mut d).await? {
+            if let Some(res) = destroy(call, ctx, &r, &mut d).await.map_err(Fallback::after_write)? {
                 return Ok(finish(call, meta, res));
             }
         }
         ControllerWrite::Create => unreachable!("handled above"),
     }
     leading.extend(["usage_count", "context_code"]);
-    let row = rows::standard(call.ctx.app.db.default_pool(), id).await?.ok_or(Fallback("saved standard row"))?;
-    let body = r.controller_json(&Std::read(row)?, &leading).await?;
+    let row = rows::standard(call.ctx.app.db.default_pool(), id).await?.ok_or_else(|| Fallback::after_write(Fallback("saved standard row")))?;
+    let body = r.controller_json(&Std::read(row).map_err(Fallback::after_write)?, &leading).await?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -656,7 +656,7 @@ pub async fn archive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outc
     // `update_attribute`: callbacks, no validations
     d.workflow_state = "archived".into();
     let row = save_unvalidated(call, ctx, &mut d).await?;
-    let body = r.scheme_json(&Std::read(row)?).await?;
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -666,7 +666,7 @@ async fn save_unvalidated(call: &Call, ctx: &Context, d: &mut Draft) -> Result<S
     }
     match save(call, ctx, d).await? {
         Ok(row) => Ok(row),
-        Err(_) => Err(Fallback("validation on update_attribute")),
+        Err(_) => Err(Fallback::after_write(Fallback("validation on update_attribute"))),
     }
 }
 
@@ -694,7 +694,7 @@ pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -
         Ok(row) => row,
         Err(res) => return Ok(finish(call, meta, res)),
     };
-    let body = r.scheme_json(&Std::read(row)?).await?;
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -746,7 +746,7 @@ pub async fn scheme_create(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
         Err(res) => return Ok(finish(call, meta, res)),
     };
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    let body = r.scheme_json(&Std::read(row)?).await?;
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -788,7 +788,7 @@ pub async fn unarchive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Ou
     let mut d = Draft::from(s);
     d.workflow_state = "active".into();
     let row = save_unvalidated(call, ctx, &mut d).await?;
-    let body = r.scheme_json(&Std::read(row)?).await?;
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
     Ok(finish(call, meta, call.json(body)))
 }
 

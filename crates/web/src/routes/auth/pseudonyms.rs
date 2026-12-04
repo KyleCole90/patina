@@ -577,7 +577,7 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         let _ = db::ensure_user_account_association(pool, account.id, target_user_id, now).await;
     }
 
-    let sis_allowed = can_read_or_manage_sis(&call.ctx, created.account_id, actor_id).await?;
+    let sis_allowed = can_read_or_manage_sis(&call.ctx, created.account_id, actor_id).await.map_err(Fallback::after_write)?;
     Ok(call.json(pseudonym_json(&created, sis_allowed)))
 }
 
@@ -957,7 +957,7 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
     .await
     .map_err(crate::api::Fallback::after_write)?;
 
-    let sis_allowed = can_read_or_manage_sis(&call.ctx, updated.account_id, actor_id).await?;
+    let sis_allowed = can_read_or_manage_sis(&call.ctx, updated.account_id, actor_id).await.map_err(Fallback::after_write)?;
     Ok(call.json(pseudonym_json(&updated, sis_allowed)))
 }
 

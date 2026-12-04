@@ -139,7 +139,7 @@ pub(super) async fn update_checkpointed_topic(
             sync_parent_dates(pool, parent_id, unlock_at, lock_at, lead, now).await?;
         }
     }
-    cp::finish_checkpoint_overrides_slm(call, course.id, root_account_id, parent_id, &changed_override_cps, now).await?;
+    cp::finish_checkpoint_overrides_slm(call, course.id, root_account_id, parent_id, &changed_override_cps, now).await.map_err(Fallback::after_write)?;
     cdb::aggregate_checkpoint_parent(pool, parent_id).await?;
     store::prefer_assignment_availability_dates_on_discussion(pool, topic_id, unlock_at.is_some(), lock_at.is_some(), now).await?;
     let mut mc_changed: Vec<&'static str> = Vec::new();

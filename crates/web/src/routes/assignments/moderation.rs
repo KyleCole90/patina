@@ -117,7 +117,7 @@ pub(super) async fn apply(
     .await?;
     // `became_auditable?`: every non-nil auditable attribute, as its change or
     // an unchanged pair
-    let after = audited(pool, asg_id).await?;
+    let after = audited(pool, asg_id).await.map_err(Fallback::after_write)?;
     let mut payload = Map::new();
     for ((k, old), (_, new)) in before.iter().zip(&after) {
         if !new.is_null() {

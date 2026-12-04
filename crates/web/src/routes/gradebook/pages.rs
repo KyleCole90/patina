@@ -399,6 +399,7 @@ async fn handle_gradebook_show(
             }
             cur.insert("gradebook_view".into(), Value::String(req_view.into()));
             let y = json_to_yaml(&Value::Object(cur));
+            // write-safety: the requested view; Rails' rerun writes the same
             set_user_preference(pool, me, "gradebook_settings", &course_sub, Some(&y), now).await?;
         }
         if req_view == "learning_mastery" && outcome_gradebook_enabled {

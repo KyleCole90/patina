@@ -400,7 +400,7 @@ pub(crate) async fn copy_checkpoints(
             &input,
             now,
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
         mdb::set_assignment_duplicate_of(pool, sub, c.id, now).await?;
         let attrs = av::load_attrs(pool, sub).await.map_err(bad)?;
         let mut tx = pool.begin().await?;

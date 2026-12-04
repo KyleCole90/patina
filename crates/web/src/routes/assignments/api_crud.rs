@@ -1036,7 +1036,7 @@ async fn apply_annotatable(
     .await?;
     let copy = canvas_db::files_store::attachment_by_id(pool, copy_id)
         .await?
-        .ok_or(Fallback("annotatable copy row"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("annotatable copy row")))?;
     crate::file_store::handle_duplicates(pool, &copy, "rename", None, now).await?;
     store::touch_course(pool, course.id, now).await?;
     Ok(copy_id)
@@ -1840,7 +1840,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     }
 
     schedule_auto_peer_review(&call, course.id, new_id, now).await?;
-    let mut body = serialize_assignment(&call, course.id, new_id, true, peer_review_flag).await?;
+    let mut body = serialize_assignment(&call, course.id, new_id, true, peer_review_flag).await.map_err(Fallback::after_write)?;
     if classic_quiz {
         // the response is the in-memory assignment: `update_submittable` saved the
         // quiz without setting `assignment.quiz`, so `quiz?` is false
@@ -2870,7 +2870,7 @@ async fn update_action_as(
         store::set_assignment_settings(pool, asg_id, &v.to_string()).await?;
     }
     if let (Some(m), Some(before)) = (&moderation, &audited_before) {
-        super::moderation::apply(pool, course.id, asg_id, me, m, before, now).await?;
+        super::moderation::apply(pool, course.id, asg_id, me, m, before, now).await.map_err(Fallback::after_write)?;
     }
     match tool_tag_write {
         Some((Some(tag_id), ref t, ref content)) => {
@@ -3079,7 +3079,7 @@ async fn update_action_as(
     // `update_submissions_later`: a points change saves every submission
     if points_resave {
         let post_manually = store::assignment_post_manually(pool, course.id, asg_id).await?;
-        let checkpoints = course_feature_enabled(&call, course.id, "discussion_checkpoints").await?;
+        let checkpoints = course_feature_enabled(&call, course.id, "discussion_checkpoints").await.map_err(Fallback::after_write)?;
         for sid in store::assignment_submission_ids(pool, asg_id).await? {
             canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now)
                 .await
@@ -3103,7 +3103,7 @@ async fn update_action_as(
 
     let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
     schedule_auto_peer_review(&call, course.id, asg_id, now).await?;
-    let mut body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await?;
+    let mut body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await.map_err(Fallback::after_write)?;
     echo_blank_external_data(&mut body, ap);
     Ok(call.json(body))
 }
@@ -3380,7 +3380,7 @@ async fn destroy_action(
     }
 
     destroy_cascade(&call, &course, &existing, asg_id, now).await?;
-    let body = serialize_assignment(&call, course.id, asg_id, true, false).await?;
+    let body = serialize_assignment(&call, course.id, asg_id, true, false).await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 

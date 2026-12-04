@@ -322,13 +322,13 @@ async fn upload_dispatch(
             let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
             let user = match &context {
                 ContextObj::Account(a) => {
-                    serialize_user_json_in_account(&call, uid, viewer, a.id, &[], &[]).await?
+                    serialize_user_json_in_account(&call, uid, viewer, a.id, &[], &[]).await.map_err(Fallback::after_write)?
                 }
                 ContextObj::Course(c) => {
-                    serialize_user_json(&call, uid, viewer, Some(c.id), &[], &[]).await?
+                    serialize_user_json(&call, uid, viewer, Some(c.id), &[], &[]).await.map_err(Fallback::after_write)?
                 }
                 ContextObj::Global => {
-                    serialize_user_json(&call, uid, viewer, None, &[], &[]).await?
+                    serialize_user_json(&call, uid, viewer, None, &[], &[]).await.map_err(Fallback::after_write)?
                 }
             };
             m.insert("user".into(), user);

@@ -300,7 +300,7 @@ async fn create_action(
 
     let build_pseudonym = !is_api && path_type != "push" && call.params.boolean("build_pseudonym");
     if build_pseudonym {
-        return Err(Fallback("communication_channel build_pseudonym"));
+        return Err(Fallback::after_write(Fallback("communication_channel build_pseudonym")));
     }
 
     let mut skip_confirmation = call.params.boolean("skip_confirmation");
@@ -533,7 +533,7 @@ async fn finish_destroy(
     let now = call.ctx.clock.now_naive();
     let retired = db::retire_comm_channel(pool, cc.id, now)
         .await
-        .map_err(|_| Fallback("db retire communication_channel error"))?;
+        .map_err(|_| Fallback::after_write(Fallback("db retire communication_channel error")))?;
     let _ = db::touch_user(pool, target_user_id, now).await;
 
     let show_bounce = can_read_bounce_details(&call.ctx, actor_id)

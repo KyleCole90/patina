@@ -223,7 +223,7 @@ async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
         canvas_db::lti13_sourcedid::disable_turnitin(&call.pool, assignment_id, now).await?;
         let post = canvas_db::assignment_versions::load_attrs(&call.pool, assignment_id)
             .await
-            .map_err(|_| Fallback("turnitin_outcomes_placement version yaml"))?;
+            .map_err(|_| Fallback::after_write(Fallback("turnitin_outcomes_placement version yaml")))?;
         let mut tx = call.pool.begin().await?;
         // the lazy attribute set lists attributes in the order this path read them
         let read_first = ["context_id", "turnitin_enabled", "context_type", "title", "points_possible", "workflow_state", "id"];

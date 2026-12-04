@@ -645,7 +645,7 @@ pub(super) async fn update_action(
                     continue;
                 }
                 super::progression::evaluate_existing(pool, &mut perm, &course, &saved, prog, now)
-                    .await?;
+                    .await.map_err(Fallback::after_write)?;
             }
         }
     }

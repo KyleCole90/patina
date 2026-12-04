@@ -1020,7 +1020,7 @@ async fn moderation_create_action(
             .into_iter()
             .filter(|id| visible_set.contains(id)),
     );
-    let users_json = serialize_users(&call, course.id, me, &matched_ids).await?;
+    let users_json = serialize_users(&call, course.id, me, &matched_ids).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Array(users_json)))
 }
 

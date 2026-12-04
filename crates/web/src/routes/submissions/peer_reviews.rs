@@ -346,7 +346,7 @@ async fn create_action(
     let includes = includes_param(&call.params);
     let rendered =
         render_assessment_requests(&call, ctx.course.id, asg.id, &[ar], &includes, domain_root, now)
-            .await?;
+            .await.map_err(Fallback::after_write)?;
     Ok(call.json(rendered.into_iter().next().unwrap_or(Value::Null)))
 }
 
@@ -947,7 +947,7 @@ async fn allocate_action(
         domain_root,
         now,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Array(rendered)))
 }
 

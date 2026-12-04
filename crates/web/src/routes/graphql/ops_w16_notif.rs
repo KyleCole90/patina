@@ -215,6 +215,7 @@ struct Shared {
 }
 
 /// `NotificationPolicy.find_all_for(channel)`.
+// write-safety: a lazy find-or-create; Rails' rerun finds the policies
 async fn find_all_for(req: &GqlRequest, s: &Shared, cc_id: i64) -> Result<Vec<db::Policy>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let mut policies = db::policies(pool, cc_id).await.map_err(db_err)?;
@@ -479,7 +480,7 @@ async fn update(req: &GqlRequest) -> Outcome {
         c.insert("path".into(), json!(cc.path));
         c.insert("pathType".into(), json!(cc.path_type));
         let policies = find_all_for(req, &shared, cc.id).await?;
-        let list = policies.iter().map(|p| policy_json(p, &shared.by_id, false)).collect::<Result<Vec<_>, _>>()?;
+        let list = policies.iter().map(|p| policy_json(p, &shared.by_id, false).map_err(Fallback::after_write)).collect::<Result<Vec<_>, _>>()?;
         c.insert("notificationPolicies".into(), Value::Array(list));
         c.insert("__typename".into(), json!("CommunicationChannel"));
         channels.push(Value::Object(c));

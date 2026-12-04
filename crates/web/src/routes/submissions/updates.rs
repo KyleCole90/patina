@@ -1522,7 +1522,7 @@ async fn api_update_action(
         is_anon,
         effective_provisional,
     )
-    .await
+    .await.map_err(Fallback::after_write)
 }
 
 /// Mirror `Submission` `after_save` delayed jobs (`app/models/submission.rb`):
@@ -2678,7 +2678,7 @@ async fn create_submission_action(
 
     let res = match crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, asg.id, submission_uid, &submit_opts, now)).await? {
         Ok(r) => r,
-        Err(e) => return grade_error_to_outcome(&call, e),
+        Err(e) => return grade_error_to_outcome(&call, e).map_err(Fallback::after_write),
     };
     associations.apply(&ucreq, res.primary_sub_id).await?;
 
@@ -2782,7 +2782,7 @@ async fn create_submission_action(
         let (mut gs2, cw2) = rows2.policy_scopes(Some(viewer), domain_root);
         gs2.accounts.push(AccountId(domain_root));
         let fscope = extras.files_scope(Some(viewer), domain_root);
-        let mut perm2 = SubPerm::load(&call, &gs2, &cw2, Some(&fscope)).await?;
+        let mut perm2 = SubPerm::load(&call, &gs2, &cw2, Some(&fscope)).await.map_err(Fallback::after_write)?;
         let (mut obj, file_assoc_access, media_att_json) = perm2
             .ask(|p| {
                 let v = view(&call, p, &rows2.base);
@@ -2844,7 +2844,7 @@ async fn create_submission_action(
             let b = if b.trim().is_empty() {
                 b
             } else {
-                submission_body_json(&call, ctx.course.id, viewer, &b, res.primary_sub_id).await?
+                submission_body_json(&call, ctx.course.id, viewer, &b, res.primary_sub_id).await.map_err(Fallback::after_write)?
             };
             obj.insert("body".into(), Value::String(b));
         }
@@ -2874,7 +2874,7 @@ async fn create_submission_action(
         resp.headers_mut().insert(
             axum::http::header::LOCATION,
             axum::http::HeaderValue::from_str(&loc)
-                .map_err(|_| Fallback("submissions#create location header"))?,
+                .map_err(|_| Fallback::after_write(Fallback("submissions#create location header")))?,
         );
         return Ok(resp);
     }
@@ -2884,7 +2884,7 @@ async fn create_submission_action(
     use canvas_db::speedgrader_rows as sgdb;
     let sub = sgdb::find_submission_by_id(pool, res.primary_sub_id)
         .await?
-        .ok_or(Fallback("submissions#create reload web sub"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("submissions#create reload web sub")))?;
     let all_comments = sgdb::all_comments_for_submissions(pool, &[sub.id]).await?;
     let mut obj = crate::routes::speedgrader::submission_attrs_map(&sub);
     obj.insert("late".into(), json!(res.primary_late));
@@ -2923,7 +2923,7 @@ async fn create_submission_action(
     resp.headers_mut().insert(
         axum::http::header::LOCATION,
         axum::http::HeaderValue::from_str(&loc)
-            .map_err(|_| Fallback("submissions#create web location header"))?,
+            .map_err(|_| Fallback::after_write(Fallback("submissions#create web location header")))?,
     );
     Ok(resp)
 }
@@ -3149,7 +3149,7 @@ async fn web_comment(
             )
             .await?
             {
-                return grade_error_to_outcome(&call, e);
+                return grade_error_to_outcome(&call, e).map_err(Fallback::after_write);
             }
         }
     }
@@ -3162,7 +3162,7 @@ async fn web_comment(
             None => None,
             Some(t) => match t.trim().parse::<i32>() {
                 Ok(n) if n >= 0 && n <= sub.attempt.unwrap_or(0) => Some(n),
-                _ => return Err(Fallback("submissions#update web comment attempt")),
+                _ => return Err(Fallback::after_write(Fallback("submissions#update web comment attempt"))),
             },
         }
     } else if sub.workflow_state == "unsubmitted" {
@@ -3172,6 +3172,7 @@ async fn web_comment(
     };
 
     let provisional_grade = if provisional {
+        // write-safety-reset: the post above runs only when not `provisional`
         let pg = match ensure_provisional_grade(
             pool,
             &sga,
@@ -3431,7 +3432,7 @@ async fn store_comment_file(
     if root.is_none() {
         f.store
             .write(id, &f.filename, &f.file.bytes)
-            .map_err(|_| Fallback("submissions#update web comment file store write"))?;
+            .map_err(|_| Fallback::after_write(Fallback("submissions#update web comment file store write")))?;
         if f.content_type.contains("text") {
             let default_shard_id = canvas_db::default_shard_id(pool).await?;
             let job = canvas_jobs::ruby::RubyJob::PerformableMethod(

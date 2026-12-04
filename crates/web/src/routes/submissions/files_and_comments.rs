@@ -663,7 +663,7 @@ async fn annotation_notification_action(
         .to_string();
     let jk = sub_jwt_key().map_err(crate::api::Fallback::after_write)?;
     let (gs2, cw2) = rows.policy_scopes(Some(viewer), domain_root);
-    let mut perm2 = SubPerm::load(&call, &gs2, &cw2, None).await?;
+    let mut perm2 = SubPerm::load(&call, &gs2, &cw2, None).await.map_err(Fallback::after_write)?;
     let post_manually = perm2
         .ask(|p| {
             let v = view(&call, p, &rows.base);
@@ -1580,7 +1580,7 @@ async fn comment_api_update_action(
         .map_err(crate::api::Fallback::after_write)?
         .to_string();
     let jk = sub_jwt_key().map_err(crate::api::Fallback::after_write)?;
-    let mut perm2 = SubPerm::load(&call, &gs, &cw, Some(&fscope)).await?;
+    let mut perm2 = SubPerm::load(&call, &gs, &cw, Some(&fscope)).await.map_err(Fallback::after_write)?;
     let out = perm2
         .ask(|p| {
             let v = view(&call, p, &rows.base);

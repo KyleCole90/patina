@@ -602,7 +602,7 @@ async fn create_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     let mut tp_map = HashMap::new();
     tp_map.insert(tool.id, placements);
     let mut list =
-        serialize_tools(e, &[tool], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
+        serialize_tools(e, &[tool], &tp_map, ctx.account_id(), ctx.root_account_id()).await.map_err(Fallback::after_write)?;
     Ok(e.call.json(list.remove(0)))
 }
 
@@ -805,7 +805,7 @@ async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
     let mut tp_map = HashMap::new();
     tp_map.insert(tool.id, placements);
     let mut list =
-        serialize_tools(e, &[tool], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
+        serialize_tools(e, &[tool], &tp_map, ctx.account_id(), ctx.root_account_id()).await.map_err(Fallback::after_write)?;
     Ok(e.call.json(list.remove(0)))
 }
 
@@ -862,7 +862,7 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
         tp_map.entry(tid).or_default().push(p);
     }
     let mut list =
-        serialize_tools(e, &[deleted], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
+        serialize_tools(e, &[deleted], &tp_map, ctx.account_id(), ctx.root_account_id()).await.map_err(Fallback::after_write)?;
     Ok(e.call.json(list.remove(0)))
 }
 

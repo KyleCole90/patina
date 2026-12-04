@@ -386,7 +386,7 @@ async fn join(
             s.set("domain", bbb.config_value("domain"));
         }
         let return_url = match s.get("default_return_url") {
-            Some(v) if truthy(Some(v)) => param(Some(v))?,
+            Some(v) if truthy(Some(v)) => param(Some(v)).map_err(Fallback::after_write)?,
             _ => "http://www.instructure.com".to_string(),
         };
         let ready_user = if author {
@@ -415,8 +415,8 @@ async fn join(
             ("meetingID", key),
             ("name", row.title.clone()),
             ("voiceBridge", format!("{:020}", shell.shard * 10_000_000_000_000 + row.id)),
-            ("attendeePW", param(s.get("user_key"))?),
-            ("moderatorPW", param(s.get("admin_key"))?),
+            ("attendeePW", param(s.get("user_key")).map_err(Fallback::after_write)?),
+            ("moderatorPW", param(s.get("admin_key")).map_err(Fallback::after_write)?),
             ("logoutURL", return_url),
             ("record", truthy(s.get("record")).to_string()),
             ("meta_canvas-recording-ready-user", ready_user),
@@ -455,8 +455,8 @@ async fn join(
         let s = &conf.settings;
         let user_id = me.to_string();
         let pw_key = if author || can_initiate { "admin_key" } else { "user_key" };
-        let password = param(s.get(pw_key))?;
-        let create_time = param(s.get("create_time"))?;
+        let password = param(s.get(pw_key)).map_err(Fallback::after_write)?;
+        let create_time = param(s.get("create_time")).map_err(Fallback::after_write)?;
         let key = conf.cur.conference_key.clone().unwrap_or_default();
         let mut join = vec![
             ("fullName", shell.user.short_name()),
@@ -481,7 +481,7 @@ async fn join(
             "error",
             "There was an error joining the conference",
             true,
-        )?
+        ).map_err(Fallback::after_write)?
     };
 
     // `log_asset_access(@conference, "conferences", "conferences", "participate")`

@@ -2295,7 +2295,7 @@ async fn folder_create_action(
     )
     .await?;
 
-    render_single_folder(&call, created_id, None).await
+    render_single_folder(&call, created_id, None).await.map_err(Fallback::after_write)
 }
 
 async fn folder_method_override(
@@ -2477,7 +2477,7 @@ async fn folder_update_inner(call: Call, raw_id: String) -> Outcome {
         if folder.full_name.as_deref() != Some(full_name.as_str()) {
             fdb::update_subfolder_full_names(pool, folder.id, &full_name, now).await?;
         }
-        render_single_folder(&call, folder.id, None).await
+        render_single_folder(&call, folder.id, None).await.map_err(Fallback::after_write)
 }
 
 async fn folder_api_destroy(
@@ -2554,7 +2554,7 @@ async fn folder_api_destroy_inner(call: Call, raw_id: String) -> Outcome {
             )
             .await?;
         }
-        render_single_folder(&call, folder.id, None).await
+        render_single_folder(&call, folder.id, None).await.map_err(Fallback::after_write)
 }
 
 async fn folder_create_file(
@@ -2744,7 +2744,7 @@ async fn folder_copy_file(
             now,
         )
         .await?;
-        render_single_attachment(&call, final_att.id, None, None, &[], true, false, None).await
+        render_single_attachment(&call, final_att.id, None, None, &[], true, false, None).await.map_err(Fallback::after_write)
     })
     .await
 }
@@ -2829,7 +2829,7 @@ async fn folder_copy_folder(
         }
         let now = call.ctx.clock.now_naive();
         let cloned = fdb::clone_folder_recursive(pool, &src_folder, &dest_folder, now).await?;
-        render_single_folder(&call, cloned.id, None).await
+        render_single_folder(&call, cloned.id, None).await.map_err(Fallback::after_write)
     })
     .await
 }
@@ -3720,7 +3720,7 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
             false,
             None,
         )
-        .await
+        .await.map_err(Fallback::after_write)
 }
 
 async fn files_destroy(
@@ -3838,7 +3838,7 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 let pre_resp = if att.root_attachment_id.is_some() {
                     Some(
                         render_single_attachment(&call, att.id, None, None, &[], true, false, None)
-                            .await?,
+                            .await.map_err(Fallback::after_write)?,
                     )
                 } else {
                     None
@@ -3895,7 +3895,7 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
             )
             .await?;
         }
-        render_single_attachment(&call, att.id, None, None, &[], true, false, None).await
+        render_single_attachment(&call, att.id, None, None, &[], true, false, None).await.map_err(Fallback::after_write)
 }
 
 async fn group_create_file(
@@ -4680,7 +4680,7 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
                 super::submissions::Pending::Done(r) => return Ok(r),
                 super::submissions::Pending::Upload { check_quota, temporary } => (check_quota, temporary),
             };
-        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await.map_err(Fallback::after_write)?;
         if !perm
             .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add"))
             .await?
@@ -4704,7 +4704,7 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
             },
             Some(&preflight_params),
         )
-        .await?;
+        .await.map_err(Fallback::after_write).map_err(Fallback::after_write)?;
         Ok(outcome.response)
     })
     .await
@@ -4959,7 +4959,7 @@ async fn files_reset_verifier(
             false,
             None,
         )
-        .await
+        .await.map_err(Fallback::after_write)
     })
     .await
 }

@@ -692,7 +692,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
                 db::set_account_current_sis_batch(pool, account.id, batch.id, now).await?;
             }
 
-            let mut items = serialize_batches(&call, account.id, &[batch]).await?;
+            let mut items = serialize_batches(&call, account.id, &[batch]).await.map_err(Fallback::after_write)?;
             return Ok(Some(call.json(items.remove(0))));
         }
 
@@ -741,7 +741,7 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             },
             Some(&pre_params),
         )
-        .await?;
+        .await.map_err(Fallback::after_write).map_err(Fallback::after_write)?;
         if outcome.attachment.is_none() {
             return Ok(Some(outcome.response));
         }
@@ -1161,7 +1161,7 @@ async fn abort_action(call: Call, account_id: String, raw_id: String) -> Outcome
         enqueue_sis_batch_job(&mut tx, account.id, Some(now + TimeDelta::minutes(10)), shard_id, now).await?;
     }
     tx.commit().await?;
-    let mut items = serialize_batches(&call, account.id, &[batch]).await?;
+    let mut items = serialize_batches(&call, account.id, &[batch]).await.map_err(Fallback::after_write)?;
     Ok(call.json(items.remove(0)))
 }
 

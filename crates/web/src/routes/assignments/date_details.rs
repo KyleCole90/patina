@@ -1757,7 +1757,7 @@ async fn update_page_action(
             }
             let prep = super::page_assignment::prepare(&call, &course, page.wiki_id, page.id).await?;
             let asg_id = super::page_assignment::create(&call, &course, &prep).await?;
-            let (res, _, _) = update_assignment_inner(&call, &course, asg_id, false).await?;
+            let (res, _, _) = update_assignment_inner(&call, &course, asg_id, false).await.map_err(Fallback::after_write)?;
             return Ok(res);
         }
     }

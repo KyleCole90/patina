@@ -219,7 +219,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
     );
     let can_add_pronouns = root_settings.truthy("can_add_pronouns");
     let locale = effective_locale(&call).await.map_err(crate::api::Fallback::after_write)?;
-    let mut body = super::profile_settings::known_user_json(pool, target_id, can_add_pronouns, &locale).await?;
+    let mut body = super::profile_settings::known_user_json(pool, target_id, can_add_pronouns, &locale).await.map_err(Fallback::after_write)?;
     Ok(call.json(body["user"].take()))
 }
 
@@ -1323,7 +1323,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let rows2 = Rows::load(pool, &need, root_id).await?;
-    let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
+    let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await.map_err(Fallback::after_write)?;
     extra.viewer_locale = pre_save_locale;
     extra.avatar_location_plain = location_plain;
     if let (Some(mut sess), Some(key)) = (redirect_sess, call.ctx.app.cookie_key.as_ref()) {
@@ -2881,7 +2881,7 @@ async fn expire_mobile_sessions_action(call: Call, path_id: Option<String>) -> O
                 .kwarg("skip_admins", RubyValue::Bool(skip_admins)),
         );
         let opts = RubyOptions { shard_id, ..RubyOptions::default() };
-        let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+        let mut conn = pool.acquire().await.map_err(|_| Fallback::after_write(Fallback("db conn")))?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;

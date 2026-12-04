@@ -2001,7 +2001,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     &child_sections,
                     now,
                 )
-                .await?;
+                .await.map_err(Fallback::after_write)?;
             }
             created.push(row);
         }
@@ -2014,7 +2014,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     // and start count as changed)
     if let Some(plan) = &conference {
         use crate::routes::groups_collab::conf_writes as cw;
-        let conf_id = cw::save_event_conference(&call, plan).await?;
+        let conf_id = cw::save_event_conference(&call, plan).await.map_err(Fallback::after_write)?;
         cdb::set_calendar_event_web_conference(pool, original.id, Some(conf_id)).await?;
         original.web_conference_id = Some(conf_id);
         let title = original.title.clone().unwrap_or_default();
@@ -2027,7 +2027,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let mut all_for_render = vec![original.clone()];
     all_for_render.extend(created.iter().cloned());
     let (data, mut perm) =
-        load_render_data(&call, &all_for_render, &[], Some(viewer_id), &includes).await?;
+        load_render_data(&call, &all_for_render, &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let body = perm
@@ -2816,7 +2816,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             updated.web_conference_id = None;
         }
         Some(EventConference::Plan(plan)) => {
-            let conf_id = cw::save_event_conference(&call, plan).await?;
+            let conf_id = cw::save_event_conference(&call, plan).await.map_err(Fallback::after_write)?;
             cdb::set_calendar_event_web_conference(pool, updated.id, Some(conf_id)).await?;
             updated.web_conference_id = Some(conf_id);
             let before = cw::sync_event_conference(&call, conf_id, plan.is_new(), title_change.as_deref(), start_change).await.map_err(crate::api::Fallback::after_write)?;
@@ -2842,7 +2842,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
             &child_sections,
             now,
         )
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     }
     cdb::sync_child_events_from_parent(pool, &updated).await?;
     if let Some(pid) = updated.parent_calendar_event_id {
@@ -2854,7 +2854,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
 
     let excludes = param_strings(&call.params, "excludes");
     let (data, mut perm) =
-        load_render_data(&call, &[updated.clone()], &[], Some(viewer_id), &includes).await?;
+        load_render_data(&call, &[updated.clone()], &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let body = perm
@@ -3069,10 +3069,10 @@ async fn update_series_event(
             target_event.user_id = Some(viewer_id);
         }
         let updated = cdb::update_calendar_event_row(pool, &target_event, now).await?;
-        sync_event_associations(call, updated.id, old_desc_target_event.as_deref(), &updated, false).await?;
+        sync_event_associations(call, updated.id, old_desc_target_event.as_deref(), &updated, false).await.map_err(Fallback::after_write)?;
         cdb::touch_context(pool, &updated.context_type, updated.context_id, now).await?;
         let (data, mut perm) =
-            load_render_data(call, &[updated.clone()], &[], Some(viewer_id), &includes).await?;
+            load_render_data(call, &[updated.clone()], &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
         let body = perm
             .ask(|p| {
                 calendar_event_json(
@@ -3250,7 +3250,7 @@ async fn update_series_event(
             }
         }
         let saved = cdb::update_calendar_event_row(pool, &single, now).await?;
-        sync_event_associations(call, saved.id, old_desc_single.as_deref(), &saved, false).await?;
+        sync_event_associations(call, saved.id, old_desc_single.as_deref(), &saved, false).await.map_err(Fallback::after_write)?;
         for other in &events {
             if other.id != saved.id {
                 cdb::soft_delete_calendar_event(pool, other.id, now).await?;
@@ -3294,7 +3294,7 @@ async fn update_series_event(
                     ev.user_id = Some(viewer_id);
                 }
                 let saved = cdb::update_calendar_event_row(pool, &ev, now).await?;
-                sync_event_associations(call, saved.id, old_desc_ev.as_deref(), &saved, false).await?;
+                sync_event_associations(call, saved.id, old_desc_ev.as_deref(), &saved, false).await.map_err(Fallback::after_write)?;
                 updated_events.push(saved);
             } else {
                 // Create additional event in series
@@ -3347,7 +3347,7 @@ async fn update_series_event(
                     },
                 )
                 .await?;
-                sync_event_associations(call, inserted.id, None, &inserted, true).await?;
+                sync_event_associations(call, inserted.id, None, &inserted, true).await.map_err(Fallback::after_write)?;
                 updated_events.push(inserted);
             }
         }
@@ -3367,7 +3367,7 @@ async fn update_series_event(
     let mut all_out = updated_front;
     all_out.extend(updated_events);
     let (data, mut perm) =
-        load_render_data(call, &all_out, &[], Some(viewer_id), &includes).await?;
+        load_render_data(call, &all_out, &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
     let rendered: Vec<Value> = perm
         .ask(|p| {
             all_out
@@ -3632,7 +3632,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
 
     let excludes = param_strings(&call.params, "excludes");
     let (data2, mut perm2) =
-        load_render_data(&call, &[deleted.clone()], &[], Some(viewer_id), &includes).await?;
+        load_render_data(&call, &[deleted.clone()], &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let body = perm2
@@ -3754,7 +3754,7 @@ async fn destroy_series_event(
     let mut all_out = deleted_events;
     all_out.extend(front_half_updated);
     let (data2, mut perm2) =
-        load_render_data(call, &all_out, &[], Some(viewer_id), &includes).await?;
+        load_render_data(call, &all_out, &[], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let rendered: Vec<Value> = perm2
@@ -4270,7 +4270,7 @@ async fn reserve_action(
 
     let includes = vec!["child_events".to_string()];
     let (data2, mut perm2) =
-        load_render_data(&call, &[res_row.clone()], &[ag.id], Some(viewer_id), &includes).await?;
+        load_render_data(&call, &[res_row.clone()], &[ag.id], Some(viewer_id), &includes).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let body = perm2

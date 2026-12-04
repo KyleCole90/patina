@@ -185,6 +185,7 @@ pub(crate) async fn authenticate(
                 let Some((category, message)) = &e.report else {
                     return Err(Fallback("advantage token error message not modeled (ErrorReport)"));
                 };
+                // write-safety: the 401 below answers; nothing runs after this write
                 log_exception(pool, category, message, call.clock.now().naive_utc()).await?;
             }
             return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", &e.api_message)));

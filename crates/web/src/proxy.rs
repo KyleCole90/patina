@@ -46,6 +46,7 @@ pub async fn forward(State(app): State<AppState>, req: Request) -> Response {
 
 /// Forwards a request a ported handler gave back (`api::Fallback`).
 /// Never for [`crate::api::Fallback::AFTER_WRITE`]: that answers 500 here.
+// write-safety: its only writes are the error report of the answer it gives itself; it never forwards after one
 pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
     if why == crate::api::Fallback::AFTER_WRITE.0 {
         return crate::after_write::respond(app, &parts, body).await;

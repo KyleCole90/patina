@@ -1495,7 +1495,7 @@ async fn web_update_action(
                 adb::update_account_settings(pool, root_id, &enc, now).await?;
             }
         } else {
-            unset_k5_font_in_descendants(pool, &desc_ids, &mut settings_entries, now).await?;
+            unset_k5_font_in_descendants(pool, &desc_ids, &mut settings_entries, now).await.map_err(Fallback::after_write)?;
         }
     }
 

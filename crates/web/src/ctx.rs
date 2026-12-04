@@ -331,6 +331,7 @@ impl Ctx {
                 };
                 let path_params = crate::api::error_report::route_path_parameters(parts);
                 let raised = crate::api::error_report::Raised { path_parameters: &path_params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), ..raised };
+                // write-safety: the 401 below answers; nothing runs after this write
                 let id = crate::api::error_report::log_for(pool, clock.now_naive(), &who, parts, &raised, &rcid).await?;
                 return Err(CtxError::Unauthorized {
                     body: serde_json::json!({

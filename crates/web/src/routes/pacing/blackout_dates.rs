@@ -117,7 +117,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             Ok(res)
         }
         Action::Update => {
-            let input = match permitted(&call)? {
+            let input = match permitted(&call).map_err(Fallback::after_write)? {
                 Ok(i) => i,
                 Err(res) => return Ok(res),
             };
@@ -125,12 +125,12 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             let start = input.start_date.unwrap_or(Some(old.start_date));
             let end = input.end_date.unwrap_or(Some(old.end_date));
             let title = input.event_title.clone().unwrap_or(Some(old.event_title.clone()));
-            let errors = validate(start, end, title.as_deref())?;
+            let errors = validate(start, end, title.as_deref()).map_err(Fallback::after_write)?;
             if !errors.is_empty() {
                 return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!(errors))));
             }
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
-                return Err(Fallback("blackout_date validation"));
+                return Err(Fallback::after_write(Fallback("blackout_date validation")));
             };
             let saved = if (s, e, t.as_str()) == (old.start_date, old.end_date, old.event_title.as_str()) {
                 old

@@ -2743,7 +2743,7 @@ async fn aq_create_action(
         now,
     )
     .await?;
-    Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&aq)?)))
+    Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&aq).map_err(Fallback::after_write)?)))
 }
 
 async fn aq_update_action(
@@ -2843,7 +2843,7 @@ async fn aq_update_action(
         now,
     )
     .await?;
-    Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&updated)?)))
+    Ok(add_web_no_store(call.json(serialize_aq_as_question_json(&updated).map_err(Fallback::after_write)?)))
 }
 
 async fn aq_destroy_action(
@@ -2912,5 +2912,5 @@ async fn aq_destroy_action(
         &deleted,
         bank.context_type.as_deref(),
         bank.context_id,
-    )?)))
+    ).map_err(Fallback::after_write)?)))
 }

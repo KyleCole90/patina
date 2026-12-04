@@ -531,7 +531,7 @@ pub(super) async fn upsert_course_action(
 
     // `PeerReview::SubmissionCreatorService#call` per completed peer review request.
     for (pr_sub_id, facts) in &peer_review_subs {
-        submit_peer_review(&call, assignment.id, course.id, *pr_sub_id, facts, me, now).await?;
+        submit_peer_review(&call, assignment.id, course.id, *pr_sub_id, facts, me, now).await.map_err(Fallback::after_write)?;
     }
 
     // `after_save :update_artifact`
@@ -1035,7 +1035,7 @@ async fn submit_peer_review(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now))
         .await?
-        .map_err(|_| Fallback("rubric_assessments#create peer review submit_homework"))?;
+        .map_err(|_| Fallback::after_write(Fallback("rubric_assessments#create peer review submit_homework")))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }
 

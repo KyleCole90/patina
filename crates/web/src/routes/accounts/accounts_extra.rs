@@ -1493,7 +1493,7 @@ async fn restore_user_action(
         account.id,
         &[],
     )
-    .await?
-    .ok_or(Fallback("restore_user missing user json"))?;
+    .await.map_err(Fallback::after_write)?
+    .ok_or_else(|| Fallback::after_write(Fallback("restore_user missing user json")))?;
     Ok(call.json(val))
 }

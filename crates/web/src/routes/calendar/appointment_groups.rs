@@ -681,7 +681,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     }
 
     let (data, mut perm2) =
-        load_render_data(&call, &created_slots, &[inserted.id], Some(viewer_id), &[]).await?;
+        load_render_data(&call, &created_slots, &[inserted.id], Some(viewer_id), &[]).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let body = perm2
@@ -922,7 +922,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
 
     let (data2, mut perm2) =
-        load_render_data(&call, &created_slots, &[updated.id], Some(viewer_id), &[]).await?;
+        load_render_data(&call, &created_slots, &[updated.id], Some(viewer_id), &[]).await.map_err(Fallback::after_write)?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
     let body = perm2

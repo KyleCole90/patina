@@ -830,7 +830,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
                 None,  // only_users: None
                 now,
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
             created_msg_ids.push(msg.id.to_string());
             if let Some(cp) = inbox_store::find_participant(pool, me, conv.id, true).await? {
                 cp_ids.push(cp.id);
@@ -920,7 +920,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
                     me_admin,
                     &opts,
                 )
-                .await?,
+                .await.map_err(Fallback::after_write)?,
             );
         }
         return Ok(call.enc.render(StatusCode::CREATED, Value::Array(out)));
@@ -960,7 +960,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         None,
         now,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
 
     let conv = inbox_store::find_conversation(pool, conv.id)
         .await?
@@ -1010,7 +1010,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         me_admin,
         &opts,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     Ok(call.enc.render(StatusCode::CREATED, Value::Array(vec![val])))
 }
 
@@ -1486,7 +1486,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         rec_id_list.as_deref(),
         now,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
 
     let conv = inbox_store::find_conversation(pool, conv_id)
         .await?
@@ -1638,7 +1638,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
                 None,
                 now,
             )
-            .await?;
+            .await.map_err(Fallback::after_write)?;
             inbox_store::touch_conversation(pool, conv_id, now).await?;
         }
     }
@@ -2978,7 +2978,7 @@ async fn add_message_to_conversation(
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
     }
     // `after_participants_created_broadcast` -> `queue_create_stream_items`
-    super::stream_items::generate(pool, conv.id, msg.id, author_id, now).await?;
+    super::stream_items::generate(pool, conv.id, msg.id, author_id, now).await.map_err(Fallback::after_write)?;
 
     Ok(msg)
 }

@@ -449,19 +449,19 @@ async fn undelete_item_action(
         (true, "assignment_group") => {
             let Some(ag) = udb::find_assignment_group_any_state(pool, ctx_id, item_id).await? else {
                 if !json_fmt && !xhr {
-                    return Err(Fallback("undelete_item not found HTML"));
+                    return Err(Fallback::after_write(Fallback("undelete_item not found HTML")));
                 }
                 return Ok(finish_web(call.error(ApiError::NotFound), xhr));
             };
             if udb::assignment_group_has_assignments(pool, ag.id).await? {
-                return Err(Fallback("undelete_item assignment_group with assignments"));
+                return Err(Fallback::after_write(Fallback("undelete_item assignment_group with assignments")));
             }
             if ag
                 .integration_data
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- {}")
             {
-                return Err(Fallback("undelete_item assignment_group non-empty integration_data"));
+                return Err(Fallback::after_write(Fallback("undelete_item assignment_group non-empty integration_data")));
             }
             let restored = udb::restore_assignment_group(pool, ag.id, now).await?;
             let body = json!({
@@ -488,6 +488,6 @@ async fn undelete_item_action(
             });
             Ok(finish_web(call.json(body), xhr))
         }
-        _ => Err(Fallback("undelete_item complex model restore")),
+        _ => Err(Fallback::after_write(Fallback("undelete_item complex model restore"))),
     }
 }

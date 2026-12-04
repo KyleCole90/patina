@@ -190,7 +190,7 @@ pub(crate) async fn create_module_action(
         let loc = format!("{}/courses/{}/modules", call.origin, course.id);
         return redirect_302(&loc, true);
     }
-    let body = module_with_tags_and_perms(&call, &course, &created, me).await?;
+    let body = module_with_tags_and_perms(&call, &course, &created, me).await.map_err(Fallback::after_write)?;
     Ok(web_json(&call, body))
 }
 
@@ -289,7 +289,7 @@ pub(crate) async fn reorder_modules_action(
     let updated = mdb::course_modules(pool, course.id, true).await?;
     let mut out = Vec::with_capacity(updated.len());
     for m in &updated {
-        out.push(module_with_tags_json(&call, &course, m).await?);
+        out.push(module_with_tags_json(&call, &course, m).await.map_err(Fallback::after_write)?);
     }
     Ok(web_json(&call, Value::Array(out)))
 }
@@ -452,7 +452,7 @@ pub(crate) async fn reorder_items_action(
     mark_could_be_locked(pool, &changed).await?;
     mdb::touch_course(pool, course.id, now).await?;
 
-    let body = module_with_tags_and_perms(&call, &course, &cm, me).await?;
+    let body = module_with_tags_and_perms(&call, &course, &cm, me).await.map_err(Fallback::after_write)?;
     Ok(web_json(&call, body))
 }
 
@@ -936,7 +936,7 @@ pub(crate) async fn update_module_action(
                 }
                 continue;
             }
-            super::progression::evaluate_existing(pool, &mut perm, &course, &saved, prog, now).await?;
+            super::progression::evaluate_existing(pool, &mut perm, &course, &saved, prog, now).await.map_err(Fallback::after_write)?;
         }
     }
 
@@ -946,7 +946,7 @@ pub(crate) async fn update_module_action(
         && ((unlock_at.is_some() && cm.unlock_at.is_none())
             || new_reqs.iter().any(|r| !old_reqs.contains(r))
             || new_prereqs.iter().any(|r| !old_prereqs.contains(r)));
-    let mut body = module_with_tags_and_perms(&call, &course, &cm, me).await?;
+    let mut body = module_with_tags_and_perms(&call, &course, &cm, me).await.map_err(Fallback::after_write)?;
     if let Some(inner) = body.get_mut("context_module").and_then(Value::as_object_mut) {
         if let Some(ref mid) = cm_mid {
             inner.insert("migration_id".into(), Value::String(mid.clone()));

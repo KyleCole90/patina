@@ -1057,7 +1057,7 @@ async fn classic_quizzes_create_action(
     let fresh = qdb::find_course_quiz(pool, course.id, quiz.id)
         .await?
         .unwrap_or(quiz);
-    let body = serialize_quiz_ar_json(pool, &fresh).await?;
+    let body = serialize_quiz_ar_json(pool, &fresh).await.map_err(Fallback::after_write)?;
     Ok(add_web_no_store(call.json(body), is_xhr))
 }
 
@@ -2017,7 +2017,7 @@ async fn classic_quizzes_update_action(
         let fresh = qdb::find_course_quiz(pool, course.id, quiz.id)
             .await?
             .unwrap_or(quiz);
-        let body = serialize_quiz_ar_json(pool, &fresh).await?;
+        let body = serialize_quiz_ar_json(pool, &fresh).await.map_err(Fallback::after_write)?;
         Ok(add_web_no_store(call.json(body), is_xhr))
     } else {
         let loc = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);

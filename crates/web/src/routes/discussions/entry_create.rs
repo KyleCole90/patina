@@ -658,7 +658,7 @@ async fn submit_first_entry(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&call.ctx, sg::submit_homework(pool, assignment_id, user_id, &opts, now))
         .await?
-        .map_err(|_| Fallback("discussion_entry#add_entry submit_homework"))?;
+        .map_err(|_| Fallback::after_write(Fallback("discussion_entry#add_entry submit_homework")))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }
 

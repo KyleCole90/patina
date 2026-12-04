@@ -411,7 +411,7 @@ pub(crate) async fn accessibility_scan(
             .await
             .map_err(Fallback::after_write)?;
         tx.commit().await?;
-        return Ok(call.json(a11y_scan_json(&scan, topic.id, &[])?));
+        return Ok(call.json(a11y_scan_json(&scan, topic.id, &[]).map_err(Fallback::after_write)?));
     }
 
     // Synchronous scan (`call_sync`)
@@ -467,7 +467,7 @@ pub(crate) async fn accessibility_scan(
                 )
                 .await?;
                 tx.commit().await?;
-                return Ok(call.json(a11y_scan_json(&s, topic.id, &[])?));
+                return Ok(call.json(a11y_scan_json(&s, topic.id, &[]).map_err(Fallback::after_write)?));
             }
         }
         for iss in &checked {
@@ -537,7 +537,7 @@ pub(crate) async fn accessibility_scan(
     };
 
     tx.commit().await?;
-    Ok(call.json(a11y_scan_json(&final_scan, topic.id, &issues)?))
+    Ok(call.json(a11y_scan_json(&final_scan, topic.id, &issues).map_err(Fallback::after_write)?))
 }
 
 fn a11y_iso8601(t: NaiveDateTime) -> String {

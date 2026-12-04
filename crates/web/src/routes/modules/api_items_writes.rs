@@ -634,7 +634,7 @@ pub(super) async fn create_action(
     let created_items = if created_tag_ids.is_empty() {
         vec![]
     } else {
-        render_module_items_json(&call, &course, cm.id, &created_tag_ids, me, now).await?
+        render_module_items_json(&call, &course, cm.id, &created_tag_ids, me, now).await.map_err(Fallback::after_write)?
     };
 
     if is_bulk {
@@ -1077,7 +1077,7 @@ pub(super) async fn update_action(
     }
 
     let mut items =
-        render_module_items_json(&call, &course, target_cm_id, &[tag.id], me, now).await?;
+        render_module_items_json(&call, &course, target_cm_id, &[tag.id], me, now).await.map_err(Fallback::after_write)?;
     let obj = items
         .pop()
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
@@ -1289,14 +1289,14 @@ async fn reevaluate_stale_progressions(
             return Ok(());
         };
         for prog in mdb::stale_module_progressions(pool, cm_id).await? {
-            let uid = prog.user_id.ok_or(Fallback("progression without user"))?;
+            let uid = prog.user_id.ok_or_else(|| Fallback::after_write(Fallback("progression without user")))?;
             if mdb::concluded_enrollment_user(pool, course.id, uid).await? {
                 if prog.current != Some(true) {
                     mdb::mark_progression_current(pool, prog.id).await?;
                 }
                 continue;
             }
-            super::progression::evaluate_existing(pool, perm, course, &saved, prog, now).await?;
+            super::progression::evaluate_existing(pool, perm, course, &saved, prog, now).await.map_err(Fallback::after_write)?;
         }
     }
     Ok(())

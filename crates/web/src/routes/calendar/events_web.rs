@@ -505,7 +505,7 @@ async fn create_action(
     let _ = cdb::touch_context(pool, resolved.ctx_ref.context_type(), resolved.ctx_ref.id(), now).await;
 
     if json_fmt {
-        let perms = compute_permissions(&call, &created, viewer_id).await?;
+        let perms = compute_permissions(&call, &created, viewer_id).await.map_err(Fallback::after_write)?;
         let res = call
             .enc
             .render(StatusCode::CREATED, cal_event_as_json(&created, None, None, Some(perms)));
@@ -685,7 +685,7 @@ async fn update_action(
 
     if json_fmt {
         let (cloned_item_id, migration_id) = cwdb::calendar_event_extra_cols(pool, updated.id).await?;
-        let perms = compute_permissions(&call, &updated, viewer_id).await?;
+        let perms = compute_permissions(&call, &updated, viewer_id).await.map_err(Fallback::after_write)?;
         let res = call.json(cal_event_as_json(
             &updated,
             cloned_item_id,

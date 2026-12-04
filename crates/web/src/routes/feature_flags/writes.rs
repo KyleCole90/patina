@@ -316,7 +316,7 @@ async fn destroy(call: Call, scope: Scope, params: Vec<(String, String)>) -> Out
     }
     rows::delete(&mut *tx, flag.id).await?;
     tx.commit().await?;
-    Ok(call.json(flag_json(&a, def, &Resolved::Row(flag)).await?))
+    Ok(call.json(flag_json(&a, def, &Resolved::Row(flag)).await.map_err(Fallback::after_write)?))
 }
 
 /// What `settings[:early_access_program] = { value: true }` serializes to

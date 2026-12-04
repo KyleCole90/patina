@@ -3832,6 +3832,7 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
         );
         return Ok(Some(Invite { notice: Some(("html_notice", html)), cookie: sess.to_set_cookie(key, now_ts), banner: Some(banner) }));
     }
+    // write-safety: Rails' rerun finds the enrollment active and accepts nothing
     invitation::transition(&req.ctx, course, p.enrollment.id, "active").await?;
     sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
     Ok(Some(Invite { notice: Some(("notice", invitation::accepted_notice(course))), cookie: sess.to_set_cookie(key, now_ts), banner: None }))

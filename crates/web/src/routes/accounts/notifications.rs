@@ -757,7 +757,7 @@ async fn user_close_inner(
         }
         edb::soft_delete_notification(pool, notif.id, notif.account_id, now).await?;
     } else {
-        add_closed_notification_id(pool, me, notif.id, now).await?;
+        add_closed_notification_id(pool, me, notif.id, now).await.map_err(Fallback::after_write)?;
     }
 
     Ok(call.json(Value::Object(notification_json(&notif, &roles, false))))
@@ -1496,6 +1496,7 @@ async fn add_closed_notification_id(
     Ok(())
 }
 
+// write-safety: drops ids of expired notifications; Rails' rerun finds them dropped
 async fn save_closed_notification_ids(
     pool: &canvas_db::PgPool,
     user_id: i64,

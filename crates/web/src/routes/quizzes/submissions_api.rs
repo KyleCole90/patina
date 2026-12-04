@@ -1121,11 +1121,11 @@ async fn submissions_complete_action(
     let seen = qs.has_seen_results;
     let mut qs = qdb::find_quiz_submission(pool, Some(quiz.id), qs.id, false)
         .await?
-        .ok_or(Fallback("quiz submission vanished"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("quiz submission vanished")))?;
     // the rendered model is the in-memory one: `mark_completed` went through `update_all`
     qs.has_seen_results = seen;
     let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &[qs], None, &cp, &rights)
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -1952,10 +1952,10 @@ async fn submissions_create_action(
         let (qs_id, cookie) =
             super::take_page::generate_preview_submission(&call, &headers, &course, &quiz, me).await?;
         let Some(created_qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await? else {
-            return Err(Fallback("quiz_submissions create preview reload"));
+            return Err(Fallback::after_write(Fallback("quiz_submissions create preview reload")));
         };
         let body =
-            render_quiz_submissions_payload(&call, pool, &course, &quiz, &[created_qs], None, &cp, &rights).await?;
+            render_quiz_submissions_payload(&call, pool, &course, &quiz, &[created_qs], None, &cp, &rights).await.map_err(Fallback::after_write)?;
         let mut resp = call.json(body);
         if let Some(c) = cookie {
             resp.headers_mut().append(axum::http::header::SET_COOKIE, c);
@@ -2388,7 +2388,7 @@ async fn submission_questions_answer_action(
             .unwrap_or("")
             .to_string();
         let flagged = value_to_bool(sub_map.get(&format!("question_{}_marked", q.id)));
-        let ans = deserialize_submission_answer(&qtype, q.id, qd.unwrap_or(&Value::Null), &sub_map)?;
+        let ans = deserialize_submission_answer(&qtype, q.id, qd.unwrap_or(&Value::Null), &sub_map).map_err(Fallback::after_write)?;
         obj.insert("flagged".into(), Value::Bool(flagged));
         obj.insert("answer".into(), ans);
         qsq_out.push(Value::Object(obj));

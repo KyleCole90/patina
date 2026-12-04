@@ -200,7 +200,7 @@ async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: boo
     let now = call.ctx.clock.now_naive();
     let retired = db::retire_comm_channel(pool, cc.id, now)
         .await
-        .map_err(|_| Fallback("db retire communication_channel error"))?;
+        .map_err(|_| Fallback::after_write(Fallback("db retire communication_channel error")))?;
     let _ = db::touch_user(pool, actor_id, now).await;
 
     Ok(finish_web(call.json(comm_channel_as_json(&retired)), xhr))
@@ -243,7 +243,7 @@ async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: Stri
     let now = call.ctx.clock.now_naive();
     let updated = cdb::reset_comm_channel_bounce_count(pool, cc.id, now)
         .await
-        .map_err(|_| Fallback("db reset_bounce_count error"))?;
+        .map_err(|_| Fallback::after_write(Fallback("db reset_bounce_count error")))?;
     Ok(call.json(communication_channel_json(&updated, can_current)))
 }
 
@@ -621,12 +621,12 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
                 },
             )
             .await
-            .map_err(|_| Fallback("db bulk_confirm error"))?;
+            .map_err(|_| Fallback::after_write(Fallback("db bulk_confirm error")))?;
             Ok(call.json(json!({ "confirmed_count": count })))
         }
         BulkKind::Bounced => {
             if after.is_some() || before.is_some() || raw_pattern.is_some() || path_type.is_some() {
-                return Err(Fallback("bulk_reset_bounce_counts with filter YAML"));
+                return Err(Fallback::after_write(Fallback("bulk_reset_bounce_counts with filter YAML")));
             }
             let count = cdb::count_bulk_channels(
                 pool,
@@ -643,7 +643,7 @@ async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) ->
                 },
             )
             .await
-            .map_err(|_| Fallback("db bulk_reset count error"))?;
+            .map_err(|_| Fallback::after_write(Fallback("db bulk_reset count error")))?;
             let order_sym = if desc { ":desc" } else { ":asc" };
             let handler = format!(
                 "--- !ruby/struct:Delayed::PerformableMethod\n\

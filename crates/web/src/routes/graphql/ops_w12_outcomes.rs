@@ -758,7 +758,7 @@ async fn create_outcome(req: &GqlRequest) -> Outcome {
     wdb::touch_context(pool, ct, cid, now).await.map_err(db_err)?;
 
     let mut body = Map::new();
-    body.insert("learningOutcome".into(), outcome_json(&outcome, alms)?);
+    body.insert("learningOutcome".into(), outcome_json(&outcome, alms).map_err(Fallback::after_write)?);
     body.insert("errors".into(), Value::Null);
     payload(req, "createLearningOutcome", "CreateLearningOutcomePayload", body)
 }

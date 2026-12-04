@@ -1180,8 +1180,8 @@ pub(crate) async fn create(
         }
         None => {}
     }
-    let rewritten_message = resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), &format!("discussion_topic_{new_id}")).await?;
-    render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await
+    let rewritten_message = resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), &format!("discussion_topic_{new_id}")).await.map_err(Fallback::after_write)?;
+    render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await.map_err(Fallback::after_write)
 }
 
 /// The broadcast a new topic sends once it is written.
@@ -2080,7 +2080,7 @@ pub(crate) async fn update(
         run_graded_topic_create(&call, ctx.id(), Some(topic.id), ap, &new_title, new_ws == "active", new_message.as_deref(), now).await?;
     }
     if let Some((asg_id, ap)) = &graded {
-        run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, new_ws == "active", new_message.as_deref()).await?;
+        run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, new_ws == "active", new_message.as_deref()).await.map_err(Fallback::after_write)?;
     }
     // write-safety: the db helper, not graphql's update_discussion_topic
     ddb::update_discussion_topic(
@@ -2210,7 +2210,7 @@ pub(crate) async fn update(
             .map_err(Fallback::after_write)?;
     }
 
-    render_saved_topic(&call, &ctx, topic.id, me, now, rewritten_message).await
+    render_saved_topic(&call, &ctx, topic.id, me, now, rewritten_message).await.map_err(Fallback::after_write)
 }
 
 /// `api_user_content(topic.message, context, location: topic.asset_string)`.
@@ -2747,7 +2747,7 @@ pub(crate) async fn duplicate(
     .await?;
     crate::user_content::prerender_discussions(&call, &mut drows, Some(me)).await;
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
-    let mut rperm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
+    let mut rperm = DiscPerm::load(&call, &gs, &cw, &fs).await.map_err(Fallback::after_write)?;
     let enc_key = encryption_key(&call)?;
     // after the copy is saved: answer Rails' 500 rather than proxy
     let jwt_key = jwt_encryption_key().map_err(Fallback::after_write)?;
@@ -3281,6 +3281,7 @@ async fn run_graded_topic_create(
     }
     let mut rest = ap.clone();
     rest.shift_remove("set_assignment");
+    // write-safety: the undo below deletes what the bare create wrote before Rails redoes it
     if let Err(why) = run_graded_topic_update(call, course_id, asg_id, topic_id.unwrap_or(0), &rest, title, published, message).await {
         ddb::undo_topic_assignment_create(pool, topic_id.unwrap_or(0), asg_id).await?;
         return Err(why);
@@ -3301,7 +3302,7 @@ async fn run_graded_topic_publish(call: &Call, course_id: i64, asg_id: i64, titl
     };
     let res = crate::routes::assignments::publish_for_rest_topic(inner, course_id, asg_id, 0, message.map(str::to_string)).await?;
     if res.status() != StatusCode::OK {
-        return Err(Fallback("discussion_topic#create publish assignment"));
+        return Err(Fallback::after_write(Fallback("discussion_topic#create publish assignment")));
     }
     Ok(())
 }

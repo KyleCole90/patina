@@ -1538,6 +1538,7 @@ async fn load_closed_notification_ids(
     Ok(items.iter().filter_map(YVal::as_i64).collect())
 }
 
+// write-safety: drops ids of expired notifications; Rails' rerun finds them dropped
 async fn save_closed_notification_ids(
     pool: &canvas_db::PgPool,
     user_id: i64,

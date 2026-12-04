@@ -370,6 +370,7 @@ async fn manage_action(call: Call) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     match db::manage_strand(pool, strand, max_concurrent, priority).await? {
         Ok(count) => Ok(call.json(json!({ "status": "OK", "count": count }))),
+        // write-safety: `manage_strand` rolls its update back before `Err(())`
         Err(()) => Err(Fallback("jobs2 manage blocked strand")),
     }
 }

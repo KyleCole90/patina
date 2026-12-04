@@ -4049,7 +4049,7 @@ async fn handle_create_student_submission_comment(
 
     if let (Some((pr_sub_id, facts)), Some(ar)) = (&pr_submission, &peer_ar) {
         submit_peer_review(req, sub.assignment_id, sub.course_id, *pr_sub_id, facts, ar.assessor_id.unwrap_or(req.user_id), now)
-            .await?;
+            .await.map_err(Fallback::after_write)?;
     }
 
     // `SubmissionComment#update_participation`: mark unread for submission owner when someone else comments.
@@ -4479,6 +4479,6 @@ async fn submit_peer_review(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now))
         .await?
-        .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment peer review submit_homework"))?;
+        .map_err(|_| Fallback::after_write(Fallback("graphql: CreateStudentSubmissionComment peer review submit_homework")))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }

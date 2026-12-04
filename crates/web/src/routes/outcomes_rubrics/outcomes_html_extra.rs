@@ -1080,7 +1080,7 @@ async fn align_outcome(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid: S
     ct_obj.insert("quiz_lti".into(), json!(false));
     ct_obj.insert(
         "learning_outcome".into(),
-        json!({ "learning_outcome": lo_full_json(&outcome, None, None, None)? }),
+        json!({ "learning_outcome": lo_full_json(&outcome, None, None, None).map_err(Fallback::after_write)? }),
     );
     Ok(call.json(json!({ "content_tag": Value::Object(ct_obj) })))
 }

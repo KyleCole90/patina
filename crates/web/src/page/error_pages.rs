@@ -220,15 +220,15 @@ async fn raised_page(
                 request_parameters: &request_parameters,
                 json: json_request,
             };
+            let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+                return Err(Fallback("no session cookie key"));
+            };
             let rcid = crate::api::error_report::request_context_id();
             let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
             let mut res = crate::api::Encoding::default().render(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "errors": { "base": format!("Unexpected error, ID: {id}") }, "status": "500 Internal Server Error" }),
             );
-            let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-                return Err(Fallback("no session cookie key"));
-            };
             let now = req.ctx.clock.now().timestamp();
             let mut sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
             sess.set("last_error_id", SessionVal::Int(id));
@@ -293,11 +293,11 @@ async fn raised_page(
             request_parameters: &request_parameters,
             json: json_request,
         };
-        let rcid = crate::api::error_report::request_context_id();
-        let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
         let Some(key) = req.ctx.app.cookie_key.as_ref() else {
             return Err(Fallback("no session cookie key"));
         };
+        let rcid = crate::api::error_report::request_context_id();
+        let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
         let now = req.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers_with_expiry(key, &parts2.headers, now, req.ctx.session_expire_after);
         sess.set("last_error_id", SessionVal::Int(id));

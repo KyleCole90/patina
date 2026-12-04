@@ -182,7 +182,7 @@ async fn set_account_csp_inner(call: Call, account_id: String, al: Option<String
     let updated = adb::find_account(pool, account.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let body = build_account_csp_json(&call, &updated).await?;
+    let body = build_account_csp_json(&call, &updated).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Object(body)))
 }
 
@@ -237,7 +237,7 @@ async fn set_account_csp_lock_inner(call: Call, account_id: String, al: Option<S
     let updated = adb::find_account(pool, account.id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let body = build_account_csp_json(&call, &updated).await?;
+    let body = build_account_csp_json(&call, &updated).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Object(body)))
 }
 

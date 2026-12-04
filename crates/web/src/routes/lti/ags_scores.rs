@@ -401,6 +401,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         domain_root_account_id: call.domain_root_account_id.unwrap_or(adv.course.root_account_id),
     };
     // `submit_homework` if `new_submission? && trigger_submission?`
+    let mut submitted = false;
     if is_assignment_li && new_submission && NEEDS_GRADING.contains(&activity.as_deref().unwrap_or("")) {
         let listed = SCORE_SUBMISSION_TYPES.contains(&submission_type.as_str());
         let opts = sg::SubmitHomeworkOpts {
@@ -429,6 +430,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         crate::routes::modules::module_action::with_module_actions_env(module_env, sg::submit_homework(pool, asg.id, user, &opts, now))
             .await?
             .map_err(grade_err)?;
+        submitted = true;
     }
     // `update_or_create_result`: `score_submission`
     let submission_id = if is_assignment_li {
@@ -459,9 +461,9 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         let ids = match graded.await? {
             Ok(ids) => ids,
             Err(sg::GradeError::BadRequest(m) | sg::GradeError::Forbidden(m)) => return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, &m)),
-            Err(e) => return Err(grade_err(e)),
+            Err(e) => return Err(if submitted { Fallback::after_write(grade_err(e)) } else { grade_err(e) }),
         };
-        Some(*ids.first().ok_or(Fallback("AGS scores graded no submission"))?)
+        Some(*ids.first().ok_or_else(|| Fallback::after_write(Fallback("AGS scores graded no submission")))?)
     } else {
         None
     };

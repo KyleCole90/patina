@@ -483,7 +483,7 @@ async fn reports_create_inner(
         .await
         .map_err(Fallback::after_write)?;
 
-    let user_map = load_user_displays(&call, &[created.user_id]).await?;
+    let user_map = load_user_displays(&call, &[created.user_id]).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Object(
         account_report_json(
             &created,
@@ -603,7 +603,7 @@ async fn reports_transition(
         let _ = rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now).await;
     }
 
-    let user_map = load_user_displays(&call, &[updated.user_id]).await?;
+    let user_map = load_user_displays(&call, &[updated.user_id]).await.map_err(Fallback::after_write)?;
     Ok(call.json(Value::Object(
         account_report_json(
             &updated,

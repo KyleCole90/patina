@@ -1055,7 +1055,7 @@ pub(crate) async fn apply_entry_update(
         placeholder_host: false,
         no_avatar_fallback: false,
     };
-    serialize_single_entry(call, ctx, updated.id, eargs, rewritten_msg).await
+    serialize_single_entry(call, ctx, updated.id, eargs, rewritten_msg).await.map_err(Fallback::after_write)
 }
 
 /// `DiscussionEntriesController#destroy` (`DELETE .../entries/:entry_id`)

@@ -3022,7 +3022,7 @@ async fn submit_first_discussion_entry(
     };
     let res = crate::routes::modules::module_action::with_module_actions(&req.call.ctx, sg::submit_homework(pool, assignment_id, req.user_id, &opts, now))
         .await?
-        .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
+        .map_err(|_| Fallback::after_write(Fallback("graphql: CreateDiscussionEntry graded topic submit_homework")))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }
 

@@ -376,11 +376,11 @@ async fn update_api_action(
     let pool = call.ctx.app.db.default_pool();
     let qs = qdb::find_quiz_submission(pool, Some(l.quiz.id), l.qs.id, false)
         .await?
-        .ok_or(Fallback("quiz submission vanished"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("quiz submission vanished")))?;
     let body = super::submissions_api::render_quiz_submissions_payload(
         &call, pool, &l.course, &l.quiz, &[qs], None, &l.cp, &l.rights,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     Ok(call.json(body))
 }
 
@@ -423,7 +423,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
         canvas_db::module_events::collect(sg::quiz_grade_guards(pool, quiz.assignment_id.unwrap_or(0), user_id, now))
             .await
             .0
-            .map_err(grade_fallback)?;
+            .map_err(grade_fallback).map_err(Fallback::after_write)?;
     }
     if quiz.quiz_type.as_deref() == Some("assignment")
         && qdb::quiz_submission_questions_aligned(pool, qs.id).await?
@@ -538,7 +538,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
             now,
         )
         .await
-        .map_err(grade_fallback)?;
+        .map_err(grade_fallback).map_err(Fallback::after_write)?;
     }
     let mut after = qs.clone();
     after.score = Some(score);
@@ -582,7 +582,7 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
             sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
         )
         .await?
-        .map_err(grade_fallback)?;
+        .map_err(grade_fallback).map_err(Fallback::after_write)?;
         super::submit::enqueue_submission_save_jobs(pool, l.course.id, sub.id, now).await?;
     }
     if row.workflow_state == "complete"

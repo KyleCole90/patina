@@ -297,7 +297,7 @@ pub(crate) async fn add_item_action(
     super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
     if kind == "external_url" || is_tool {
         let raw_prefs = mdb::user_preferences_raw(pool, me).await?;
-        let mut prefs = super::update_item::decode_prefs_hash(raw_prefs.as_deref())?;
+        let mut prefs = super::update_item::decode_prefs_hash(raw_prefs.as_deref()).map_err(Fallback::after_write)?;
         super::update_item::update_module_link_default_tab(
             pool,
             me,
@@ -318,6 +318,7 @@ pub(crate) async fn add_item_action(
     mdb::touch_course(pool, course.id, now).await?;
 
     // Past this point the row exists: a fallback would make Rails add it again.
+    // write-safety: every error arm below answers the 500 itself
     match render_added(&call, &course, &cm, &mut perm, tag_id, me, now).await {
         Ok(res) => Ok(res),
         Err(Fallback(reason)) => {

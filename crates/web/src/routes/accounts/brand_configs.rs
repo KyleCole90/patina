@@ -452,7 +452,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             if let Some(md5) = &old_md5 {
                 bdb::destroy_if_unused(pool, md5).await?;
             }
-            redirect(&call, session, before, &format!("{}/accounts/{}/brand_configs", call.origin, account.id))
+            redirect(&call, session, before, &format!("{}/accounts/{}/brand_configs", call.origin, account.id)).map_err(Fallback::after_write)
         }
         // write-safety-reset: the writes above are in the other arms
         Action::SaveToUserSession => {
@@ -490,7 +490,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             {
                 bdb::destroy_if_unused(pool, md5).await?;
             }
-            redirect(&call, session, before, &format!("{}/accounts/{}/theme_editor", call.origin, account.id))
+            redirect(&call, session, before, &format!("{}/accounts/{}/theme_editor", call.origin, account.id)).map_err(Fallback::after_write)
         }
         // write-safety-reset: the writes above are in the other arms
         Action::SaveToAccount => {

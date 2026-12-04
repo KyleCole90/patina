@@ -1276,7 +1276,7 @@ async fn add_existing_questions_action(
     if !out.is_empty() {
         qdb::mark_quiz_edited(pool, quiz.id, now).await?;
         if quiz.workflow_state == "created" {
-            let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+            let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await.map_err(Fallback::after_write)?;
             let points = if quiz.is_survey() { quiz.points_possible } else { points };
             qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
         }
@@ -1518,7 +1518,7 @@ async fn questions_create_action(
                 }
             }
             let mut translated = Value::Object(qdata.clone());
-            aq_translate(&mut translated, course.id, aq.id, &subs)?;
+            aq_translate(&mut translated, course.id, aq.id, &subs).map_err(Fallback::after_write)?;
             let aq_yaml = yaml::encode(&json_to_yaml(&translated));
             qdb::update_assessment_question_data(pool, aq.id, &aq_yaml, now).await?;
             if let Value::Object(m) = translated {
@@ -1559,7 +1559,7 @@ async fn questions_create_action(
     )
     .await?;
     if quiz.workflow_state == "created" {
-        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await.map_err(Fallback::after_write)?;
         let points = if quiz.is_survey() { quiz.points_possible } else { points };
         qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
     }
@@ -1572,7 +1572,7 @@ async fn questions_create_action(
         "Course",
         course.id,
     )
-    .await
+    .await.map_err(Fallback::after_write)
 }
 
 // ============================================================================
@@ -1836,7 +1836,7 @@ async fn questions_update_action(
         qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     }
     if quiz.workflow_state == "created" {
-        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await.map_err(Fallback::after_write)?;
         let points = if quiz.is_survey() { quiz.points_possible } else { points };
         qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
     }
@@ -1856,7 +1856,7 @@ async fn questions_update_action(
         "Course",
         course.id,
     )
-    .await
+    .await.map_err(Fallback::after_write)
 }
 
 /// One `AssessmentQuestion#translate_link_regex` match: the byte range it

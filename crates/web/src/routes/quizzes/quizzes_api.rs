@@ -977,7 +977,7 @@ async fn create_action(
         in_paced,
         &opts,
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     if jsonapi {
         return Ok(call.json(json!({ "quizzes": [serialized] })));
     }
@@ -1896,7 +1896,7 @@ async fn destroy_action(
         in_paced,
         &QuizJsonOpts::default(),
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     Ok(call.json(serialized))
 }
 

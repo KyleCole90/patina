@@ -308,7 +308,7 @@ pub(super) async fn web_folder_create(
     let new_id = fdb::insert_web_folder(pool, &dedup, &full_name, ctx_type, cid, parent.id, "visible", locked_opt, None, None, pos, root_account_id, now).await?;
     canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
     let created = fdb::folder_by_id(pool, new_id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![created.id], ..FilesScope::default() }).await?;
+    let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![created.id], ..FilesScope::default() }).await.map_err(Fallback::after_write)?;
     let perms = fperm.ask(|p| folder_permissions_json(p, created.id, Some(UserId(me)))).await?;
     let prefix = match ctx_type {
         "Course" => format!("/courses/{cid}"),
@@ -399,7 +399,7 @@ pub(super) async fn web_folder_update(
     }
     canvas_db::fuc_tail3_rows::touch_context(pool, ctx_type, cid, now).await?;
     let updated = fdb::folder_by_id(pool, folder.id).await?.unwrap_or(folder);
-    let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![updated.id], ..FilesScope::default() }).await?;
+    let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![updated.id], ..FilesScope::default() }).await.map_err(Fallback::after_write)?;
     let perms = fperm.ask(|p| folder_permissions_json(p, updated.id, Some(UserId(me)))).await?;
     let prefix = match ctx_type {
         "Course" => format!("/courses/{cid}"),

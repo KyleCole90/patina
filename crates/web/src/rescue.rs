@@ -215,6 +215,7 @@ pub(crate) async fn server_error(
         Some(_) => SessionHash::from_headers_with_expiry(key, &f.parts.headers, now_ts, req.ctx.session_expire_after),
         None => SessionHash::default(),
     };
+    let format = if f.xhr() { None } else { Some(request_format(f, act.format_json)?) };
     let request_context_id = crate::api::error_report::request_context_id();
     let html_xhr = req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
     let id = log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?;
@@ -238,6 +239,7 @@ pub(crate) async fn server_error(
             ("referrer-policy", "no-referrer-when-downgrade".to_string()),
             ("content-security-policy", format!("frame-ancestors 'self' {};", shell.default_host)),
         ] {
+            // write-safety: fixed values and the configured host
             hd.insert(k, HeaderValue::from_str(&v).map_err(|_| Fallback("rescue header"))?);
         }
         if !shell.anonymous {
@@ -253,7 +255,7 @@ pub(crate) async fn server_error(
         p.body_classes.push("full-width");
         // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
         // (before `request.format = :html`, so a JSON request's `js_env` drops it)
-        if request_format(f, act.format_json)? != Format::Json {
+        if format != Some(Format::Json) {
             p.env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
         }
         p.js_bundles.push("error_form");

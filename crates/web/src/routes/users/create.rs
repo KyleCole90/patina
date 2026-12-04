@@ -623,12 +623,12 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
             "user": model_json::user(pool, created.user_id, &stuck, self_enroll_course.is_some()).await?,
             "pseudonym": model_json::pseudonym(pool, created.pseudonym_id).await.map_err(crate::api::Fallback::after_write)?,
             "channel": match created.cc_id {
-                Some(id) => model_json::communication_channel(pool, id).await?,
+                Some(id) => model_json::communication_channel(pool, id).await.map_err(Fallback::after_write)?,
                 None => Value::Null,
             },
             "message_sent": message_sent,
             "course": match self_enroll_course {
-                Some(cid) => model_json::course(pool, cid, &root).await?,
+                Some(cid) => model_json::course(pool, cid, &root).await.map_err(Fallback::after_write)?,
                 None => Value::Null,
             },
         })

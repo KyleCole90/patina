@@ -1015,7 +1015,7 @@ async fn link(
                 row
             };
             let out = build_links_response(&call, &ctx, me, &[adopted], Some(&group), "abbrev", "abbrev")
-                .await?;
+                .await.map_err(Fallback::after_write)?;
             return Ok(call.json(out.into_iter().next().unwrap_or(Value::Null)));
         }
 
@@ -1064,7 +1064,7 @@ async fn link(
             }
         };
         let out = build_links_response(&call, &ctx, me, &[link_row], Some(&group), "abbrev", "abbrev")
-            .await?;
+            .await.map_err(Fallback::after_write)?;
         return Ok(call.json(out.into_iter().next().unwrap_or(Value::Null)));
     }
 
@@ -1268,7 +1268,7 @@ async fn link(
     .await?;
 
     let out = build_links_response(&call, &ctx, me, &[link_row], Some(&group), "abbrev", "abbrev")
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     Ok(call.json(out.into_iter().next().unwrap_or(Value::Null)))
 }
 
@@ -1323,7 +1323,7 @@ async fn unlink(
     link_row.workflow_state = "deleted".to_string();
 
     let out = build_links_response(&call, &ctx, me, &[link_row], Some(&group), "abbrev", "abbrev")
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     Ok(call.json(out.into_iter().next().unwrap_or(Value::Null)))
 }
 

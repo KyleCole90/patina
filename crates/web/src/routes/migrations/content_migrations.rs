@@ -212,6 +212,7 @@ async fn asset_id_mapping(State(app): State<AppState>, Path((cid, id)): Path<(St
 // Helpers: pre_processing timeout & ContentMigration JSON serializer
 // ---------------------------------------------------------------------------
 
+// write-safety: fails a stuck migration; Rails' rerun finds it failed
 pub(super) async fn check_pre_processing_timeout(
     pool: &canvas_db::PgPool,
     cm: &mut ContentMigrationRow,
@@ -904,7 +905,7 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     )
     .await?;
 
-    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, true).await
+    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, true).await.map_err(Fallback::after_write)
 }
 
 async fn update_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) -> Outcome {
@@ -1140,7 +1141,7 @@ async fn finish_update_migration(
                 file_param: None,
                 usage_rights_required: false,
             };
-            let outcome = file_store::preflight(call, &store, &opts, Some(&pre_params)).await?;
+            let outcome = file_store::preflight(call, &store, &opts, Some(&pre_params)).await.map_err(Fallback::after_write)?;
             let status = outcome.response.status();
             let body_bytes = axum::body::to_bytes(outcome.response.into_body(), 1 << 20)
                 .await
@@ -1299,7 +1300,7 @@ async fn finish_update_migration(
 
     let mut list =
         serialize_content_migrations(call, perm, std::slice::from_ref(cm), preflight_json, &[])
-            .await?;
+            .await.map_err(Fallback::after_write)?;
     Ok(call.json(list.pop().unwrap()))
 }
 

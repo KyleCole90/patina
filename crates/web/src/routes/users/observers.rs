@@ -568,7 +568,7 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         observer_id,
         admin_ras.as_deref(),
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     Ok(call.json(data.pop().unwrap()))
 }
 
@@ -648,7 +648,7 @@ async fn observees_create_by_credentials(
                 .is_some()
             {
                 // the error Symbol is truthy, so Rails links anyway; leave that to it
-                return Err(Fallback("observees create login registry error"));
+                return Err(Fallback::after_write(Fallback("observees create login registry error")));
             }
             if valid {
                 matched.push((ps.user_id, ps.account_id));
@@ -692,7 +692,7 @@ async fn observees_create_by_credentials(
         db::touch_user(pool, observer_id, now).await?;
     }
     let mut data = render_observed_users_json(&call, me, &[student_id], &[], false, observer_id, admin_ras.as_deref())
-        .await?;
+        .await.map_err(Fallback::after_write)?;
     Ok(call.json(data.pop().unwrap()))
 }
 
@@ -836,7 +836,7 @@ async fn observees_update_action(call: Call, user_id_raw: String, observee_id_ra
         observer_id,
         admin_ras.as_deref(),
     )
-    .await?;
+    .await.map_err(Fallback::after_write)?;
     Ok(call.json(data.pop().unwrap()))
 }
 

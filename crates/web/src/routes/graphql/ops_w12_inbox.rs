@@ -687,17 +687,17 @@ async fn add_message(req: &GqlRequest) -> Outcome {
         .and_then(|m| m.first())
         .and_then(|m| m.get("id"))
         .and_then(Value::as_i64)
-        .ok_or(Fallback("graphql: AddConversationMessage rest body"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("graphql: AddConversationMessage rest body")))?;
     let row = idb::message_row(pool, msg_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: AddConversationMessage message missing"))?;
-    let r = render_ctx(req).await?;
+        .ok_or_else(|| Fallback::after_write(Fallback("graphql: AddConversationMessage message missing")))?;
+    let r = render_ctx(req).await.map_err(Fallback::after_write)?;
     let node = build_message_nodes(req, pool, &[&row], &r.root, r.can_add_pronouns, true)
-        .await?
+        .await.map_err(Fallback::after_write)?
         .into_iter()
         .next()
-        .ok_or(Fallback("graphql: AddConversationMessage message node"))?;
+        .ok_or_else(|| Fallback::after_write(Fallback("graphql: AddConversationMessage message node")))?;
     let mut payload = Map::new();
     payload.insert("conversationMessage".into(), node);
     payload.insert("errors".into(), Value::Null);

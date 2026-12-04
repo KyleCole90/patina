@@ -899,13 +899,13 @@ async fn close_action(
     if let Some(s) = merged_settings {
         closed.settings = Some(s);
     }
-    let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &closed).await?;
+    let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &closed).await.map_err(Fallback::after_write)?;
     let recs_out: Vec<Value> = recs
         .into_iter()
         .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))
         .map(strip_state)
         .collect();
-    let after_active = conference_active(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &closed, now).await?;
+    let after_active = conference_active(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &closed, now).await.map_err(Fallback::after_write)?;
     let finished = closed.started_at.is_some() && !after_active;
     let body = conference_with_perms_json(&call, kind, ctx_id, &r, &closed, recs_out, finished).await?;
     Ok(call.json(body))
@@ -1125,7 +1125,7 @@ async fn update_action(
         let updated = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &updated).await?;
+        let recs = fetch_bbb_recordings(pool, &call.ctx.app.encryption_keys, call.ctx.app.test_mode, &updated).await.map_err(Fallback::after_write)?;
         let recs_out: Vec<Value> = recs
             .into_iter()
             .filter(|r| r.get("_state").and_then(|v| v.as_str()) != Some("deleted"))

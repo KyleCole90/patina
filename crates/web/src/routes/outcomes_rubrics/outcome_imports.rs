@@ -462,7 +462,7 @@ async fn create_dispatch(
             .map_err(Fallback::after_write)?;
         drop(conn);
 
-        let body = serialize_outcome_import(&call, &context, &import).await?;
+        let body = serialize_outcome_import(&call, &context, &import).await.map_err(Fallback::after_write)?;
         Ok(call.json(body))
     }
     .await;
