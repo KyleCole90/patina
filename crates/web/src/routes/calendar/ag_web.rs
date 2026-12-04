@@ -119,7 +119,7 @@ async fn web_show_action(call: Call, raw_id: String) -> Outcome {
         _ => return Err(Fallback("appointment group in several of the user's courses")),
     };
     if cdb::courses_by_ids(pool, &[course]).await?.is_empty() {
-        return Err(Fallback("appointment group course row"));
+        return Err(Fallback::NOT_FOUND);
     }
     let start = ag.start_at.ok_or(Fallback("appointment group without start_at"))?;
     let view_start = user_tz(&call, me).await?.utc_to_local(start).format("%Y-%m-%d").to_string();

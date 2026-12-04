@@ -103,7 +103,7 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#index course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let index_meta = store::course_index_meta(pool, course_id)
         .await?
         .ok_or(Fallback("assignments#index course meta"))?;

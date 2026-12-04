@@ -220,7 +220,7 @@ pub(super) async fn page(
     }
     let mut user = cdb::roster_user_row(pool, target)
         .await?
-        .ok_or(Fallback("roster_user user row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     // `User#pronouns` is nil unless the root account allows pronouns
     if root_settings.truthy("can_add_pronouns") {
         if user.pronouns.as_deref().is_some_and(|p| !p.is_empty()) {

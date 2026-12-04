@@ -4212,7 +4212,7 @@ async fn course_files_html_inner(
 
     let course_env = canvas_db::page_env_store::course_env(pool, cid)
         .await?
-        .ok_or(Fallback("course env row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_chain =
         canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
     let usage_rights_required = course_inherited_bool(
@@ -4431,7 +4431,7 @@ async fn group_files_html_inner(
     let usage_rights_required = if let Some(pc) = &ctx.parent_course {
         let course_env = canvas_db::page_env_store::course_env(pool, pc.id)
             .await?
-            .ok_or(Fallback("course env row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         course_inherited_bool(
             course_env.settings.as_deref(),
             &account_chain,

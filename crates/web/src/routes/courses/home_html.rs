@@ -2653,7 +2653,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     let mut elementary = HashSet::new();
     let mut restrict_listing = HashSet::new();
     for e in &enrolls {
-        let course = cdb::course_by_id(pool, e.course_id).await?.ok_or(Fallback("course row"))?;
+        let course = cdb::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let chain = cdb::account_chain(pool, course.account_id).await?;
         if super::settings::resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
             elementary.insert(e.course_id);

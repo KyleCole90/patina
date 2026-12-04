@@ -204,7 +204,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("discussion_topics#edit course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let course_settings = Settings::parse(course_env.settings.as_deref());
 

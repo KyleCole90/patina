@@ -282,7 +282,7 @@ impl CourseShell {
         let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, time_zone: allow_tz, defer_badge } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
-        let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
+        let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
         // `Course.active`; other root accounts only for handlers that opt in
         if course.workflow_state == "deleted" || (!any_root && course.root_account_id != shell.root.id) {
             return Err(Fallback("course state or root"));
@@ -690,7 +690,7 @@ impl AccountShell {
     ) -> Result<AccountShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
-        let account = db::account(pool, id).await?.ok_or(Fallback("account row"))?;
+        let account = db::account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
         if account.workflow_state != "active" {
             return Err(Fallback("account state"));
         }
@@ -1677,7 +1677,7 @@ async fn blueprint_ui(
 ) -> Result<Option<BlueprintUi>, Fallback> {
     use canvas_db::blueprint_ui as bdb;
     let slice = |c: bdb::CourseSlice| json!({ "id": c.id, "name": c.name, "enrollment_term_id": c.enrollment_term_id });
-    let this = slice(bdb::course_slice(pool, course.id).await?.ok_or(Fallback("course row"))?);
+    let this = slice(bdb::course_slice(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?);
     let master = if is_master {
         this.clone()
     } else {

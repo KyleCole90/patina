@@ -78,7 +78,7 @@ async fn index_page(mut req: crate::page::Req, raw_cid: String) -> Result<Respon
 
     let course = canvas_db::page_env_store::course_env(pool, cid)
         .await?
-        .ok_or(Fallback("course env row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     // `QUESTION_BANKS` is an unordered relation whose ids `js_env` leaves as
     // integers; the layout here stringifies every `id`.
     if !db::course_question_banks_active(pool, cid).await?.is_empty() {

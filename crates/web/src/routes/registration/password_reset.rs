@@ -98,7 +98,7 @@ async fn change(call: Call, raw_id: String, nonce: String, headers: HeaderMap) -
     if !errors.is_empty() {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "pseudonym": errors }))));
     }
-    let user_state = db::user_workflow_state(pool, user_id).await?.ok_or(Fallback("change_password user row"))?;
+    let user_state = db::user_workflow_state(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let confirm = cc.workflow_state == "unconfirmed";
     let salt = friendly_token(20);
     let crypted = scrypt_encrypt(pw, &salt);

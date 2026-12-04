@@ -794,7 +794,7 @@ pub(crate) async fn messageable_users(
     });
     let root = canvas_db::inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_add_pronouns = canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     // `conversation_user_json` with no contexts or avatars
     let out: Vec<Value> = page

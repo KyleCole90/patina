@@ -2232,7 +2232,7 @@ async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let r = cdb::course_as_json_row(pool, course_id)
         .await?
-        .ok_or(Fallback("courses#update web json course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let ts = |t: Option<NaiveDateTime>| t.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     let yaml_json = |raw: Option<&str>, empty: Value| -> Result<Value, Fallback> {
         match raw.filter(|x| !x.trim().is_empty()) {
@@ -4297,7 +4297,7 @@ async fn reset_course(
     let chain: Vec<i64> = cdb::account_chain(pool, course.account_id).await?.iter().map(|a| a.id).collect();
     let src = cdb::reset_source(pool, course.id, &chain)
         .await?
-        .ok_or(Fallback("reset_content course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let name = src.name.as_deref().unwrap_or("");
     if src.course_template {
         return Err(Fallback("reset_content copy_from_course_template"));
@@ -4855,7 +4855,7 @@ async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fa
     if estore::enrollment_notifications_exist(pool).await? {
         return Err(Fallback("offer invitation notifications"));
     }
-    let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let now = call.ctx.clock.now_naive();

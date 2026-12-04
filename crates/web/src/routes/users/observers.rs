@@ -611,7 +611,7 @@ async fn observees_create_by_credentials(
     if common_ras.is_empty() {
         return Ok(unknown());
     }
-    let root_row = adb::find_account(pool, root_id).await?.ok_or(Fallback("root account row"))?;
+    let root_row = adb::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if root_row.settings.as_deref().is_some_and(|s| s.contains("parent_registration")) {
         return Err(Fallback("observees create parent_registration SAML"));
     }

@@ -239,7 +239,7 @@ pub async fn index(call: Call, lang: Option<String>) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let mut all_cps = inbox_store::list_conversation_participants(
         pool,
@@ -523,7 +523,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     // Check flags that alter create side-effects
     let fenv = Env {
@@ -1197,7 +1197,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let fenv = Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -2042,7 +2042,7 @@ async fn render_single_cp(
     let me = cp.user_id;
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let parts = inbox_store::preload_participants(pool, &[conv.id]).await?;
     let latest_vec = if cp.last_message_at.is_some() {
         inbox_store::preload_latest_messages(pool, me, &[conv.id], None).await?

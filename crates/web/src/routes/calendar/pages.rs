@@ -92,7 +92,7 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
     };
 
     let Some(user_row) = cdb::users_by_ids(pool, &[me]).await?.pop() else {
-        return Err(Fallback("user row"));
+        return Err(Fallback::NOT_FOUND);
     };
     let uuid = shell
         .user

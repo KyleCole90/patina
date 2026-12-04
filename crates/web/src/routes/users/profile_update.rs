@@ -175,8 +175,9 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     if let Some(s) = text(&up, "locale") {
         locale = match s {
             "" => None,
-            "en" => Some("en".into()),
-            _ => return Err(Fallback("profile#update non-en locale")),
+            // `validates_locale`; the answer uses the locale inferred before the save
+            l if crate::api::locale::available(l) => Some(l.into()),
+            _ => return Err(Fallback("profile#update unavailable locale")),
         };
     }
     if let Some(s) = text(&up, "pronouns") {
@@ -324,7 +325,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         }
     }
 
-    let body = profile_json(&call, me, &stuck_json)
+    let body = profile_json(&call, me, &stuck_json, &req_locale)
         .await
         .map_err(crate::api::Fallback::after_write)?;
     let mut res = call.json(body);
@@ -345,7 +346,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
 
 /// `@user.as_json(methods: :avatar_url, include: {communication_channel:
 /// {only: [:id, :path]}, pseudonym: {only: [:id, :unique_id]}})`.
-async fn profile_json(call: &Call, me: i64, stuck_json: &[String]) -> Result<Value, Fallback> {
+async fn profile_json(call: &Call, me: i64, stuck_json: &[String], eff_locale: &str) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let user = db::find_user(pool, me).await?.ok_or(Fallback("profile#update user vanished"))?;
     let stuck: Vec<&str> = stuck_json.iter().map(String::as_str).collect();
@@ -374,7 +375,7 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String]) -> Result<Val
     let root_settings = Settings::parse(
         canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.settings).as_deref(),
     );
-    let eff_locale = super::profile_api::effective_locale(call).await?;
+    // `I18n.locale` as the request inferred it, before the save
     let shown = user
         .pronouns
         .as_deref()

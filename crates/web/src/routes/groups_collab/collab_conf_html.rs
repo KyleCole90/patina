@@ -1014,7 +1014,7 @@ async fn course_conferences_page(mut req: Req, raw_course: String, headers: axum
     let pool = req.ctx.app.db.default_pool();
     let course_row = gdb::find_course(pool, cid)
         .await?
-        .ok_or(Fallback("course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let show_alt = yaml_get_bool(course_row.settings.as_deref(), "show_conference_alternatives");
     let sv_headers = shell.fake_student().then(|| headers.clone());
     let info = ConfContextInfo {

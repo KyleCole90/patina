@@ -125,10 +125,10 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
     let me = login.user.id;
     let pool = ctx.app.db.default_pool();
     // set_locale and set_time_zone: the port writes English and UTC only
-    let profile = canvas_db::users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
+    let profile = canvas_db::users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let root = canvas_db::accounts::layout(pool, ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     if profile.locale.is_some()
         || profile.time_zone.is_some()
         || root.default_locale.is_some()

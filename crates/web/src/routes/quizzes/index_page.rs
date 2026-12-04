@@ -105,7 +105,7 @@ async fn quizzes_index_inner(
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#index course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let fenv = FlagEnv {
         pool,
@@ -243,7 +243,7 @@ async fn quizzes_index_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#index serializer course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let timer_autosubmit_flag = fenv
         .feature_enabled(&root_target, "timer_without_autosubmission")

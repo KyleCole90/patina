@@ -1559,7 +1559,7 @@ async fn ungraded_quiz_todo_json(
     let course = canvas_db::serializer_rows::courses(pool, &[q.context_id])
         .await?
         .pop()
-        .ok_or(Fallback("todo quiz course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let quiz = qdb::find_course_quiz(pool, course.id, q.id)
         .await?
         .ok_or(Fallback("todo quiz row"))?;
@@ -2206,7 +2206,7 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
     let anames: HashMap<i64, Option<String>> = db::account_names(pool, &aids).await?.into_iter().collect();
     let unames: HashMap<i64, Option<String>> = db::user_names(pool, &uids).await?.into_iter().collect();
 
-    let viewer_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let viewer_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let viewer_prefs = decode_prefs_hash(viewer_row.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &viewer_prefs).await?;
 

@@ -1234,7 +1234,7 @@ async fn quizzes_history_page_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#history course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let quiz = match quiz_id {
         Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,

@@ -705,18 +705,8 @@ pub(crate) async fn build_course_settings_json(call: &Call, course: &CourseFull)
 // ============================================================================
 
 pub(crate) async fn english_context_full(call: &Call, course: &CourseFull) -> Result<(), Fallback> {
-    if course.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
-        return Err(Fallback("course locale"));
-    }
-    let pool = call.ctx.app.db.default_pool();
-    if canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id])
-        .await?
-        .iter()
-        .any(|a| a.default_locale.is_some())
-    {
-        return Err(Fallback("account locale"));
-    }
-    Ok(())
+    let context = crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id);
+    crate::api::locale::english(&call.ctx, context).await
 }
 
 pub(crate) async fn flag_enabled(call: &Call, ctx: ContextRef, name: &str) -> Result<bool, Fallback> {

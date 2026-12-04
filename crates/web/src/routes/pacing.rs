@@ -240,9 +240,7 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseR
             Ok(Err(call.error(ApiError::NotFound)))
         };
     }
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
-    }
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
     Ok(Ok(course))
 }
 
@@ -260,10 +258,8 @@ pub(crate) fn ensure_pacing_enabled(call: &Call, course: &CourseRow) -> Option<R
 }
 
 /// Checks that the course's effective time zone is UTC (and account chain has no locale override).
-pub(crate) fn ensure_utc_course(call: &Call, course: &CourseRow, chain: &[AccountRow]) -> Result<(), Fallback> {
-    if chain.iter().any(|a| a.default_locale.is_some()) {
-        return Err(Fallback("account locale"));
-    }
+pub(crate) async fn ensure_utc_course(call: &Call, course: &CourseRow, chain: &[AccountRow]) -> Result<(), Fallback> {
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
     let root_tz = chain.last().and_then(|a| a.default_time_zone.as_deref());
     let effective = course.time_zone.as_deref().or(root_tz);
     let is_utc = match effective {
@@ -393,10 +389,7 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let chain = db::account_chain(pool, course.account_id).await?;
-    if chain.iter().any(|a| a.default_locale.is_some()) {
-        return Err(Fallback("account locale"));
-    }
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
 
     let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
     let sort_name = call.params.get("sort") == Some("name");
@@ -588,7 +581,7 @@ async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome 
         return Ok(res);
     }
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain)?;
+    ensure_utc_course(&call, &course, &chain).await?;
     let flags = course_flags(&call, &course).await?;
     let now = call.ctx.clock.now_naive();
     let progress = resolve_load_and_run_progress(pool, pace.id, &call.origin, now).await?;
@@ -630,9 +623,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         let Some(course) = db::find_course(pool, enr.course_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
-        if course.locale.is_some() {
-            return Err(Fallback("course locale"));
-        }
+        crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
         Ctx::Enrollment { course, user_id: enr.user_id, section_id: enr.course_section_id }
     } else if let Some(raw_sec) = call.params.get("course_section_id").filter(|s| !s.is_empty()) {
         let sid = local_id(&call, raw_sec).await?;
@@ -642,9 +633,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         let Some(course) = db::find_course(pool, sec.course_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
-        if course.locale.is_some() {
-            return Err(Fallback("course locale"));
-        }
+        crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
         Ctx::Section { course, section_id: sec.id }
     } else {
         let course = match find_course(&call, &raw_course).await? {
@@ -665,7 +654,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         return Ok(res);
     }
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, course, &chain)?;
+    ensure_utc_course(&call, course, &chain).await?;
 
     let flags = course_flags(&call, course).await?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;

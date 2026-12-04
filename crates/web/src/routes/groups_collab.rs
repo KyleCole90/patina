@@ -613,33 +613,14 @@ pub(crate) fn is_token_request(call: &Call) -> bool {
         .is_some_and(|l| matches!(l.source, crate::Source::Token(_)))
 }
 
-/// Checks if a course or account context has non-English locale.
+/// `infer_locale(context:)` for a course or account context: English only.
 pub(crate) async fn check_context_english(call: &Call, ctx: &ContextObj) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    match ctx {
-        ContextObj::Course(c) => {
-            if c.locale.is_some() {
-                return Err(Fallback("course locale"));
-            }
-            if canvas_db::serializer_rows::accounts_with_chain(pool, &[c.account_id])
-                .await?
-                .iter()
-                .any(|a| a.default_locale.is_some())
-            {
-                return Err(Fallback("account locale"));
-            }
-        }
-        ContextObj::Account(a) => {
-            if canvas_db::serializer_rows::accounts_with_chain(pool, &[a.id])
-                .await?
-                .iter()
-                .any(|acc| acc.default_locale.is_some())
-            {
-                return Err(Fallback("account locale"));
-            }
-        }
-    }
-    Ok(())
+    use crate::api::locale::Context;
+    let context = match ctx {
+        ContextObj::Course(c) => Context::Course(c.locale.as_deref(), c.account_id),
+        ContextObj::Account(a) => Context::Account(a.id),
+    };
+    crate::api::locale::english(&call.ctx, context).await
 }
 
 pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseContextRow, Response>, Fallback> {

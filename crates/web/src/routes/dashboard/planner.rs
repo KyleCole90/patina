@@ -152,13 +152,13 @@ async fn resolve_planner_tz(call: &Call, user_id: Option<i64>) -> Result<CalTz, 
     let user_tz = match user_id {
         Some(uid) => db::user_prefs(pool, uid)
             .await?
-            .ok_or(Fallback("user row"))?
+            .ok_or(Fallback::NOT_FOUND)?
             .time_zone,
         None => None,
     };
     let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     CalTz::for_request(user_tz.as_deref(), root.default_time_zone.as_deref())
 }
 
@@ -1503,7 +1503,7 @@ async fn planner_items_action(
         course_images.insert(cid, img);
     }
 
-    let user_row = db::user_prefs(pool, target_user).await?.ok_or(Fallback("user row"))?;
+    let user_row = db::user_prefs(pool, target_user).await?.ok_or(Fallback::NOT_FOUND)?;
     let prefs = decode_prefs_hash(user_row.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, target_user, &prefs).await?;
 
@@ -3221,7 +3221,7 @@ async fn enabled_account_calendar_ids(pool: &canvas_db::PgPool, user_id: i64) ->
     let user = canvas_db::calendar_rows::users_by_ids(pool, &[user_id])
         .await?
         .pop()
-        .ok_or(Fallback("user row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let pref: HashSet<i64> = crate::routes::calendar::get_enabled_account_calendar_ids(pool, &user)
         .await?
         .into_iter()

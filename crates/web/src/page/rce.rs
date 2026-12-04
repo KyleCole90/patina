@@ -203,7 +203,7 @@ pub async fn apply_rcs_test_host(
             let cid: i64 = s["course_".len()..].parse().map_err(|_| Fallback("rcs course_id"))?;
             let course = db::course_env(pool, cid)
                 .await?
-                .ok_or(Fallback("rcs course row"))?;
+                .ok_or(Fallback::NOT_FOUND)?;
             let chain = db::account_chain_settings(pool, course.account_id).await?;
             let usage_rights = course_inherited_bool(
                 course.settings.as_deref(),
@@ -272,7 +272,7 @@ pub async fn apply_rcs_test_host(
                 (Some("Course"), Some(cid)) => {
                     let course = db::course_env(pool, cid)
                         .await?
-                        .ok_or(Fallback("rcs course row"))?;
+                        .ok_or(Fallback::NOT_FOUND)?;
                     let chain = db::account_chain_settings(pool, course.account_id).await?;
                     accounts.push(AccountId(course.account_id));
                     courses.push(CourseId(cid));
@@ -531,7 +531,7 @@ async fn display_hashes_inner(
                 // `Lti::ContextControl.calculate_path`: the account chain,
                 // root first, then the course
                 let leaf = match context {
-                    ToolContext::Course(c) => canvas_db::nav_tabs::course_account_id(pool, c).await?.ok_or(Fallback("course row"))?,
+                    ToolContext::Course(c) => canvas_db::nav_tabs::course_account_id(pool, c).await?.ok_or(Fallback::NOT_FOUND)?,
                     ToolContext::Account(a) => a,
                     ToolContext::Group(_) => unreachable!("groups return early"),
                 };

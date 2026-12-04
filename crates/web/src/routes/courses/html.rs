@@ -243,7 +243,7 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
     let course_root_settings = if course.root_account_id == shell.root.id {
         shell.root_settings.clone()
     } else {
-        let root = canvas_db::accounts::layout(pool, course.root_account_id).await?.ok_or(Fallback("course root account row"))?;
+        let root = canvas_db::accounts::layout(pool, course.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
         Settings::parse(root.settings.as_deref())
     };
 

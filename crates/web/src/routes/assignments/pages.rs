@@ -464,7 +464,7 @@ async fn show_moderate_inner(
     let me = shell.user.id;
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("show_moderate course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let acct_select_final =
         account_allows_right(&req, &shell, course_env.account_id, "select_final_grade").await?;
     let permits_moderation = asg.final_grader_id == Some(me) || acct_select_final;
@@ -675,7 +675,7 @@ async fn peer_reviews_inner(
             .await?;
         let course_env = penv::course_env(pool, course_id)
             .await?
-            .ok_or(Fallback("peer_reviews course row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
             .await?
             .ok_or(Fallback("peer_reviews root flag target"))?;
@@ -1140,7 +1140,7 @@ async fn peer_reviews_classic(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("peer_reviews course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let root_target = Target::load(fenv, ContextRef::Account(course_env.root_account_id))
         .await?
         .ok_or(Fallback("peer_reviews root flag target"))?;
@@ -2088,7 +2088,7 @@ async fn show_assignment_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#show course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let index_meta = store::course_index_meta(pool, course_id)
         .await?
         .ok_or(Fallback("assignments#show course meta"))?;
@@ -2387,7 +2387,7 @@ async fn show_assignment_inner(
                 // `context_module_sequence_items_by_asset_id(@assignment.id, "Assignment")`
                 let course_row = canvas_db::modules_rows::find_course(pool, course_id)
                     .await?
-                    .ok_or(Fallback("assignments#show locked course row"))?;
+                    .ok_or(Fallback::NOT_FOUND)?;
                 crate::routes::modules::sequence_items_by_asset_id(
                     &req.ctx,
                     &shell.base_url,
@@ -3974,7 +3974,7 @@ async fn show_classic_student_view(
     let prereqs = if show_locked_page {
         let course_row = canvas_db::modules_rows::find_course(pool, course_id)
             .await?
-            .ok_or(Fallback("assignments#show locked course row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         crate::routes::modules::sequence_items_by_asset_id(
             &req.ctx,
             &shell.base_url,
@@ -4605,7 +4605,7 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#new course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
     let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
         .await?
@@ -4685,7 +4685,7 @@ async fn edit_assignment_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#edit course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
     let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
         .await?
@@ -4789,7 +4789,7 @@ async fn render_classic_edit_or_new(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#edit course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let index_meta = store::course_index_meta(pool, course_id)
         .await?
         .ok_or(Fallback("assignments#edit course meta"))?;
@@ -6342,7 +6342,7 @@ async fn rubric_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#rubric course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
     let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
         .await?

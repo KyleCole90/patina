@@ -258,7 +258,7 @@ async fn all_courses_xhr(
     let pool = ctx.app.db.default_pool();
     let root = canvas_db::accounts::layout(pool, ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let root_settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
     if !root_settings.truthy("enable_course_catalog") {
         return Err(Fallback("course catalog disabled (unauthorized)"));

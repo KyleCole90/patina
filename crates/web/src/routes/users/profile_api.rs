@@ -225,38 +225,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
 
 /// Viewer's effective locale (`infer_locale`) for JSON user/profile answers.
 pub(super) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
-    if let Some(l) = crate::api::locale::settled_locale(call, None).await? {
-        return Ok(l);
-    }
-    if call.ctx.session.as_ref().is_some_and(|s| s.has_locale) {
-        return Err(Fallback("profile locale from session"));
-    }
-    if let Some(hdr) = call.ctx.accept_language.as_deref() {
-        if let Some(l) = crate::page::locale::infer_browser_locale(hdr)? {
-            if l != "en" {
-                return Err(Fallback("profile non-en browser locale"));
-            }
-        }
-    }
-    if let Some(login) = call.ctx.login.as_ref() {
-        let pool = call.ctx.app.db.default_pool();
-        let locale_user_id = if let Some(real) = login.real.as_ref() {
-            let (prefs, has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, login.user.id).await?;
-            if has_sv && canvas_policy::facts::Settings::parse(prefs.as_deref()).truthy("fake_student") {
-                real.user.id
-            } else {
-                login.user.id
-            }
-        } else {
-            login.user.id
-        };
-        if let Some(u) = canvas_db::users::profile(pool, locale_user_id).await? {
-            if u.browser_locale.as_deref().is_some_and(|b| b != "en") {
-                return Err(Fallback("profile non-en saved browser_locale"));
-            }
-        }
-    }
-    Ok("en".to_string())
+    crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await
 }
 
 /// The name `User#infer_defaults` leaves on a save, when it leaves it
@@ -872,6 +841,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
+    // `I18n.locale` is inferred before the save (the home crumb), so a new
+    // `locale` doesn't change this answer's `effective_locale`
+    let pre_save_locale = effective_locale(&call).await?;
     if call.params.get("override_sis_stickiness").is_some() {
         return Err(Fallback("users#update special params"));
     }
@@ -1124,10 +1096,11 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         let s = p.text().unwrap_or("");
         if s.is_empty() {
             new_locale = None;
-        } else if s == "en" {
-            new_locale = Some("en".to_string());
+        } else if crate::api::locale::available(s) {
+            // `validates_locale`; the answer uses the locale inferred before the save
+            new_locale = Some(s.to_string());
         } else {
-            return Err(Fallback("users#update non-en locale validation"));
+            return Err(Fallback("users#update unavailable locale"));
         }
     }
 
@@ -1351,6 +1324,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;
     let rows2 = Rows::load(pool, &need, root_id).await?;
     let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
+    extra.viewer_locale = pre_save_locale;
     extra.avatar_location_plain = location_plain;
     if let (Some(mut sess), Some(key)) = (redirect_sess, call.ctx.app.cookie_key.as_ref()) {
         // `redirect_back_or_to(user_url(@user))`, other hosts allowed
@@ -2492,10 +2466,10 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
     }
     // `datetime_string(.., :verbose)` runs in the request's `Time.zone` and locale
     let tz = if courses.iter().any(|c| c.start_at.is_some() || c.conclude_at.is_some()) {
-        let me_row = db::find_user(pool, me).await?.ok_or(Fallback("current user row"))?;
+        let me_row = db::find_user(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
             .await?
-            .ok_or(Fallback("root account row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let english = |l: Option<&str>| l.is_none_or(|l| l.is_empty() || l == "en");
         if !english(me_row.locale.as_deref()) || !english(root.default_locale.as_deref()) {
             return Err(Fallback("manageable_courses verbose datetime locale"));

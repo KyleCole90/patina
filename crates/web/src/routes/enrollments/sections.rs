@@ -914,10 +914,10 @@ pub async fn crosslist_check(
     }
     let course_raw = store::course_row_json(pool, nc.id)
         .await?
-        .ok_or(Fallback("crosslist_check missing course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_raw = store::account_row_json(pool, nc.account_id)
         .await?
-        .ok_or(Fallback("crosslist_check missing account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let mut course_obj = normalize_ar_row_json(&course_raw, &["settings", "tab_configuration"], true)?;
     let mut account_obj = normalize_ar_row_json(&account_raw, &["settings"], true)?;
     // Apply Account default getters matching ActiveRecord `as_json`

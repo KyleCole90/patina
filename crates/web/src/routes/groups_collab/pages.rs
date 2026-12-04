@@ -84,7 +84,7 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
     let me = shell.user.id;
     let course = gdb::find_course(pool, course_id)
         .await?
-        .ok_or(Fallback("course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_name = course.name.clone().unwrap_or_default();
 
     let can_manage_any = ctx.can("manage_groups_add")
@@ -248,7 +248,7 @@ async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::h
     let pool = req.ctx.app.db.default_pool();
     let acc = gdb::find_account(pool, account_id)
         .await?
-        .ok_or(Fallback("account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let root_id = if acc.root_account_id == 0 {
         acc.id
     } else {

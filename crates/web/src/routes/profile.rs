@@ -122,7 +122,7 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
     // past, each in pages of 5 rendered `@for_display`
     let root_row = canvas_db::accounts_rows::find_account(pool, req.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let list =
         crate::routes::accounts::notifications_for_user_and_account(&req.ctx, shell.user.id, &root_row, true).await?;
     if !list.is_empty() && l != "en" {

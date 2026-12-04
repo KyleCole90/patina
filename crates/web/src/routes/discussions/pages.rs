@@ -211,7 +211,7 @@ pub(crate) async fn rce_env_for_course(
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("unauthorized rce course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let mut env = Map::new();
     let domain = shell
@@ -273,7 +273,7 @@ pub(crate) async fn render_course_unauthorized(
     let course_id = ctx.course.id;
     let cenv = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("unauthorized course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let mut has_enrollment = false;
     let mut has_pending_enrollment = false;
@@ -781,7 +781,7 @@ async fn course_announcements_index_inner(
     let now = req.ctx.clock.now_naive();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("announcements#index course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_settings = Settings::parse(course_env.settings.as_deref());
     let announcements_locked =
         course_settings.truthy("lock_all_announcements") || ctx.elementary_homeroom();
@@ -1119,7 +1119,7 @@ async fn group_topics_index_inner(
     }
     if let Some(cid) = course_id {
         if !root_ids.is_empty() {
-            let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback("group course row"))?;
+            let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             if Settings::parse(cenv.settings.as_deref()).truthy("enable_course_paces") {
                 return Err(Fallback("group topic course paces"));
             }
@@ -1244,7 +1244,7 @@ async fn group_topics_index_inner(
     );
     env.insert("PER_PAGE".into(), json!(per_page));
     if let Some(cid) = course_id {
-        let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback("group course row"))?;
+        let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
         let course_chain = penv::account_chain_settings(pool, cenv.account_id).await?;
         insert_conditional_release_js_env(
             &mut env,
@@ -1378,7 +1378,7 @@ async fn course_topics_index_inner(
     let now = req.ctx.clock.now_naive();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("discussion_topics#index course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let course_settings = Settings::parse(course_env.settings.as_deref());
@@ -2016,7 +2016,7 @@ async fn course_topic_show_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("discussion_topics#show course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let course_settings = Settings::parse(course_env.settings.as_deref());
@@ -2619,7 +2619,7 @@ async fn course_topic_insights_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("discussion_topics#insights course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let mut env = Map::new();
     let domain = shell
         .base_url

@@ -392,11 +392,11 @@ impl Shell {
             Some(Masquerade { real_user_id, student_view_course: Some(_), .. }) => *real_user_id,
             _ => me,
         };
-        let mut user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
+        let mut user = users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         let tz_user = if locale_user == me {
             None
         } else {
-            Some(users::profile(pool, locale_user).await?.ok_or(Fallback("user row"))?)
+            Some(users::profile(pool, locale_user).await?.ok_or(Fallback::NOT_FOUND)?)
         };
         let tz_user = tz_user.as_ref().unwrap_or(&user);
         if user.uuid.is_none() {
@@ -409,7 +409,7 @@ impl Shell {
         let mut time_zone = user_tz.iana;
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
-            .ok_or(Fallback("root account row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(root.settings.as_deref());
         let root_tz = root.default_time_zone.as_deref().filter(|z| !z.is_empty() && *z != "UTC" && *z != "Etc/UTC");
         if let Some(z) = root_tz.filter(|_| allow.root_time_zone) {
@@ -436,7 +436,7 @@ impl Shell {
                 return Err(Fallback("browser_locale save with callbacks"));
             }
             // the save may have renamed the user
-            user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
+            user = users::profile(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         }
         let mut prefs = Settings::parse(user.preferences.as_deref());
         if let Some(k) = prefs.keys().into_iter().find(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {
@@ -603,7 +603,7 @@ impl Shell {
             if avatar_setting == "disabled" {
                 default_avatar
             } else {
-                let info = users::avatar_info(pool, me).await?.ok_or(Fallback("user row"))?;
+                let info = users::avatar_info(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
                 let approved = info.avatar_state.as_deref() == Some("approved");
                 let use_stored = avatar_setting == "enabled"
                     || (avatar_setting == "enabled_pending" && approved)
@@ -719,7 +719,7 @@ impl Shell {
         let pool = ctx.app.db.default_pool();
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
-            .ok_or(Fallback("root account row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(root.settings.as_deref());
         if root
             .default_time_zone

@@ -47,7 +47,6 @@ use serde_json::{Map, Value, json};
 use super::ported;
 use crate::AppState;
 use crate::api::{ApiError, Call, Fallback, Page, Param, Params};
-use crate::page::english_only;
 use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
@@ -511,41 +510,13 @@ pub(crate) fn strip_json(raw: &str) -> &str {
 }
 
 /// `set_locale`: only serve English requests; save `browser_locale` like Rails.
-pub(crate) async fn english(call: &Call, accept_language: Option<&str>) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let root = canvas_db::serializer_rows::accounts_with_chain(pool, &[call.ctx.domain_root_account.id]).await?;
-    if root.iter().any(|a| a.default_locale.is_some()) {
-        return Err(Fallback("root account locale"));
-    }
-    let Some(login) = &call.ctx.login else {
-        english_only(accept_language, None)?;
-        return Ok(());
-    };
-    let id = login.user.id;
-    let user = canvas_db::users::profile(pool, id).await?.ok_or(Fallback("user row"))?;
-    if user.locale.is_some() {
-        return Err(Fallback("user locale"));
-    }
-    if english_only(accept_language, user.browser_locale.as_deref())?
-        // write-safety: Rails' rerun finds browser_locale already set
-        && !canvas_db::users::set_browser_locale(pool, id, "en", call.ctx.clock.now_naive()).await?
-    {
-        return Err(Fallback("browser_locale save with callbacks"));
-    }
-    Ok(())
+pub(crate) async fn english(call: &Call, _accept_language: Option<&str>) -> Result<(), Fallback> {
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await
 }
 
 /// `infer_locale(context: @account)`.
 pub(crate) async fn english_account(call: &Call, account_id: i64) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if canvas_db::serializer_rows::accounts_with_chain(pool, &[account_id])
-        .await?
-        .iter()
-        .any(|a| a.default_locale.is_some())
-    {
-        return Err(Fallback("account locale"));
-    }
-    Ok(())
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Account(account_id)).await
 }
 
 /// `require_user`: 401 when unauthenticated.

@@ -270,7 +270,7 @@ pub(crate) async fn save_entry(
         }
         let mut recips = match ctx {
             ResolvedContext::Course(_) => {
-                let c = course.as_ref().ok_or(Fallback("discussion_entry#add_entry course row"))?;
+                let c = course.as_ref().ok_or(Fallback::NOT_FOUND)?;
                 if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
                     return Err(Fallback("discussion_entry#add_entry inactive course stream"));
                 }

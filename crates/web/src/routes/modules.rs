@@ -49,7 +49,6 @@ use chrono::NaiveDateTime;
 
 use super::ported;
 use crate::api::{ApiError, Call, Fallback, Params};
-use crate::page::english_only;
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
@@ -361,49 +360,12 @@ pub(crate) async fn find_course(
 
 pub(crate) async fn check_english(
     call: &Call,
-    accept_language: Option<&str>,
+    _accept_language: Option<&str>,
     course: Option<&CourseRow>,
 ) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let root = canvas_db::serializer_rows::accounts_with_chain(
-        pool,
-        &[call.ctx.domain_root_account.id],
-    )
-    .await?;
-    if root.iter().any(|a| a.default_locale.is_some()) {
-        return Err(Fallback("root account locale"));
-    }
-    if let Some(c) = course {
-        if c.locale.is_some() {
-            return Err(Fallback("course locale"));
-        }
-        if canvas_db::serializer_rows::accounts_with_chain(pool, &[c.account_id])
-            .await?
-            .iter()
-            .any(|a| a.default_locale.is_some())
-        {
-            return Err(Fallback("account locale"));
-        }
-    }
-    let Some(login) = &call.ctx.login else {
-        english_only(accept_language, None)?;
-        return Ok(());
-    };
-    let id = login.user.id;
-    let user = canvas_db::users::profile(pool, id)
-        .await?
-        .ok_or(Fallback("user row"))?;
-    if user.locale.is_some() {
-        return Err(Fallback("user locale"));
-    }
-    if english_only(accept_language, user.browser_locale.as_deref())?
-        // write-safety: Rails' rerun finds browser_locale already set
-        && !canvas_db::users::set_browser_locale(pool, id, "en", call.ctx.clock.now_naive())
-            .await?
-    {
-        return Err(Fallback("browser_locale save with callbacks"));
-    }
-    Ok(())
+    use crate::api::locale::Context;
+    let context = course.map_or(Context::None, |c| Context::Course(c.locale.as_deref(), c.account_id));
+    crate::api::locale::english(&call.ctx, context).await
 }
 
 pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {

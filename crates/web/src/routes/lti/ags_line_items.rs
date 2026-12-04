@@ -63,7 +63,7 @@ pub(super) async fn concluded(call: &ServiceCall, course_id: i64) -> Result<Opti
 pub(super) async fn concluded_any(call: &ServiceCall, course_id: i64) -> Result<Option<Response>, Fallback> {
     let c = rows::conclusion(&call.pool, course_id, &["TeacherEnrollment", "TaEnrollment"])
         .await?
-        .ok_or(Fallback("AGS course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let now = call.clock.now().naive_utc();
     let soft = match (c.conclude_at, c.restrict_enrollments_to_course_dates) {
         (Some(end), Some(true)) => end < now,

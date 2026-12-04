@@ -246,7 +246,7 @@ pub(crate) async fn group_topic_show_inner(
     }
 
     let course_env = match course_id {
-        Some(cid) => Some(penv::course_env(pool, cid).await?.ok_or(Fallback("discussion_topics#show course row"))?),
+        Some(cid) => Some(penv::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?),
         None => None,
     };
     let course_chain = match &course_env {

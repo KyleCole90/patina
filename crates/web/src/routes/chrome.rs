@@ -33,7 +33,6 @@ use super::ported;
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Param, Params};
 use crate::auth::Login;
 use crate::ctx::{Ctx, CtxError};
-use crate::page::english_only;
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, page, proxy};
 
@@ -306,7 +305,7 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
         return Err(Fallback("xhr format"));
     }
     let pool = ctx.app.db.default_pool();
-    let root = accounts::layout(pool, ctx.domain_root_account.id).await?.ok_or(Fallback("root account row"))?;
+    let root = accounts::layout(pool, ctx.domain_root_account.id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
     // respect_account_privacy
     if settings.truthy("require_user") {
@@ -314,30 +313,8 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
     }
     let has_custom = settings.get("custom_help_links").is_some() || settings.truthy("new_custom_help_links");
     // set_locale: English only
-    if root.default_locale.is_some() {
-        return Err(Fallback("root locale"));
-    }
-    let accept_language = header("accept-language");
-    let me = match &ctx.login {
-        None => {
-            english_only(accept_language, None)?;
-            None
-        }
-        Some(login) => {
-            let id = login.user.id;
-            let user = canvas_db::users::profile(pool, id).await?.ok_or(Fallback("user row"))?;
-            if user.locale.is_some() {
-                return Err(Fallback("user locale"));
-            }
-            if english_only(accept_language, user.browser_locale.as_deref())?
-                // write-safety: Rails' rerun finds browser_locale already set
-                && !canvas_db::users::set_browser_locale(pool, id, "en", ctx.clock.now_naive()).await?
-            {
-                return Err(Fallback("browser_locale save with callbacks"));
-            }
-            Some(id)
-        }
-    };
+    crate::api::locale::english(&ctx, crate::api::locale::Context::None).await?;
+    let me = ctx.login.as_ref().map(|l| l.user.id);
     let pool = ctx.app.db.default_pool();
     let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let env = Env {

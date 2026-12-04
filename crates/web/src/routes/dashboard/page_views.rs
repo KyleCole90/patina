@@ -69,7 +69,7 @@ async fn dashboard_redirect_action(mut req: Req, cookie_hdr: Option<String>, hea
         || flag_env.feature_allowed(&root_target, "widget_dashboard").await?
     {
         let me = shell.user.id;
-        let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+        let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         let prefs_vec = decode_prefs_hash(user_row.preferences.as_deref())?;
         let obs = load_observed_users(pool, &req, &shell, cookie_hdr.as_deref()).await?;
         if let Some(res) = try_render_widget_or_educator_dashboard(
@@ -149,7 +149,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     let me = shell.user.id;
     let root_id = shell.root.id;
 
-    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let prefs_vec = decode_prefs_hash(user_row.preferences.as_deref())?;
 
     let flag_env = Env {
@@ -194,7 +194,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
     // athena_learning_agent_button, or custom colors / high contrast.
     let root_row = canvas_db::accounts_rows::find_account(pool, req.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let announcements =
         crate::routes::accounts::notifications_for_user_and_account(&req.ctx, me, &root_row, false)
             .await?;
@@ -1938,7 +1938,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
             if needs_fallback {
                 return Err(Fallback("dashboard_sidebar recent feedback items"));
             }
-            let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+            let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
             let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
             let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
             let mut out = String::from(
@@ -2031,7 +2031,7 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
     if !instui_header {
         let root_layout = canvas_db::accounts::layout(pool, root_id)
             .await?
-            .ok_or(Fallback("root account row"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = canvas_policy::facts::Settings::parse(root_layout.settings.as_deref());
         let mcc_from_settings = root_settings
             .get("manually_created_courses_account_id")
@@ -2297,10 +2297,10 @@ pub(crate) async fn recent_activity_html(
             .collect();
 
     let now = call.ctx.clock.now_naive();
-    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let root_layout = canvas_db::accounts::layout(pool, root_id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let user_tz = user_row
         .time_zone
         .as_deref()
@@ -2683,7 +2683,7 @@ async fn dashboard_view_action(call: Call) -> Outcome {
     }
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
 
     let val = call.params.get("dashboard_view").map(str::to_string);
@@ -2810,7 +2810,7 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
     };
 
     if (is_admin || is_teacher) && !currently_observing {
-        let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+        let user = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         let prefs = decode_prefs_hash(user.preferences.as_deref())?;
         let disabled = pref_hash_get(&prefs, "elementary_dashboard_disabled").is_some_and(|v| {
             !matches!(v, Yaml::Nil | Yaml::Bool(false))
@@ -2943,10 +2943,10 @@ pub(crate) async fn teacher_todo_and_coming_up(
         local: call.ctx.app.test_mode,
     };
     // Verify UTC user TZ (so `datetime_string_event` matches Rails `Time.zone`)
-    let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let root_layout_tz = canvas_db::accounts::layout(pool, root_id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let tz_name = me_row
         .time_zone
         .as_deref()

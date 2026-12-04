@@ -161,7 +161,7 @@ async fn plan_enrollments(
     let (mut plan, recalc) = canvas_db::users_merge_enrollments::plan(pool, from, target).await?.map_err(Fallback)?;
     if let Some(row) = recalc {
         let e = es::enrollment_in_course(pool, row.course_id, row.id).await?.ok_or(Fallback("user merge enrollment row"))?;
-        let course = es::course_by_id(pool, e.course_id).await?.ok_or(Fallback("user merge course row"))?;
+        let course = es::course_by_id(pool, e.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let sec = es::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("user merge section row"))?;
         let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
         let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;

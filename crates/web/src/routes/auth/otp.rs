@@ -63,7 +63,7 @@ async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<O
         return Err(Fallback("forbid_on_files_domain"));
     }
     let pool = ctx.app.db.default_pool();
-    let user = db::find_user(pool, login.user.id).await?.ok_or(Fallback("user row"))?;
+    let user = db::find_user(pool, login.user.id).await?.ok_or(Fallback::NOT_FOUND)?;
     if user.otp_secret_key_enc.as_deref().is_none_or(str::is_empty) {
         return Err(Fallback("login/otp without a secret"));
     }

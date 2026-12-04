@@ -58,7 +58,7 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     if course.maybe_concluded {
         return Err(Fallback("self_enrollments#new course dates"));
     }
-    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback("root account row"))?;
+    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
     if settings.get("password_policy").is_some() || settings.get("registration_summary").is_some() {
         return Err(Fallback("self_enrollments#new password policy"));

@@ -258,8 +258,10 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     };
     let locale = match text(user_p, "locale").filter(|l| !l.is_empty()) {
         None => None,
-        Some("en") => Some("en".to_string()),
-        Some(_) => return Err(Fallback("users#create non-English locale")),
+        // `validates_locale`: an available locale; the answer uses the
+        // locale inferred before the save
+        Some(l) if crate::api::locale::available(l) => Some(l.to_string()),
+        Some(_) => return Err(Fallback("users#create unavailable locale")),
     };
     let mut name = text(user_p, "name").map(str::to_string);
     let short_name = text(user_p, "short_name").filter(|s| !s.is_empty()).map(str::to_string);

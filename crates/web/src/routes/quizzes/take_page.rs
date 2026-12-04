@@ -826,7 +826,7 @@ async fn quizzes_take_get_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#take course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let me = shell.user.id;
     let course_is_public = course_env.is_public.unwrap_or(false);

@@ -799,6 +799,7 @@ async fn create_action(
         }
     };
 
+    // write-safety: the communities category is find_or_create; Rails' rerun finds it
     check_context_english(&call, &ctx).await?;
     if let ContextObj::Course(c) = &ctx {
         if c.horizon_course {

@@ -504,7 +504,7 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(course_env) = penv::course_env(pool, course_id).await? else {
-        return Err(Fallback("quizzes#show course row"));
+        return Err(Fallback::NOT_FOUND);
     };
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let fenv = FlagEnv {
@@ -577,7 +577,7 @@ pub(super) async fn quizzes_show_inner(
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#show course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let fenv = FlagEnv {
         pool,
@@ -620,7 +620,7 @@ pub(super) async fn quizzes_show_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#show serializer course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let me = shell.user.id;
     let course_is_public = course_env.is_public.unwrap_or(false);
@@ -2547,7 +2547,7 @@ async fn submission_versions_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("submission_versions course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let me = shell.user.id;
     let course_is_public = course_env.is_public.unwrap_or(false);

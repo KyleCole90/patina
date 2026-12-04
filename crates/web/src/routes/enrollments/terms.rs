@@ -173,9 +173,7 @@ async fn load_account_for_terms_api(
         Ok(a) => a,
         Err(res) => return Ok(Err(res)),
     };
-    if account.default_locale.is_some() {
-        return Err(Fallback("account locale"));
-    }
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
     if !is_root_account(&account) {
         return Ok(Err(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -335,9 +333,7 @@ async fn load_account_for_terms_write(
         Ok(a) => a,
         Err(res) => return Ok(Err(res)),
     };
-    if account.default_locale.is_some() {
-        return Err(Fallback("account locale"));
-    }
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
     if !is_root_account(&account) {
         if !is_api {
             return Err(Fallback("non-root account redirect on terms write"));

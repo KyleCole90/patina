@@ -497,9 +497,7 @@ pub(crate) async fn load_context(
                     Ok(Err(call.error(ApiError::NotFound)))
                 };
             }
-            if c.locale.is_some() {
-                return Err(Fallback("course locale"));
-            }
+            crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(c.locale.as_deref(), c.account_id)).await?;
             if c.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
                 return Err(Fallback("course time zone"));
             }

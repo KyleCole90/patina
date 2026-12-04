@@ -142,7 +142,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#read_only course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let me = shell.user.id;
     let cp = course_perms_from_shell(pool, &ctx, course_id, course_env.is_public.unwrap_or(false), me).await?;
     let now = req.ctx.clock.now_naive();
@@ -361,7 +361,7 @@ async fn submission_html_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#submission_html course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let cp = course_perms_from_shell(pool, &ctx, course_id, course_env.is_public.unwrap_or(false), me).await?;
     let now = req.ctx.clock.now_naive();
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();

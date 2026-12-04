@@ -85,7 +85,7 @@ pub(super) async fn transition(ctx: &Ctx, course: &CourseFull, enrollment_id: i6
     }
     let now = ctx.clock.now_naive();
     let (state, start, until) = if to == "active" {
-        let ecourse = estore::course_by_id(pool, course.id).await?.ok_or(Fallback("course row"))?;
+        let ecourse = estore::course_by_id(pool, course.id).await?.ok_or(Fallback::NOT_FOUND)?;
         let sec = estore::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
         let term = estore::term_by_id(pool, ecourse.root_account_id, ecourse.enrollment_term_id).await?;
         let overrides = estore::term_overrides(pool, &[ecourse.enrollment_term_id]).await?;

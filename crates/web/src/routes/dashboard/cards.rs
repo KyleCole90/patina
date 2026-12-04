@@ -281,7 +281,7 @@ pub(crate) async fn map_courses_for_menu_parts(
     let pool = app.db.default_pool();
     let user_row = db::user_prefs(pool, user_id)
         .await?
-        .ok_or(Fallback("user row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let prefs = decode_prefs_hash(user_row.preferences.as_deref())?;
     let positions = read_pref_map(pool, user_id, &prefs, "dashboard_positions").await?;
     let nicknames = read_all_nicknames(pool, user_id, &prefs).await?;
@@ -883,7 +883,7 @@ async fn nicknames_show_action(call: Call, raw_cid: String) -> Outcome {
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let prefs = decode_prefs_hash(user.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &prefs).await?;
     let nick = nicks.get(&cid).cloned();
@@ -989,7 +989,7 @@ async fn nicknames_delete_action(call: Call, raw_cid: String) -> Outcome {
     if ws == "deleted" {
         return Ok(call.error(ApiError::NotFound));
     }
-    let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let user = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
     let nicks = read_all_nicknames(pool, me, &prefs).await?;
     if !nicks.contains_key(&cid) {
@@ -1088,7 +1088,7 @@ async fn list_favorite_courses_action(call: Call) -> Outcome {
     let include_observed = includes.iter().any(|s| s == "observed_users");
 
     if call.params.get("sort") == Some("nickname") {
-        let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+        let user = db::user_prefs(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
         let prefs = decode_prefs_hash(user.preferences.as_deref())?;
         let nicks = read_all_nicknames(pool, me, &prefs).await?;
         courses.sort_by(|a, b| {

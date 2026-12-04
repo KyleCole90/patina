@@ -32,7 +32,7 @@ async fn index_page(mut req: Req, raw_cid: String) -> Result<Response, Fallback>
     }
     let course = canvas_db::page_env_store::course_env(pool, cid)
         .await?
-        .ok_or(Fallback("course env row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,

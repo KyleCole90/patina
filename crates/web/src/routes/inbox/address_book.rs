@@ -1109,7 +1109,7 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
 
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let root_settings = Settings::parse(root.settings.as_deref());
     let can_add_pronouns = root_settings.truthy("can_add_pronouns");
 
@@ -2557,7 +2557,7 @@ pub(crate) async fn search_for_graphql(
     let pool = call.ctx.app.db.default_pool();
     let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
         .await?
-        .ok_or(Fallback("graphql: root account row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
 
     let raw_ctx = raw_context.filter(|s| !s.is_empty());

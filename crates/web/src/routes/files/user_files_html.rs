@@ -178,7 +178,7 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
     for cid in course_ids {
         let extra = &["manage_files_add", "manage_files_edit", "manage_files_delete"];
         let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
-        let course_env = canvas_db::page_env_store::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+        let course_env = canvas_db::page_env_store::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
         let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
         let urr = course_inherited_bool(course_env.settings.as_deref(), &account_chain, "usage_rights_required", false);
         let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
@@ -267,7 +267,7 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
                 "Course" => {
                     let env = canvas_db::page_env_store::course_env(pool, g.context_id)
                         .await?
-                        .ok_or(Fallback("course env row"))?;
+                        .ok_or(Fallback::NOT_FOUND)?;
                     let chain =
                         canvas_db::page_env_store::account_chain_settings(pool, env.account_id)
                             .await?;

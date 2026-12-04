@@ -129,7 +129,7 @@ pub(super) async fn privacy_claims(
     course: &db::CourseRow,
     host: &str,
 ) -> Result<Vec<(String, Value)>, Fallback> {
-    let user = rows::user(pool, user_id).await?.ok_or(Fallback("lti 1.3 launch user row"))?;
+    let user = rows::user(pool, user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let public = tool.workflow_state == "public";
     let include_name = public || tool.workflow_state == "name_only";
     let include_email = public || tool.workflow_state == "email_only";

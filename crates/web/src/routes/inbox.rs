@@ -22,7 +22,6 @@ use super::ported;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Params};
 use crate::auth::Login;
-use crate::page::english_only;
 
 pub type Outcome = Result<Response, Fallback>;
 
@@ -399,40 +398,21 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
 /// no masquerading, and optional `reject_student_view_student`.
 pub(crate) async fn require_inbox_user<'a>(
     call: &'a Call,
-    lang: Option<&str>,
+    _lang: Option<&str>,
     reject_fake_student: bool,
 ) -> Result<Result<&'a Login, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if inbox_store::shard_count(pool).await? > 1 {
         return Err(Fallback("multi-shard environment"));
     }
-    // English-only locale check (matches `courses.rs`)
-    let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
-        .await?
-        .ok_or(Fallback("root account row"))?;
-    if root.default_locale.is_some() {
-        return Err(Fallback("root account locale"));
-    }
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await?;
     let Some(login) = &call.ctx.login else {
-        english_only(lang, None)?;
         return Ok(Err(call.error(ApiError::Unauthenticated)));
     };
     if login.pseudonym.is_none() {
         return Err(Fallback("require_user without a pseudonym"));
     }
     let me = login.user.id;
-    let user = canvas_db::users::profile(pool, me)
-        .await?
-        .ok_or(Fallback("user row"))?;
-    if user.locale.is_some() {
-        return Err(Fallback("user locale"));
-    }
-    if english_only(lang, user.browser_locale.as_deref())?
-        // write-safety: Rails' rerun finds browser_locale already set
-        && !canvas_db::users::set_browser_locale(pool, me, "en", call.ctx.clock.now_naive()).await?
-    {
-        return Err(Fallback("browser_locale save with callbacks"));
-    }
     if reject_fake_student {
         let (prefs, student_view) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
         if student_view && Settings::parse(prefs.as_deref()).truthy("fake_student") {

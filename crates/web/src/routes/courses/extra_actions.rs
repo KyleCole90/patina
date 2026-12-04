@@ -1605,7 +1605,7 @@ fn securish_uuid() -> String {
 async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let kind = role.base_role_type.as_str();
-    let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let now = call.ctx.clock.now_naive();
     let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     if course.workflow_state == "completed"

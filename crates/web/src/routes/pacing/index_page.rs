@@ -44,7 +44,7 @@ pub async fn course_pacing_page(mut req: Req, raw_course: String) -> Result<Resp
     let ctx = CourseShell::load(&req, &shell, course_id, extra_rights).await?;
     let pool = req.ctx.app.db.default_pool();
 
-    let course = db::find_course(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let course = db::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(course.settings.as_deref());
     if !settings.truthy("enable_course_paces") {
         return Err(Fallback("course pacing disabled (HTML 404)"));

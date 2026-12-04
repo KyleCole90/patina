@@ -20,7 +20,7 @@ use canvas_db::enrollments_store::{self as store, AccountRow, CourseRow, Section
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::Value;
 
-use super::courses::{accept_language, english, english_for, unauthorized};
+use super::courses::{accept_language, english, unauthorized};
 use super::ported;
 use crate::api::{self as web_api, ApiError, Call, Fallback};
 use crate::AppState;
@@ -539,31 +539,12 @@ async fn pairings_show(
 // ---------------------------------------------------------------------------
 
 pub(self) async fn check_english(call: &Call, lang: Option<&str>) -> Result<(), Fallback> {
-    // `assign_localizer` reads `not_fake_student_user`: the masqueraded user,
-    // except in Student View, where it is the real one
-    if let Some(l) = call.ctx.login.as_ref() {
-        if let Some(real) = l.real.as_ref() {
-            if crate::auth::is_fake_student(call.ctx.app.db.default_pool(), l.user.id).await? {
-                return english_for(call, lang, Some(real.user.id)).await;
-            }
-        }
-    }
     english(call, lang).await
 }
 
 pub(self) async fn check_english_course(call: &Call, course: &CourseRow) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if course.locale.is_some() {
-        return Err(Fallback("course locale"));
-    }
-    if canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id])
-        .await?
-        .iter()
-        .any(|a| a.default_locale.is_some())
-    {
-        return Err(Fallback("account locale"));
-    }
-    Ok(())
+    let context = crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id);
+    crate::api::locale::english(&call.ctx, context).await
 }
 
 pub(self) fn unauthorized_with_no_cache(call: &Call) -> Response {

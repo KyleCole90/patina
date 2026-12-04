@@ -265,7 +265,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     }
     let pool = call.ctx.app.db.default_pool();
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain)?;
+    ensure_utc_course(&call, &course, &chain).await?;
 
     let parsed = parse_pace_params(&call, false)?;
     if parsed.course_section_id.is_some() && parsed.user_id.is_some() {
@@ -424,7 +424,7 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     }
     let pool = call.ctx.app.db.default_pool();
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain)?;
+    ensure_utc_course(&call, &course, &chain).await?;
 
     let flags = course_flags(&call, &course).await?;
     let parsed = parse_pace_params(&call, false)?;
@@ -536,7 +536,7 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
         return Ok(res);
     }
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain)?;
+    ensure_utc_course(&call, &course, &chain).await?;
 
     let flags = course_flags(&call, &course).await?;
     let parsed = parse_pace_params(&call, true)?;
@@ -738,7 +738,7 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
         return Ok(res);
     }
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain)?;
+    ensure_utc_course(&call, &course, &chain).await?;
 
     let is_primary = existing.workflow_state != "deleted"
         && existing.course_section_id.is_none()

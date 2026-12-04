@@ -2379,7 +2379,7 @@ pub(crate) async fn accept_invited_enrollment(
     enrollment_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
     if store::has_enrollment_accept_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("enrollment accept with side effects"));
@@ -2483,7 +2483,7 @@ pub(crate) async fn reject_invited_enrollment(
     enrollment_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
     let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;

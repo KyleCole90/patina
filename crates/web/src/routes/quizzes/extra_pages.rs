@@ -181,7 +181,7 @@ async fn quizzes_statistics_page_inner(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("quizzes#statistics course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let quiz = match quiz_id {
         Some(id) => qdb::find_course_quiz(pool, course_id, id).await?,

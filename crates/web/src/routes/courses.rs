@@ -43,7 +43,6 @@ use serde_json::Value;
 
 use super::ported;
 use crate::api::{self, ApiError, Call, Fallback, Page, Params};
-use crate::page::english_only;
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
@@ -450,45 +449,14 @@ pub(crate) fn apply_test_mode_default_tz(call: &Call, rows: &mut Rows) {
 
 /// `set_locale`, which runs before `require_user`: the port answers only
 /// where Rails would pick English. Saves `browser_locale` as Rails does.
-pub(crate) async fn english(call: &Call, accept_language: Option<&str>) -> Result<(), Fallback> {
-    english_for(call, accept_language, call.ctx.login.as_ref().map(|l| l.user.id)).await
-}
-
-/// [`english`] with `infer_locale(user:)` given: `not_fake_student_user`
-/// is the real user in Student View.
-pub(crate) async fn english_for(call: &Call, accept_language: Option<&str>, user: Option<i64>) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let root = db::accounts_with_chain(pool, &[call.ctx.domain_root_account.id]).await?;
-    if root.iter().any(|a| a.default_locale.is_some()) {
-        return Err(Fallback("root account locale"));
-    }
-    let Some(id) = user else {
-        english_only(accept_language, None)?;
-        return Ok(());
-    };
-    let user = canvas_db::users::profile(pool, id).await?.ok_or(Fallback("user row"))?;
-    if user.locale.is_some() {
-        return Err(Fallback("user locale"));
-    }
-    if english_only(accept_language, user.browser_locale.as_deref())?
-        // write-safety: Rails' rerun finds browser_locale already set
-        && !canvas_db::users::set_browser_locale(pool, id, "en", call.ctx.clock.now_naive()).await?
-    {
-        return Err(Fallback("browser_locale save with callbacks"));
-    }
-    Ok(())
+pub(crate) async fn english(call: &Call, _accept_language: Option<&str>) -> Result<(), Fallback> {
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::None).await
 }
 
 /// `infer_locale(context: @context)`: a course or account locale wins.
 pub(crate) async fn english_context(call: &Call, course: &db::Course) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if course.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
-        return Err(Fallback("course locale"));
-    }
-    if db::accounts_with_chain(pool, &[course.account_id]).await?.iter().any(|a| a.default_locale.is_some()) {
-        return Err(Fallback("account locale"));
-    }
-    Ok(())
+    let context = crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id);
+    crate::api::locale::english(&call.ctx, context).await
 }
 
 pub(crate) type Outcome = Result<Response, Fallback>;

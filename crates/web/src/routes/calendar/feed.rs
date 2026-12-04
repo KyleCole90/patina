@@ -505,7 +505,7 @@ async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fal
     let course = cdb::courses_by_ids(pool, &[course_id])
         .await?
         .pop()
-        .ok_or(Fallback("calendar feed course row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let env = Env {
         pool,

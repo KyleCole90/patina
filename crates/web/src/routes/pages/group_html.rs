@@ -127,7 +127,7 @@ async fn group_index_inner(
         return Err(Fallback("block_editor feature flag"));
     }
 
-    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback("course env row"))?;
+    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
 
@@ -417,7 +417,7 @@ async fn group_page_inner(
     let latest_revision =
         if pg.id == 0 { None } else { pedb::wiki_page_max_version(pool, pg.id).await? };
 
-    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback("course env row"))?;
+    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
 

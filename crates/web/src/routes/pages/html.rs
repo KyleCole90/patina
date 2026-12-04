@@ -310,7 +310,7 @@ async fn front_page_inner(mut req: Req, raw_course: String) -> Result<Response, 
         return Err(Fallback("front_page not authorized or tab disabled"));
     }
 
-    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let sections = pedb::active_course_sections(pool, cid).await?;
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
@@ -489,7 +489,7 @@ async fn course_index_inner(
     if editor_feature == EditorFeature::BlockEditor {
         return Err(Fallback("block_editor feature flag"));
     }
-    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let sections = pedb::active_course_sections(pool, cid).await?;
 
@@ -716,7 +716,7 @@ async fn course_show_inner(
     if editor_feature == EditorFeature::BlockEditor {
         return Err(Fallback("block_editor feature flag"));
     }
-    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let sections = pedb::active_course_sections(pool, cid).await?;
 
@@ -1067,7 +1067,7 @@ async fn course_edit_inner(
     if editor_feature == EditorFeature::BlockEditor {
         return Err(Fallback("block_editor feature flag"));
     }
-    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let sections = pedb::active_course_sections(pool, cid).await?;
 

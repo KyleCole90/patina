@@ -77,7 +77,7 @@ pub async fn course_grading_standards(mut req: Req, course: String) -> Result<Re
         return Err(Fallback("not authorized"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let row = rows::course(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let row = rows::course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let has_own_group = rows::course_has_active_group(pool, course_id).await?;
     let (has_periods, weighted) = if has_own_group {
         (true, false)

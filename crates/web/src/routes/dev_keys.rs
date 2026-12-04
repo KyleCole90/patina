@@ -445,7 +445,7 @@ async fn load_key(e: &Env<'_>, params: &[(String, String)]) -> Result<Result<(Ke
     };
     // `@key.account || Account.site_admin`
     let ac = match key.account_id {
-        Some(a) => store::account(e.pool, a).await?.ok_or(Fallback("key account row"))?,
+        Some(a) => store::account(e.pool, a).await?.ok_or(Fallback::NOT_FOUND)?,
         None => e.site_admin_row().await?,
     };
     if let Some(err) = e.require(ac.id, "manage_developer_keys").await? {
