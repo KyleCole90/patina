@@ -40,6 +40,7 @@ mod submissions;
 mod users;
 mod quizzes;
 mod registration;
+mod security;
 mod release_notes;
 mod migrations;
 pub(crate) mod lti;
@@ -103,6 +104,7 @@ pub fn table() -> Router<AppState> {
         .merge(users::routes())
         .merge(quizzes::routes())
         .merge(registration::routes())
+        .merge(security::routes())
         .merge(release_notes::routes())
         .merge(migrations::routes())
         .merge(lti::routes())
