@@ -663,6 +663,52 @@ pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &s
     Ok(fenv.feature_enabled(&target, flag).await?)
 }
 
+/// `update_api_assignment`'s SIS attributes: with `manage_sis` on the course,
+/// `sis_assignment_id` (blank is nil) and `integration_id` are assigned as
+/// sent; without it both are dropped. `None` leaves the column as it is.
+struct SisParams {
+    sis_source_id: Option<Option<String>>,
+    integration_id: Option<Option<String>>,
+}
+
+fn sis_params(ap: &indexmap::IndexMap<String, Param>, can_manage_sis: bool) -> Result<SisParams, Fallback> {
+    let mut out = SisParams { sis_source_id: None, integration_id: None };
+    if !can_manage_sis {
+        return Ok(out);
+    }
+    let scalar = |v: &Param| -> Result<Option<String>, Fallback> {
+        match v {
+            Param::Null => Ok(None),
+            Param::Str(t) | Param::Num(t) => Ok(Some(t.clone())),
+            _ => Err(Fallback("assignment complex param sis_assignment_id")),
+        }
+    };
+    if let Some(v) = ap.get("sis_assignment_id") {
+        out.sis_source_id = Some(scalar(v)?.filter(|t| !t.trim().is_empty()));
+    }
+    if let Some(v) = ap.get("integration_id") {
+        out.integration_id = Some(scalar(v)?);
+    }
+    Ok(out)
+}
+
+/// `validates :sis_source_id, uniqueness: { scope: :root_account_id }`.
+async fn check_sis_unique(
+    pool: &canvas_db::PgPool,
+    root_account_id: i64,
+    sis: &SisParams,
+    existing: Option<(i64, Option<&str>)>,
+) -> Result<(), Fallback> {
+    let Some(Some(id)) = &sis.sis_source_id else { return Ok(()) };
+    if existing.is_some_and(|(_, cur)| cur == Some(id.as_str())) {
+        return Ok(());
+    }
+    if store::assignment_sis_source_id_taken(pool, root_account_id, id, existing.map_or(0, |e| e.0)).await? {
+        return Err(Fallback("assignment sis_source_id taken"));
+    }
+    Ok(())
+}
+
 fn check_complex_assignment_params(
     ap: &indexmap::IndexMap<String, Param>,
     existing: Option<&store::AssignmentWriteMeta>,
@@ -672,6 +718,7 @@ fn check_complex_assignment_params(
     quiz_lti_ok: bool,
     annotatable_ok: bool,
     moderation_ok: bool,
+    sis_ok: bool,
 ) -> Result<(), Fallback> {
     // turning moderated grading on: `moderation::plan` checks these keys
     const MODERATION_KEYS: &[&str] = &[
@@ -772,13 +819,13 @@ fn check_complex_assignment_params(
             return Err(Fallback("assignment complex param grader_names_visible_to_final_grader"));
         }
     }
-    if let Some(v) = ap.get("sis_assignment_id") {
+    if let Some(v) = ap.get("sis_assignment_id").filter(|_| !sis_ok) {
         let ex_blank = existing.is_none_or(|e| e.sis_source_id.as_deref().is_none_or(str::is_empty));
         if !is_blank_param(v) || !ex_blank {
             return Err(Fallback("assignment complex param sis_assignment_id"));
         }
     }
-    if let Some(v) = ap.get("integration_id") {
+    if let Some(v) = ap.get("integration_id").filter(|_| !sis_ok) {
         let ex_blank = existing.is_none_or(|e| e.integration_id.as_deref().is_none_or(str::is_empty));
         if !is_blank_param(v) || !ex_blank {
             return Err(Fallback("assignment complex param integration_id"));
@@ -1066,12 +1113,13 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (can_create, horizon_flag, can_set_scheme) = perm
+    let (can_create, horizon_flag, can_set_scheme, can_manage_sis) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let can = p.grants(c, me.map(UserId), "manage_assignments_add");
             let hz = p.feature_enabled(AccountId(course.account_id), "horizon_course");
-            (can, hz, p.grants(c, me.map(UserId), "set_grading_scheme"))
+            let sis = p.grants(c, me.map(UserId), "manage_sis");
+            (can, hz, p.grants(c, me.map(UserId), "set_grading_scheme"), sis)
         })
         .await?;
     if !can_create {
@@ -1126,7 +1174,16 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         }
         _ => None,
     };
-    check_complex_assignment_params(ap, None, false, sub_types_has_ext, false, quiz_tool.is_some(), annotatable.is_some(), false)?;
+    let sis = match caller {
+        CreateCaller::Rest => Some(sis_params(ap, can_manage_sis)?),
+        _ => None,
+    };
+    check_complex_assignment_params(ap, None, false, sub_types_has_ext, false, quiz_tool.is_some(), annotatable.is_some(), false, sis.is_some())?;
+    if let Some(sis) = &sis {
+        check_sis_unique(pool, course.root_account_id, sis, None).await?;
+    }
+    let new_sis_source_id = sis.as_ref().and_then(|s| s.sis_source_id.clone().flatten());
+    let new_integration_id = sis.as_ref().and_then(|s| s.integration_id.clone().flatten());
 
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignment create grading periods"));
@@ -1609,8 +1666,8 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             allowed_attempts: effective_allowed_attempts,
             allowed_extensions: allowed_extensions.as_deref(),
             important_dates: ap.get("important_dates").is_some_and(param_to_bool),
-            sis_source_id: None,
-            integration_id: None,
+            sis_source_id: new_sis_source_id.as_deref(),
+            integration_id: new_integration_id.as_deref(),
             integration_data: None,
             lti_context_id: &lti_context_id,
             time_zone_edited,
@@ -1973,7 +2030,29 @@ async fn update_action_as(
         .is_some_and(|a| a.ab_guid.as_ref().is_some_and(|v| !v.is_empty()));
     let has_active_aps = store::assignment_has_active_asset_processors(pool, asg_id).await?;
     let moderation_on = matches!(caller, UpdateCaller::Rest) && super::moderation::enabling(ap, &existing)?;
-    check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps, false, false, moderation_on)?;
+    let sis = if matches!(caller, UpdateCaller::Rest) {
+        let can_manage_sis = perm
+            .ask(|p| p.facts.courses.get(&CourseId(course.id)).map(|c| p.grants(c, me.map(UserId), "manage_sis")))
+            .await?;
+        match can_manage_sis {
+            Some(can) => Some(sis_params(ap, can)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps, false, false, moderation_on, sis.is_some())?;
+    if let Some(sis) = &sis {
+        check_sis_unique(pool, course.root_account_id, sis, Some((asg_id, existing.sis_source_id.as_deref()))).await?;
+    }
+    let new_sis_source_id = match sis.as_ref().and_then(|s| s.sis_source_id.clone()) {
+        Some(v) => v,
+        None => existing.sis_source_id.clone(),
+    };
+    let new_integration_id = match sis.as_ref().and_then(|s| s.integration_id.clone()) {
+        Some(v) => v,
+        None => existing.integration_id.clone(),
+    };
     let moderation = match moderation_on {
         true => Some(super::moderation::plan(&call, course.id, ap, &existing).await?),
         false => None,
@@ -2779,8 +2858,8 @@ async fn update_action_as(
             allowed_attempts: effective_allowed_attempts,
             allowed_extensions: new_allowed_extensions.as_deref(),
             important_dates: new_important_dates,
-            sis_source_id: existing.sis_source_id.as_deref(),
-            integration_id: existing.integration_id.as_deref(),
+            sis_source_id: new_sis_source_id.as_deref(),
+            integration_id: new_integration_id.as_deref(),
             integration_data: existing.integration_data.as_deref(),
             time_zone_edited,
             now,

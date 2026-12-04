@@ -6833,3 +6833,22 @@ pub async fn assignment_time_zone_edited(pool: &PgPool, assignment_id: i64) -> R
         .await
         .map(Option::flatten)
 }
+
+/// Another assignment in the root account holds `sis_source_id`
+/// (`validates :sis_source_id, uniqueness: { scope: :root_account_id }`).
+pub async fn assignment_sis_source_id_taken(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_source_id: &str,
+    exclude_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignments \
+         WHERE root_account_id = $1 AND sis_source_id = $2 AND id <> $3)",
+    )
+    .bind(root_account_id)
+    .bind(sis_source_id)
+    .bind(exclude_id)
+    .fetch_one(pool)
+    .await
+}
