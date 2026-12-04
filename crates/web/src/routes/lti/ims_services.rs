@@ -373,10 +373,7 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
     let acc_id = match raw_account_id.as_str() {
         "self" => match call.domain_root_account_id {
             Some(id) => id,
-            None => canvas_db::accounts::special(&call.pool, "default")
-                .await?
-                .ok_or(Fallback("Account.default creation"))?
-                .id,
+            None => crate::site_admin::default_at(&call.app, call.clock.now_naive()).await?.id,
         },
         raw => call.local_id(raw, shard)?,
     };
@@ -885,10 +882,7 @@ async fn tcp_show_action(
     let acc_id = match raw_account_id.as_str() {
         "self" => match call.domain_root_account_id {
             Some(id) => id,
-            None => canvas_db::accounts::special(&call.pool, "default")
-                .await?
-                .ok_or(Fallback("Account.default creation"))?
-                .id,
+            None => crate::site_admin::default_at(&call.app, call.clock.now_naive()).await?.id,
         },
         raw => call.local_id(raw, shard)?,
     };
@@ -1402,10 +1396,7 @@ async fn ims_tool_proxy_re_reg_action(call: ServiceCall, raw_account_id: String)
     let acc_id = match raw_account_id.as_str() {
         "self" => match call.domain_root_account_id {
             Some(id) => id,
-            None => canvas_db::accounts::special(&call.pool, "default")
-                .await?
-                .ok_or(Fallback("Account.default creation"))?
-                .id,
+            None => crate::site_admin::default_at(&call.app, call.clock.now_naive()).await?.id,
         },
         raw => call.local_id(raw, shard)?,
     };

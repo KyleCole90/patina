@@ -687,7 +687,7 @@ async fn jobs_redirect_page(mut req: crate::page::Req) -> Result<Response, Fallb
     };
     let sa_target = canvas_flags::Target::account(&env_flags, shell.site_admin)
         .await
-        .map_err(|_| Fallback("jobs_redirect flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let v2 = env_flags
         .feature_enabled(&sa_target, "jobs_v2")
         .await

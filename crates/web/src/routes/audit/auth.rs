@@ -275,14 +275,8 @@ pub async fn find_account(
     let pool = call.ctx.app.db.default_pool();
     let id = match raw {
         "self" => Some(call.ctx.domain_root_account.id),
-        "default" => canvas_db::accounts::special(pool, "default")
-            .await?
-            .ok_or(Fallback("Account.default creation"))
-            .map(|a| Some(a.id))?,
-        "site_admin" => canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("Account.site_admin creation"))
-            .map(|a| Some(a.id))?,
+        "default" => Some(crate::site_admin::default_id(&call.ctx).await?),
+        "site_admin" => Some(crate::site_admin::id(&call.ctx).await?),
         _ => None,
     };
     if let Some(id) = id {

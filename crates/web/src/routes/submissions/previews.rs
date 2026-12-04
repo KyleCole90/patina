@@ -401,9 +401,8 @@ async fn preview_show_action(
     }
 
     // Originality / plagiarism score data for text/upload views
-    let root_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Account(domain_root))
-        .await?
-        .ok_or(Fallback("root flag target"))?;
+    let root_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Account(domain_root))
+        .await?;
     let show_updated_plagiarism_icons = env
         .feature_enabled(&root_target, "new_gradebook_plagiarism_indicator")
         .await?;
@@ -423,9 +422,8 @@ async fn preview_show_action(
     };
 
     // Course feature flags for ENV and view
-    let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(cid))
-        .await?
-        .ok_or(Fallback("course flag target"))?;
+    let course_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Course(cid))
+        .await?;
     let emojis_enabled = env
         .feature_enabled(&course_target, "submission_comment_emojis")
         .await?;

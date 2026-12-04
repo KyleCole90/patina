@@ -333,5 +333,5 @@ async fn folder_options(pool: &PgPool, cid: i64) -> Result<String, Fallback> {
 }
 
 async fn target(fenv: &Env<'_>, c: ContextRef) -> Result<Target, Fallback> {
-    Target::load(fenv, c).await?.ok_or(Fallback("content_migrations#index flag target"))
+    Ok(Target::existing(fenv, c).await?)
 }

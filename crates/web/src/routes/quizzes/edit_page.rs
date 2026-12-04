@@ -335,18 +335,14 @@ async fn quizzes_edit_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("quizzes#edit course flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("quizzes#edit account flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("quizzes#edit root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("quizzes#edit site_admin flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
 
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let new_sis_integrations = fenv

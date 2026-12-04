@@ -1323,9 +1323,8 @@ async fn bank_show_html_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let root_t = Target::load(&fenv, ContextRef::Account(root_account_id))
-        .await?
-        .ok_or(Fallback("question_banks#show root flag target"))?;
+    let root_t = Target::existing(&fenv, ContextRef::Account(root_account_id))
+        .await?;
     let new_decaying = fenv
         .feature_enabled(&root_t, "outcomes_new_decaying_average_calculation")
         .await?;

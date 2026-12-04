@@ -580,18 +580,14 @@ pub(crate) async fn resolve_account(
         return Ok(Ok(acct));
     }
     if raw == "site_admin" {
-        let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await? else {
-            return Err(Fallback("Account.site_admin creation"));
-        };
+        let sa = crate::site_admin::account(&call.ctx).await?;
         let Some(acct) = adb::find_account(pool, sa.id).await? else {
             return Ok(Err(call.error(ApiError::NotFound)));
         };
         return Ok(Ok(acct));
     }
     if raw == "default" {
-        let Some(def) = canvas_db::accounts::special(pool, "default").await? else {
-            return Err(Fallback("Account.default creation"));
-        };
+        let def = crate::site_admin::default_account(&call.ctx).await?;
         let Some(acct) = adb::find_account(pool, def.id).await? else {
             return Ok(Err(call.error(ApiError::NotFound)));
         };
@@ -716,7 +712,7 @@ impl<'a> Perm<'a> {
     ) -> Result<bool, Fallback> {
         let target = canvas_flags::Target::account(&self.env, account_id)
             .await
-            .map_err(|_| Fallback("flag target"))?;
+            .map_err(crate::api::raised::db_err)?;
         self.env.feature_enabled(&target, flag).await.map_err(crate::routes::courses::flag_error)
     }
 }

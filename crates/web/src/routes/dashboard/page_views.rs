@@ -480,9 +480,8 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
         env.insert("INITIAL_NUM_K5_CARDS".into(), json!(5));
         let todos_new_tab = flag_env
             .feature_enabled(
-                &Target::load(&flag_env, canvas_db::feature_flags::ContextRef::User(me))
-                    .await?
-                    .ok_or(Fallback("flag target"))?,
+                &Target::existing(&flag_env, canvas_db::feature_flags::ContextRef::User(me))
+                    .await?,
                 "open_todos_in_new_tab",
             )
             .await?;

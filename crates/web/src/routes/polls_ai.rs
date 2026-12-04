@@ -49,10 +49,7 @@ impl<'a> Env<'a> {
             return Ok(Err(crate::api::ApiError::Unauthenticated));
         };
         let pool = call.ctx.app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("Account.site_admin creation"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         Ok(Ok(Env {
             call,
             pool,

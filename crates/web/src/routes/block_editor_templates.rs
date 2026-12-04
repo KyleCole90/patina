@@ -94,7 +94,7 @@ async fn action(
     let pool = call.ctx.app.db.default_pool();
     let account = match canvas_db::unreg_a_rows::user_pseudonym_account(pool, me).await.map_err(api::raised::db_err)? {
         Some(a) => a,
-        None => canvas_db::accounts::special(pool, "default").await.map_err(api::raised::db_err)?.ok_or(Fallback("no default account"))?.id,
+        None => crate::site_admin::default_id(&call.ctx).await?,
     };
     if flag(&call, account, "block_editor").await? && flag(&call, account, "block_template_editor").await? {
         return Err(Fallback("block template editor flags on"));

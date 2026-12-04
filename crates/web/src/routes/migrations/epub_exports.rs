@@ -440,10 +440,9 @@ async fn index_html_page(mut req: crate::page::Req) -> Result<Response, Fallback
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let root = canvas_flags::Target::load(&fenv, ContextRef::Account(shell.root.id))
+    let root = canvas_flags::Target::existing(&fenv, ContextRef::Account(shell.root.id))
         .await
-        .map_err(|_| Fallback("epub_exports root flag target"))?
-        .ok_or(Fallback("epub_exports root flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let allowed = fenv
         .feature_allowed(&root, "epub_export")
         .await

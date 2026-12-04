@@ -1138,12 +1138,10 @@ async fn group_topics_index_inner(
     }
 
     let fenv = flag_env(&req, &shell);
-    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
-        .await?
-        .ok_or(Fallback("discussion_topics#index root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("discussion_topics#index site_admin flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(shell.root.id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
     if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
         return Err(Fallback("discussion_topics#index default_discussion_options"));
     }
@@ -1151,14 +1149,12 @@ async fn group_topics_index_inner(
         return Err(Fallback("discussion_topics#index group side comments"));
     }
     let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
-    let account_target = Target::load(&fenv, ContextRef::Account(ctx.account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#index account flag target"))?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(ctx.account_id))
+        .await?;
     let (disc_checkpoints, disc_anonymity, feature_flags_url) = match course_id {
         Some(cid) => {
-            let ct = Target::load(&fenv, ContextRef::Course(cid))
-                .await?
-                .ok_or(Fallback("discussion_topics#index course flag target"))?;
+            let ct = Target::existing(&fenv, ContextRef::Course(cid))
+                .await?;
             (
                 fenv.feature_enabled(&account_target, "discussion_checkpoints").await?,
                 fenv.feature_enabled(&ct, "react_discussions_post").await?,
@@ -1168,9 +1164,8 @@ async fn group_topics_index_inner(
         None => return Err(Fallback("discussion_topics#index account group")),
     };
     let post_grades = {
-        let ct = Target::load(&fenv, ContextRef::Course(course_id.unwrap()))
-            .await?
-            .ok_or(Fallback("discussion_topics#index course flag target"))?;
+        let ct = Target::existing(&fenv, ContextRef::Course(course_id.unwrap()))
+            .await?;
         fenv.feature_enabled(&ct, "post_grades").await?
     };
     if post_grades {
@@ -1384,18 +1379,14 @@ async fn course_topics_index_inner(
     let course_settings = Settings::parse(course_env.settings.as_deref());
 
     let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#index course flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#index account flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
-        .await?
-        .ok_or(Fallback("discussion_topics#index root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("discussion_topics#index site_admin flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(shell.root.id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
 
     let default_disc_opts = fenv
         .feature_enabled(&root_target, "default_discussion_options")

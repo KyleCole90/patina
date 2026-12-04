@@ -327,9 +327,8 @@ pub(crate) async fn course_flags(call: &Call, course: &CourseRow) -> Result<Paci
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let root = Target::load(&env, ContextRef::Account(course.root_account_id))
-        .await?
-        .ok_or(Fallback("root account flag target"))?;
+    let root = Target::existing(&env, ContextRef::Account(course.root_account_id))
+        .await?;
     Ok(PacingFlags {
         skip_selected_days: env.feature_enabled(&root, "course_paces_skip_selected_days").await?,
         status_labels: env.feature_enabled(&root, "course_pace_pacing_status_labels").await?,

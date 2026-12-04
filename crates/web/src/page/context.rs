@@ -1622,7 +1622,7 @@ impl<'a> Flags<'a> {
             return Ok(v);
         }
         if !self.targets.contains_key(&ctx) {
-            let t = Target::load(self.env, ctx).await?.ok_or(Fallback("flag target"))?;
+            let t = Target::existing(self.env, ctx).await?;
             self.targets.insert(ctx, t);
         }
         let t = &self.targets[&ctx];

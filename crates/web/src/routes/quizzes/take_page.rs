@@ -908,9 +908,8 @@ async fn quizzes_take_get_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("quizzes#take root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
     let timer_autosubmit_flag = fenv
         .feature_enabled(&root_target, "timer_without_autosubmission")
         .await?;
@@ -1013,9 +1012,8 @@ async fn quizzes_take_get_inner(
 
     // Build ENV (matching `QuizzesController#show` + `take_quiz`)
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("quizzes#take account flag target"))?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
     let new_sis_integrations = fenv
         .feature_enabled(&account_target, "new_sis_integrations")
         .await?;

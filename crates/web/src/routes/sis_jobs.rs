@@ -259,14 +259,8 @@ pub(crate) async fn find_sis_account(call: &Call, raw: &str) -> Result<Result<Si
     let clean = strip_json(raw).trim();
     let row = match clean {
         "self" => db::find_sis_account(pool, call.ctx.domain_root_account.id).await?,
-        "default" => match canvas_db::accounts::special(pool, "default").await? {
-            Some(a) => db::find_sis_account(pool, a.id).await?,
-            None => return Err(Fallback("Account.default creation")),
-        },
-        "site_admin" => match canvas_db::accounts::special(pool, "site_admin").await? {
-            Some(a) => db::find_sis_account(pool, a.id).await?,
-            None => return Err(Fallback("Account.site_admin creation")),
-        },
+        "default" => db::find_sis_account(pool, crate::site_admin::default_id(&call.ctx).await?).await?,
+        "site_admin" => db::find_sis_account(pool, crate::site_admin::id(&call.ctx).await?).await?,
         s if s.starts_with("sis_account_id:") => {
             let val = &s["sis_account_id:".len()..];
             db::find_sis_account_by_sis_id(pool, "sis_source_id", val, Some(call.ctx.domain_root_account.id)).await?

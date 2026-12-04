@@ -437,13 +437,13 @@ async fn flag_enabled(
     };
     let Some(target) = Target::load(&env, target_ref)
         .await
-        .map_err(|_| Fallback("feature flag query error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(false);
     };
     env.feature_enabled(&target, flag)
         .await
-        .map_err(|_| Fallback("feature flag query error"))
+        .map_err(crate::api::raised::db_err)
 }
 
 pub async fn groups_index_html(State(app): State<AppState>, req: Request) -> Response {
@@ -501,7 +501,7 @@ async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
                 .collect()
         })
         .await
-        .map_err(|_| Fallback("feature flag query error"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     let mut current = Vec::new();
     let mut previous = Vec::new();
@@ -731,7 +731,7 @@ async fn group_show_page(
                         p.grants(&p.facts.courses[&course], Some(canvas_policy::ids::UserId(me)), "read_roster")
                     })
                     .await
-                    .map_err(|_| Fallback("feature flag query error"))?;
+                    .map_err(crate::api::raised::db_err)?;
                 if !read_roster {
                     return redirect_with_flash(&req, &headers, &format!("{}/", shell.base_url), "error", "Cannot access group in concluded course");
                 }

@@ -114,18 +114,14 @@ async fn quizzes_index_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("quizzes#index course flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("quizzes#index account flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("quizzes#index root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("quizzes#index site_admin flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
 
     // Check AMS integration
     if fenv

@@ -184,7 +184,7 @@ async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http
     };
     let flag_target = Target::account(&env_flags, account_id)
         .await
-        .map_err(|_| Fallback("admin_tools flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let mutation_flag = env_flags
         .feature_enabled(&flag_target, "mutation_audit_log")
         .await
@@ -512,7 +512,7 @@ async fn course_user_search_page(
     };
     let root_target = Target::account(&env_flags, root_id)
         .await
-        .map_err(|_| Fallback("flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let eval_flag = |flag: &'static str| {
         let env_flags = &env_flags;
         let root_target = &root_target;
@@ -1343,7 +1343,7 @@ async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::H
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let root_target = Target::account(&fenv, shell.root.id).await.map_err(|_| Fallback("flag target"))?;
+    let root_target = Target::account(&fenv, shell.root.id).await.map_err(crate::api::raised::db_err)?;
     // `Login::LoginBrandConfigFilter` with the new login UI keeps other groups
     if fenv
         .feature_enabled(&root_target, "login_registration_ui_identity")
@@ -1434,7 +1434,7 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
     let flag = |id: i64, name: &'static str| {
         let fenv = &fenv;
         async move {
-            let t = Target::account(fenv, id).await.map_err(|_| Fallback("flag target"))?;
+            let t = Target::account(fenv, id).await.map_err(crate::api::raised::db_err)?;
             fenv.feature_enabled(&t, name).await.map_err(crate::routes::courses::flag_error)
         }
     };
@@ -1660,7 +1660,7 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let root_target = Target::account(&env_flags, account_id).await.map_err(|_| Fallback("flag target"))?;
+    let root_target = Target::account(&env_flags, account_id).await.map_err(crate::api::raised::db_err)?;
     let inst_tags = env_flags.feature_enabled(&root_target, "institutional_tags").await.map_err(crate::routes::courses::flag_error)?;
     let mut env = serde_json::Map::new();
     env.insert("SHOW_SITE_ADMIN_CONFIRMATION".into(), json!(false));

@@ -514,12 +514,10 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
         domain_root_account_id: Some(req.ctx.domain_root_account.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("quizzes#show course flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("quizzes#show root flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
     if fenv.feature_enabled(&root_target, "ams_root_account_integration").await?
         && fenv.feature_enabled(&course_target, "ams_course_integration").await?
     {
@@ -586,12 +584,10 @@ pub(super) async fn quizzes_show_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("quizzes#show course flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("quizzes#show root flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
 
     if fenv
         .feature_enabled(&root_target, "ams_root_account_integration")
@@ -962,9 +958,8 @@ pub(super) async fn quizzes_show_inner(
 
     let new_sis_integrations = fenv
         .feature_enabled(
-            &Target::load(&fenv, ContextRef::Account(course_env.account_id))
-                .await?
-                .ok_or(Fallback("quizzes#show account flag target"))?,
+            &Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+                .await?,
             "new_sis_integrations",
         )
         .await?;
@@ -2788,9 +2783,8 @@ async fn submission_events_log_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("quiz_submission_events#index course flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
     if !fenv.feature_enabled(&course_target, "quiz_log_auditing").await? {
         let mut loc = format!("{}/courses/{course_id}/quizzes/{}/history", shell.base_url, quiz.id);
         if let Some(uid) = qs.user_id {

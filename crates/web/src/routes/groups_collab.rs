@@ -655,10 +655,7 @@ pub(crate) async fn find_account(call: &Call, raw: &str) -> Result<Result<Accoun
             gdb::find_account(pool, sa).await?
         }
         "default" => {
-            let d = canvas_db::accounts::special(pool, "default")
-                .await?
-                .ok_or(Fallback("Account.default creation"))?
-                .id;
+            let d = crate::site_admin::default_id(&call.ctx).await?;
             gdb::find_account(pool, d).await?
         }
         other => {
@@ -742,13 +739,13 @@ pub(crate) async fn feature_enabled(
     };
     let Some(target) = Target::load(&env, target_ref)
         .await
-        .map_err(|_| Fallback("feature flag query error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(false);
     };
     env.feature_enabled(&target, flag)
         .await
-        .map_err(|_| Fallback("feature flag query error"))
+        .map_err(crate::api::raised::db_err)
 }
 
 /// Checks `Account#allow_assign_to_differentiation_tags?` (inherited setting, default false,

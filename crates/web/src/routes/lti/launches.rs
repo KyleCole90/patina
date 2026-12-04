@@ -2447,7 +2447,7 @@ async fn page_flag_enabled(
     };
     let Some(t) = canvas_flags::Target::load(&fenv, target_ref)
         .await
-        .map_err(|_| Fallback("flag target"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(false);
     };

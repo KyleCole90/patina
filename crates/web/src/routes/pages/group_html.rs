@@ -120,9 +120,8 @@ async fn group_index_inner(
     if !ctx.tab_enabled(page::nav::GROUP_TAB_PAGES) {
         return Err(Fallback("wiki_pages#index group tab disabled"));
     }
-    let acct = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
-        .await?
-        .ok_or(Fallback("wiki_pages#index account flag target"))?;
+    let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
+        .await?;
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }
@@ -329,9 +328,8 @@ async fn group_page_inner(
     if !edit && !has("read") {
         return Err(Fallback("wiki_pages#show not authorized"));
     }
-    let acct = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
-        .await?
-        .ok_or(Fallback("wiki_pages#show account flag target"))?;
+    let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
+        .await?;
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }
@@ -773,9 +771,8 @@ async fn group_front_page_inner(
     if pg.assignment_id.is_some() || pg.only_visible_to_overrides || pg.could_be_locked == Some(true) {
         return Err(Fallback("wiki_pages#front_page group visibility"));
     }
-    let acct = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
-        .await?
-        .ok_or(Fallback("wiki_pages#front_page account flag target"))?;
+    let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
+        .await?;
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }
@@ -995,9 +992,8 @@ async fn group_revisions_inner(
     if !can_rev {
         return Err(Fallback("wiki_pages#revisions group not authorized"));
     }
-    let acct = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
-        .await?
-        .ok_or(Fallback("wiki_pages#revisions account flag target"))?;
+    let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
+        .await?;
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }

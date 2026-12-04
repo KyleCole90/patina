@@ -161,19 +161,19 @@ fn flag_env<'a>(req: &'a Req, shell: &'a Shell) -> FlagEnv<'a> {
 async fn load_account_target(fenv: &FlagEnv<'_>, id: i64) -> Result<Target, Fallback> {
     Target::account(fenv, id)
         .await
-        .map_err(|_| Fallback("feature flag target load error"))
+        .map_err(crate::api::raised::db_err)
 }
 
 async fn flag_on_target(fenv: &FlagEnv<'_>, target: &Target, name: &str) -> Result<bool, Fallback> {
     fenv.feature_enabled(target, name)
         .await
-        .map_err(|_| Fallback("feature flag query error"))
+        .map_err(crate::api::raised::db_err)
 }
 
 async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, name: &str) -> Result<bool, Fallback> {
     let Some(target) = Target::load(fenv, target_ref)
         .await
-        .map_err(|_| Fallback("feature flag query error"))?
+        .map_err(crate::api::raised::db_err)?
     else {
         return Ok(false);
     };

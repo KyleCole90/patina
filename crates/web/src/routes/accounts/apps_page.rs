@@ -55,7 +55,7 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let target = Target::account(&fenv, account_id).await.map_err(|_| Fallback("apps flag target"))?;
+    let target = Target::account(&fenv, account_id).await.map_err(crate::api::raised::db_err)?;
     let mut flags = Map::new();
     for name in [
         "lti_usage_premium",

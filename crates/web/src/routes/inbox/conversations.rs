@@ -533,15 +533,13 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         domain_root_account_id: Some(root.id),
         local: call.ctx.app.test_mode,
     };
-    let sa_target = Target::load(&fenv, ContextRef::Account(site_admin))
-        .await?
-        .ok_or(Fallback("site_admin flag target"))?;
+    let sa_target = Target::existing(&fenv, ContextRef::Account(site_admin))
+        .await?;
     if fenv.feature_enabled(&sa_target, "inbox_settings").await? {
         return Err(Fallback("inbox_settings feature flag (OOO auto-response)"));
     }
-    let root_target = Target::load(&fenv, ContextRef::Account(root.id))
-        .await?
-        .ok_or(Fallback("root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(root.id))
+        .await?;
     if fenv.feature_enabled(&root_target, "restrict_student_access").await? {
         return Err(Fallback("restrict_student_access feature flag"));
     }
@@ -1205,15 +1203,13 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         domain_root_account_id: Some(root.id),
         local: call.ctx.app.test_mode,
     };
-    let sa_target = Target::load(&fenv, ContextRef::Account(site_admin))
-        .await?
-        .ok_or(Fallback("site_admin flag target"))?;
+    let sa_target = Target::existing(&fenv, ContextRef::Account(site_admin))
+        .await?;
     if fenv.feature_enabled(&sa_target, "inbox_settings").await? {
         return Err(Fallback("inbox_settings feature flag (OOO auto-response)"));
     }
-    let root_target = Target::load(&fenv, ContextRef::Account(root.id))
-        .await?
-        .ok_or(Fallback("root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(root.id))
+        .await?;
     if fenv.feature_enabled(&root_target, "restrict_student_access").await? {
         return Err(Fallback("restrict_student_access feature flag"));
     }

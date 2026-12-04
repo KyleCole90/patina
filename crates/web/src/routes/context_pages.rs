@@ -125,7 +125,7 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
             domain_root_account_id: Some(shell.root.id),
             local: req.ctx.app.test_mode,
         };
-        let target = canvas_flags::Target::account(&fenv, shell.site_admin).await.map_err(|_| Fallback("flag target"))?;
+        let target = canvas_flags::Target::account(&fenv, shell.site_admin).await.map_err(crate::api::raised::db_err)?;
         fenv.feature_enabled(&target, "modify_site_admin_developer_keys_permission").await.map_err(|e| match e {
             canvas_flags::EvalError::Unported(w) => Fallback(w),
             canvas_flags::EvalError::Db(_) => Fallback("database error"),

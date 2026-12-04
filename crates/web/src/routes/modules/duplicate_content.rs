@@ -280,9 +280,8 @@ async fn root_flag(call: &Call, root_account_id: i64, flag: &str) -> Result<bool
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let target = Target::load(&fenv, ContextRef::Account(root_account_id))
-        .await?
-        .ok_or(Fallback("feature flag target missing"))?;
+    let target = Target::existing(&fenv, ContextRef::Account(root_account_id))
+        .await?;
     Ok(fenv.feature_enabled(&target, flag).await?)
 }
 

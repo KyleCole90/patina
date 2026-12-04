@@ -153,14 +153,8 @@ pub async fn load_context(
             let raw = raw_id.unwrap_or_default();
             let id = match raw {
                 "self" => call.ctx.domain_root_account.id,
-                "site_admin" => canvas_db::accounts::special(pool, "site_admin")
-                    .await?
-                    .ok_or(Fallback("Account.site_admin creation"))?
-                    .id,
-                "default" => canvas_db::accounts::special(pool, "default")
-                    .await?
-                    .ok_or(Fallback("Account.default creation"))?
-                    .id,
+                "site_admin" => crate::site_admin::id(&call.ctx).await?,
+                "default" => crate::site_admin::default_id(&call.ctx).await?,
                 other => parse_id(other)?,
             };
             let Some(acct) = db::find_account(pool, id).await? else {

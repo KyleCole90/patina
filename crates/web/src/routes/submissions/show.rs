@@ -332,9 +332,8 @@ async fn submission_show_action(
         .params
         .get("force_classic")
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "t"));
-    let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(cid))
-        .await?
-        .ok_or(Fallback("submissions#show course flag target"))?;
+    let course_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Course(cid))
+        .await?;
     if !force_classic && env.feature_enabled(&course_target, "horizon_course").await? {
         return Err(Fallback("submissions#show canvas_career"));
     }

@@ -1372,14 +1372,8 @@ async fn account_users_index_action(
     let pool = call.ctx.app.db.default_pool();
     let account_id = match account_id_raw.as_str() {
         "self" => call.ctx.domain_root_account.id,
-        "site_admin" => canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("Account.site_admin missing"))?
-            .id,
-        "default" => canvas_db::accounts::special(pool, "default")
-            .await?
-            .ok_or(Fallback("Account.default missing"))?
-            .id,
+        "site_admin" => crate::site_admin::id(&call.ctx).await?,
+        "default" => crate::site_admin::default_id(&call.ctx).await?,
         other => parse_local_id(other)?,
     };
     let Some(acc) = canvas_db::accounts::find(pool, account_id).await? else {

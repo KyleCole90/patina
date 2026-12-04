@@ -658,9 +658,8 @@ pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &s
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("course flag target missing"))?;
+    let target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
     Ok(fenv.feature_enabled(&target, flag).await?)
 }
 

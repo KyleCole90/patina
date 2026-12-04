@@ -322,7 +322,7 @@ async fn help_links_action(call: Call, raw_account: String, lang: Option<String>
     };
     let acct_target = FlagTarget::account(&flag_env, account.id)
         .await
-        .map_err(|_| Fallback("help_links flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let ada = flag_env
         .feature_enabled(&acct_target, "ada_chatbot")
         .await
@@ -604,7 +604,7 @@ async fn reports_page(req: Req, account_raw: String, headers: axum::http::Header
     };
     let root_target = FlagTarget::account(&flag_env, root_id)
         .await
-        .map_err(|_| Fallback("accounts#reports flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let new_ui = flag_env
         .feature_enabled(&root_target, "new_account_reports_ui")
         .await

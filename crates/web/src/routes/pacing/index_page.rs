@@ -74,12 +74,10 @@ pub async fn course_pacing_page(mut req: Req, raw_course: String) -> Result<Resp
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("course flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course.account_id))
-        .await?
-        .ok_or(Fallback("account flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course.account_id))
+        .await?;
 
     // ConditionalRelease::Service.enabled_in_context?
     if fenv.feature_enabled(&course_target, "conditional_release").await? {

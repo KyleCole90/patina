@@ -528,13 +528,13 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     };
     let acct_target = Target::account(&env_flags, account_id)
         .await
-        .map_err(|_| Fallback("settings flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let root_target = Target::account(&env_flags, root_id)
         .await
-        .map_err(|_| Fallback("settings root flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let sa_target = Target::account(&env_flags, shell.site_admin)
         .await
-        .map_err(|_| Fallback("settings sa flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     let fe = |t: Target, name: &'static str| {
         let env_ref = &env_flags;

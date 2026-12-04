@@ -1040,14 +1040,14 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
 
     let root_target = Target::account(&fenv, root_id)
         .await
-        .map_err(|_| Fallback("profile#settings root flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     let user_acct_id = pseudonyms
         .first()
         .map(|p| p.account_id)
         .unwrap_or(facts.default_account.0);
     let user_acct_target = Target::account(&fenv, user_acct_id)
         .await
-        .map_err(|_| Fallback("profile#settings user acct flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     let fe = |t: Target, flag: &'static str| {
         let env_ref = &fenv;

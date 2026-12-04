@@ -84,10 +84,7 @@ struct Env<'a> {
 impl<'a> Env<'a> {
     async fn new(call: &'a Call) -> Result<Env<'a>, Fallback> {
         let pool = call.ctx.app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("Account.site_admin creation"))?
-            .id;
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
         Ok(Env { call, pool, site_admin, shard })
     }
@@ -106,10 +103,7 @@ impl<'a> Env<'a> {
         let id = match raw {
             "self" => self.call.ctx.domain_root_account.id,
             "site_admin" => self.site_admin,
-            "default" => match canvas_db::accounts::special(self.pool, "default").await? {
-                Some(a) => a.id,
-                None => return Err(Fallback("Account.default creation")),
-            },
+            "default" => crate::site_admin::default_id(&self.call.ctx).await?,
             raw => self.local_id(raw)?,
         };
         Ok(store::account(self.pool, id).await?.filter(|a| a.workflow_state != "deleted"))

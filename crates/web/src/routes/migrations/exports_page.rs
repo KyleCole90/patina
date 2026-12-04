@@ -41,9 +41,8 @@ async fn index_page(mut req: Req, raw_cid: String) -> Result<Response, Fallback>
         local: req.ctx.app.test_mode,
     };
     // `K5Mode`
-    let account = Target::load(&fenv, ContextRef::Account(course.account_id))
-        .await?
-        .ok_or(Fallback("content_exports#index flag target"))?;
+    let account = Target::existing(&fenv, ContextRef::Account(course.account_id))
+        .await?;
     if fenv.feature_enabled(&account, "canvas_for_elementary").await? {
         return Err(Fallback("content_exports#index k5 course"));
     }

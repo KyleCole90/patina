@@ -76,12 +76,10 @@ async fn inbox_index_page(mut req: Req, headers: axum::http::HeaderMap) -> Resul
         domain_root_account_id: Some(root_id),
         local: req.ctx.app.test_mode,
     };
-    let sa_target = Target::load(&fenv, ContextRef::Account(site_admin_id))
-        .await?
-        .ok_or(Fallback("site_admin flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(root_id))
-        .await?
-        .ok_or(Fallback("root flag target"))?;
+    let sa_target = Target::existing(&fenv, ContextRef::Account(site_admin_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(root_id))
+        .await?;
 
     let inbox_settings_ff = fenv.feature_enabled(&sa_target, "inbox_settings").await?;
     let apollo_caching = fenv.feature_enabled(&sa_target, "apollo_caching").await?;

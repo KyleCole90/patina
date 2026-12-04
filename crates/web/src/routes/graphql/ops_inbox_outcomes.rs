@@ -2807,7 +2807,7 @@ impl<'a> GqlPerm<'a> {
     async fn account_feature_enabled(&self, account_id: i64, flag: &str) -> Result<bool, Fallback> {
         let target = Target::account(&self.env, account_id)
             .await
-            .map_err(|_| Fallback("graphql: flag target error"))?;
+            .map_err(crate::api::raised::db_err)?;
         self.env
             .feature_enabled(&target, flag)
             .await
@@ -5534,7 +5534,7 @@ async fn get_address_book_recipients(
         };
         let sa_target = Target::account(&fenv, site_admin)
             .await
-            .map_err(|_| Fallback("graphql: flag target error"))?;
+            .map_err(crate::api::raised::db_err)?;
         let flag_on = fenv
             .feature_enabled(&sa_target, "inbox_sis_id_for_duplicates")
             .await

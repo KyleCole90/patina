@@ -324,7 +324,7 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
         domain_root_account_id: Some(root.id),
         local: ctx.app.test_mode,
     };
-    let target = Target::load(&env, ContextRef::Account(root.id)).await?.ok_or(Fallback("flag target"))?;
+    let target = Target::existing(&env, ContextRef::Account(root.id)).await?;
     let ada = env.feature_enabled(&target, "ada_chatbot").await?;
     let feedback = canvas_db::settings::get(pool, "show_feedback_link").await?.as_deref() == Some("true");
     let links = if has_custom {

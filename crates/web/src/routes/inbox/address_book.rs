@@ -168,9 +168,8 @@ impl AddressBook {
             domain_root_account_id: Some(call.ctx.domain_root_account.id),
             local: call.ctx.app.test_mode,
         };
-        let root_target = Target::load(&fenv, ContextRef::Account(call.ctx.domain_root_account.id))
-            .await?
-            .ok_or(Fallback("root flag target"))?;
+        let root_target = Target::existing(&fenv, ContextRef::Account(call.ctx.domain_root_account.id))
+            .await?;
         if fenv.feature_enabled(&root_target, "temporary_enrollments").await? {
             return Err(Fallback("temporary_enrollments feature flag"));
         }
@@ -1191,9 +1190,8 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
         domain_root_account_id: Some(root.id),
         local: call.ctx.app.test_mode,
     };
-    let root_target = Target::load(&fenv, ContextRef::Account(root.id))
-        .await?
-        .ok_or(Fallback("root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(root.id))
+        .await?;
     let restrict_student_access = fenv
         .feature_enabled(&root_target, "restrict_student_access")
         .await?;
@@ -2616,9 +2614,8 @@ pub(crate) async fn search_for_graphql(
         domain_root_account_id: Some(root.id),
         local: call.ctx.app.test_mode,
     };
-    let root_target = Target::load(&fenv, ContextRef::Account(root.id))
-        .await?
-        .ok_or(Fallback("graphql: root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(root.id))
+        .await?;
     let restrict_student_access = fenv
         .feature_enabled(&root_target, "restrict_student_access")
         .await?;

@@ -583,15 +583,11 @@ pub(self) async fn api_find_account(
     let row = match raw {
         "self" => store::account_by_id(pool, call.ctx.domain_root_account.id).await?,
         "site_admin" => {
-            let sa = canvas_db::accounts::special(pool, "site_admin")
-                .await?
-                .ok_or(Fallback("site_admin account"))?;
+            let sa = crate::site_admin::account(&call.ctx).await?;
             store::account_by_id(pool, sa.id).await?
         }
         "default" => {
-            let def = canvas_db::accounts::special(pool, "default")
-                .await?
-                .ok_or(Fallback("default account"))?;
+            let def = crate::site_admin::default_account(&call.ctx).await?;
             store::account_by_id(pool, def.id).await?
         }
         other => {

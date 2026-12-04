@@ -3159,13 +3159,7 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
                 })
                 .await
                 .map_err(db_err)?;
-            let Some(course_target) =
-                Target::load(&env, canvas_db::feature_flags::ContextRef::Course(rubric.context_id))
-                    .await
-                    .map_err(db_err)?
-            else {
-                return Err(Fallback("graphql: flag target missing"));
-            };
+            let course_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Course(rubric.context_id)).await.map_err(db_err)?;
             let enh = env
                 .feature_enabled(&course_target, "enhanced_rubrics")
                 .await

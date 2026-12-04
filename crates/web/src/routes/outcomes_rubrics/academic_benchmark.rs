@@ -38,9 +38,7 @@ async fn check_global_and_config(call: &Call) -> Result<Option<Response>, Fallba
         return Ok(Some(unauthorized(call)));
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin").await? else {
-        return Err(Fallback("Account.site_admin creation"));
-    };
+    let site_admin = crate::site_admin::account(&call.ctx).await?;
     let me = Some(UserId(login.user.id));
     let mut perm = Perm::load(
         call,

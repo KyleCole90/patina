@@ -809,10 +809,8 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
     let pool = req.ctx.app.db.default_pool();
     let aid = match raw_account.as_str() {
         "self" => shell.root.id,
-        "default" => canvas_db::accounts::special(pool, "default")
-            .await?
-            .ok_or(Fallback("Account.default missing"))?
-            .id,
+        "site_admin" => crate::site_admin::id(&req.ctx).await?,
+        "default" => crate::site_admin::default_id(&req.ctx).await?,
         raw => raw.parse::<i64>().map_err(|_| Fallback("non-numeric account id"))?,
     };
     let ctx = AccountShell::load(&req, &shell, aid, &["read_course_list"]).await?;
@@ -880,10 +878,7 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
     let aid = match raw_account.as_str() {
         "self" => call.ctx.domain_root_account.id,
         "site_admin" => site_admin_id,
-        "default" => canvas_db::accounts::special(pool, "default")
-            .await?
-            .ok_or(Fallback("Account.default missing"))?
-            .id,
+        "default" => crate::site_admin::default_id(&call.ctx).await?,
         raw => {
             let gid = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
             gid.0

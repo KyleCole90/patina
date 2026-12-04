@@ -120,15 +120,9 @@ async fn load_context<'a>(
     let raw = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
     let context = match (scope, raw) {
         (Scope::Account, "self") => ContextRef::Account(call.ctx.domain_root_account.id),
-        (Scope::Account, "site_admin") => match site_admin_id {
-            Some(id) => ContextRef::Account(id),
-            None => return Err(Fallback("Account.site_admin creation")),
-        },
+        (Scope::Account, "site_admin") => ContextRef::Account(crate::site_admin::id(&call.ctx).await?),
         (Scope::Account, "default") => {
-            match accounts::special(pool, "default").await? {
-                Some(a) => ContextRef::Account(a.id),
-                None => return Err(Fallback("Account.default creation")),
-            }
+            ContextRef::Account(crate::site_admin::default_id(&call.ctx).await?)
         }
         (Scope::User, "self") => ContextRef::User(user),
         (scope, raw) => {
@@ -372,9 +366,7 @@ async fn environment_inner(call: Call, mobile_ua: bool) -> Outcome {
     }
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
-    let Some(site_admin) = accounts::special(pool, "site_admin").await? else {
-        return Err(Fallback("Account.site_admin creation"));
-    };
+    let site_admin = crate::site_admin::account(&call.ctx).await?;
     let root_id = call.ctx.domain_root_account.id;
     let env = Env {
         pool,
@@ -383,12 +375,8 @@ async fn environment_inner(call: Call, mobile_ua: bool) -> Outcome {
         domain_root_account_id: Some(root_id),
         local: app.test_mode,
     };
-    let site_admin_target = Target::load(&env, ContextRef::Account(site_admin.id))
-        .await?
-        .ok_or(Fallback("Account.site_admin creation"))?;
-    let root_target = Target::load(&env, ContextRef::Account(root_id))
-        .await?
-        .ok_or(Fallback("root account missing"))?;
+    let site_admin_target = Target::account(&env, site_admin.id).await?;
+    let root_target = Target::account(&env, root_id).await?;
     let root_layout = accounts::layout(pool, root_id).await?;
     let survey_enabled = survey_notifications_enabled(
         root_layout.as_ref().and_then(|l| l.allowed_services.as_deref()),

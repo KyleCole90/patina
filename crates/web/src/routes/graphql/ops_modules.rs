@@ -1549,13 +1549,7 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
 
     let env = flag_env(&req.call).await?;
     let nq_enabled = {
-        let Some(course_target) =
-            Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
-                .await
-                .map_err(db_err)?
-        else {
-            return Err(Fallback("graphql: flag target missing"));
-        };
+        let course_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Course(course.id)).await.map_err(db_err)?;
         if env
             .feature_enabled(&course_target, "quizzes_next")
             .await
@@ -1726,7 +1720,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         Some(sa_id) => {
             let sa = Target::account(&env, sa_id)
                 .await
-                .map_err(|_| Fallback("graphql: site_admin flag target"))?;
+                .map_err(crate::api::raised::db_err)?;
             env.feature_enabled(&sa, "hide_zero_point_quizzes_option")
                 .await
                 .unwrap_or(false)
@@ -4146,13 +4140,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
             .collect();
 
     let pr_alloc_enabled = if !asgn_ids.is_empty() {
-        let Some(course_target) =
-            Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
-                .await
-                .map_err(db_err)?
-        else {
-            return Err(Fallback("graphql: flag target missing"));
-        };
+        let course_target = Target::existing(&env, canvas_db::feature_flags::ContextRef::Course(course.id)).await.map_err(db_err)?;
         env.feature_enabled(&course_target, "peer_review_allocation_and_grading")
             .await
             .unwrap_or(false)

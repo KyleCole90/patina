@@ -314,9 +314,8 @@ pub(super) async fn guard(
         if fenv.feature_enabled(course_target, "new_quizzes_native_experience").await? {
             return Err(Fallback("assignments#show quiz_lti native experience"));
         }
-        let site_admin = canvas_flags::Target::load(fenv, canvas_db::feature_flags::ContextRef::Account(shell.site_admin))
-            .await?
-            .ok_or(Fallback("assignments#show site_admin flag target"))?;
+        let site_admin = canvas_flags::Target::existing(fenv, canvas_db::feature_flags::ContextRef::Account(shell.site_admin))
+            .await?;
         if fenv.feature_enabled(&site_admin, "new_quizzes_navigation_updates").await? {
             // `show_student_view_button?` is false for a quiz tool
             return Err(Fallback("assignments#show quiz_lti navigation updates"));

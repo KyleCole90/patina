@@ -1591,7 +1591,7 @@ async fn feature_allowed_account(
 ) -> Result<bool, Fallback> {
     let target = canvas_flags::Target::account(&perm.env, account_id)
         .await
-        .map_err(|_| Fallback("flag target"))?;
+        .map_err(crate::api::raised::db_err)?;
     perm.env
         .feature_allowed(&target, flag)
         .await

@@ -153,18 +153,14 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("assignments#index course flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("assignments#index account flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("assignments#index root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("assignments#index site_admin flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
 
     let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
     let post_to_sis = post_grades_flag

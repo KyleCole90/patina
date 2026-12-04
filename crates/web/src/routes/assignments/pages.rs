@@ -643,9 +643,8 @@ async fn peer_reviews_inner(
     }
 
     let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("peer_reviews course flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
     let pr_alloc = fenv
         .feature_enabled(&course_target, "peer_review_allocation_and_grading")
         .await?;
@@ -676,9 +675,8 @@ async fn peer_reviews_inner(
         let course_env = penv::course_env(pool, course_id)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
-        let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-            .await?
-            .ok_or(Fallback("peer_reviews root flag target"))?;
+        let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+            .await?;
         let instui_nav = fenv.feature_enabled(&root_target, "instui_nav").await?;
         let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
             .await?;
@@ -1141,9 +1139,8 @@ async fn peer_reviews_classic(
     let course_env = penv::course_env(pool, course_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    let root_target = Target::load(fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("peer_reviews root flag target"))?;
+    let root_target = Target::existing(fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
     let instui_nav = fenv.feature_enabled(&root_target, "instui_nav").await?;
     let mut crumbs = vec![Crumb::link("Assignments", format!("/courses/{course_id}/assignments"))];
     if instui_nav {
@@ -1911,9 +1908,8 @@ async fn show_assignment_inner(
     .await?;
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("assignments#show course flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
 
     // `before_action :redirect_peer_review_sub_assignment`
     let pr_alloc = fenv
@@ -2094,15 +2090,12 @@ async fn show_assignment_inner(
         .ok_or(Fallback("assignments#show course meta"))?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("assignments#show root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("assignments#show site_admin flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("assignments#show account flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
 
     // Narrow fallbacks for unmodeled course/assignment features
     if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
@@ -4607,9 +4600,8 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("assignments#new root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
     let enh_edit = fenv
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
@@ -4687,9 +4679,8 @@ async fn edit_assignment_inner(
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("assignments#edit root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
     let enh_edit = fenv
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
@@ -4844,18 +4835,14 @@ async fn render_classic_edit_or_new(
     }
 
     let fenv = flag_env(req, shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("assignments#edit course flag target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("assignments#edit account flag target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("assignments#edit root flag target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("assignments#edit site_admin flag target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
     // `on_quizzes_page?` moves a quiz_lti #new to the Quizzes tab and crumbs
     if quiz_tool.is_some() && fenv.feature_enabled(&root_target, "newquizzes_on_quiz_page").await? {
         return Err(Fallback("assignments#new quiz_lti on quizzes page"));
@@ -5981,9 +5968,8 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         vec![]
     };
     let fenv = flag_env(&req, &shell);
-    let acct_target = Target::load(&fenv, ContextRef::Account(course.account_id))
-        .await?
-        .ok_or(Fallback("syllabus account flag target"))?;
+    let acct_target = Target::existing(&fenv, ContextRef::Account(course.account_id))
+        .await?;
     let versioning = fenv.feature_enabled(&acct_target, "syllabus_versioning").await?;
     // `syllabus_user_content`: `user_content(body, user:, is_public: false, location:)`
     let rendered_body: Option<String> = match body {
@@ -6344,9 +6330,8 @@ async fn rubric_inner(
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
-    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
-        .await?
-        .ok_or(Fallback("assignments#rubric root flag target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?;
     let non_scoring_rubrics = fenv
         .feature_enabled(&root_target, "non_scoring_rubrics")
         .await?;

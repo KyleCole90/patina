@@ -365,24 +365,8 @@ pub async fn resolve_account(
     let clean = strip_json_ext(raw);
     let id = match clean {
         "self" => ctx.domain_root_account.id,
-        "site_admin" => {
-            let Some(a) = canvas_db::accounts::special(pool, "site_admin")
-                .await
-                .map_err(|_| Fallback("db error"))?
-            else {
-                return Err(Fallback("Account.site_admin creation"));
-            };
-            a.id
-        }
-        "default" => {
-            let Some(a) = canvas_db::accounts::special(pool, "default")
-                .await
-                .map_err(|_| Fallback("db error"))?
-            else {
-                return Err(Fallback("Account.default creation"));
-            };
-            a.id
-        }
+        "site_admin" => crate::site_admin::id(ctx).await?,
+        "default" => crate::site_admin::default_id(ctx).await?,
         other => {
             if other.contains(':') {
                 return Err(Fallback("SIS/non-numeric account_id"));

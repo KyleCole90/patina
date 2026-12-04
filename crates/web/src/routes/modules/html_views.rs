@@ -156,10 +156,9 @@ async fn flag_enabled_on(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let target = FlagTarget::load(&fenv, ctx_ref)
+    let target = FlagTarget::existing(&fenv, ctx_ref)
         .await
-        .map_err(crate::routes::graphql::raised::db_err)?
-        .ok_or(Fallback("feature flag target missing"))?;
+        .map_err(crate::routes::graphql::raised::db_err)?;
     fenv.feature_enabled(&target, name)
         .await
         .map_err(crate::routes::graphql::raised::db_err)
