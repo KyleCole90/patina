@@ -270,8 +270,7 @@ pub(crate) async fn reorder_modules_action(
 
     for m in &existing {
         let pos = new_positions[&m.id];
-        let old_prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
-            .map_err(|_| Fallback("context_modules#reorder prerequisites yaml"))?;
+        let old_prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let filtered: Vec<mdb::Prerequisite> = old_prereqs
             .into_iter()
             .filter(|pre| {
@@ -733,8 +732,7 @@ pub(crate) async fn update_module_action(
     };
 
     // Prerequisites: the setter, then `validate_prerequisites` on save.
-    let old_prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-        .map_err(|_| Fallback("context_module prerequisites yaml"))?;
+    let old_prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let modules = mdb::not_deleted_module_names_positions(pool, course.id).await?;
     let names: HashMap<i64, Option<String>> =
         modules.iter().map(|(id, n, _)| (*id, n.clone())).collect();
@@ -767,8 +765,7 @@ pub(crate) async fn update_module_action(
         .collect();
 
     // Completion requirements: the setter, then `confirm_valid_requirements`.
-    let old_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("context_module completion_requirements yaml"))?;
+    let old_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let tags: HashMap<i64, ContentTagRow> = mdb::module_all_tags_ordered(pool, cm.id)
         .await?
         .into_iter()

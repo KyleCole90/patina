@@ -72,22 +72,19 @@ pub(crate) async fn context_module_action(
     if prog.workflow_state == "locked" {
         return Ok(());
     }
-    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let Some(req) = reqs
         .iter()
         .find(|r| r.id == tag_id && action.requirement_kinds().contains(&r.kind.as_str()))
     else {
         return Ok(());
     };
-    let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-        .map_err(|_| Fallback("progression requirements_met yaml"))?;
+    let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     if met.iter().any(|m| m.id == req.id && m.kind == req.kind) {
         return Ok(());
     }
     met.push(mdb::RequirementMet { id: req.id, kind: req.kind.clone(), min_score: None, min_percentage: None });
-    let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
-        .map_err(|_| Fallback("progression incomplete_requirements yaml"))?;
+    let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     // write-safety: outdated progression re-evaluated; Rails' rerun finds it current
     let updated = mdb::update_progression_requirements_outdated(
         pool,

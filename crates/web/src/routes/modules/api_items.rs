@@ -1081,8 +1081,7 @@ pub(crate) async fn destroy_tag_db(
 
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
     let cm = mods.into_iter().next().ok_or(Fallback("tag module missing"))?;
-    let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let before = reqs.len();
     reqs.retain(|r| r.id != tag.id);
     let new_reqs_yaml = (reqs.len() != before).then(|| mdb::dump_completion_requirements(&reqs));
@@ -1272,8 +1271,7 @@ async fn progression_item_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("progression completion_requirements yaml"))?;
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
 
     match action {
         ProgAction::MarkRead => {

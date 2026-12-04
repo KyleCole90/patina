@@ -1648,8 +1648,7 @@ async fn prerequisites_action(
             .filter(|m| m.position.unwrap_or(0) < cm.position.unwrap_or(0))
             .collect();
         prev_mods.reverse();
-        let mut prereq_ids: Vec<i64> = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-            .map_err(|_| Fallback("prerequisites yaml"))?
+        let mut prereq_ids: Vec<i64> = mdb::parse_prerequisites(cm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?
             .into_iter()
             .filter(|p| p.kind == "context_module")
             .map(|p| p.id)
@@ -1658,8 +1657,7 @@ async fn prerequisites_action(
         for m in prev_mods {
             if prereq_ids.contains(&m.id) {
                 valid_prev.push(m);
-                let mp = mdb::parse_prerequisites(m.prerequisites.as_deref())
-                    .map_err(|_| Fallback("prerequisites yaml"))?;
+                let mp = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
                 prereq_ids.extend(
                     mp.into_iter()
                         .filter(|p| p.kind == "context_module")
@@ -1714,10 +1712,8 @@ fn prereqs_needing_finishing(
     all_tags: &[mdb::ContentTagRow],
     before_tag: Option<&mdb::ContentTagRow>,
 ) -> Result<Vec<Value>, Fallback> {
-    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("completion_requirements yaml"))?;
-    let met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-        .map_err(|_| Fallback("requirements_met yaml"))?;
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+    let met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let cur_pos = prog.current_position.unwrap_or(0);
     let mut out = Vec::new();
     for tag in all_tags.iter().filter(|t| t.context_module_id == Some(cm.id)) {

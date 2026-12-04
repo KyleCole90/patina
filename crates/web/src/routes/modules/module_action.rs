@@ -164,8 +164,7 @@ async fn recalculate_module_progressions(ctx: ActionEnv<'_>, assignment_id: i64,
     let mut modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
     modules.sort_by_key(|m| (m.position.is_none(), m.position, m.id));
     for cm in &modules {
-        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let scored = reqs
             .iter()
             .any(|r| (r.kind == "min_score" || r.kind == "min_percentage") && tag_ids.contains(&r.id));
@@ -275,8 +274,7 @@ async fn update_for(
         return Ok(());
     }
     // `completion_requirement_for(action, tag)`
-    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let Some(req) = reqs.iter().find(|r| {
         r.id == tag_id
             && match r.kind.as_str() {
@@ -300,8 +298,7 @@ async fn update_for(
         },
         _ => true,
     };
-    let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-        .map_err(|_| Fallback("progression requirements_met yaml"))?;
+    let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let as_met = RequirementMet {
         id: req.id,
         kind: req.kind.clone(),

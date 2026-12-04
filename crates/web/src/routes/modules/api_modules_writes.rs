@@ -373,8 +373,7 @@ pub(super) async fn update_action(
     };
 
     // Prerequisites
-    let old_prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-        .map_err(|_| Fallback("context_module prerequisites yaml"))?;
+    let old_prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let existing_mods = mdb::not_deleted_module_names_positions(pool, course.id).await?;
     let names: HashMap<i64, Option<String>> = existing_mods
         .iter()
@@ -892,8 +891,7 @@ pub(super) async fn move_module_position(
         .collect();
     for m in &mods {
         let my_p = m.position.unwrap_or(0);
-        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
-            .map_err(|_| Fallback("context_module prerequisites yaml"))?;
+        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let filtered: Vec<Prerequisite> = prereqs
             .iter()
             .filter(|p| {

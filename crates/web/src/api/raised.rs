@@ -43,26 +43,31 @@ fn raised_in_rails_too(e: &canvas_db::Error) -> bool {
 
 /// `YAML.load` of a stored column, as Canvas's `SafeYAML` loads it.
 ///
-/// Where Psych raises too (a class Canvas doesn't permit), the request gets
-/// Rails' 500 and `ErrorReport`. YAML this decoder doesn't model goes to
-/// Rails; `canvas-core`'s `psych_diff` corpus shows every row Rails wrote in
-/// the slot DBs decodes, so that only happens to hand-made YAML.
+/// `canvas-core`'s `psych_diff` corpus shows every row Rails wrote in the
+/// slot DBs decodes to the value Psych gives. Anything else goes to Rails:
+/// where Psych raises too, Rails renders its own 500 page (Rust's after-write
+/// 500 has no HTML page), and before a write proxying is exact. After a write,
+/// map with `Fallback::after_write`, which reports Psych's class.
 pub fn yaml(raw: &str) -> Result<canvas_core::yaml::Value, Fallback> {
     canvas_core::yaml::decode(raw).map_err(yaml_err)
 }
 
 /// `.map_err(raised::yaml_err)` on [`canvas_core::yaml::decode`].
-pub fn yaml_err(e: canvas_core::yaml::Error) -> Fallback {
-    if e.raised_in_rails_too() {
-        Fallback::after_write(e)
-    } else {
-        Fallback(YAML_UNMODELED)
-    }
+pub fn yaml_err(_: canvas_core::yaml::Error) -> Fallback {
+    Fallback(YAML_FALLBACK)
 }
 
 /// `value.as_json` of a value [`yaml`] loaded (`canvas_core::yaml_json`).
 pub fn yaml_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
-    v.as_json().map_err(|_| Fallback(YAML_UNMODELED))
+    v.as_json().map_err(|_| Fallback(YAML_FALLBACK))
 }
 
-const YAML_UNMODELED: &str = "yaml the Rust decoder doesn't model";
+const YAML_FALLBACK: &str = "stored yaml Psych rejects or Rust doesn't model";
+
+/// `.map_err(raised::stored_yaml)` on the module YAML column parsers.
+pub fn stored_yaml(e: canvas_db::modules_rows::StoredYamlError) -> Fallback {
+    match e {
+        canvas_db::modules_rows::StoredYamlError::Yaml(e) => yaml_err(e),
+        canvas_db::modules_rows::StoredYamlError::Shape(_) => Fallback("module yaml shape"),
+    }
+}

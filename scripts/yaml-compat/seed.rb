@@ -1,0 +1,59 @@
+# frozen_string_literal: true
+
+# Seeds canvas_test_<SLOT> for yaml-compat gate 1: a course with a module
+# whose completion requirements and prerequisites are stored YAML, and a
+# student's progression. YAML_BAD plants YAML in those columns:
+#   disallowed - a class SafeYAML doesn't permit (Psych::DisallowedClass)
+#   unmodeled  - valid YAML the Rust decoder doesn't model (!!int)
+# Prints one JSON line of ids.
+require "json"
+
+conn = ActiveRecord::Base.connection
+tables = conn.tables - %w[schema_migrations ar_internal_metadata switchman_shards]
+non_empty = tables.select { |t| conn.select_value("SELECT 1 FROM #{conn.quote_table_name(t)} LIMIT 1") }
+conn.execute("TRUNCATE #{non_empty.map { |t| conn.quote_table_name(t) }.join(", ")} RESTART IDENTITY CASCADE") unless non_empty.empty?
+Rails.cache.clear
+Account.clear_special_account_cache!(force: true)
+Setting.reset_cache!
+RequestStore.clear!
+
+root = Account.default(force_create: true)
+Account.site_admin(force_create: true)
+root.update!(default_time_zone: "UTC")
+Account.clear_special_account_cache!(force: true)
+
+def make_user(root, name)
+  u = User.create!(name:, workflow_state: "registered")
+  p = u.pseudonyms.create!(account: root, unique_id: "#{name.downcase.tr(" ", ".")}@example.com", password: "password123", password_confirmation: "password123")
+  u.communication_channels.create!(path: p.unique_id, path_type: "email", workflow_state: "active")
+  [u, p]
+end
+
+teacher, teacher_p = make_user(root, "Teacher One")
+s1, s1_p = make_user(root, "Student One")
+_outsider, outsider_p = make_user(root, "Out Sider")
+
+course = root.courses.create!(name: "Yaml", workflow_state: "available")
+course.enroll_teacher(teacher, enrollment_state: "active")
+course.enroll_student(s1, enrollment_state: "active")
+
+a1 = course.assignments.create!(title: "A1", workflow_state: "published", points_possible: 10)
+page = course.wiki_pages.create!(title: "P1", body: "hi")
+m0 = course.context_modules.create!(name: "M0")
+m1 = course.context_modules.create!(name: "M1")
+t_a1 = m1.add_item(type: "assignment", id: a1.id)
+t_p = m1.add_item(type: "wiki_page", id: page.id)
+m1.update!(prerequisites: [{ id: m0.id, type: "context_module", name: "M0" }],
+           completion_requirements: [{ id: t_a1.id, type: "min_score", min_score: 5 },
+                                     { id: t_p.id, type: "must_view" }])
+m1.evaluate_for(s1)
+
+bad = { "disallowed" => "--- !ruby/object:Foo\na: 1\n", "unmodeled" => "--- !!int '12'\n" }[ENV["YAML_BAD"]]
+if bad
+  q = conn.quote(bad)
+  conn.execute("UPDATE #{ContextModule.quoted_table_name} SET completion_requirements = #{q}, prerequisites = #{q} WHERE id = #{m1.id}")
+  conn.execute("UPDATE #{ContextModuleProgression.quoted_table_name} SET requirements_met = #{q}, incomplete_requirements = #{q} WHERE context_module_id = #{m1.id}")
+end
+
+puts({ root: root.id, course: course.id, m0: m0.id, m1: m1.id, t_a1: t_a1.id, t_p: t_p.id, a1: a1.id,
+       page_url: page.url, teacher_p: teacher_p.id, s1_p: s1_p.id, outsider_p: outsider_p.id, s1: s1.id }.to_json)

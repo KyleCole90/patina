@@ -895,8 +895,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
 
     let mut edges = Vec::with_capacity(page.edges.len());
     for (idx, m) in page.edges {
-        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
-            .map_err(|_| Fallback("graphql: prerequisites yaml"))?;
+        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let prereq_vals: Vec<Value> = prereqs
             .into_iter()
             .map(|p| {
@@ -908,8 +907,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
             })
             .collect();
 
-        let reqs = mdb::parse_completion_requirements(m.completion_requirements.as_deref())
-            .map_err(|_| Fallback("graphql: completion_requirements yaml"))?;
+        let reqs = mdb::parse_completion_requirements(m.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let visible_set = visible_tag_ids_by_mod.get(&m.id);
         let req_vals: Vec<Value> = reqs
             .into_iter()
@@ -1053,8 +1051,7 @@ fn parse_prog_reqs(raw: Option<&str>) -> Result<Vec<Value>, Fallback> {
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = canvas_core::yaml::decode(text)
-        .map_err(|_| Fallback("graphql: progression requirements yaml"))?;
+    let val = crate::api::raised::yaml(text)?;
     let items = match val {
         canvas_core::yaml::Value::Nil => return Ok(vec![]),
         canvas_core::yaml::Value::Array(arr) => arr,

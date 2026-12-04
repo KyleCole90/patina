@@ -990,10 +990,8 @@ fn empty_module_redirect(
 
 /// Serializes `ContextModuleProgression#as_json` (`include_root_in_json = true`).
 fn progression_as_json(p: &ProgressionRow) -> Result<Value, Fallback> {
-    let reqs_met = mdb::parse_requirements_met(p.requirements_met.as_deref())
-        .map_err(|_| Fallback("progression requirements_met yaml"))?;
-    let inc_reqs = mdb::parse_incomplete_requirements(p.incomplete_requirements.as_deref())
-        .map_err(|_| Fallback("progression incomplete_requirements yaml"))?;
+    let reqs_met = mdb::parse_requirements_met(p.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+    let inc_reqs = mdb::parse_incomplete_requirements(p.incomplete_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
 
     let reqs_met_json: Vec<Value> = reqs_met
         .into_iter()
@@ -1113,8 +1111,7 @@ pub(super) fn content_tag_as_json(t: &mdb::ContentTagRow, quiz_lti: bool) -> Res
 }
 
 pub(super) fn context_module_as_json(cm: &mdb::ContextModuleRow) -> Result<Value, Fallback> {
-    let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-        .map_err(|_| Fallback("context_module prerequisites yaml"))?;
+    let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let prereqs_json: Vec<Value> = prereqs
         .into_iter()
         .map(|p| {
@@ -1127,8 +1124,7 @@ pub(super) fn context_module_as_json(cm: &mdb::ContextModuleRow) -> Result<Value
             Value::Object(m)
         })
         .collect();
-    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("context_module completion_requirements yaml"))?;
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let reqs_json: Vec<Value> = reqs
         .into_iter()
         .map(|r| {

@@ -800,8 +800,7 @@ pub(super) fn render_items_html(
     items: &[ContentTagRow],
     total_items: usize,
 ) -> Result<String, Fallback> {
-    let comp_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let comp_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let mut out = String::with_capacity(items.len() * 2048 + 128);
     let manageable = if fc.can_view { "manageable" } else { "" };
     let _ = write!(
@@ -822,8 +821,7 @@ fn render_prerequisites_message(
     cm: Option<&ContextModuleRow>,
 ) -> Result<(), Fallback> {
     let mut prereqs: Vec<Prerequisite> = if let Some(m) = cm {
-        let raw = mdb::parse_prerequisites(m.prerequisites.as_deref())
-            .map_err(|_| Fallback("prerequisites yaml"))?;
+        let raw = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let name_map = if fc.can_view {
             &fc.data.not_deleted_mod_names
         } else {
@@ -883,8 +881,7 @@ pub(super) fn render_context_module_next(
     items: &[ContentTagRow],
 ) -> Result<(), Fallback> {
     let comp_reqs = match cm {
-        Some(m) => mdb::parse_completion_requirements(m.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?,
+        Some(m) => mdb::parse_completion_requirements(m.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?,
         None => vec![],
     };
     let had_data = !items.is_empty();

@@ -949,8 +949,7 @@ pub(super) async fn update_action(
             .into_iter()
             .next()
             .ok_or(Fallback("old module missing"))?;
-        let mut old_reqs = mdb::parse_completion_requirements(old_cm.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let mut old_reqs = mdb::parse_completion_requirements(old_cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         if let Some(pos) = old_reqs.iter().position(|r| r.id == tag.id) {
             let moved = old_reqs.remove(pos);
             let dumped = mdb::dump_completion_requirements(&old_reqs);
@@ -1225,8 +1224,7 @@ async fn apply_comp_req_conn(
         .into_iter()
         .next()
         .ok_or(Fallback("module missing for comp_req"))?;
-    let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     reqs.retain(|r| r.id != tag_id);
     if let CompReqOp::Set {
         kind,

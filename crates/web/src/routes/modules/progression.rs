@@ -117,17 +117,14 @@ fn evaluate_progression<'a>(
         prog.evaluated_at = Some(now);
         prog.current = Some(true);
 
-        let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-            .map_err(|_| Fallback("progression requirements_met yaml"))?;
-        let mut inc_reqs = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
-            .map_err(|_| Fallback("progression incomplete_requirements yaml"))?;
+        let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+        let mut inc_reqs = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
 
         // 1. check_prerequisites
         let unlocked = check_prerequisites(pool, perm, course, cm, &mut prog, uid, now).await?;
 
         // 2. evaluate_requirements_met
-        let comp_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let comp_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
 
         let mut cached_tags: Option<Vec<ContentTagRow>> = None;
         if unlocked {
@@ -244,8 +241,7 @@ async fn check_prerequisites(
         return Ok(false);
     }
     if prog.workflow_state == "locked" {
-        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-            .map_err(|_| Fallback("prerequisites yaml"))?;
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         if prereqs.is_empty() {
             prog.workflow_state = "unlocked".into();
         } else {
@@ -312,8 +308,7 @@ async fn trigger_dependent_reevaluation(
         if m.id == cm.id || dependent_module_to_skip == Some(m.id) {
             continue;
         }
-        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
-            .map_err(|_| Fallback("prerequisites yaml"))?;
+        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let is_prereq = prereqs
             .iter()
             .any(|p| p.kind == "context_module" && p.id == cm.id);
@@ -913,10 +908,8 @@ async fn tag_locks(
         if !cm.active() || (pending && !include_pending) {
             continue;
         }
-        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
-            .map_err(|_| Fallback("prerequisites yaml"))?;
-        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         if !pending && prereqs.is_empty() && (reqs.is_empty() || cm.require_sequential_progress != Some(true)) {
             out.insert(t.tag_id, false);
             break;
@@ -1030,13 +1023,11 @@ pub(crate) async fn read_action(
         if prog.workflow_state == "locked" {
             continue;
         }
-        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         if !reqs.iter().any(|r| r.id == t.tag_id && r.kind == "must_view") {
             continue;
         }
-        let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-            .map_err(|_| Fallback("requirements_met yaml"))?;
+        let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         if met.iter().any(|r| r.id == t.tag_id && r.kind == "must_view") {
             continue;
         }
@@ -1046,8 +1037,7 @@ pub(crate) async fn read_action(
             min_score: None,
             min_percentage: None,
         });
-        let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
-            .map_err(|_| Fallback("incomplete_requirements yaml"))?;
+        let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         // write-safety: outdated progression re-evaluated; Rails' rerun finds it current
         let updated = mdb::update_progression_requirements_outdated(
             pool,

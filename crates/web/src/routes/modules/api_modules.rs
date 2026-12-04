@@ -157,8 +157,7 @@ async fn relock_action(
             if to_relock.contains(&m.id) {
                 continue;
             }
-            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
-                .map_err(|_| Fallback("relock prerequisites yaml"))?;
+            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
             if prereqs
                 .iter()
                 .any(|p| p.kind == "context_module" && p.id == cur)
@@ -663,8 +662,7 @@ pub(crate) async fn destroy_module_db(
     if call.ctx.app.test_mode {
         let downstreams = mdb::downstream_modules(&mut tx, course.id, cm.position.unwrap_or(0)).await?;
         for dm in downstreams {
-            let mut prereqs = mdb::parse_prerequisites(dm.prerequisites.as_deref())
-                .map_err(|_| Fallback("downstream prerequisites yaml"))?;
+            let mut prereqs = mdb::parse_prerequisites(dm.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
             let before_len = prereqs.len();
             prereqs.retain(|p| !(p.kind == "context_module" && p.id == cm.id));
             if prereqs.len() != before_len {

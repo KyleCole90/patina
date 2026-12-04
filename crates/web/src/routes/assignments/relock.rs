@@ -45,7 +45,7 @@ pub(super) async fn apply(call: &Call, course_id: i64, mods: &[i64], student_ids
         // `context.context_modules.each { |mod| mod.relock_progressions if is_prerequisite_for?(mod) }`, depth first
         let mut next = Vec::new();
         for m in &all {
-            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(|_| Fallback("override relock prerequisites"))?;
+            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref()).map_err(crate::api::raised::stored_yaml)?;
             if prereqs.iter().any(|p| p.kind == "context_module" && p.id == id) {
                 next.push(m.id);
             }

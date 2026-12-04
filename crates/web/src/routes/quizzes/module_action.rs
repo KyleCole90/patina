@@ -136,8 +136,7 @@ pub(super) async fn run(
             continue;
         }
         // `completion_requirement_for(action, tag)`
-        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
-            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let Some(req) = reqs.iter().find(|r| {
             r.id == tag_id
                 && match r.kind.as_str() {
@@ -164,8 +163,7 @@ pub(super) async fn run(
             },
             _ => true,
         };
-        let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
-            .map_err(|_| Fallback("progression requirements_met yaml"))?;
+        let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref()).map_err(crate::api::raised::stored_yaml)?;
         let as_met = RequirementMet {
             id: req.id,
             kind: req.kind.clone(),
