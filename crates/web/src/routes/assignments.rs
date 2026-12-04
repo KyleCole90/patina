@@ -68,6 +68,7 @@ use super::ported;
 use crate::api::{self, Call, Fallback, Page, Param, Params};
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
+use crate::routes::calendar::tz::CalTz;
 
 /// A version yaml load before any write: a shape the loader can't version
 /// hands the request to Rails. After a write, use [`Fallback::after_write`].
@@ -579,6 +580,47 @@ pub(super) fn param_to_i32(p: &Param) -> Option<i32> {
     p.text()?.trim().parse::<i32>().ok()
 }
 
+/// `Time.zone` for an assignment write (`set_time_zone`: the user's zone, else
+/// the root account's default; the course's zone does not enter) and its
+/// `Time.zone.name` through `rails_preferred_zone`.
+pub(super) async fn assignment_zone(call: &Call) -> Result<(CalTz, String), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let user_tz = match call.ctx.login.as_ref() {
+        Some(l) => canvas_db::users::profile(pool, l.user.id).await?.and_then(|u| u.time_zone),
+        None => None,
+    };
+    let request_tz = match user_tz {
+        Some(tz) => Some(tz),
+        None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.default_time_zone),
+    };
+    let zone = CalTz::resolve(request_tz.as_deref())?;
+    let name = match request_tz.as_deref() {
+        _ if zone.is_utc() => "UTC".to_string(),
+        Some(tz) if tz.contains('/') => crate::routes::calendar::tz::rails_preferred_name(&zone.iana),
+        Some(tz) => tz.to_string(),
+        None => "UTC".to_string(),
+    };
+    Ok((zone, name))
+}
+
+/// An API date param: `Api::ISO8601_REGEX` (offset optional), then the
+/// attribute cast, `Time.zone.parse`, to the nanosecond as Ruby holds it.
+/// `None` when either refuses it.
+pub(super) fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    static ISO: OnceLock<regex::Regex> = OnceLock::new();
+    let iso = ISO.get_or_init(|| {
+        regex::Regex::new(
+            r"^[0-9]{4}-(1[0-2]|0[1-9])-(3[0-1]|0[1-9]|[1-2][0-9])T(2[0-3]|[0-1][0-9]):[0-5][0-9]:(60|[0-5][0-9])(\.[0-9]+)?(Z|[+-](2[0-3]|[0-1][0-9]):[0-5][0-9])?$",
+        )
+        .expect("ISO8601_REGEX")
+    });
+    // Ruby's `^`/`$` anchor lines; a multi-line value is left to Rails
+    if raw.contains('\n') || !iso.is_match(raw) {
+        return None;
+    }
+    crate::time_parse::zone_parse(zone, raw, now).ok().flatten()
+}
+
 pub(super) fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
     let s = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
@@ -610,6 +652,21 @@ pub(super) fn fancy_midnight(dt: NaiveDateTime) -> NaiveDateTime {
     } else {
         dt
     }
+}
+
+/// [`fancy_midnight`] as Ruby holds it until the save: `end_of_day` to the
+/// nanosecond. Versions record this value; the column keeps [`micros`] of it.
+pub(super) fn fancy_midnight_mem(dt: NaiveDateTime) -> NaiveDateTime {
+    if dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0 {
+        dt.date().and_hms_nano_opt(23, 59, 59, 999_999_999).unwrap_or(dt)
+    } else {
+        dt
+    }
+}
+
+/// A datetime column's precision: truncated to the microsecond.
+pub(super) fn micros(dt: NaiveDateTime) -> NaiveDateTime {
+    dt.with_nanosecond(dt.nanosecond() / 1000 * 1000).unwrap_or(dt)
 }
 
 /// `AbstractAssignment.all_day_interpretation` in UTC.

@@ -954,6 +954,7 @@ pub struct UpdateAssignmentRow<'a> {
 }
 
 /// Update an existing assignment row (simple case, no submissions/submittables/overrides).
+/// Like `save`, an update that changes no column leaves `updated_at` alone.
 pub async fn update_assignment(
     pool: &PgPool,
     input: &UpdateAssignmentRow<'_>,
@@ -972,7 +973,18 @@ pub async fn update_assignment(
            grade_group_students_individually = $26, allowed_attempts = $27, \
            allowed_extensions = $28, important_dates = $29, sis_source_id = $30, \
            integration_id = $31, integration_data = $32, \
-           time_zone_edited = COALESCE($33, time_zone_edited), updated_at = $34 \
+           time_zone_edited = COALESCE($33, time_zone_edited), \
+           updated_at = CASE WHEN (assignment_group_id, title, description, position, points_possible, \
+             grading_type, grading_standard_id, submission_types, workflow_state, due_at, unlock_at, \
+             lock_at, all_day, all_day_date, only_visible_to_overrides, omit_from_final_grade, \
+             hide_in_gradebook, post_to_sis, peer_reviews, automatic_peer_reviews, peer_review_count, \
+             peer_reviews_due_at, intra_group_peer_reviews, anonymous_peer_reviews, group_category_id, \
+             grade_group_students_individually, allowed_attempts, allowed_extensions, important_dates, \
+             sis_source_id, integration_id, integration_data, time_zone_edited) \
+             IS DISTINCT FROM ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+             $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, \
+             COALESCE($33, time_zone_edited)) \
+             THEN $34 ELSE updated_at END \
          WHERE id = $35",
     )
     .bind(input.assignment_group_id)
@@ -6809,4 +6821,13 @@ pub async fn any_override_row(pool: &PgPool, assignment_id: i64) -> Result<bool,
         .bind(assignment_id)
         .fetch_one(pool)
         .await
+}
+
+/// `assignments.time_zone_edited`, the zone `infer_all_day` reads.
+pub async fn assignment_time_zone_edited(pool: &PgPool, assignment_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT time_zone_edited FROM assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
 }

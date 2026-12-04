@@ -97,4 +97,34 @@ def feeds(s):
                 out.append(Case(f"{name} {tag} {who}", path, who, "GET", h))
     return out
 
-SETS = {"cc": cc, "tt": tt, "feeds": feeds}
+ASG_DUE = ["2026-03-08T02:30:00", "2026-11-01T01:30:00", "2026-03-01T00:00:00", "2026-03-01T23:59:00",
+           "2026-03-08T07:00:00Z", "2026-03-08T07:00:00+05:30", "2026-03-08T07:00:00.123456789",
+           "2026-03-01", "2026-02-31T10:00:00", "garbage", ""]
+
+def asg(s):
+    out = []
+    for who, course, root in [("tutc", "c_ny", "root"), ("tden", "c_utc", "root"), ("tak", "c_ny", "root"),
+                              ("t2", "c_den", "root2")]:
+        h = {**JSON_H, "X-Canvas-Test-Domain-Root-Account": str(s[root])}
+        base = f"/api/v1/courses/{s[course]}/assignments"
+        for due in ASG_DUE:
+            form = {"assignment[name]": "New", "assignment[due_at]": due, "assignment[points_possible]": "3"}
+            out.append(Case(f"create due={due!r} {who} {course}", base, who, "POST", h, form, True))
+            out.append(Case(f"update a1 due={due!r} {who} {course}", f"{base}/{s[course + '_a1']}", who, "PUT", h,
+                            {"assignment[due_at]": due}, True))
+        form = {"assignment[lock_at]": "2026-03-20T00:00:00", "assignment[unlock_at]": "2026-02-01T00:00:00"}
+        out.append(Case(f"update a1 lock/unlock {who} {course}", f"{base}/{s[course + '_a1']}", who, "PUT", h, form, True))
+        out.append(Case(f"update a2 name {who} {course}", f"{base}/{s[course + '_a2']}", who, "PUT", h,
+                        {"assignment[name]": "Renamed"}, True))
+        out.append(Case(f"update a1 same name {who} {course}", f"{base}/{s[course + '_a1']}", who, "PUT", h,
+                        {"assignment[name]": "A1"}, True))
+        out.append(Case(f"update a2 same due {who} {course}", f"{base}/{s[course + '_a2']}", who, "PUT", h,
+                        {"assignment[due_at]": "2026-03-10T10:59:00Z"}, True))
+    h = {**JSON_H, "X-Canvas-Test-Domain-Root-Account": str(s["root"])}
+    base = f"/api/v1/courses/{s['c_ny']}/assignments"
+    for who in ["stu", None]:
+        out.append(Case(f"create {who}", base, who, "POST", h, {"assignment[name]": "X", "assignment[due_at]": "2026-03-01T00:00:00"}, True))
+        out.append(Case(f"update {who}", f"{base}/{s['c_ny_a1']}", who, "PUT", h, {"assignment[due_at]": "2026-03-01T00:00:00"}, True))
+    return out
+
+SETS = {"cc": cc, "tt": tt, "feeds": feeds, "asg": asg}

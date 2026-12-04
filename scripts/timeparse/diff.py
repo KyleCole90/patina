@@ -85,7 +85,8 @@ def norm(b):
     return re.sub(r'\s+', ' ', b).strip()
 
 def norm_body(ct, b):
-    s = norm(b)
+    # `secure_params` is a JWT over the random lti_context_id
+    s = re.sub(r'"secure_params":"[^"]*"', '"secure_params":"JWT"', UUID_RE.sub("UUID", norm(b)))
     if ct and "application/json" in ct:
         try:
             return json.dumps(json.loads(s), sort_keys=True, separators=(",", ":"))
@@ -101,7 +102,10 @@ def full_rows():
     """Every row of every table, as COPY lines, with masked columns:
     timestamps written at request time and ErrorReport's backtrace/env."""
     out = []
+    table = None
     for line in dump_db().decode("utf-8", "replace").splitlines():
+        if line.startswith("COPY "):
+            table = line.split()[1]
         if line.startswith("\\restrict") or line.startswith("\\unrestrict") or line.startswith("--") or line.startswith("SET ") or line.startswith("SELECT pg_catalog"):
             continue
         line = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", "TS", line) if NOW_MASK.search(line) else line
@@ -116,8 +120,18 @@ def full_rows():
             line = re.sub(r"session_id: [0-9a-f]{32}", "session_id: ", line)
             line = re.sub(r"hash: -?\d+", "hash: H", line)
             line = re.sub(r"hostname: '?[0-9a-f]+'?", "hostname: X", line)
+        # random per create: lti_context_id and other uuids
+        # (Psych quotes a uuid that reads as a number)
+        line = UUID_RE.sub("UUID", line).replace("'UUID'", "UUID")
+        if table == "public.submissions" and "\t" in line:
+            # Rails stamps the submissions a create builds with the real clock and a
+            # random anonymous_id; Rust with the request clock (not zone related)
+            line = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", "TS", line)
+            line = re.sub(r"\t[A-Za-z0-9]{5}\t", "\tANON\t", line)
         out.append(line)
     return sorted(out)
+
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 NOW_MASK = re.compile(time.strftime("%Y-%m-%d", time.gmtime()) + "|error_reports|backtrace")
 
