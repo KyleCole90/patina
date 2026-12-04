@@ -585,9 +585,6 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#settings global announcements"));

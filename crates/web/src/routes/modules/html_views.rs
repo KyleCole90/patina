@@ -334,9 +334,6 @@ async fn progressions_page(mut req: Req, raw_course: String) -> Result<Response,
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("progressions global announcements"));

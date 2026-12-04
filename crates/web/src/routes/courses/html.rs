@@ -160,9 +160,6 @@ async fn link_validator_page(mut req: Req, raw_course: String, headers: axum::ht
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = CourseShell::load_any_root(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
     let allowed = LINK_VALIDATOR_RIGHTS.iter().any(|r| ctx.can(r));
     if !allowed {

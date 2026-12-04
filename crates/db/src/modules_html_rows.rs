@@ -194,12 +194,13 @@ pub async fn progressions_visible_student_ids(
     .fetch_all(pool)
     .await?;
 
+    // `user_is_student?` leaves out the test student (no `include_fake_student`)
     let is_student: bool = sqlx::query_scalar(
         "SELECT EXISTS(
            SELECT 1 FROM public.enrollments
            WHERE course_id = $1
              AND user_id = $2
-             AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND type = 'StudentEnrollment'
              AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
          )",
     )

@@ -3167,9 +3167,6 @@ async fn confirm_action_page(mut req: Req, raw_course: String, headers: axum::ht
         Err(res) => return Ok(res),
     };
     let l = shell.locale.as_str();
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, CONFIRM_ACTION_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
@@ -3265,9 +3262,6 @@ async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http:
         Err(res) => return Ok(res),
     };
     let l = shell.locale.as_str();
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, PRIOR_USERS_RIGHTS).await?;
     // `authorized_action` with a list grants on any of them
     if !(ctx.can("manage_students") || ctx.can("allow_course_admin_actions") || ctx.can("read_prior_roster")) {
@@ -3366,9 +3360,6 @@ async fn course_user_services_page(mut req: Req, raw_course: String, headers: ax
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, &["read_roster"]).await?;
     if !ctx.can("read_roster") {
         return Err(Fallback("roster_user_services not authorized"));

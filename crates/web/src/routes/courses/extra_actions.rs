@@ -352,9 +352,6 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
         Err(res) => return Ok(res),
     };
     let l = shell.locale.as_str();
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, STATS_RIGHTS).await?;
     if !ctx.can("read_reports") {
         return Err(Fallback("statistics not authorized"));
@@ -1909,7 +1906,15 @@ async fn student_view_action(
         Err(res) => return Ok(res),
     };
     if call.ctx.login.is_none() {
-        if wants_json || !is_get {
+        // `render_unauthorized_action` as JSON: `set_no_cache_headers`
+        if wants_json {
+            let mut res = call.error(crate::api::ApiError::Unauthenticated);
+            let h = res.headers_mut();
+            h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+            h.remove(header::PRAGMA);
+            return Ok(res);
+        }
+        if !is_get {
             return Err(Fallback("courses#student_view unauthenticated"));
         }
         return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
@@ -1926,7 +1931,10 @@ async fn student_view_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "use_student_view"))
         .await?;
     if !allowed {
-        if wants_json || !is_get {
+        if wants_json {
+            return Ok(super::unauthorized(&call));
+        }
+        if !is_get {
             return Err(Fallback("courses#student_view unauthorized html"));
         }
         return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
@@ -2194,9 +2202,6 @@ async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum
         _ => return crate::page::error_pages::not_found_page(&req, &headers, None).await,
     };
     // write-safety-reset: the 404 above renders a page and writes no rows
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = crate::page::GroupShell::load(&req, &shell, gid, &["read_roster"]).await?;
     if !ctx.can("read_roster") {
         return Err(Fallback("roster_user_services not authorized"));
