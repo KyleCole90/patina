@@ -33,6 +33,11 @@ impl ActivitySlot {
         }
     }
 
+    /// The action never sets `@context_enrollment` (it skips `get_context`).
+    pub(crate) fn clear(&self) {
+        let _ = self.take();
+    }
+
     fn take(&self) -> Option<PendingActivity> {
         self.0.lock().ok().and_then(|mut guard| guard.take())
     }

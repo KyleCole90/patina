@@ -22,6 +22,10 @@ mod public_jwk;
 mod authorize;
 mod data_services;
 pub mod crypto;
+mod external_content;
+mod gates;
+mod service_gates;
+mod tools_ctx;
 mod external_tools;
 mod feature_flags;
 mod finished;
@@ -40,6 +44,7 @@ mod progress;
 pub mod settings;
 pub(crate) mod tool_finder;
 mod tool_settings;
+mod unregistered;
 mod web_index;
 
 use axum::Router;
@@ -60,6 +65,7 @@ use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(unregistered::routes())
         // LTI Apps (`lti/lti_apps`)
         .route(
             "/api/v1/courses/{course_id}/lti_apps/launch_definitions",
