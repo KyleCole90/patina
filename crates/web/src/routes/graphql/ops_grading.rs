@@ -2411,7 +2411,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.course_assignments_asset_reports_apollo {
                 Some(course_assignments_asset_reports(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "LtiAssetReportsForStudent" => {
@@ -2420,34 +2420,34 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.lti_asset_reports_for_student_apollo {
                 Some(lti_asset_reports_for_student(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GradebookOutcomesQuery" => Some(if req.doc_hash == h.gradebook_outcomes {
             gradebook_outcomes(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GradebookSubmissionsQuery" => Some(if req.doc_hash == h.gradebook_submissions {
             gradebook_submissions(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GradebookAssignmentsQuery" => Some(if req.doc_hash == h.gradebook_assignments {
             gradebook_assignments(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GradebookStudentQuery" => Some(if req.doc_hash == h.gradebook_student {
             gradebook_student(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GradebookSubmissionCommentsQuery" => {
             Some(if req.doc_hash == h.gradebook_submission_comments {
                 gradebook_submission_comments(req).await
             } else {
-                Err(Fallback("graphql: unrecognized query document"))
+                return None
             })
         }
         "GetPeerReviewConfiguration" => {
@@ -2456,7 +2456,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.peer_review_config_apollo {
                 Some(peer_review_configuration(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetAllocationRules" => {
@@ -2465,7 +2465,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.allocation_rules_apollo {
                 Some(allocation_rules(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetPeerReviewAssignment" => {
@@ -2474,7 +2474,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.peer_review_assignment_apollo {
                 Some(peer_review_assignment(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetReviewerSubmission" => {
@@ -2483,7 +2483,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.reviewer_submission_apollo {
                 Some(reviewer_submission(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetStudentSubmissionComments" => {
@@ -2492,7 +2492,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.student_submission_comments_apollo {
                 Some(student_submission_comments(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetGradeSummary" => {
@@ -2501,7 +2501,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.grade_summary_apollo {
                 Some(grade_summary(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "NextSubmission" => {
@@ -2510,13 +2510,13 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.next_submission_apollo {
                 Some(next_submission(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetAssignmentScheduledPost" => Some(if req.doc_hash == h.assignment_scheduled_post {
             assignment_scheduled_post(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetRubric" => {
             if req.doc_hash == h.get_rubric_plain {
@@ -2524,7 +2524,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.get_rubric_apollo {
                 Some(get_rubric(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "SpeedGraderLegacy_CommentBankItems" => {
@@ -2533,7 +2533,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.comment_bank_items_apollo {
                 Some(comment_bank_items(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "AccountGradingStatusQuery" => {
@@ -2542,7 +2542,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.account_grading_status_apollo {
                 Some(account_grading_status(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetAssignedStudents" => {
@@ -2551,7 +2551,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.assigned_students_apollo {
                 Some(assigned_students(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         _ => None,

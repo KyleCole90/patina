@@ -128,10 +128,12 @@ pub(crate) struct GqlRequest {
 
 pub(crate) async fn flag_env(call: &Call) -> Result<Env<'_>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-        .await
-        .map_err(|_| Fallback("graphql: site_admin lookup"))?
-        .map(|a| a.id);
+    // `Account.site_admin`: created on first use outside production, nil in it
+    let site_admin_id = match canvas_db::accounts::special(pool, "site_admin").await.map_err(raised::db_err)? {
+        Some(a) => Some(a.id),
+        None if call.ctx.app.test_mode => Some(crate::site_admin::id(&call.ctx).await?),
+        None => None,
+    };
     Ok(Env {
         pool,
         registry: &call.ctx.app.flags,
@@ -202,12 +204,11 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
     // document hash), then any other document over the fields those
     // documents resolve.
     match dispatch(&gql).await {
-        Err(Fallback(UNRECOGNIZED | UNPORTED)) => run_projection(gql).await,
+        Err(Fallback(UNPORTED)) => run_projection(gql).await,
         res => res,
     }
 }
 
-const UNRECOGNIZED: &str = "graphql: unrecognized query document";
 const UNPORTED: &str = "graphql: unported operation";
 
 /// A document no resolver knows: run it through the known document it is a

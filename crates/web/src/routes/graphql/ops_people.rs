@@ -19,6 +19,7 @@ use crate::policy_flags::PolicyFlags;
 use super::doc::doc_hash;
 use super::helpers::{data_response, opt_iso8601_utc, parse_relay_or_legacy_id};
 use super::{GqlRequest, Outcome, flag_env};
+use super::variables::required_variable;
 
 const DOC_COURSE_PEOPLE_PLAIN: &str = r#"
   query getCoursePeopleQuery(
@@ -202,7 +203,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     let raw_cid = match vars.get("courseId") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
-        _ => return Err(Fallback("graphql: getCoursePeopleQuery missing courseId")),
+        _ => return required_variable(req, "courseId"),
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_cid, "Course") else {
         let mut data = Map::new();

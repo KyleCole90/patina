@@ -3264,13 +3264,7 @@ async fn handle_update_learner_dashboard_tab_selection(
         .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
 
-    let mut prefs_pairs: Vec<(YVal, YVal)> = match user_row.preferences.as_deref() {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
-            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
-            _ => return Err(Fallback("graphql: unparseable prefs yaml")),
-        },
-        _ => Vec::new(),
-    };
+    let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_row.preferences.as_deref())?;
 
     // User#set_preference: the value goes to user_preference_values and the
     // preferences hash keeps an :external marker (saved only when it changes)
@@ -3419,13 +3413,7 @@ async fn handle_update_widget_dashboard_layout(
         .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
 
-    let mut prefs_pairs: Vec<(YVal, YVal)> = match user_row.preferences.as_deref() {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
-            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
-            _ => return Err(Fallback("graphql: unparseable prefs yaml")),
-        },
-        _ => Vec::new(),
-    };
+    let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_row.preferences.as_deref())?;
 
     let existing_val = get_pref_from_pairs(pool, req.user_id, &prefs_pairs, pref_key).await?;
     let mut config_pairs: Vec<(YVal, YVal)> = match existing_val {

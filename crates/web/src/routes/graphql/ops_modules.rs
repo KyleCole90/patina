@@ -4,7 +4,7 @@
 //!
 //! Each operation verifies BOTH `operationName` AND the SHA-256 of its
 //! normalized document before executing. Unrecognized query shapes fall back
-//! to Rails untouched (`Fallback("graphql: unrecognized query document")`).
+//! through to the executor (`exec`), or to Rails when it can't plan them.
 
 use super::variables::required_variable;
 use super::raised::db_err;
@@ -760,67 +760,67 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         "GetCourseTeacherQuery" => Some(if req.doc_hash == h.get_course_teacher {
             get_course_teacher(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetCourseName" => Some(if req.doc_hash == h.get_course_name {
             get_course_name(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetCourseFolders" => Some(if req.doc_hash == h.get_course_folders {
             get_course_folders(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetAssignmentGroupsQuery" => Some(if req.doc_hash == h.get_assignment_groups {
             get_assignment_groups(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetPagesQuery" => Some(if req.doc_hash == h.get_pages {
             get_pages(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetDiscussionsQuery" => Some(if req.doc_hash == h.get_discussions {
             get_discussions(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetFilesQuery" => Some(if req.doc_hash == h.get_files {
             get_files(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetQuizzesQuery" => Some(if req.doc_hash == h.get_quizzes {
             get_quizzes(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetAssignmentsQuery" => Some(if req.doc_hash == h.get_assignments {
             get_assignments(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetModulesQuery" => Some(if req.doc_hash == h.get_modules {
             get_modules(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetModuleItemTitlesQuery" => Some(if req.doc_hash == h.get_module_item_titles {
             get_module_item_titles(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "ReorderModuleItems" => Some(if req.doc_hash == h.reorder_module_items {
             reorder_module_items(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetModuleItemsQuery" => Some(if req.doc_hash == h.get_module_items {
             get_module_items(req).await
         } else {
-            Err(Fallback("graphql: unrecognized query document"))
+            return None
         }),
         "GetCourseModulesForPeerReviews" => {
             Some(if req.doc_hash == h.get_course_modules_for_peer_reviews_plain {
@@ -828,7 +828,7 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.get_course_modules_for_peer_reviews_apollo {
                 get_course_modules_for_peer_reviews(req, true).await
             } else {
-                Err(Fallback("graphql: unrecognized query document"))
+                return None
             })
         }
         _ => None,
@@ -2055,7 +2055,7 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
     else {
-        return Err(Fallback("graphql: missing module"));
+        return Err(super::helpers::missing_module());
     };
     if cm.context_type != "Course" || cm.workflow_state == "deleted" {
         return null_legacy_node(req, "legacyNode");
@@ -2973,7 +2973,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
     else {
-        return Err(Fallback("graphql: missing module"));
+        return Err(super::helpers::missing_module());
     };
     if cm.context_type != "Course" || cm.workflow_state == "deleted" {
         return null_legacy_node(req, "legacyNode");
@@ -3408,6 +3408,15 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let mut edges = Vec::with_capacity(page.edges.len());
 
     for (idx, t) in page.edges {
+        // with no content_id Rails answers the tag itself as the content
+        if t.content_id.is_none_or(|c| c == 0)
+            && matches!(
+                t.content_type.as_deref(),
+                Some("Attachment" | "WikiPage" | "Assignment" | "DiscussionTopic" | "Quizzes::Quiz")
+            )
+        {
+            return Err(Fallback("graphql: GetModuleItemsQuery item without content_id"));
+        }
         let content_val = match t.content_type.as_deref() {
             Some("ContextModuleSubHeader") => {
                 let mut m = Map::new();
@@ -3457,9 +3466,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                     Value::Null
                 }
             }
-            Some("Attachment") => {
+            Some("Attachment") => 'content: {
                 let Some(f) = t.content_id.and_then(|cid| files.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing file"));
+                    // a row deleted outright: the association loads nil
+                    break 'content Value::Null;
                 };
                 let can_unpub = !f.locked
                     && f.file_state.as_deref() == Some("available")
@@ -3520,9 +3530,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("graded".into(), Value::Bool(false));
                 Value::Object(m)
             }
-            Some("WikiPage") => {
+            Some("WikiPage") => 'content: {
                 let Some(wp) = t.content_id.and_then(|cid| wpages.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing page"));
+                    // a row deleted outright: the association loads nil
+                    break 'content Value::Null;
                 };
                 let mut m = Map::new();
                 m.insert("_id".into(), Value::String(wp.id.to_string()));
@@ -3549,9 +3560,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("graded".into(), Value::Bool(false));
                 Value::Object(m)
             }
-            Some("Assignment") => {
+            Some("Assignment") => 'content: {
                 let Some(a) = t.content_id.and_then(|cid| asgns.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing assignment"));
+                    // a row deleted outright: the association loads nil
+                    break 'content Value::Null;
                 };
                 let is_new_quiz =
                     a.quiz_lti && a.submission_types.as_deref() == Some("external_tool");
@@ -3638,9 +3650,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("submissionsConnection".into(), subs_conn);
                 Value::Object(m)
             }
-            Some("DiscussionTopic") => {
+            Some("DiscussionTopic") => 'content: {
                 let Some(d) = t.content_id.and_then(|cid| discs.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing discussion"));
+                    // a row deleted outright: the association loads nil
+                    break 'content Value::Null;
                 };
                 let linked_a = d.assignment_id.and_then(|aid| asgns.get(&aid));
                 let graded = linked_a.is_some();
@@ -3746,9 +3759,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("assignedToDates".into(), dates_val);
                 Value::Object(m)
             }
-            Some("Quizzes::Quiz") => {
+            Some("Quizzes::Quiz") => 'content: {
                 let Some(q) = t.content_id.and_then(|cid| quizzes.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing quiz"));
+                    // a row deleted outright: the association loads nil
+                    break 'content Value::Null;
                 };
                 let graded = matches!(
                     q.quiz_type.as_deref(),

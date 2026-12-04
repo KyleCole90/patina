@@ -90,8 +90,12 @@ fn named_type(t: &Value) -> Option<String> {
 }
 
 fn field_type(scope: &str, name: &str) -> Option<String> {
-    if name == "__typename" {
-        return Some("String".into());
+    match (scope, name) {
+        (_, "__typename") => return Some("String".into()),
+        // the introspection root fields every schema has on its query type
+        ("Query", "__type") => return Some("__Type".into()),
+        ("Query", "__schema") => return Some("__Schema".into()),
+        _ => {}
     }
     schema().get(scope)?.fields.get(name).cloned()
 }
@@ -397,6 +401,8 @@ fn flatten_op(doc: &ExecutableDocument, op_name: Option<&str>, vars: &Map<String
 enum Src {
     Key(String),
     Const(String),
+    /// No test told the value apart: the answer can't be reshaped.
+    Unknown,
 }
 
 enum Test {
@@ -404,6 +410,15 @@ enum Test {
     Typename(String, HashSet<String>),
     /// `obj` has `key`, which only a fragment on the condition selects.
     Has(String),
+}
+
+impl Test {
+    fn copy(&self) -> Test {
+        match self {
+            Test::Typename(k, set) => Test::Typename(k.clone(), set.clone()),
+            Test::Has(k) => Test::Has(k.clone()),
+        }
+    }
 }
 
 struct Group {
@@ -476,7 +491,30 @@ fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize
                 match &typename_key {
                     Some(k) => Src::Key(k.clone()),
                     None if schema().get(scope)?.object => Src::Const(scope.clone()),
-                    None => return no(|| format!("__typename of abstract {scope}")),
+                    None => {
+                        // An abstract field (`legacyNode`, `node`): the object
+                        // type whose fragment's own field is in the answer.
+                        let possible = &schema().get(scope)?.possible;
+                        let mut seen: Vec<&String> = Vec::new();
+                        for w in known.iter().filter(|w| w.conds.len() == 1) {
+                            let x = &w.conds[0];
+                            if seen.contains(&x)
+                                || !possible.contains(x)
+                                || !schema().get(x).is_some_and(|t| t.object)
+                                || !known.iter().filter(|o| o.key == w.key).all(|o| o.conds == w.conds)
+                            {
+                                continue;
+                            }
+                            seen.push(x);
+                            let mut t: Vec<Test> = tests.iter().map(Test::copy).collect();
+                            t.push(Test::Has(w.key.clone()));
+                            alts.push((t, Src::Const(x.clone())));
+                        }
+                        if seen.is_empty() {
+                            return no(|| format!("__typename of abstract {scope}"));
+                        }
+                        Src::Unknown
+                    }
                 }
             } else {
                 let k = known.iter().find(|k| {
@@ -654,6 +692,7 @@ fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String,
         }
         let v = match src {
             None => continue,
+            Some(Src::Unknown) => return Err(Miss("abstract typename")),
             Some(Src::Const(s)) => Value::String(s.clone()),
             Some(Src::Key(k)) => {
                 let v = obj.get(k).ok_or(Miss("missing key"))?;
@@ -793,6 +832,26 @@ mod tests {
         assert!(plan(q, "GetCourseName", &vars(), &known(), Some(Limits::DEFAULT)).is_some());
         let many = Limits { aliases: 0, ..Limits::DEFAULT };
         assert!(plan(q, "GetCourseName", &vars(), &known(), Some(many)).is_none());
+    }
+
+    #[test]
+    fn typename_of_an_abstract_field_from_a_witness() {
+        let q = "query GetCourseName($courseId: ID!) { legacyNode(_id: $courseId, type: Course) { __typename ... on Course { name } } }";
+        let p = plan(q, "GetCourseName", &vars(), &known(), None).expect("plan");
+        let want = json!({"data": {"legacyNode": {"__typename": "Course", "name": "Bio"}}});
+        assert_eq!(p.reshape(&answer()).unwrap().to_string(), want.to_string());
+        assert_eq!(p.reshape(&json!({"data": {"legacyNode": null}})).unwrap(), json!({"data": {"legacyNode": null}}));
+        // an object that isn't a Course: its type can't be told
+        assert!(p.reshape(&json!({"data": {"legacyNode": {}}})).is_err());
+    }
+
+    #[test]
+    fn introspection_root_fields() {
+        let k = "query P { __type(name: \"PreferredLanguageType\") { name enumValues { name description } } }";
+        let q = "query P { t: __type(name: \"PreferredLanguageType\") { enumValues { name } } }";
+        let p = plan(q, "P", &Map::new(), &[("h".into(), k.into())], None).expect("plan");
+        let ans = json!({"data": {"__type": {"name": "X", "enumValues": [{"name": "en", "description": "d"}]}}});
+        assert_eq!(p.reshape(&ans).unwrap(), json!({"data": {"t": {"enumValues": [{"name": "en"}]}}}));
     }
 
     #[test]

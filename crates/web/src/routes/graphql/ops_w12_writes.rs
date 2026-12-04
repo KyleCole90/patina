@@ -24,7 +24,9 @@ use crate::api::Fallback;
 use crate::routes::outcomes_rubrics::common::{ContextObj, Perm, scope_for_context};
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, parse_relay_or_legacy_id};
+use super::helpers::{
+    IdArg, data_response, encode_relay_id, field_invalid_input, id_arg, parse_relay_or_legacy_id, root_field_error,
+};
 use super::{GqlRequest, Outcome};
 
 const DOC_UPDATE_SUBMISSION_SCORE: &str = r#"
@@ -286,6 +288,26 @@ fn parse_id(raw: Option<&Value>, ty: &str) -> Result<Option<i64>, Fallback> {
         .map_err(|_| Fallback("graphql: SetOverrideScore bad id"))
 }
 
+/// An `ID` argument with `relay_or_legacy_id_prepare_func(ty)`: `Ok(None)`
+/// when absent, `Err(Ok(..))` for Rails' `Invalid input` on the field, and
+/// `Ok(Some(IdArg::Null))` for an id of another type (the prepare's
+/// `ExecutionError` is what the resolver then looks up).
+fn prepared_id(req: &GqlRequest, raw: Option<&Value>, ty: &str) -> Result<Option<IdArg>, Outcome> {
+    let s = match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(_) => return Err(Err(Fallback("graphql: SetOverrideScore id type"))),
+    };
+    match id_arg(&s, ty) {
+        Some(IdArg::InvalidInput) => Err(field_invalid_input(&req.raw_query, "setOverrideScore", &s)
+            .map(|b| req.call.json(b))
+            .ok_or(Fallback("graphql: error location"))),
+        Some(a) => Ok(Some(a)),
+        None => Err(Err(Fallback("graphql: SetOverrideScore id decodes to a non-numeric id"))),
+    }
+}
+
 async fn set_override_score(req: &GqlRequest) -> Outcome {
     let input = req
         .variables
@@ -294,19 +316,36 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
         .ok_or(Fallback("graphql: SetOverrideScore missing input"))?;
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let enrollment_id = parse_id(input.get("enrollmentId"), "Enrollment")?
-        .ok_or(Fallback("graphql: SetOverrideScore bad id"))?;
-    let grading_period_id = parse_id(input.get("gradingPeriodId"), "GradingPeriod")?;
+    let not_found = || root_field_error(req, "setOverrideScore", "not found");
+    let enrollment = match prepared_id(req, input.get("enrollmentId"), "Enrollment") {
+        Err(res) => return res,
+        Ok(a) => a,
+    };
+    let grading_period = match prepared_id(req, input.get("gradingPeriodId"), "GradingPeriod") {
+        Err(res) => return res,
+        Ok(a) => a,
+    };
+    let grading_period_id = match grading_period {
+        None => None,
+        Some(IdArg::Id(id)) => Some(id),
+        Some(_) => return Err(Fallback("graphql: SetOverrideScore gradingPeriodId of another type")),
+    };
+    // `Enrollment.active.find` of the prepare's error, or of nothing
+    let enrollment_id = match enrollment {
+        Some(IdArg::Id(id)) => id,
+        Some(_) => return not_found(),
+        None => return Err(Fallback("graphql: SetOverrideScore without enrollmentId")),
+    };
     let override_score = match input.get("overrideScore") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => Some(n.as_f64().ok_or(Fallback("graphql: SetOverrideScore score"))?),
         Some(_) => return Err(Fallback("graphql: SetOverrideScore score")),
     };
 
-    let requested = wdb::active_enrollment(pool, enrollment_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: SetOverrideScore not found"))?;
+    // `RecordNotFound` and `verify_authorized_action!` raise "not found"
+    let Some(requested) = wdb::active_enrollment(pool, enrollment_id).await.map_err(db_err)? else {
+        return not_found();
+    };
     if requested.enrollment_type != "StudentEnrollment" {
         return Err(Fallback("graphql: SetOverrideScore non-student enrollment"));
     }
@@ -343,20 +382,19 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
     let mut perm =
         Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_grades").await? {
-        return Err(Fallback("graphql: SetOverrideScore not found"));
+        return not_found();
     }
 
     let ids = wdb::active_student_enrollment_ids(pool, requested.course_id, requested.user_id)
         .await
         .map_err(db_err)?;
-    // Load every score first: a missing one raises before any write in Rails
-    // only for the enrollments before it, so refuse up front.
+    // Load every score first: a missing one raises "not found", which rolls
+    // back the scores Rails updated before it.
     let mut scores = Vec::with_capacity(ids.len());
     for id in &ids {
-        let score = wdb::find_score(pool, *id, grading_period_id)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback("graphql: SetOverrideScore score not found"))?;
+        let Some(score) = wdb::find_score(pool, *id, grading_period_id).await.map_err(db_err)? else {
+            return not_found();
+        };
         if score.root_account_id.is_none() {
             return Err(Fallback("graphql: SetOverrideScore score root account"));
         }
@@ -418,30 +456,33 @@ async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
     }
     let aid = parse_id(v.get("assignmentId"), "Assignment")?
         .ok_or(Fallback("graphql: PostAssignmentGrades bad id"))?;
-    let asg = wdb::assignment_brief(pool, aid)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: PostAssignmentGrades not found"))?;
+    // `RecordNotFound` and `verify_authorized_action!(assignment, :grade)`
+    let not_found = || root_field_error(req, "postAssignmentGrades", "not found");
+    let Some(asg) = wdb::assignment_brief(pool, aid).await.map_err(db_err)? else {
+        return not_found();
+    };
     if asg.assignment_type != "Assignment" || asg.context_type != "Course" {
         return Err(Fallback("graphql: PostAssignmentGrades assignment type"));
     }
-    if asg.moderated_grading == Some(true) && asg.grades_published_at.is_none() {
-        return Err(Fallback("graphql: PostAssignmentGrades grades not published"));
-    }
-    let course = ordb::find_course(pool, asg.context_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: PostAssignmentGrades not found"))?;
-    if !wdb::full_visibility_instructor(pool, course.id, req.user_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: PostAssignmentGrades visibility"));
-    }
+    let Some(course) = ordb::find_course(pool, asg.context_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: PostAssignmentGrades missing course"));
+    };
     let ctx = ContextObj::Course(course);
     let me = Some(UserId(req.user_id));
     let mut perm =
         Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_grades").await? {
-        return Err(Fallback("graphql: PostAssignmentGrades not found"));
+        return not_found();
     }
+    if asg.moderated_grading == Some(true) && asg.grades_published_at.is_none() {
+        let msg = "Assignments under moderation cannot be posted before grades are published";
+        return root_field_error(req, "postAssignmentGrades", msg);
+    }
+    let ContextObj::Course(course) = ctx else { unreachable!() };
+    if !wdb::full_visibility_instructor(pool, course.id, req.user_id).await.map_err(db_err)? {
+        return Err(Fallback("graphql: PostAssignmentGrades visibility"));
+    }
+    let ctx = ContextObj::Course(course);
     let ContextObj::Course(course) = ctx else { unreachable!() };
     let ids = wdb::postable_submission_ids(pool, asg.id, course.id).await.map_err(db_err)?;
 
@@ -641,7 +682,8 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: CreateAllocationRule feature flag"));
     }
     if !perm.context_grants(&ctx, me, "manage_assignments_add").await? {
-        return Err(Fallback("graphql: CreateAllocationRule not found"));
+        // `verify_authorized_action!(assignment, :create)`
+        return root_field_error(req, "createAllocationRule", "not found");
     }
     let ContextObj::Course(course) = ctx else { unreachable!() };
     let mut pairs = Vec::new();

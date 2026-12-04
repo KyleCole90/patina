@@ -988,7 +988,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
         .await
         .map_err(super::raised::db_err)?
     else {
-        return Err(Fallback("graphql: missing module"));
+        return Err(super::helpers::missing_module());
     };
     if cm.context_type != "Course" || cm.workflow_state == "deleted" {
         return Err(Fallback("graphql: non-course or deleted module"));

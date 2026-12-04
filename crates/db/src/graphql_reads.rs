@@ -407,8 +407,8 @@ pub async fn user_enrollments(
 pub async fn grading_standard(
     pool: &PgPool,
     id: i64,
-) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT title, data FROM public.grading_standards WHERE id = $1")
+) -> Result<Option<(Option<String>, Option<String>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as("SELECT title, data, version FROM public.grading_standards WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await

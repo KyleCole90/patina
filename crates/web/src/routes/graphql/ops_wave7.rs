@@ -1099,13 +1099,7 @@ async fn update_splitscreen(req: &GqlRequest, apollo: bool) -> Outcome {
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
-    let mut pairs: Vec<(YVal, YVal)> = match row.preferences.as_deref() {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
-            Ok(YVal::Hash(h)) => h,
-            _ => return Err(Fallback("graphql: unparseable prefs yaml")),
-        },
-        _ => Vec::new(),
-    };
+    let mut pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(row.preferences.as_deref())?;
     let key = "discussions_splitscreen_view";
     if pairs.iter().any(|(k, _)| matches!(k, YVal::Str(s) if s == key)) {
         return Err(Fallback("graphql: splitscreen string pref key"));

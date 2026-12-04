@@ -30,6 +30,7 @@ use super::doc::doc_hash;
 use super::helpers::{encode_relay_id, parse_relay_or_legacy_id, var_id};
 use super::helpers::{DEFAULT_MAX_PAGE_SIZE, data_response, iso8601_utc, opt_iso8601_utc, paginate_connection, var_str};
 use super::{GqlRequest, Outcome, flag_env};
+use super::variables::required_variable;
 
 const DOC_GET_ASSIGNMENTS: &str = include_str!("ops_reads/get_assignments.graphql");
 const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_overview.graphql");
@@ -312,40 +313,73 @@ fn plain_comment(c: Option<&str>) -> Result<Value, Fallback> {
     Ok(Value::String(c.to_string()))
 }
 
-fn grading_standard_json(title: Option<String>, data: Option<String>) -> Result<Value, Fallback> {
-    let data_val = match data.as_deref() {
-        None => Value::Null,
-        Some(raw) => {
-            let doc = crate::api::raised::yaml(raw)?;
-            let rows = doc
-                .as_array()
-                .ok_or(Fallback("graphql: grading standard YAML shape"))?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let pair = row
-                    .as_array()
-                    .filter(|p| p.len() == 2)
-                    .ok_or(Fallback("graphql: grading standard YAML shape"))?;
-                let name = pair[0]
-                    .as_str()
-                    .ok_or(Fallback("graphql: grading standard YAML shape"))?;
-                let v = match &pair[1] {
-                    Yaml::Int(n) => *n as f64,
-                    Yaml::Float(f) => *f,
-                    Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s)
-                        .map_err(|_| Fallback("graphql: grading standard bigdecimal"))?,
-                    _ => return Err(Fallback("graphql: grading standard YAML shape")),
-                };
-                if !v.is_finite() {
-                    return Err(Fallback("graphql: grading standard YAML shape"));
-                }
-                let mut m = Map::new();
-                m.insert("letterGrade".into(), Value::String(name.to_string()));
-                m.insert("baseValue".into(), json!(v));
-                out.push(Value::Object(m));
-            }
-            Value::Array(out)
+/// `GradingStandard#data` as `GradingStandardItem`s: a row written before
+/// version 2 is upgraded on read (`upgrade_data`, then `data=` rounds).
+fn grading_standard_json(title: Option<String>, data: Option<String>, version: Option<i32>) -> Result<Value, Fallback> {
+    let parsed = match data.as_deref() {
+        None => Yaml::Nil,
+        Some(raw) => crate::api::raised::yaml(raw)?,
+    };
+    // a Hash enumerates as [key, value] pairs, like the array Rails writes
+    let rows: Vec<(&Yaml, &Yaml)> = match &parsed {
+        Yaml::Nil => vec![],
+        Yaml::Array(rows) => rows
+            .iter()
+            .map(|r| match r.as_array() {
+                Some([name, value]) => Ok((name, value)),
+                _ => Err(Fallback("graphql: grading standard row shape")),
+            })
+            .collect::<Result<_, _>>()?,
+        Yaml::Hash(e) => e.iter().map(|(k, v)| (k, v)).collect(),
+        _ => return Err(Fallback("graphql: grading standard data shape")),
+    };
+    let number = |v: &Yaml| -> Result<Option<f64>, Fallback> {
+        let n = match v {
+            Yaml::Nil => return Ok(None),
+            Yaml::Int(n) => *n as f64,
+            Yaml::Float(f) => *f,
+            Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s).map_err(|_| Fallback("graphql: grading standard bigdecimal"))?,
+            _ => return Err(Fallback("graphql: grading standard value type")),
+        };
+        if !n.is_finite() {
+            return Err(Fallback("graphql: grading standard value type"));
         }
+        Ok(Some(n))
+    };
+    let mut values = rows.iter().map(|(_, v)| number(*v)).collect::<Result<Vec<_>, _>>()?;
+    let data_val = if matches!(parsed, Yaml::Nil) {
+        Value::Null
+    } else {
+        // `version`: `super || 1`
+        match version.unwrap_or(1) {
+            2 => {}
+            1 if matches!(parsed, Yaml::Array(_)) && !values.is_empty() && values.iter().all(Option::is_some) => {
+                // `data[i][1] = data[i + 1][1] + 0.01`, the last 0, then `round(4)`
+                for i in 0..values.len() - 1 {
+                    values[i] = values[i + 1].map(|n| n + 0.01);
+                }
+                *values.last_mut().unwrap() = Some(0.0);
+                for v in values.iter_mut().flatten() {
+                    *v = (*v * 10_000.0).round() / 10_000.0;
+                }
+            }
+            // `upgrade_data` raises: an unknown version, or nil arithmetic
+            _ => return Err(Fallback("graphql: grading standard version")),
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for ((name, _), v) in rows.iter().zip(values) {
+            let name = match name {
+                Yaml::Nil => Value::Null,
+                Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
+                Yaml::Int(n) => Value::String(n.to_string()),
+                _ => return Err(Fallback("graphql: grading standard name type")),
+            };
+            let mut m = Map::new();
+            m.insert("letterGrade".into(), name);
+            m.insert("baseValue".into(), v.map_or(Value::Null, |v| json!(v)));
+            out.push(Value::Object(m));
+        }
+        Value::Array(out)
     };
     let mut m = Map::new();
     m.insert("data".into(), data_val);
@@ -363,11 +397,11 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let Some(raw_course) = var_id_str(req, "courseID")? else {
-        return Err(Fallback("graphql: GetAssignments missing courseID"));
+        return required_variable(req, "courseID");
     };
     let course_id = legacy_id(&raw_course).ok_or(Fallback("graphql: GetAssignments non-numeric courseID"))?;
     let Some(raw_student) = var_id_str(req, "studentId")? else {
-        return Err(Fallback("graphql: GetAssignments missing studentId"));
+        return required_variable(req, "studentId");
     };
     let student_id = legacy_id(&raw_student).ok_or(Fallback("graphql: GetAssignments non-numeric studentId"))?;
     let gp_id = match var_id_str(req, "gradingPeriodID")? {
@@ -577,7 +611,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             None => Value::Null,
             Some(gsid) => match rdb::grading_standard(pool, gsid).await.map_err(db_err)? {
                 None => Value::Null,
-                Some((title, data)) => grading_standard_json(title, data)?,
+                Some((title, data, version)) => grading_standard_json(title, data, version)?,
             },
         };
 
@@ -1037,10 +1071,10 @@ mod scc_helpers {
 
 async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: StudentContextCard missing courseId"));
+        return required_variable(req, "courseId");
     };
     let Some(raw_sid) = var_id(&req.variables, "studentId") else {
-        return Err(Fallback("graphql: StudentContextCard missing studentId"));
+        return required_variable(req, "studentId");
     };
     let Ok(course_id) = parse_relay_or_legacy_id(&raw_cid, "Course") else {
         return Err(Fallback("graphql: StudentContextCard invalid courseId"));
@@ -1485,8 +1519,12 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let now = req.call.ctx.clock.now_naive();
-    let raw_aid = var_id_str(req, "assignmentLid")?.ok_or(Fallback("graphql: GetStudentAssignment missing assignmentLid"))?;
-    let raw_sid = var_id_str(req, "submissionID")?.ok_or(Fallback("graphql: GetStudentAssignment missing submissionID"))?;
+    let Some(raw_aid) = var_id_str(req, "assignmentLid")? else {
+        return required_variable(req, "assignmentLid");
+    };
+    let Some(raw_sid) = var_id_str(req, "submissionID")? else {
+        return required_variable(req, "submissionID");
+    };
     let aid = legacy_id(&raw_aid).ok_or(Fallback("graphql: GetStudentAssignment non-numeric assignmentLid"))?;
     let sid = decode_submission_id(&raw_sid).ok_or(Fallback("graphql: GetStudentAssignment submission id"))?;
 
@@ -2109,7 +2147,9 @@ async fn student_rubric(
 /// (`CourseOutcomeAlignmentStatsLoader`).
 async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
-    let raw = var_id_str(req, "id")?.ok_or(Fallback("graphql: GetCourseAlignmentStats missing id"))?;
+    let Some(raw) = var_id_str(req, "id")? else {
+        return required_variable(req, "id");
+    };
     let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetCourseAlignmentStats non-numeric id"))?;
     let Some(course) = gdb::find_course(pool, course_id).await.map_err(db_err)? else {
         let mut data = Map::new();
@@ -2183,7 +2223,9 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     if var_str(&req.variables, "searchQuery").is_some() {
         return Err(Fallback("graphql: SearchOutcomeAlignments search query"));
     }
-    let raw = var_id_str(req, "id")?.ok_or(Fallback("graphql: SearchOutcomeAlignments missing id"))?;
+    let Some(raw) = var_id_str(req, "id")? else {
+        return required_variable(req, "id");
+    };
     let group_id = legacy_id(&raw).ok_or(Fallback("graphql: SearchOutcomeAlignments non-numeric id"))?;
     if var_str(&req.variables, "outcomesContextType") != Some("Course") {
         return Err(Fallback("graphql: SearchOutcomeAlignments non-course context"));
@@ -2358,11 +2400,15 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
     use crate::routes::inbox::conversations::normalize_recipients;
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
-    let raw_uid = var_id_str(req, "userID")?.ok_or(Fallback("graphql: GetRecipientsObservers missing userID"))?;
+    let Some(raw_uid) = var_id_str(req, "userID")? else {
+        return required_variable(req, "userID");
+    };
     if legacy_id(&raw_uid) != Some(me) {
         return Err(Fallback("graphql: GetRecipientsObservers other user"));
     }
-    let context_code = var_str(&req.variables, "contextCode").ok_or(Fallback("graphql: GetRecipientsObservers missing contextCode"))?;
+    let Some(context_code) = var_str(&req.variables, "contextCode") else {
+        return required_variable(req, "contextCode");
+    };
     let recipients: Vec<String> = match req.variables.get("recipientIds") {
         Some(Value::Array(a)) => a
             .iter()
@@ -2371,11 +2417,7 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
         _ => return Err(Fallback("graphql: GetRecipientsObservers recipientIds")),
     };
     let after = var_str(&req.variables, "after");
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: site_admin lookup"))?
-        .id;
+    let site_admin = crate::site_admin::id(&req.call.ctx).await?;
 
     let course_id = context_code.strip_prefix("course_").and_then(legacy_id);
     let observers_val = match course_id {
@@ -2454,7 +2496,9 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     use canvas_db::inbox_store;
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
-    let raw_uid = var_id_str(req, "userID")?.ok_or(Fallback("graphql: ViewableSubmissions missing userID"))?;
+    let Some(raw_uid) = var_id_str(req, "userID")? else {
+        return required_variable(req, "userID");
+    };
     if legacy_id(&raw_uid) != Some(me) {
         return Err(Fallback("graphql: ViewableSubmissions other user"));
     }
@@ -2573,7 +2617,9 @@ async fn get_external_tools(req: &GqlRequest) -> Outcome {
     if var_str(&req.variables, "after").is_some() {
         return Err(Fallback("graphql: GetExternalToolsQuery after cursor"));
     }
-    let raw = var_id_str(req, "courseId")?.ok_or(Fallback("graphql: GetExternalToolsQuery missing courseId"))?;
+    let Some(raw) = var_id_str(req, "courseId")? else {
+        return required_variable(req, "courseId");
+    };
     let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetExternalToolsQuery non-numeric courseId"))?;
     let course = gdb::find_course(pool, course_id).await.map_err(db_err)?;
     let readable = match &course {
@@ -2930,7 +2976,9 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
         Some("asc") => false,
         _ => return Err(Fallback("graphql: GetInboxSubmissionComments sort order")),
     };
-    let raw = var_id_str(req, "submissionID")?.ok_or(Fallback("graphql: GetInboxSubmissionComments missing id"))?;
+    let Some(raw) = var_id_str(req, "submissionID")? else {
+        return required_variable(req, "submissionID");
+    };
     let sid = legacy_id(&raw).ok_or(Fallback("graphql: GetInboxSubmissionComments non-numeric id"))?;
     let Some(s) = rdb::viewable_submission_by_id(pool, sid).await.map_err(db_err)? else {
         let mut data = Map::new();

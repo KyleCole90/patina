@@ -37,6 +37,7 @@ use super::helpers::{
     parse_relay_or_legacy_id, var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome};
+use super::variables::required_variable;
 
 // ============================================================================
 // Canonical query documents (plain + Apollo `addTypename` variants)
@@ -2189,7 +2190,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.get_conversations_apollo {
                 Some(get_conversations(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetConversationMessagesQuery" => {
@@ -2198,9 +2199,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.get_conv_messages_apollo {
                 Some(get_conversation_messages(req, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "ReplyConversationQuery" => {
@@ -2209,7 +2208,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.reply_conv_apollo {
                 Some(reply_conversation(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "UpdateConversationParticipants" => {
@@ -2218,9 +2217,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.update_conv_parts_apollo {
                 Some(update_conversation_participants(req, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "GetUserInboxLabels" => {
@@ -2229,7 +2226,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.user_inbox_labels_apollo {
                 Some(get_user_inbox_labels(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "LearningOutcomesGroupQuery" => {
@@ -2242,9 +2239,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.outcomes_find_groups_apollo {
                 Some(learning_outcomes_find_groups(req, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "SearchGroupOutcomesQuery" => {
@@ -2253,9 +2248,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.search_group_outcomes_apollo {
                 Some(search_group_outcomes(req, true, false).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "GroupDetailWithSearchQuery" => {
@@ -2264,9 +2257,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.group_detail_search_apollo {
                 Some(search_group_outcomes(req, true, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "CourseRubricsQuery" => {
@@ -2275,7 +2266,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.course_rubrics_apollo {
                 Some(course_rubrics(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "SharedCourseRubricQuery" => {
@@ -2284,9 +2275,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.shared_course_rubric_apollo {
                 Some(shared_course_rubric(req, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "RubricQuery" => {
@@ -2295,7 +2284,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.rubric_preview_apollo {
                 Some(rubric_preview(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         "GetCourseProficiencyRatings" => {
@@ -2304,9 +2293,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.course_proficiency_apollo {
                 Some(get_course_proficiency_ratings(req, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "GetAddressBookRecipientsWithCommonCourses" => {
@@ -2319,9 +2306,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.addr_common_sis_apollo {
                 Some(get_address_book_recipients(req, true, true, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "GetInboxAddressBookRecipients" => {
@@ -2334,9 +2319,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.addr_apollo_sis {
                 Some(get_address_book_recipients(req, false, true, true).await)
             } else {
-                Some(Err(Fallback(
-                    "graphql: unrecognized query document",
-                )))
+                None
             }
         }
         "GetTotalRecipients" => {
@@ -2345,7 +2328,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.total_recipients_apollo {
                 Some(get_total_recipients(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: unrecognized query document")))
+                None
             }
         }
         _ => None,
@@ -2843,7 +2826,7 @@ impl<'a> GqlPerm<'a> {
 
 async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
-        return Err(Fallback("graphql: GetConversationsQuery missing userID"));
+        return required_variable(req, "userID");
     };
     let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
         return Err(Fallback("graphql: GetConversationsQuery non-numeric userID"));
@@ -3325,7 +3308,7 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
 
 async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_conv_id) = var_id(&req.variables, "conversationID") else {
-        return Err(Fallback("graphql: ReplyConversationQuery missing conversationID"));
+        return required_variable(req, "conversationID");
     };
     let Some(conv_id) = parse_legacy_id(&raw_conv_id) else {
         return Err(Fallback(
@@ -3672,7 +3655,7 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
 
 async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
-        return Err(Fallback("graphql: GetUserInboxLabels missing userID"));
+        return required_variable(req, "userID");
     };
     let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
         return Err(Fallback("graphql: GetUserInboxLabels non-numeric userID"));
@@ -3833,10 +3816,10 @@ pub(super) async fn authorize_outcome_group_read(
 /// Variant A: `ui/shared/outcomes/graphql/Management.js` `CHILD_GROUPS_QUERY`.
 async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: LearningOutcomesGroupQuery missing id"));
+        return required_variable(req, "id");
     };
     let Some(node_type) = var_str(&req.variables, "type") else {
-        return Err(Fallback("graphql: LearningOutcomesGroupQuery missing type"));
+        return required_variable(req, "type");
     };
     let Some(id) = parse_legacy_id(&raw_id) else {
         return Err(Fallback(
@@ -4227,7 +4210,7 @@ fn parse_outcome_criterion(data: Option<&str>) -> Result<ParsedOutcomeCriterion,
 
 async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: SearchGroupOutcomesQuery missing id"));
+        return required_variable(req, "id");
     };
     let Some(group_id) = parse_legacy_id(&raw_id) else {
         return Err(Fallback(
@@ -5015,7 +4998,7 @@ async fn load_course_if_readable(req: &GqlRequest, raw_course_id: &str) -> Resul
 
 async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: CourseRubricsQuery missing courseId"));
+        return required_variable(req, "courseId");
     };
     let Some(course) = load_course_if_readable(req, &raw_cid).await? else {
         return null_field(req, "course");
@@ -5142,11 +5125,9 @@ async fn check_rubric_update_right(
 }
 
 async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(raw_cid) = var_id(&req.variables, "courseId") else {
-        return Err(Fallback("graphql: SharedCourseRubricQuery missing courseId"));
-    };
-    let Some(raw_rid) = var_id(&req.variables, "rubricId") else {
-        return Err(Fallback("graphql: SharedCourseRubricQuery missing rubricId"));
+    let (Some(raw_cid), Some(raw_rid)) = (var_id(&req.variables, "courseId"), var_id(&req.variables, "rubricId")) else {
+        let missing = if var_id(&req.variables, "courseId").is_none() { "courseId" } else { "rubricId" };
+        return required_variable(req, missing);
     };
     let rid = parse_relay_or_legacy_id(&raw_rid, "Rubric")
         .map_err(|_| Fallback("graphql: SharedCourseRubricQuery invalid rubricId"))?;
@@ -5159,30 +5140,26 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         .await
         .map_err(super::raised::db_err)?;
 
-    // If `restrict_quantitative_data` is enabled on the course, `RubricAssociation#hide_points(user)`
-    // checks extra student/observer rules; fall back in that rare case.
     let me = UserId(req.user_id);
+    // an account's rubric bookmarked in the course: `canUpdateRubric` asks its account
+    let mut accounts = vec![AccountId(course.account_id), AccountId(course.root_account_id)];
+    for r in &rubrics {
+        match r.context_type.as_str() {
+            "Course" if r.context_id == course.id => {}
+            "Account" if !accounts.contains(&AccountId(r.context_id)) => accounts.push(AccountId(r.context_id)),
+            "Account" => {}
+            _ => return Err(Fallback("graphql: SharedCourseRubricQuery rubric of another course")),
+        }
+    }
     let mut perm = GqlPerm::load(
         &req.call,
-        GroupScope {
-            users: vec![me],
-            courses: vec![CourseId(course.id)],
-            accounts: vec![
-                AccountId(course.account_id),
-                AccountId(course.root_account_id),
-            ],
-            ..Default::default()
-        },
+        GroupScope { users: vec![me], courses: vec![CourseId(course.id)], accounts, ..Default::default() },
         &OutcomesRubricsScope::default(),
     )
     .await?;
 
     let mut nodes: Vec<Value> = Vec::with_capacity(rubrics.len());
     for r in &rubrics {
-        // Ensure we have perm loaded for `r.context_id` if rubric lives in an Account!
-        if r.context_type != "Course" || r.context_id != course.id {
-            return Err(Fallback("graphql: SharedCourseRubricQuery non-course rubric context"));
-        }
         let has_assoc = gio::rubric_ids_with_assignment_associations(pool, &[r.id])
             .await
             .map_err(super::raised::db_err)?
@@ -5192,27 +5169,25 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
             .map_err(super::raised::db_err)?;
         let ra_val = match ra_opt {
             Some(ra) => {
-                // Check `restrict_quantitative_data` if hide_points is false
-                let course_target = Target::load(
-                    &perm.env,
-                    canvas_db::feature_flags::ContextRef::Course(course.id),
-                )
-                .await
-                .map_err(|_| Fallback("graphql: flag load"))?;
-                if let Some(t) = course_target {
-                    if perm
-                        .env
-                        .feature_enabled(&t, "restrict_quantitative_data")
-                        .await
-                        .unwrap_or(false)
-                    {
-                        return Err(Fallback("graphql: restrict_quantitative_data rubric"));
-                    }
-                }
+                // `hide_points(user)`: true where the association's assignment
+                // restricts quantitative data for this user
+                let rqd = ra.association_type == "Assignment"
+                    && r.context_type == "Course"
+                    && crate::routes::gradebook::restrict_quantitative_data(
+                        pool,
+                        &perm.env,
+                        &req.call.ctx.app.flags,
+                        &canvas_policy::facts::Settings::parse(course.settings.as_deref()),
+                        course.root_account_id,
+                        course.account_id,
+                        req.user_id,
+                        req.call.ctx.clock.now_naive(),
+                    )
+                    .await?;
                 let mut ram = Map::new();
                 ram.insert("associationId".into(), Value::String(ra.association_id.to_string()));
                 ram.insert("associationType".into(), Value::String(ra.association_type));
-                ram.insert("hidePoints".into(), Value::Bool(ra.hide_points.unwrap_or(false)));
+                ram.insert("hidePoints".into(), Value::Bool(rqd || ra.hide_points.unwrap_or(false)));
                 ram.insert(
                     "hideScoreTotal".into(),
                     Value::Bool(ra.hide_score_total.unwrap_or(false)),
@@ -5287,7 +5262,7 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
 
 async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: RubricQuery missing id"));
+        return required_variable(req, "id");
     };
     let rid = parse_relay_or_legacy_id(&raw_id, "Rubric")
         .map_err(|_| Fallback("graphql: RubricQuery invalid id"))?;
@@ -5820,7 +5795,7 @@ async fn get_address_book_recipients(
 
 async fn get_total_recipients(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
-        return Err(Fallback("graphql: GetTotalRecipients missing userID"));
+        return required_variable(req, "userID");
     };
     let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
         return Err(Fallback("graphql: GetTotalRecipients non-numeric userID"));

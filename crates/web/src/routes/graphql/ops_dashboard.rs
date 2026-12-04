@@ -1547,13 +1547,7 @@ async fn save_closed_notification_ids(
     let raw = edb::user_preferences_yaml(pool, user_id)
         .await
         .map_err(db_err)?;
-    let mut pairs: Vec<(YVal, YVal)> = match raw {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(&s) {
-            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
-            _ => return Err(Fallback("graphql: unparseable prefs yaml")),
-        },
-        _ => Vec::new(),
-    };
+    let mut pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(raw.as_deref())?;
     let seq = YVal::Array(ids.iter().map(|&id| YVal::Int(id)).collect());
     let pref_val = if ids.is_empty() {
         seq
@@ -3434,13 +3428,7 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
         .map_err(db_err)?
         .ok_or(Fallback("graphql: user not found"))?;
 
-    let mut prefs_pairs: Vec<(YVal, YVal)> = match user_row.preferences.as_deref() {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
-            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
-            _ => return Err(Fallback("graphql: unparseable prefs yaml")),
-        },
-        _ => Vec::new(),
-    };
+    let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_row.preferences.as_deref())?;
 
     let existing_val = get_pref_from_pairs(pool, req.user_id, &prefs_pairs, pref_key).await?;
     let mut config_pairs: Vec<(YVal, YVal)> = match existing_val {

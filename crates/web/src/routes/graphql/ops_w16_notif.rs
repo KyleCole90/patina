@@ -16,7 +16,8 @@ use canvas_db::graphql_notif_prefs as db;
 use serde_json::{Map, Value, json};
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, parse_relay_or_legacy_id, var_id, var_str};
+use super::helpers::{data_response, parse_relay_or_legacy_id, root_field_error, var_id, var_str};
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 use crate::api::Fallback;
 
@@ -292,11 +293,13 @@ fn user_id_var(req: &GqlRequest, key: &str, ty: &str) -> Result<Option<i64>, Fal
 /// `GetAccountNotificationPreferences`.
 async fn get(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
-    let user_id = user_id_var(req, "userId", "User")?.ok_or(Fallback("graphql: notification preferences userId"))?;
+    let (Some(user_id), Some(account_id)) = (user_id_var(req, "userId", "User")?, user_id_var(req, "accountId", "Account")?) else {
+        let missing = if var_id(&req.variables, "userId").is_none() { "userId" } else { "accountId" };
+        return required_variable(req, missing);
+    };
     if user_id != req.user_id {
         return Err(Fallback("graphql: notification preferences other user"));
     }
-    let account_id = user_id_var(req, "accountId", "Account")?.ok_or(Fallback("graphql: notification preferences accountId"))?;
     let (prefs, shared) = load(req).await?;
     let account_exists = db::account_root(pool, account_id).await.map_err(db_err)?.is_some();
 
@@ -372,35 +375,41 @@ async fn update(req: &GqlRequest) -> Outcome {
         _ => return Err(Fallback("graphql: notification preferences frequency")),
     };
     // `validate_input`: an account id, and all or none of the policy trio
-    let account_id = user_id_var(req, "accountId", "Account")?.ok_or(Fallback("graphql: notification preferences accountId"))?;
+    let Some(account_id) = user_id_var(req, "accountId", "Account")? else {
+        return validation_error(req, "Account level notification preferences require an account_id to update");
+    };
     let trio = [channel_id.is_some(), category.is_some(), frequency.is_some()];
     if trio.iter().any(|b| *b) && !trio.iter().all(|b| *b) {
-        return Err(Fallback("graphql: notification preferences partial policy input"));
+        return validation_error(
+            req,
+            "Notification policies requires the communication channel id, the notification category, and the frequency to update",
+        );
     }
     // `get_context`: `Account.find`
     let Some(root_of) = db::account_root(pool, account_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: notification preferences account not found"));
+        return not_found(req);
     };
     let (mut prefs, shared) = load(req).await?;
 
-    // Validate the channel and category before any write.
+    // Check the channel and category before any write. A channel that isn't
+    // the user's, or a category with no notifications, raises "not found"
+    // after the preference writes, but `PostgresTimeoutFieldExtension` runs
+    // every mutation in a transaction, so those writes roll back.
     let mut policy_plan = None;
     if let (Some(cc_id), Some(cat), Some(freq)) = (channel_id, category.as_deref(), frequency.as_deref()) {
-        if db::channel_owner(pool, cc_id).await.map_err(db_err)? != Some(req.user_id) {
-            return Err(Fallback("graphql: notification preferences channel not found"));
-        }
         let notifs = db::notifications_in_category(pool, cat).await.map_err(db_err)?;
-        if notifs.is_empty() {
-            return Err(Fallback("graphql: notification preferences empty category"));
-        }
-        // `find_or_update_for(cc, notif.name)` looks the notification up by
-        // `name.titleize`
-        for n in &notifs {
-            if !n.name.as_deref().is_some_and(titleize_keeps) {
-                return Err(Fallback("graphql: notification preferences titleized name"));
+        if db::channel_owner(pool, cc_id).await.map_err(db_err)? != Some(req.user_id) || notifs.is_empty() {
+            return not_found(req);
+        } else {
+            // `find_or_update_for(cc, notif.name)` looks the notification up
+            // by `name.titleize`
+            for n in &notifs {
+                if !n.name.as_deref().is_some_and(titleize_keeps) {
+                    return Err(Fallback("graphql: notification preferences titleized name"));
+                }
             }
+            policy_plan = Some((cc_id, notifs, freq.to_string()));
         }
-        policy_plan = Some((cc_id, notifs, freq.to_string()));
     }
 
     let mut changed = false;
@@ -489,6 +498,23 @@ async fn update(req: &GqlRequest) -> Outcome {
     let mut data = Map::new();
     data.insert("updateNotificationPreferences".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
+}
+
+/// `validation_error(message)`: the payload's `errors`, no user.
+fn validation_error(req: &GqlRequest, message: &str) -> Outcome {
+    let err = json!({"message": message, "__typename": "ValidationError"});
+    let mut payload = Map::new();
+    payload.insert("user".into(), Value::Null);
+    payload.insert("errors".into(), json!([err]));
+    payload.insert("__typename".into(), json!("UpdateNotificationPreferencesPayload"));
+    let mut data = Map::new();
+    data.insert("updateNotificationPreferences".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `raise GraphQL::ExecutionError, "not found"`.
+fn not_found(req: &GqlRequest) -> Outcome {
+    root_field_error(req, "updateNotificationPreferences", "not found")
 }
 
 #[cfg(test)]
