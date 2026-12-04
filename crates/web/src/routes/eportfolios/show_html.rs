@@ -108,8 +108,9 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
     if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
         return Err(Fallback("eportfolio deprecation notice flag"));
     }
-    if matches!(pick, Pick::EntryId(_)) && e.me().is_none() {
-        return Err(Fallback("eportfolio_entries#show require_user"));
+    // only `eportfolios#show` skips `require_user`
+    if !matches!(pick, Pick::First) && e.me().is_none() {
+        return Err(Fallback("eportfolio category or entry require_user"));
     }
     let id = e.local_id(raw)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
@@ -225,6 +226,24 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
         }
     };
     let (mut sections, textarea) = parse_sections(page.content.as_deref())?;
+    // an attachment section's `@portfolio.user.attachments.find(page_section["attachment_id"])`
+    if sections.iter().any(|s| matches!(s, Section::Rich(RichSection { attachment: Some(_), .. }))) {
+        let files = store::user_attachments(e.pool, ep.user_id).await?;
+        for sec in &mut sections {
+            if let Section::Rich(r) = sec
+                && let Some((_, aid)) = r.attachment
+            {
+                // a missing file raises RecordNotFound; a nil content type, NoMethodError
+                let Some((_, uuid, _, name, ct, _)) = files.iter().find(|f| f.0 == aid) else {
+                    return Err(Fallback("eportfolio attachment section file not found"));
+                };
+                let (Some(uuid), Some(ct)) = (uuid, ct) else {
+                    return Err(Fallback("eportfolio attachment section file without uuid or type"));
+                };
+                r.attachment_file = Some((uuid.clone(), name.clone().unwrap_or_default(), ct.starts_with("image")));
+            }
+        }
+    }
     // a submission section's preview iframe, for the owner's own submission
     for sec in &mut sections {
         if let Section::Rich(r) = sec
@@ -677,9 +696,25 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64
                 "rich_text" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.rich_text", "Rich Text Content", &[])),
                 "html" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.html", "HTML/Embedded Content", &[])),
                 "submission" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.submission", "Course Submission", &[])),
+                "attachment" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.attachment", "Image/File Upload", &[])),
                 _ => String::new(),
             };
-            let b = if let (Some((_, sid)), Some(asg_title)) = (&r.submission, &r.submission_assignment_title) {
+            let b = if let Some((uuid, name, image)) = &r.attachment_file {
+                let href = format!("/eportfolios/{ep_id}/entries/{page_id}/files/{}", h(uuid));
+                let inner = if *image {
+                    format!("<a href=\"{href}\" class=\"no-hover\"><img alt=\"{}\" src=\"{href}\" /></a>", h(name))
+                } else {
+                    let text = crate::i18n::t_wrapped(
+                        l,
+                        "eportfolios.page_section.links.download_attachment",
+                        "Click here to Download *%{attachment}*",
+                        &[("attachment", name)],
+                        &["<span class=\"filename\">\\1</span>"],
+                    );
+                    format!("<a href=\"{href}\">\n              {text}\n            </a>")
+                };
+                format!("\n        <div style=\"text-align: center;\" class=\"attachment\">\n          \n            {inner}\n          \n        </div>\n      ")
+            } else if let (Some((_, sid)), Some(asg_title)) = (&r.submission, &r.submission_assignment_title) {
                 let title = h(&crate::i18n::t_inferred(l, "%{assignment} preview", &[("assignment", asg_title)]));
                 format!(
                     "<iframe class=\"submission_preview\" src=\"/eportfolios/{ep_id}/entries/{page_id}/submissions/{sid}\" style=\"border: 1px solid #aaa; width: 100%; height: 300px; display: block; margin-{left}: auto; margin-{right}: auto;\" title=\"{title}\">\n          </iframe>"
@@ -694,9 +729,10 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64
         Some(Section::Rich(r)) => r.stype.as_str(),
         _ => "rich_text",
     };
-    let (read_only, submission_id) = match section {
-        Some(Section::Rich(RichSection { submission: Some((raw, _)), .. })) => ("read_only", h(raw)),
-        _ => ("", "&nbsp;".to_string()),
+    let (read_only, submission_id, attachment_id) = match section {
+        Some(Section::Rich(RichSection { submission: Some((raw, _)), .. })) => ("read_only", h(raw), "&nbsp;".to_string()),
+        Some(Section::Rich(RichSection { attachment: Some((raw, _)), .. })) => ("read_only", "&nbsp;".to_string(), h(raw)),
+        _ => ("", "&nbsp;".to_string(), "&nbsp;".to_string()),
     };
     let move_title = h(&crate::i18n::t(l, "eportfolios.page_section.titles.move_section", "Drag to rearrange sections", &[]));
     let move_alt = h(&crate::i18n::t_inferred(l, "Drag to rearrange sections", &[]));
@@ -711,7 +747,7 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64
   <div class=\"section_content\">{body}</div>
   <div style=\"display: none;\">
     <span class=\"section_type\">{stype}</span>
-    <span class=\"attachment_id\">&nbsp;</span>
+    <span class=\"attachment_id\">{attachment_id}</span>
     <span class=\"submission_id\">{submission_id}</span>
   </div>
 </div>\n"
@@ -1170,6 +1206,10 @@ struct RichSection {
     /// A submission section's `submission_id` as stored and as an id.
     submission: Option<(String, i64)>,
     submission_assignment_title: Option<String>,
+    /// An attachment section's `attachment_id` as stored and as an id, and
+    /// the owner's file it names: `(uuid, display_name, image?)`.
+    attachment: Option<(String, i64)>,
+    attachment_file: Option<(String, String, bool)>,
 }
 
 /// Ruby's `String#inspect` for the characters Rust renders; `None` otherwise.
@@ -1242,10 +1282,23 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                         }
                         inspected.push(format!("{{{}}}", parts.join(", ")));
                         let get = |k: &str| fields.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
-                        if get("attachment_id").is_some() {
-                            return Err(Fallback("eportfolio page section HTML"));
-                        }
                         let stype = get("section_type");
+                        if let Some(att) = get("attachment_id") {
+                            if stype.as_deref() != Some("attachment") || get("submission_id").is_some() {
+                                return Err(Fallback("eportfolio page section HTML"));
+                            }
+                            let id = att.parse::<i64>().map_err(|_| Fallback("eportfolio page section HTML"))?;
+                            sections.push(Section::Rich(RichSection {
+                                stype: "attachment".into(),
+                                type_kind: "attachment",
+                                body: Some(String::new()),
+                                submission: None,
+                                submission_assignment_title: None,
+                                attachment: Some((att, id)),
+                                attachment_file: None,
+                            }));
+                            continue;
+                        }
                         if let Some(sub) = get("submission_id") {
                             if stype.as_deref() != Some("submission") {
                                 return Err(Fallback("eportfolio page section HTML"));
@@ -1257,6 +1310,8 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                                 body: Some(String::new()),
                                 submission: Some((sub, id)),
                                 submission_assignment_title: None,
+                                attachment: None,
+                                attachment_file: None,
                             }));
                             continue;
                         }
@@ -1277,6 +1332,8 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                             body,
                             submission: None,
                             submission_assignment_title: None,
+                            attachment: None,
+                            attachment_file: None,
                         }));
                     }
                     _ => return Err(Fallback("eportfolio page section HTML")),
