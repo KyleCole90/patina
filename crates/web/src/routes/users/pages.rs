@@ -66,6 +66,16 @@ pub async fn user_messages(
     page::serve(app, req, move |r| user_messages_page(r, user_id)).await
 }
 
+/// `GET /users/:user_id/messages/:id` (`messages#show`): the index page
+/// with that one message.
+pub async fn user_message(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| user_messages_page_for(r, user_id, Some(id))).await
+}
+
 pub async fn register_from_website(State(app): State<AppState>, req: Request) -> Response {
     page::serve(app, req, register_from_website_page).await
 }
@@ -769,7 +779,11 @@ async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, F
 }
 
 /// `GET /users/:user_id/messages` (`messages#index`, 11 check-suite reqs).
-async fn user_messages_page(mut req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+async fn user_messages_page(req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+    user_messages_page_for(req, user_id_raw, None).await
+}
+
+async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<String>) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = parse_local_id(&user_id_raw)?;
@@ -804,17 +818,27 @@ async fn user_messages_page(mut req: Req, user_id_raw: String) -> Result<Respons
     let Some(target) = db::find_user(pool, target_id).await? else {
         return Err(Fallback("messages#index user not found"));
     };
-    if req.params.get("page").is_some_and(|p| p != "1") {
-        return Err(Fallback("messages#index paginated page"));
-    }
-    // `paginate(per_page: 20)`; `will_paginate` renders nothing for one page
-    let messages = db::user_messages_page(pool, target_id, 21).await?;
-    if messages.len() > 20 {
-        return Err(Fallback("messages#index will_paginate"));
-    }
-    if messages.windows(2).any(|w| w[0].created_at == w[1].created_at) {
-        return Err(Fallback("messages#index created_at ties"));
-    }
+    let messages = if let Some(raw) = show.as_deref() {
+        // `@context.messages.find(params[:id])`
+        let id = parse_local_id(raw)?;
+        let Some(m) = db::user_message(pool, target_id, id).await? else {
+            return Err(Fallback("messages#show message not found"));
+        };
+        vec![m]
+    } else {
+        if req.params.get("page").is_some_and(|p| p != "1") {
+            return Err(Fallback("messages#index paginated page"));
+        }
+        // `paginate(per_page: 20)`; `will_paginate` renders nothing for one page
+        let messages = db::user_messages_page(pool, target_id, 21).await?;
+        if messages.len() > 20 {
+            return Err(Fallback("messages#index will_paginate"));
+        }
+        if messages.windows(2).any(|w| w[0].created_at == w[1].created_at) {
+            return Err(Fallback("messages#index created_at ties"));
+        }
+        messages
+    };
     let l = shell.locale.as_str();
     let user_name = html_escape(target.name.as_deref().unwrap_or(""));
     let mut content = format!(
@@ -826,21 +850,35 @@ async fn user_messages_page(mut req: Req, user_id_raw: String) -> Result<Respons
     // `get_context` makes the user the context: its crumb and `current_context`
     let target_name = target.name.clone().unwrap_or_default();
     let mut env = Map::new();
-    let user_about_url = format!("{}/about/{target_id}", req.base_url());
+    // `named_context_url(@context, :context_url)` for a User is `/users/:id`;
+    // the context crumb links there too, relative
+    let user_url = format!("/users/{target_id}");
     env.insert(
         "current_context".into(),
         json!({
             "id": target_id.to_string(),
             "name": target_name,
             "type": "User",
-            "url": user_about_url,
+            "url": format!("{}/users/{target_id}", req.base_url()),
         }),
     );
     let msgs_title = crate::i18n::t_inferred(l, "Messages", &[]);
+    let (title, crumbs) = match show.as_deref() {
+        None => (msgs_title.clone(), vec![Crumb::link(target_name.clone(), user_url.clone()), Crumb::text(msgs_title)]),
+        // `add_crumb t("Messages"), url_for(action: :index)` then `add_crumb params[:id]`
+        Some(raw) => (
+            crate::i18n::t_inferred(l, "Message", &[]),
+            vec![
+                Crumb::link(target_name.clone(), user_url.clone()),
+                Crumb::link(msgs_title, format!("{}/users/{user_id_raw}/messages", req.base_url())),
+                Crumb::text(raw.to_string()),
+            ],
+        ),
+    };
     let page = Page {
-        title: Some(msgs_title.clone()),
+        title: Some(title),
         css_bundles: vec!["messages"],
-        crumbs: vec![Crumb::link(target_name.clone(), user_about_url), Crumb::text(msgs_title)],
+        crumbs,
         instui_topnav: true,
         js_env_from_view: true,
         context_asset: Some(format!("user_{target_id}")),

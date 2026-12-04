@@ -5164,3 +5164,16 @@ pub async fn user_graded_submission_ids(
     Ok(rows.into_iter().map(|(s, a, c, _)| (s, a, c)).collect())
 }
 
+
+/// `user.messages.find(id)`.
+pub async fn user_message(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<UserMessageRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, subject, \"to\", from_name, body, html_body, created_at, sent_at,
+                delay_for, path_type, notification_name, workflow_state, context_type
+         FROM public.messages WHERE user_id = $1 AND id = $2 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}

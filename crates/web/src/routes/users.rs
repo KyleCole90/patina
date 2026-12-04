@@ -261,6 +261,7 @@ pub fn routes() -> Router<AppState> {
         .route("/grades", ported(get(pages::grades)))
         .route("/users/{user_id}/grades", ported(get(pages::user_grades)))
         .route("/users/{user_id}/messages", ported(get(pages::user_messages)))
+        .route("/users/{user_id}/messages/{message_id}", ported(get(pages::user_message)))
         .route("/register", ported(get(pages::register_from_website)))
         .route("/register_from_website", ported(get(pages::register_from_website)))
         .route(
