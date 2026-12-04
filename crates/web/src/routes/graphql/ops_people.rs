@@ -151,6 +151,11 @@ struct Hashes {
     apollo: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static Hashes {
     static H: OnceLock<Hashes> = OnceLock::new();
     H.get_or_init(|| Hashes {

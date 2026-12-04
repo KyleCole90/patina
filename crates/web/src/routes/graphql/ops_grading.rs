@@ -2355,6 +2355,11 @@ const DOC_ASSIGNED_STUDENTS_APOLLO: &str = r#"
   }
 "#;
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static GradingHashes {
     static H: OnceLock<GradingHashes> = OnceLock::new();
     H.get_or_init(|| GradingHashes {
@@ -3230,8 +3235,9 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let cursor = var_str(&req.variables, "cursor");
 
@@ -3268,10 +3274,10 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
         return null_field(req, "course");
     }
 
-    let rows = if let Some(root_group_id) = ggdb::find_course_root_outcome_group_id(pool, course.id)
+    let root_group_id = ggdb::find_course_root_outcome_group_id(pool, course.id)
         .await
-        .map_err(super::raised::db_err)?
-    {
+        .map_err(super::raised::db_err)?;
+    let rows = if let Some(root_group_id) = root_group_id {
         ggdb::course_root_group_outcomes(pool, root_group_id)
             .await
             .map_err(super::raised::db_err)?
@@ -3348,6 +3354,18 @@ async fn gradebook_outcomes(req: &GqlRequest) -> Outcome {
     outcomes.insert("nodes".into(), Value::Array(nodes));
     outcomes.insert("pageInfo".into(), Value::Object(pi));
 
+    if root_group_id.is_none() {
+        // `course.root_outcome_group` is `find_or_create_root(course, true)`:
+        // Rails creates the (empty) root group. Last, so nothing falls back after it.
+        super::ops_inbox_outcomes::find_or_create_root_outcome_group(
+            req,
+            Some(("Course", course.id)),
+            course.name.as_deref().unwrap_or("ROOT"),
+            course.root_account_id,
+        )
+        .await?;
+    }
+
     let mut rog = Map::new();
     rog.insert("outcomes".into(), Value::Object(outcomes));
     let mut c_obj = Map::new();
@@ -3365,8 +3383,9 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let cursor = var_str(&req.variables, "cursor");
 
@@ -3655,8 +3674,9 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let cursor = var_str(&req.variables, "cursor");
 
@@ -4103,8 +4123,9 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userId") else {
         return super::variables::required_variable(req, "userId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_course_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
+    let course_id = match super::helpers::root_id_arg(req, &raw_course_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let Ok(student_id) = parse_relay_or_legacy_id(&raw_user_id, "User") else {
         return Err(Fallback("graphql: invalid userId"));
@@ -4868,8 +4889,9 @@ async fn peer_review_configuration(req: &GqlRequest, with_typename: bool) -> Out
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -5007,8 +5029,9 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let after = var_str(&req.variables, "after");
     let search_term = var_str(&req.variables, "searchTerm").filter(|s| !s.is_empty());
@@ -5571,8 +5594,9 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return super::variables::required_variable(req, "userId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let Ok(target_uid) = parse_relay_or_legacy_id(&raw_uid, "User") else {
         return Err(Fallback("graphql: invalid userId"));
@@ -7386,12 +7410,26 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, "submissionID") else {
         return super::variables::required_variable(req, "submissionID");
     };
+    if super::helpers::relay_id_invalid_input(&raw_sid) {
+        let body = super::helpers::node_invalid_input(&req.raw_query, &raw_sid)
+            .ok_or(Fallback("graphql: NextSubmission node position"))?;
+        return Ok(req.call.json(body));
+    }
+    if super::helpers::relay_id_unsupported_type(&raw_sid) {
+        // `GraphQLNodeLoader` raises; `GraphQLController` rescues nothing.
+        let ty = super::helpers::relay_id_type(&raw_sid).unwrap_or_default();
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "GraphQLNodeLoader::UnsupportedTypeError",
+            message: format!("don't know how to load {}", String::from_utf8_lossy(&ty)),
+        }));
+    }
     let sub_id = match decode_relay_id(&raw_sid) {
         Some((ref ty, ref id_s)) if ty == "Submission" => match id_s.parse::<i64>() {
             Ok(id) => id,
             Err(_) => return null_field(req, "node"),
         },
-        _ => return null_field(req, "node"),
+        // Another node type loads (or not) and fails `... on Submission`.
+        _ => return Err(Fallback("graphql: NextSubmission node of another type")),
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -7471,8 +7509,9 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -8064,7 +8103,7 @@ async fn comment_bank_items(req: &GqlRequest, with_typename: bool) -> Outcome {
         page.end_cursor.map(Value::String).unwrap_or(Value::Null),
     );
     if with_typename {
-        pi.insert("__typename".into(), Value::String("PageInfo".into()));
+        pi.insert("__typename".into(), Value::String("TotalCountPageInfo".into()));
     }
 
     let mut conn = Map::new();
@@ -8248,8 +8287,9 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_aid) = var_id(&req.variables, "assignmentId") else {
         return super::variables::required_variable(req, "assignmentId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_aid, "Assignment", "assignment") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let search_term: Option<String> = req
         .variables
@@ -8294,20 +8334,18 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read, can_manage_grades) = flags
+    let (can_read, can_grade, can_manage_grades) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
-            let ar = facts
-                .coursework
-                .assignments
-                .get(&asgn.id)
-                .is_some_and(|a| p.grants(a, u, "read"));
+            let a = facts.coursework.assignments.get(&asgn.id);
+            let ar = a.is_some_and(|a| p.grants(a, u, "read"));
+            let ag = a.is_some_and(|a| p.grants(a, u, "grade"));
             let mg = facts
                 .courses
                 .get(&CourseId(asgn.context_id))
                 .is_some_and(|c| p.grants(c, u, "manage_grades"));
-            (ar, mg)
+            (ar, ag, mg)
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -8337,6 +8375,11 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
                 .await
                 .map_err(super::raised::db_err)?;
         let page = paginate_connection(&students, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
+        // `UserType#peer_review_status`: nil unless the user can grade, the
+        // course has the allocation flag, and the assignment has peer reviews.
+        let show_status = can_grade
+            && asgn.peer_reviews == Some(true)
+            && course_feature_enabled(&env, asgn.context_id, "peer_review_allocation_and_grading").await?;
         let uids: Vec<i64> = page.edges.iter().map(|(_, (id, _))| *id).collect();
         let must_map: HashMap<i64, i64> =
             ggdb::peer_review_must_review_counts(pool, asgn.id, &uids)
@@ -8376,7 +8419,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
                     "name".into(),
                     name.clone().map(Value::String).unwrap_or(Value::Null),
                 );
-                um.insert("peerReviewStatus".into(), Value::Object(status));
+                um.insert("peerReviewStatus".into(), if show_status { Value::Object(status) } else { Value::Null });
                 if with_typename {
                     um.insert("__typename".into(), Value::String("User".into()));
                 }

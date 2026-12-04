@@ -202,6 +202,11 @@ struct Wave6ReadHashes {
     preferred_lang_apollo: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    wave6_read_hashes();
+}
+
 fn wave6_read_hashes() -> &'static Wave6ReadHashes {
     static H: OnceLock<Wave6ReadHashes> = OnceLock::new();
     H.get_or_init(|| Wave6ReadHashes {

@@ -2133,6 +2133,11 @@ struct Hashes {
     total_recipients_apollo: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static Hashes {
     static H: OnceLock<Hashes> = OnceLock::new();
     H.get_or_init(|| Hashes {
@@ -2184,7 +2189,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.get_conversations_apollo {
                 Some(get_conversations(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: GetConversationsQuery doc mismatch")))
+                Some(Err(Fallback("graphql: unrecognized query document")))
             }
         }
         "GetConversationMessagesQuery" => {
@@ -2194,7 +2199,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(get_conversation_messages(req, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: GetConversationMessagesQuery doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2204,7 +2209,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.reply_conv_apollo {
                 Some(reply_conversation(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: ReplyConversationQuery doc mismatch")))
+                Some(Err(Fallback("graphql: unrecognized query document")))
             }
         }
         "UpdateConversationParticipants" => {
@@ -2214,7 +2219,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(update_conversation_participants(req, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: UpdateConversationParticipants doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2224,7 +2229,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.user_inbox_labels_apollo {
                 Some(get_user_inbox_labels(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: GetUserInboxLabels doc mismatch")))
+                Some(Err(Fallback("graphql: unrecognized query document")))
             }
         }
         "LearningOutcomesGroupQuery" => {
@@ -2238,7 +2243,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(learning_outcomes_find_groups(req, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: LearningOutcomesGroupQuery doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2249,7 +2254,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(search_group_outcomes(req, true, false).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: SearchGroupOutcomesQuery doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2260,7 +2265,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(search_group_outcomes(req, true, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: GroupDetailWithSearchQuery doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2270,7 +2275,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.course_rubrics_apollo {
                 Some(course_rubrics(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: CourseRubricsQuery doc mismatch")))
+                Some(Err(Fallback("graphql: unrecognized query document")))
             }
         }
         "SharedCourseRubricQuery" => {
@@ -2280,7 +2285,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(shared_course_rubric(req, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: SharedCourseRubricQuery doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2290,7 +2295,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.rubric_preview_apollo {
                 Some(rubric_preview(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: RubricQuery doc mismatch")))
+                Some(Err(Fallback("graphql: unrecognized query document")))
             }
         }
         "GetCourseProficiencyRatings" => {
@@ -2300,7 +2305,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(get_course_proficiency_ratings(req, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: GetCourseProficiencyRatings doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2315,7 +2320,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(get_address_book_recipients(req, true, true, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: GetAddressBookRecipientsWithCommonCourses doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2330,7 +2335,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(get_address_book_recipients(req, false, true, true).await)
             } else {
                 Some(Err(Fallback(
-                    "graphql: GetInboxAddressBookRecipients doc mismatch",
+                    "graphql: unrecognized query document",
                 )))
             }
         }
@@ -2340,7 +2345,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             } else if req.doc_hash == h.total_recipients_apollo {
                 Some(get_total_recipients(req, true).await)
             } else {
-                Some(Err(Fallback("graphql: GetTotalRecipients doc mismatch")))
+                Some(Err(Fallback("graphql: unrecognized query document")))
             }
         }
         _ => None,
@@ -3717,7 +3722,7 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
 // 5. LearningOutcomesGroupQuery (135 reqs, 2 variants)
 // ============================================================================
 
-async fn find_or_create_root_outcome_group(
+pub(super) async fn find_or_create_root_outcome_group(
     req: &GqlRequest,
     context: Option<(&str, i64)>,
     title: &str,

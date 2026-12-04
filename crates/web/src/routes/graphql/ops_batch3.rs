@@ -277,6 +277,11 @@ struct Batch3Hashes {
     get_modules_student: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static Batch3Hashes {
     static H: OnceLock<Batch3Hashes> = OnceLock::new();
     H.get_or_init(|| Batch3Hashes {
@@ -439,8 +444,9 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     let Some(raw_id) = var_id(&req.variables, "assignmentId") else {
         return required_variable(req, "assignmentId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_id, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    let asgn_id = match super::helpers::root_id_arg(req, &raw_id, "Assignment", "assignment") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = gdb::find_assignment_for_lti(pool, asgn_id)

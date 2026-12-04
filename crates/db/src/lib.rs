@@ -122,6 +122,7 @@ pub mod users_file_access;
 pub mod users_rows;
 pub mod users_merge_enrollments;
 pub mod gradebook_rows;
+pub mod graphql_tuning;
 pub mod gradebook_rubrics_rows;
 pub mod grade_calculator;
 pub mod score_statistics;

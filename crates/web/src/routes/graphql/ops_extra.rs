@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, opt_iso8601_utc,
-    paginate_connection, parse_relay_or_legacy_id, var_i64, var_id, var_str,
+    paginate_connection, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
 use crate::api::Fallback;
@@ -473,6 +473,11 @@ struct ExtraHashes {
     get_group_plain: String,
     get_group_apollo: String,
     get_module_items: String,
+}
+
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
 }
 
 fn hashes() -> &'static ExtraHashes {
@@ -934,8 +939,9 @@ async fn gradebook_sections(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
         return null_field(req, "course");
@@ -1013,8 +1019,9 @@ async fn gradebook_assignment_groups(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_id, "Course") else {
-        return Err(Fallback("graphql: invalid courseId"));
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_field(req, "course");

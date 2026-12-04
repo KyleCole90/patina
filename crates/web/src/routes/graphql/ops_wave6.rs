@@ -1206,6 +1206,11 @@ struct Wave6Hashes {
     submission_details_apollo: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static Wave6Hashes {
     static H: OnceLock<Wave6Hashes> = OnceLock::new();
     H.get_or_init(|| Wave6Hashes {
@@ -2492,8 +2497,10 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let course_id = parse_relay_or_legacy_id(&raw_cid, "Course")
-        .map_err(|_| Fallback("graphql: ObserversForStudents invalid courseId"))?;
+    let course_id = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
+    };
 
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         let mut data = Map::new();

@@ -724,6 +724,11 @@ struct KnownHashes {
     get_course_modules_for_peer_reviews_apollo: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static KnownHashes {
     static H: OnceLock<KnownHashes> = OnceLock::new();
     H.get_or_init(|| KnownHashes {
@@ -3912,9 +3917,9 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let course_id = match parse_relay_or_legacy_id(&raw_id, "Course") {
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
         Ok(id) => id,
-        Err(_) => return Err(Fallback("graphql: invalid courseId")),
+        Err(answer) => return answer,
     };
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");

@@ -1,0 +1,888 @@
+//! Runs a GraphQL document Rust has no resolver for, when every field it
+//! selects is one a known document already resolves.
+//!
+//! The resolvers answer whole documents, not single fields. So instead of a
+//! field-by-field executor, this checks that the incoming document is a
+//! *projection* of a known one: the same fields with the same arguments, in
+//! any order, under any aliases, through any fragments, with any subset of
+//! them selected. Then it runs the known document's resolver and reshapes the
+//! answer the way graphql-ruby would have written it for the incoming
+//! document: its response keys, its field order, its `__typename`s, and its
+//! error paths and locations.
+//!
+//! Anything else (a field or argument no known document has, a validation
+//! error, a directive other than `@include`/`@skip`) gets `None` from
+//! [`plan`], before any resolver runs, so it still goes to Rails.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use async_graphql_parser::types::{
+    DocumentOperations, ExecutableDocument, FragmentDefinition, OperationType, Selection, SelectionSet,
+};
+use async_graphql_parser::{Pos, Positioned};
+use async_graphql_value::{Name, Value as GValue};
+use serde_json::{Map, Value};
+
+thread_local! {
+    /// Why the last [`plan`] attempt failed, for the fallback log.
+    static WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// `None`, noting why.
+fn no<T>(why: impl FnOnce() -> String) -> Option<T> {
+    WHY.with(|w| *w.borrow_mut() = why());
+    None
+}
+
+/// Why the last [`plan`] on this thread returned `None`.
+pub(super) fn why() -> String {
+    WHY.with(|w| w.borrow().clone())
+}
+
+// ---------------------------------------------------------------------------
+// Schema (from the introspection answer dumped from Rails)
+// ---------------------------------------------------------------------------
+
+struct TypeInfo {
+    object: bool,
+    /// Field name -> its named (unwrapped) type.
+    fields: HashMap<String, String>,
+    /// The object types this type covers: itself for an object.
+    possible: HashSet<String>,
+}
+
+fn schema() -> &'static HashMap<String, TypeInfo> {
+    static S: OnceLock<HashMap<String, TypeInfo>> = OnceLock::new();
+    S.get_or_init(|| {
+        let v: Value =
+            serde_json::from_str(include_str!("introspection/response.json")).expect("introspection/response.json");
+        let mut out = HashMap::new();
+        for t in v["data"]["__schema"]["types"].as_array().into_iter().flatten() {
+            let name = t["name"].as_str().unwrap_or_default().to_string();
+            let object = t["kind"] == "OBJECT";
+            let fields = t["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| Some((f["name"].as_str()?.to_string(), named_type(&f["type"])?)))
+                .collect();
+            let mut possible: HashSet<String> = t["possibleTypes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["name"].as_str().map(str::to_string))
+                .collect();
+            if object {
+                possible.insert(name.clone());
+            }
+            out.insert(name, TypeInfo { object, fields, possible });
+        }
+        out
+    })
+}
+
+fn named_type(t: &Value) -> Option<String> {
+    match t["name"].as_str() {
+        Some(n) => Some(n.to_string()),
+        None => named_type(&t["ofType"]),
+    }
+}
+
+fn field_type(scope: &str, name: &str) -> Option<String> {
+    if name == "__typename" {
+        return Some("String".into());
+    }
+    schema().get(scope)?.fields.get(name).cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Flattening a document into fields
+// ---------------------------------------------------------------------------
+
+/// One field selection, with the fragments it sits in folded into `conds`.
+#[derive(Clone)]
+struct Sel {
+    key: String,
+    name: String,
+    /// Sorted by argument name.
+    args: Vec<(String, GValue)>,
+    /// Type conditions that narrow the parent (sorted, deduplicated). A
+    /// fragment on the parent's own type adds nothing.
+    conds: Vec<String>,
+    /// The type the field is looked up on: the innermost condition, or the parent.
+    scope: String,
+    pos: Pos,
+    sub: bool,
+    children: Vec<Sel>,
+}
+
+struct Flat<'a> {
+    frags: &'a HashMap<Name, Positioned<FragmentDefinition>>,
+    vars: &'a Map<String, Value>,
+    defaults: HashMap<String, Value>,
+    used_frags: HashSet<String>,
+    used_vars: HashSet<String>,
+    /// What `CanvasAntiabuseAnalyzer` counts: field aliases and field directives.
+    aliases: usize,
+    directives: usize,
+}
+
+impl Flat<'_> {
+    fn var(&self, name: &str) -> Option<Value> {
+        self.vars.get(name).filter(|v| !v.is_null()).or_else(|| self.defaults.get(name)).cloned()
+    }
+
+    /// `@include`/`@skip`; `None` for any other directive or a non-boolean `if`.
+    fn included(&mut self, dirs: &[Positioned<async_graphql_parser::types::Directive>]) -> Option<bool> {
+        let mut keep = true;
+        for d in dirs {
+            let want = match d.node.name.node.as_str() {
+                "include" => true,
+                "skip" => false,
+                _ => return None,
+            };
+            let [(n, v)] = d.node.arguments.as_slice() else { return None };
+            if n.node.as_str() != "if" {
+                return None;
+            }
+            let b = match &v.node {
+                GValue::Boolean(b) => *b,
+                GValue::Variable(x) => {
+                    self.used_vars.insert(x.to_string());
+                    self.var(x)?.as_bool()?
+                }
+                _ => return None,
+            };
+            if b != want {
+                keep = false;
+            }
+        }
+        Some(keep)
+    }
+
+    fn flatten(&mut self, set: &SelectionSet, scope: &str, conds: &[String], out: &mut Vec<Sel>, depth: usize) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        for item in &set.items {
+            match &item.node {
+                Selection::Field(f) => {
+                    let f = &f.node;
+                    self.aliases += f.alias.is_some() as usize;
+                    self.directives += f.directives.len();
+                    let keep = self.included(&f.directives)?;
+                    let name = f.name.node.to_string();
+                    let Some(ty) = field_type(scope, &name) else { return no(|| format!("no field {scope}.{name}")) };
+                    let mut args: Vec<(String, GValue)> =
+                        f.arguments.iter().map(|(n, v)| (n.node.to_string(), v.node.clone())).collect();
+                    args.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (_, v) in &args {
+                        collect_vars(v, &mut self.used_vars);
+                    }
+                    let mut children = Vec::new();
+                    let sub = !f.selection_set.node.items.is_empty();
+                    if sub {
+                        self.flatten(&f.selection_set.node, &ty, &[], &mut children, depth + 1)?;
+                    }
+                    if keep {
+                        out.push(Sel {
+                            key: f.alias.as_ref().unwrap_or(&f.name).node.to_string(),
+                            name,
+                            args,
+                            conds: conds.to_vec(),
+                            scope: scope.to_string(),
+                            pos: item.pos,
+                            sub,
+                            children,
+                        });
+                    }
+                }
+                Selection::InlineFragment(fr) => {
+                    let fr = &fr.node;
+                    let keep = self.included(&fr.directives)?;
+                    let cond = fr.type_condition.as_ref().map(|c| c.node.on.node.to_string());
+                    let mut inner = Vec::new();
+                    let Some((scope2, conds2)) = narrow(scope, conds, cond.clone()) else {
+                        return no(|| format!("fragment on {cond:?} in {scope}"));
+                    };
+                    self.flatten(&fr.selection_set.node, &scope2, &conds2, &mut inner, depth + 1)?;
+                    if keep {
+                        out.extend(inner);
+                    }
+                }
+                Selection::FragmentSpread(sp) => {
+                    let sp = &sp.node;
+                    let keep = self.included(&sp.directives)?;
+                    let fname = sp.fragment_name.node.to_string();
+                    let def = self.frags.get(&sp.fragment_name.node)?;
+                    self.used_frags.insert(fname);
+                    let cond = Some(def.node.type_condition.node.on.node.to_string());
+                    let (scope2, conds2) = narrow(scope, conds, cond)?;
+                    let mut inner = Vec::new();
+                    self.flatten(&def.node.selection_set.node, &scope2, &conds2, &mut inner, depth + 1)?;
+                    if keep {
+                        out.extend(inner);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// The scope and conditions inside a fragment on `cond`. A condition that
+/// can't match the parent at all is a validation error: `None`.
+fn narrow(scope: &str, conds: &[String], cond: Option<String>) -> Option<(String, Vec<String>)> {
+    let Some(c) = cond else { return Some((scope.to_string(), conds.to_vec())) };
+    if c == scope {
+        return Some((scope.to_string(), conds.to_vec()));
+    }
+    let (outer, inner) = (&schema().get(scope)?.possible, &schema().get(&c)?.possible);
+    if outer.is_disjoint(inner) {
+        return None;
+    }
+    if inner.is_superset(outer) {
+        // `... on Node` inside a Course: always true. Fields are looked up on
+        // the fragment's type, which may be an interface the scope (a union,
+        // say) doesn't list fields for.
+        let keep = if schema().get(scope)?.object { scope.to_string() } else { c };
+        return Some((keep, conds.to_vec()));
+    }
+    let mut conds = conds.to_vec();
+    if !conds.contains(&c) {
+        conds.push(c.clone());
+        conds.sort();
+    }
+    Some((c, conds))
+}
+
+fn collect_vars(v: &GValue, out: &mut HashSet<String>) {
+    match v {
+        GValue::Variable(n) => {
+            out.insert(n.to_string());
+        }
+        GValue::List(l) => l.iter().for_each(|x| collect_vars(x, out)),
+        GValue::Object(o) => o.values().for_each(|x| collect_vars(x, out)),
+        _ => {}
+    }
+}
+
+/// A parsed document's single operation, flattened.
+struct Op {
+    mutation: bool,
+    name: Option<String>,
+    /// Name -> (type, default, position of `$`).
+    vars: HashMap<String, (String, Option<Value>, Pos)>,
+    root: Vec<Sel>,
+    aliases: usize,
+    directives: usize,
+    tokens: usize,
+}
+
+/// Lexical tokens, as graphql-ruby's `max_query_string_tokens` counts them.
+fn token_count(doc: &str) -> usize {
+    let norm = super::doc::normalize_document(doc);
+    let b = norm.as_bytes();
+    let (mut n, mut i) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b' ' => i += 1,
+            b'"' => {
+                let block = b[i..].starts_with(b"\"\"\"");
+                i += if block { 3 } else { 1 };
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if block && b[i..].starts_with(b"\"\"\"") {
+                        i += 3;
+                        break;
+                    } else if !block && b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                n += 1;
+            }
+            b'.' if b[i..].starts_with(b"...") => {
+                i += 3;
+                n += 1;
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+' | b'.') => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'+' | b'.')) {
+                    i += 1;
+                }
+                n += 1;
+            }
+            _ => {
+                i += 1;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn flatten_op(doc: &ExecutableDocument, op_name: Option<&str>, vars: &Map<String, Value>) -> Option<Op> {
+    let (name, op) = match &doc.operations {
+        DocumentOperations::Single(op) => (None, op),
+        DocumentOperations::Multiple(ops) => {
+            let [(n, op)] = ops.iter().collect::<Vec<_>>()[..] else { return None };
+            (Some(n.to_string()), op)
+        }
+    };
+    if op_name.is_some_and(|o| name.as_deref() != Some(o)) {
+        return None;
+    }
+    let op = &op.node;
+    let root_ty = match op.ty {
+        OperationType::Query => "Query",
+        OperationType::Mutation => "Mutation",
+        OperationType::Subscription => return None,
+    };
+    if !op.directives.is_empty() {
+        return None;
+    }
+    let mut defs = HashMap::new();
+    let mut defaults = HashMap::new();
+    for d in &op.variable_definitions {
+        let n = d.node.name.node.to_string();
+        if !d.node.directives.is_empty() {
+            return None;
+        }
+        let default = match &d.node.default_value {
+            Some(v) => Some(v.node.clone().into_json().ok()?),
+            None => None,
+        };
+        if let Some(v) = &default {
+            defaults.insert(n.clone(), v.clone());
+        }
+        if defs.insert(n, (d.node.var_type.node.to_string(), default, d.pos)).is_some() {
+            return None;
+        }
+    }
+    let mut flat = Flat {
+        frags: &doc.fragments,
+        vars,
+        defaults,
+        used_frags: HashSet::new(),
+        used_vars: HashSet::new(),
+        aliases: 0,
+        directives: 0,
+    };
+    let mut root = Vec::new();
+    flat.flatten(&op.selection_set.node, root_ty, &[], &mut root, 0)?;
+    // graphql-ruby rejects unused fragments and variables, and undeclared ones.
+    let declared: HashSet<String> = defs.keys().cloned().collect();
+    if flat.used_frags.len() != doc.fragments.len() || flat.used_vars != declared {
+        return no(|| "unused or undeclared fragment or variable".into());
+    }
+    Some(Op {
+        mutation: op.ty == OperationType::Mutation,
+        name,
+        vars: defs,
+        root,
+        aliases: flat.aliases,
+        directives: flat.directives,
+        tokens: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Matching the incoming document against a known one
+// ---------------------------------------------------------------------------
+
+enum Src {
+    Key(String),
+    Const(String),
+}
+
+enum Test {
+    /// `obj[key]` is a `__typename` in this set.
+    Typename(String, HashSet<String>),
+    /// `obj` has `key`, which only a fragment on the condition selects.
+    Has(String),
+}
+
+struct Group {
+    key: String,
+    /// One per set of fragments the key sits in: the first whose tests hold
+    /// gives the value; none holding leaves the key out.
+    alts: Vec<(Vec<Test>, Src)>,
+    children: Option<Vec<Group>>,
+}
+
+/// What [`run`] needs: the known document to resolve and how to reshape its answer.
+pub(super) struct Plan {
+    pub known_op: String,
+    pub known_text: String,
+    pub known_hash: String,
+    pub mutation: bool,
+    root: Vec<Group>,
+    /// Position in the known document -> position in the incoming one.
+    locs: HashMap<(usize, usize), (usize, usize)>,
+}
+
+fn compile(inc: &[Sel], known: &[Sel], locs: &mut HashMap<(usize, usize), (usize, usize)>) -> Option<Vec<Group>> {
+    // Incoming fields grouped by response key, in first-seen order.
+    let mut order: Vec<&str> = Vec::new();
+    let mut groups: HashMap<&str, Vec<&Sel>> = HashMap::new();
+    for s in inc {
+        if !groups.contains_key(s.key.as_str()) {
+            order.push(&s.key);
+        }
+        groups.entry(&s.key).or_default().push(s);
+    }
+    let typename_key =
+        known.iter().find(|k| k.name == "__typename" && k.conds.is_empty()).map(|k| k.key.clone());
+    let mut out = Vec::new();
+    for key in order {
+        let g = &groups[key];
+        let first = g[0];
+        // Same key twice must be the same field. A field with a selection set
+        // must also sit in the same fragments each time.
+        let mut cond_sets: Vec<&Vec<String>> = Vec::new();
+        for s in g {
+            if !cond_sets.contains(&&s.conds) {
+                cond_sets.push(&s.conds);
+            }
+        }
+        if g.iter().any(|s| s.name != first.name || s.args != first.args || s.sub != first.sub)
+            || (first.sub && cond_sets.len() > 1)
+        {
+            return no(|| format!("response key {key} selects different fields"));
+        }
+        let mut alts = Vec::new();
+        let mut children = None;
+        for conds in cond_sets {
+            let mut tests = Vec::new();
+            for c in conds {
+                if let Some(tk) = &typename_key {
+                    tests.push(Test::Typename(tk.clone(), schema().get(c)?.possible.clone()));
+                    continue;
+                }
+                let w = known.iter().find(|w| {
+                    w.conds.len() == 1
+                        && &w.conds[0] == c
+                        && known.iter().filter(|o| o.key == w.key).all(|o| o.conds == w.conds)
+                });
+                let Some(w) = w else { return no(|| format!("can't tell `... on {c}` apart at {key}")) };
+                tests.push(Test::Has(w.key.clone()));
+            }
+            let scope = &g.iter().find(|s| &s.conds == conds)?.scope;
+            let src = if first.name == "__typename" {
+                match &typename_key {
+                    Some(k) => Src::Key(k.clone()),
+                    None if schema().get(scope)?.object => Src::Const(scope.clone()),
+                    None => return no(|| format!("__typename of abstract {scope}")),
+                }
+            } else {
+                let k = known.iter().find(|k| {
+                    k.name == first.name
+                        && k.args == first.args
+                        && k.sub == first.sub
+                        && k.conds.iter().all(|c| conds.contains(c))
+                });
+                let Some(k) = k else {
+                    return no(|| format!("known document has no {}{:?} at {key}", first.name, first.args));
+                };
+                for s in g.iter().filter(|s| &s.conds == conds) {
+                    locs.entry((k.pos.line, k.pos.column)).or_insert((s.pos.line, s.pos.column));
+                }
+                if first.sub {
+                    let inc_children: Vec<Sel> = g.iter().flat_map(|s| s.children.iter().cloned()).collect();
+                    let known_children: Vec<Sel> =
+                        known.iter().filter(|o| o.key == k.key).flat_map(|o| o.children.iter().cloned()).collect();
+                    children = Some(compile(&inc_children, &known_children, locs)?);
+                }
+                Src::Key(k.key.clone())
+            };
+            alts.push((tests, src));
+        }
+        out.push(Group { key: key.to_string(), alts, children });
+    }
+    Some(out)
+}
+
+/// Plans `incoming` against each `(hash, text)` known document; the first
+/// one it is a projection of wins. Known documents with the same operation
+/// name are tried first.
+/// `CanvasAntiabuseAnalyzer`'s and graphql-ruby's limits: aliases, field
+/// directives, query tokens.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub aliases: usize,
+    pub directives: usize,
+    pub tokens: usize,
+}
+
+impl Limits {
+    /// The `graphql_tuning` plugin's default settings.
+    pub const DEFAULT: Limits = Limits { aliases: 20, directives: 5, tokens: 5_000 };
+}
+
+/// `limits`: Rails' settings, or `None` when they aren't known; then the
+/// incoming document may count no more than the known one, which passed them.
+pub(super) fn plan(
+    incoming: &str,
+    op_name: &str,
+    vars: &Map<String, Value>,
+    known: &[(String, String)],
+    limits: Option<Limits>,
+) -> Option<Plan> {
+    no::<()>(|| "parse".into());
+    let doc = async_graphql_parser::parse_query(incoming).ok()?;
+    let op_filter = (!op_name.is_empty()).then_some(op_name);
+    no::<()>(|| "operation".into());
+    let mut inc = flatten_op(&doc, op_filter, vars)?;
+    let mut first_why = None;
+    inc.tokens = token_count(incoming);
+    let mut cands: Vec<(String, &String, &String)> = known
+        .iter()
+        .map(|(h, t)| (super::doc::declared_operation_name(t).unwrap_or_default(), h, t))
+        .collect();
+    cands.sort_by(|a, b| ((a.0 != op_name), &a.0, a.2).cmp(&((b.0 != op_name), &b.0, b.2)));
+    fn names(sels: &[Sel], out: &mut HashSet<String>) {
+        for s in sels {
+            out.insert(s.name.clone());
+            names(&s.children, out);
+        }
+    }
+    let mut needed = HashSet::new();
+    names(&inc.root, &mut needed);
+    needed.remove("__typename");
+    for (_, hash, text) in cands {
+        // A known document must at least spell every field the incoming one selects.
+        if !needed.iter().all(|n| text.contains(n.as_str())) {
+            continue;
+        }
+        let Some(kdoc) = parsed(text) else { continue };
+        let Some(mut kop) = flatten_op(&kdoc, None, vars) else { continue };
+        kop.tokens = token_count(text);
+        if kop.mutation != inc.mutation {
+            continue;
+        }
+        let l = limits.unwrap_or(Limits { aliases: kop.aliases, directives: kop.directives, tokens: kop.tokens });
+        if inc.aliases > l.aliases || inc.directives > l.directives || inc.tokens > l.tokens {
+            continue;
+        }
+        let same_name = kop.name.as_deref() == Some(op_name);
+        let p = plan_one(&inc, &kop);
+        if p.is_none() && same_name && first_why.is_none() {
+            first_why = Some(why());
+        }
+        if let Some(p) = p {
+            return Some(Plan {
+                known_op: kop.name.unwrap_or_default(),
+                known_text: text.clone(),
+                known_hash: hash.clone(),
+                mutation: inc.mutation,
+                root: p.0,
+                locs: p.1,
+            });
+        }
+    }
+    let w = first_why.unwrap_or_else(|| "no known document fits".into());
+    no(|| w)
+}
+
+/// Known documents parse once.
+fn parsed(text: &str) -> Option<std::sync::Arc<ExecutableDocument>> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<std::sync::Arc<ExecutableDocument>>>>> = OnceLock::new();
+    let mut c = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    c.entry(text.to_string())
+        .or_insert_with(|| async_graphql_parser::parse_query(text).ok().map(std::sync::Arc::new))
+        .clone()
+}
+
+type Compiled = (Vec<Group>, HashMap<(usize, usize), (usize, usize)>);
+
+fn plan_one(inc: &Op, known: &Op) -> Option<Compiled> {
+    // Depth and complexity can't grow in a projection.
+    let mut locs = HashMap::new();
+    // Variables: the same declaration for each incoming one, and no
+    // required known one the request may lack.
+    for (n, (ty, default, pos)) in &inc.vars {
+        let Some((kty, kdefault, kpos)) = known.vars.get(n) else { return no(|| format!("no variable ${n}")) };
+        if ty != kty || default != kdefault {
+            return no(|| format!("variable ${n} declared differently"));
+        }
+        locs.insert((kpos.line, kpos.column), (pos.line, pos.column));
+    }
+    for (n, (ty, default, _)) in &known.vars {
+        if !inc.vars.contains_key(n) && ty.ends_with('!') && default.is_none() {
+            return no(|| format!("required known variable ${n} missing"));
+        }
+    }
+    let root = compile(&inc.root, &known.root, &mut locs)?;
+    Some((root, locs))
+}
+
+// ---------------------------------------------------------------------------
+// Reshaping the known answer
+// ---------------------------------------------------------------------------
+
+/// The known answer has a shape the plan didn't expect.
+#[derive(Debug)]
+pub(super) struct Miss(pub &'static str);
+
+fn holds(t: &Test, obj: &Map<String, Value>) -> Result<bool, Miss> {
+    match t {
+        Test::Typename(k, set) => {
+            let tn = obj.get(k).and_then(Value::as_str).ok_or(Miss("typename"))?;
+            Ok(set.contains(tn))
+        }
+        Test::Has(k) => Ok(obj.contains_key(k)),
+    }
+}
+
+fn project_obj(groups: &[Group], obj: &Map<String, Value>) -> Result<Map<String, Value>, Miss> {
+    let mut out = Map::new();
+    for g in groups {
+        let mut src = None;
+        for (tests, s) in &g.alts {
+            let mut ok = true;
+            for t in tests {
+                ok &= holds(t, obj)?;
+            }
+            if ok {
+                src = Some(s);
+                break;
+            }
+        }
+        let v = match src {
+            None => continue,
+            Some(Src::Const(s)) => Value::String(s.clone()),
+            Some(Src::Key(k)) => {
+                let v = obj.get(k).ok_or(Miss("missing key"))?;
+                match &g.children {
+                    Some(ch) => project_value(ch, v)?,
+                    None => v.clone(),
+                }
+            }
+        };
+        out.insert(g.key.clone(), v);
+    }
+    Ok(out)
+}
+
+fn project_value(groups: &[Group], v: &Value) -> Result<Value, Miss> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Array(a) => a.iter().map(|x| project_value(groups, x)).collect::<Result<_, _>>().map(Value::Array),
+        Value::Object(o) => project_obj(groups, o).map(Value::Object),
+        _ => Err(Miss("leaf where an object was selected")),
+    }
+}
+
+/// The incoming path for a known error path, or `None` when the incoming
+/// document doesn't select that field.
+fn map_path(groups: &[Group], path: &[Value]) -> Option<Vec<Value>> {
+    let mut level = groups;
+    let mut out = Vec::new();
+    for seg in path {
+        match seg {
+            Value::Number(_) => out.push(seg.clone()),
+            Value::String(s) => {
+                let g = level.iter().find(|g| g.alts.iter().any(|(_, src)| matches!(src, Src::Key(k) if k == s)))?;
+                out.push(Value::String(g.key.clone()));
+                level = g.children.as_deref().unwrap_or(&[]);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+impl Plan {
+    /// graphql-ruby's answer to the incoming document, from the known one's.
+    pub(super) fn reshape(&self, body: &Value) -> Result<Value, Miss> {
+        let obj = body.as_object().ok_or(Miss("body"))?;
+        let mut out = Map::new();
+        for (k, v) in obj {
+            match k.as_str() {
+                "errors" => {
+                    let mut errs = Vec::new();
+                    for e in v.as_array().ok_or(Miss("errors"))? {
+                        if let Some(e) = self.map_error(e)? {
+                            errs.push(e);
+                        }
+                    }
+                    out.insert(k.clone(), Value::Array(errs));
+                }
+                "data" => {
+                    let d = match v {
+                        Value::Null => Value::Null,
+                        Value::Object(o) => Value::Object(project_obj(&self.root, o)?),
+                        _ => return Err(Miss("data")),
+                    };
+                    out.insert(k.clone(), d);
+                }
+                _ => {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Ok(out.into())
+    }
+
+    /// `Ok(None)`: an error on a field the incoming document doesn't select.
+    /// Rails never runs that field, so for a mutation (past its write) the
+    /// error is dropped; for a query the whole request goes to Rails.
+    fn map_error(&self, e: &Value) -> Result<Option<Value>, Miss> {
+        let mut e = e.as_object().ok_or(Miss("error"))?.clone();
+        if let Some(path) = e.get("path") {
+            let p = path.as_array().ok_or(Miss("error path"))?;
+            match map_path(&self.root, p) {
+                Some(p) => {
+                    e.insert("path".into(), Value::Array(p));
+                }
+                None if self.mutation => return Ok(None),
+                None => return Err(Miss("error on an unselected field")),
+            }
+        }
+        if let Some(locs) = e.get("locations") {
+            let mut out = Vec::new();
+            for l in locs.as_array().ok_or(Miss("locations"))? {
+                let line = l["line"].as_u64().ok_or(Miss("location"))? as usize;
+                let column = l["column"].as_u64().ok_or(Miss("location"))? as usize;
+                let (il, ic) = self.locs.get(&(line, column)).ok_or(Miss("unmapped location"))?;
+                out.push(serde_json::json!({ "line": il, "column": ic }));
+            }
+            e.insert("locations".into(), Value::Array(out));
+        }
+        Ok(Some(e.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const KNOWN: &str = "\n  query GetCourseName($courseId: ID!) {\n    legacyNode(_id: $courseId, type: Course) {\n      ... on Course {\n        _id\n        name\n      }\n    }\n  }\n";
+
+    fn known() -> Vec<(String, String)> {
+        vec![("h".into(), KNOWN.into())]
+    }
+
+    fn vars() -> Map<String, Value> {
+        json!({"courseId": "1"}).as_object().unwrap().clone()
+    }
+
+    fn answer() -> Value {
+        json!({"data": {"legacyNode": {"_id": "1", "name": "Bio"}}})
+    }
+
+    #[test]
+    fn reshapes_aliases_order_and_typename() {
+        let known = "query GetCourseNameA($courseId: ID!) { c: legacyNode(_id: $courseId, type: Course) { ... on Course { id: _id name } } }";
+        let q = "query GetCourseNameA($courseId: ID!) { x: legacyNode(type: Course, _id: $courseId) { ...F } }\nfragment F on Course { name __typename y: _id }";
+        let p = plan(q, "GetCourseNameA", &vars(), &[("h".into(), known.into())], Some(Limits::DEFAULT)).expect("plan");
+        let ans = json!({"data": {"c": {"id": "1", "name": "Bio"}}});
+        assert_eq!(p.reshape(&ans).unwrap().to_string(), json!({"data": {"x": {"name": "Bio", "__typename": "Course", "y": "1"}}}).to_string());
+    }
+
+    #[test]
+    fn no_more_aliases_than_the_known_document() {
+        // Rails' CanvasAntiabuseAnalyzer limit is a setting; the known document passes it.
+        let q = "query GetCourseName($courseId: ID!) { c: legacyNode(_id: $courseId, type: Course) { ... on Course { name } } }";
+        assert!(plan(q, "GetCourseName", &vars(), &known(), None).is_none());
+        assert!(plan(q, "GetCourseName", &vars(), &known(), Some(Limits::DEFAULT)).is_some());
+        let many = Limits { aliases: 0, ..Limits::DEFAULT };
+        assert!(plan(q, "GetCourseName", &vars(), &known(), Some(many)).is_none());
+    }
+
+    #[test]
+    fn same_document_reshapes_to_itself() {
+        let p = plan(KNOWN, "GetCourseName", &vars(), &known(), None).expect("plan");
+        assert_eq!(p.reshape(&answer()).unwrap(), answer());
+    }
+
+    #[test]
+    fn unknown_field_or_argument_is_not_planned() {
+        let extra = "query GetCourseName($courseId: ID!) { legacyNode(_id: $courseId, type: Course) { ... on Course { name courseCode } } }";
+        assert!(plan(extra, "GetCourseName", &vars(), &known(), None).is_none());
+        let arg = "query GetCourseName { legacyNode(_id: \"1\", type: Course) { ... on Course { name } } }";
+        assert!(plan(arg, "GetCourseName", &vars(), &known(), None).is_none());
+    }
+
+    #[test]
+    fn validation_errors_are_not_planned() {
+        let unused = "query GetCourseName($courseId: ID!, $x: Int) { legacyNode(_id: $courseId, type: Course) { ... on Course { name } } }";
+        assert!(plan(unused, "GetCourseName", &vars(), &known(), None).is_none());
+        let frag = "query GetCourseName($courseId: ID!) { legacyNode(_id: $courseId, type: Course) { ... on Course { name } } } fragment X on Course { name }";
+        assert!(plan(frag, "GetCourseName", &vars(), &known(), None).is_none());
+        let wrong_ty = "query GetCourseName($courseId: ID) { legacyNode(_id: $courseId, type: Course) { ... on Course { name } } }";
+        assert!(plan(wrong_ty, "GetCourseName", &vars(), &known(), None).is_none());
+    }
+
+    #[test]
+    fn fragment_on_another_type_uses_a_witness() {
+        // `legacyNode` is a Node: `... on Assignment` can't be told apart
+        // from `... on Course` without a `__typename` or a witness field.
+        let q = "query GetCourseName($courseId: ID!) { legacyNode(_id: $courseId, type: Course) { ... on Course { name } } }";
+        let p = plan(q, "GetCourseName", &vars(), &known(), None).expect("plan");
+        assert_eq!(p.reshape(&answer()).unwrap(), json!({"data": {"legacyNode": {"name": "Bio"}}}));
+        assert_eq!(p.reshape(&json!({"data": {"legacyNode": {}}})).unwrap(), json!({"data": {"legacyNode": {}}}));
+    }
+
+    #[test]
+    fn error_locations_and_paths_follow_the_incoming_document() {
+        let q = "query GetCourseName(\n  $courseId: ID!) { legacyNode(_id: $courseId, type: Course) { ... on Course { name } } }";
+        let p = plan(q, "GetCourseName", &vars(), &known(), None).expect("plan");
+        let err = json!({"errors": [{"message": "Variable $courseId of type ID! was provided invalid value",
+            "locations": [{"line": 2, "column": 23}]}]});
+        let out = p.reshape(&err).unwrap();
+        assert_eq!(out["errors"][0]["locations"], json!([{"line": 2, "column": 3}]));
+        let err = json!({"errors": [{"message": "x", "locations": [{"line": 3, "column": 5}], "path": ["legacyNode"]}],
+            "data": {"legacyNode": null}});
+        let out = p.reshape(&err).unwrap();
+        assert_eq!(out["errors"][0]["path"], json!(["legacyNode"]));
+        assert_eq!(out["errors"][0]["locations"], json!([{"line": 2, "column": 21}]));
+        assert_eq!(out["data"], json!({"legacyNode": null}));
+    }
+
+    #[test]
+    fn include_and_skip() {
+        let known = "query Q($courseId: ID!, $b: Boolean!) { legacyNode(_id: $courseId, type: Course) { ... on Course { name @include(if: $b) _id } } }";
+        let k = [("h".into(), known.into())];
+        let mut v = vars();
+        v.insert("b".into(), json!(false));
+        let ans = json!({"data": {"legacyNode": {"_id": "1"}}});
+        let q = "query Q($courseId: ID!, $b: Boolean!) { legacyNode(_id: $courseId, type: Course) { ... on Course { _id name @include(if: $b) } } }";
+        let p = plan(q, "Q", &v, &k, None).expect("plan");
+        assert_eq!(p.reshape(&ans).unwrap(), json!({"data": {"legacyNode": {"_id": "1"}}}));
+        // Selecting `name` where the known document skips it isn't a projection.
+        let q = "query Q($courseId: ID!, $b: Boolean!) { legacyNode(_id: $courseId, type: Course) { ... on Course { _id name @skip(if: $b) } } }";
+        assert!(plan(q, "Q", &v, &k, None).is_none());
+    }
+
+    /// `GX_VARIANTS=<variants.py output> cargo test ... variants -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn variants() {
+        let Ok(path) = std::env::var("GX_VARIANTS") else { return };
+        super::super::warm();
+        let known = super::super::doc::known_docs();
+        let (mut ok, mut bad) = (0, 0);
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let mut vars = Map::new();
+            for p in v["vars"].as_array().unwrap() {
+                vars.insert(p[0].as_str().unwrap().into(), json!("1"));
+            }
+            let op = v["op"].as_str().unwrap();
+            match plan(v["doc"].as_str().unwrap(), op, &vars, &known, Some(Limits::DEFAULT)) {
+                Some(_) => ok += 1,
+                None => {
+                    bad += 1;
+                    println!("NO {op} {} {}", v["kind"], why());
+                }
+            }
+        }
+        println!("planned {ok}, not {bad}");
+    }
+}

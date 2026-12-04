@@ -584,6 +584,11 @@ struct DocHashes {
     update_widget_config_apollo: String,
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
+}
+
 fn hashes() -> &'static DocHashes {
     static HASHES: OnceLock<DocHashes> = OnceLock::new();
     HASHES.get_or_init(|| DocHashes {

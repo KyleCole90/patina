@@ -659,6 +659,11 @@ fn update_topic_hash() -> &'static str {
     H.get_or_init(|| doc_hash(DOC_UPDATE_TOPIC_APOLLO))
 }
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes(); update_topic_hash();
+}
+
 fn hashes() -> &'static Hashes {
     static H: OnceLock<Hashes> = OnceLock::new();
     H.get_or_init(|| {

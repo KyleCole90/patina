@@ -10,6 +10,7 @@
 //!   original request is proxied to Rails unchanged.
 
 mod doc;
+mod exec;
 mod helpers;
 pub(crate) mod raised;
 mod variables;
@@ -186,7 +187,7 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
         .unwrap_or_default();
 
     let variables = extract_variables(&call)?;
-    let hash = doc::doc_hash(&query);
+    let hash = doc::request_hash(&query);
 
     let gql = GqlRequest {
         call,
@@ -197,50 +198,129 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
         user_id,
     };
 
-    // 3. Per-operation dispatch (checks BOTH operationName and normalized document hash).
-    if let Some(res) = introspection::dispatch(&gql) { return res; }
-    if let Some(res) = ops_w12_outcomes::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_w12_writes::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_w12_inbox::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_w13::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_w16_notif::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_w16_mentions::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_reads::dispatch(&gql).await { return res; }
-    if let Some(res) = ops_modules::dispatch(&gql).await {
+    // 3. Per-operation dispatch (checks BOTH operationName and normalized
+    // document hash), then any other document over the fields those
+    // documents resolve.
+    match dispatch(&gql).await {
+        Err(Fallback(UNRECOGNIZED | UNPORTED)) => run_projection(gql).await,
+        res => res,
+    }
+}
+
+const UNRECOGNIZED: &str = "graphql: unrecognized query document";
+const UNPORTED: &str = "graphql: unported operation";
+
+/// A document no resolver knows: run it through the known document it is a
+/// projection of (`exec`), and reshape the answer. A document that isn't
+/// one goes to Rails before any resolver runs.
+async fn run_projection(gql: GqlRequest) -> Outcome {
+    warm();
+    let overridden = canvas_db::graphql_tuning::graphql_tuning_overridden(gql.call.ctx.app.db.default_pool())
+        .await
+        .map_err(raised::db_err)?;
+    let limits = (!overridden).then_some(exec::Limits::DEFAULT);
+    let Some(plan) = exec::plan(&gql.raw_query, &gql.op_name, &gql.variables, &doc::known_docs(), limits) else {
+        tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
+        return Err(Fallback("graphql: document outside the ported fields"));
+    };
+    let known = GqlRequest {
+        call: gql.call,
+        op_name: plan.known_op.clone(),
+        raw_query: plan.known_text.clone(),
+        doc_hash: plan.known_hash.clone(),
+        variables: gql.variables,
+        user_id: gql.user_id,
+    };
+    let res = dispatch(&known).await?;
+    if res.status() != axum::http::StatusCode::OK {
+        return Ok(res);
+    }
+    let (mut parts, body) = res.into_parts();
+    let miss = |what: &'static str| {
+        if plan.mutation {
+            // write-safety: a mutation's resolver may have written; Rails' answer can't be had now.
+            Fallback::after_write(what)
+        } else {
+            Fallback("graphql: projection miss")
+        }
+    };
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| miss("graphql: projection body"))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| miss("graphql: projection json"))?;
+    let out = plan.reshape(&value).map_err(|m| miss(m.0))?;
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Ok(Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&out).unwrap_or_default())))
+}
+
+/// Registers every module's known documents with `doc::doc_hash`.
+fn warm() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        ops_w12_outcomes::warm();
+        ops_w12_writes::warm();
+        ops_w12_inbox::warm();
+        ops_w13::warm();
+        ops_w16_notif::warm();
+        ops_w16_mentions::warm();
+        ops_reads::warm();
+        ops_modules::warm();
+        ops_discussions::warm();
+        ops_extra::warm();
+        ops_batch2::warm();
+        ops_batch3::warm();
+        ops_dashboard::warm();
+        ops_grading::warm();
+        ops_inbox_outcomes::warm();
+        ops_wave6::warm();
+        ops_wave7::warm();
+        ops_wave10::warm();
+        ops_people::warm();
+    });
+}
+
+async fn dispatch(gql: &GqlRequest) -> Outcome {
+    if let Some(res) = introspection::dispatch(gql) { return res; }
+    if let Some(res) = ops_w12_outcomes::dispatch(gql).await { return res; }
+    if let Some(res) = ops_w12_writes::dispatch(gql).await { return res; }
+    if let Some(res) = ops_w12_inbox::dispatch(gql).await { return res; }
+    if let Some(res) = ops_w13::dispatch(gql).await { return res; }
+    if let Some(res) = ops_w16_notif::dispatch(gql).await { return res; }
+    if let Some(res) = ops_w16_mentions::dispatch(gql).await { return res; }
+    if let Some(res) = ops_reads::dispatch(gql).await { return res; }
+    if let Some(res) = ops_modules::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_discussions::dispatch(&gql).await {
+    if let Some(res) = ops_discussions::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_extra::dispatch(&gql).await {
+    if let Some(res) = ops_extra::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_batch2::dispatch(&gql).await {
+    if let Some(res) = ops_batch2::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_batch3::dispatch(&gql).await {
+    if let Some(res) = ops_batch3::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_dashboard::dispatch(&gql).await {
+    if let Some(res) = ops_dashboard::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_grading::dispatch(&gql).await {
+    if let Some(res) = ops_grading::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_inbox_outcomes::dispatch(&gql).await {
+    if let Some(res) = ops_inbox_outcomes::dispatch(gql).await {
         return res;
     }
 
-    if let Some(res) = ops_wave6::dispatch(&gql).await {
+    if let Some(res) = ops_wave6::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_wave7::dispatch(&gql).await {
+    if let Some(res) = ops_wave7::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_wave10::dispatch(&gql).await {
+    if let Some(res) = ops_wave10::dispatch(gql).await {
         return res;
     }
-    if let Some(res) = ops_people::dispatch(&gql).await {
+    if let Some(res) = ops_people::dispatch(gql).await {
         return res;
     }
 

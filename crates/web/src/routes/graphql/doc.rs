@@ -121,8 +121,27 @@ pub fn normalize_document(doc: &str) -> String {
     out
 }
 
-/// SHA-256 hex digest of the normalized GraphQL document.
+/// Every document a resolver registered through [`doc_hash`], by hash.
+static KNOWN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`request_hash`] of a document a resolver answers. The document is
+/// remembered, so `exec` can run other documents through it.
 pub fn doc_hash(doc: &str) -> String {
+    let h = request_hash(doc);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !known.iter().any(|(k, _)| *k == h) {
+        known.push((h.clone(), doc.to_string()));
+    }
+    h
+}
+
+/// The documents registered through [`doc_hash`] so far.
+pub fn known_docs() -> Vec<(String, String)> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// SHA-256 hex digest of the normalized GraphQL document.
+pub fn request_hash(doc: &str) -> String {
     let norm = normalize_document(doc);
     let digest = Sha256::digest(norm.as_bytes());
     let mut hex = String::with_capacity(64);

@@ -25,7 +25,7 @@ use crate::policy_flags::PolicyFlags;
 use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, iso8601_utc,
-    paginate_connection, parse_relay_or_legacy_id, var_i64, var_id, var_str,
+    paginate_connection, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
 
@@ -444,6 +444,11 @@ struct Batch2Hashes {
     get_discussion_entry_count_apollo: String,
     get_course_user_plain: String,
     get_course_user_apollo: String,
+}
+
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hashes();
 }
 
 fn hashes() -> &'static Batch2Hashes {
@@ -1554,8 +1559,9 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "courseId") else {
         return super::variables::required_variable(req, "courseId");
     };
-    let Some(course_id) = parse_relay_or_legacy_id(&raw_id, "Course").ok() else {
-        return null_field(req, "course");
+    let course_id = match super::helpers::root_id_arg(req, &raw_id, "Course", "course") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)

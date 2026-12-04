@@ -27,6 +27,123 @@ pub fn decode_relay_id(relay_id: &str) -> Option<(String, String)> {
     Some((ty.to_string(), id.to_string()))
 }
 
+/// Whether graphql-ruby's `Base64Encoder.decode` raises `Invalid input: "<id>"`
+/// on this id: Ruby's `Base64.urlsafe_decode64` (`-_` to `+/`, padded to a
+/// multiple of 4 when it has no `=`, then strict) fails.
+pub fn relay_id_invalid_input(relay_id: &str) -> bool {
+    let mut s: String = relay_id.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
+    if !s.ends_with('=') && s.len() % 4 != 0 {
+        while s.len() % 4 != 0 {
+            s.push('=');
+        }
+    }
+    STANDARD.decode(&s).is_err()
+}
+
+/// The types `GraphQLNodeLoader.load` knows; any other raises
+/// `UnsupportedTypeError` (a 500).
+const NODE_LOADER_TYPES: &[&str] = &["Account", "AccountBySis", "AccountNotification", "Course", "CustomGradeStatus", "StandardGradeStatus", "CourseBySis", "Assignment", "SubAssignment", "AbstractAssignment", "PeerReviewSubAssignment", "AssignmentBySis", "Section", "SectionBySis", "User", "Enrollment", "Group", "GroupBySis", "GroupSet", "GroupSetBySis", "GradingPeriod", "GradingPeriodGroup", "InternalSetting", "InternalSettingByName", "MyInboxSettings", "MediaObject", "Module", "ModuleItem", "Page", "PostPolicy", "ScheduledPost", "File", "AssignmentGroup", "AssignmentGroupBySis", "Discussion", "DiscussionEntry", "Quiz", "Submission", "SubmissionByAssignmentAndUser", "SubmissionByAssignmentAndAnonymousId", "Progress", "Rubric", "Term", "TermBySis", "OutcomeCalculationMethod", "OutcomeProficiency", "LearningOutcomeGroup", "Conversation", "LearningOutcome", "Folder", "CommentBankItem", "OutcomeFriendlyDescriptionType", "ModuleProgression", "UsageRights", "AllocationRule", "InstitutionalTag", "InstitutionalTagAssociation", "InstitutionalTagCategory"];
+
+/// The type `CanvasSchema.object_from_id` reads from a base64-valid relay id:
+/// the decoded bytes up to the first `-` (all of them without one).
+pub fn relay_id_type(relay_id: &str) -> Option<Vec<u8>> {
+    let mut s: String = relay_id.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
+    while !s.ends_with('=') && s.len() % 4 != 0 {
+        s.push('=');
+    }
+    let bytes = STANDARD.decode(&s).ok()?;
+    Some(bytes.split(|b| *b == b'-').next().unwrap_or_default().to_vec())
+}
+
+/// Whether `node(id:)` raises `UnsupportedTypeError` on this id.
+pub fn relay_id_unsupported_type(relay_id: &str) -> bool {
+    relay_id_type(relay_id).is_some_and(|t| !NODE_LOADER_TYPES.iter().any(|k| k.as_bytes() == t.as_slice()))
+}
+
+/// Position of the root field `name` in `doc` (1-based line and column).
+pub fn root_field_pos(doc: &str, name: &str) -> Option<(usize, usize)> {
+    use async_graphql_parser::types::{DocumentOperations, Selection};
+    let d = async_graphql_parser::parse_query(doc).ok()?;
+    let op = match &d.operations {
+        DocumentOperations::Single(op) => op,
+        DocumentOperations::Multiple(ops) => ops.values().next()?,
+    };
+    op.node.selection_set.node.items.iter().find_map(|i| match &i.node {
+        Selection::Field(f) if f.node.name.node.as_str() == name => Some((i.pos.line, i.pos.column)),
+        _ => None,
+    })
+}
+
+/// graphql-ruby's answer when `node(id:)` gets an id that isn't base64.
+pub fn node_invalid_input(doc: &str, relay_id: &str) -> Option<Value> {
+    field_invalid_input(doc, "node", relay_id)
+}
+
+/// graphql-ruby's `Invalid input` error on root field `field`, which is null.
+pub fn field_invalid_input(doc: &str, field: &str, relay_id: &str) -> Option<Value> {
+    let (line, column) = root_field_pos(doc, field)?;
+    let mut data = Map::new();
+    data.insert(field.into(), Value::Null);
+    let msg = format!("Invalid input: {}", serde_json::to_string(relay_id).ok()?);
+    Some(execution_error_response(&msg, line, column, &[field], data))
+}
+
+/// What `GraphQLHelpers.parse_relay_or_legacy_id(id, type)` gives a
+/// `course(id:)`-style root field.
+#[derive(Debug, PartialEq)]
+pub enum IdArg {
+    Id(i64),
+    /// A relay id of another type, or of no id: the field is null.
+    Null,
+    /// Not base64: `Invalid input` on the field.
+    InvalidInput,
+}
+
+/// `None` for an id Rust can't tell about (a decoded id that isn't digits,
+/// which ActiveRecord casts with `to_i`).
+pub fn id_arg(raw: &str, expected_type: &str) -> Option<IdArg> {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse().ok().map(IdArg::Id);
+    }
+    if relay_id_invalid_input(raw) {
+        return Some(IdArg::InvalidInput);
+    }
+    let mut s: String = raw.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
+    while !s.ends_with('=') && s.len() % 4 != 0 {
+        s.push('=');
+    }
+    let bytes = STANDARD.decode(&s).ok()?;
+    let mut parts = bytes.splitn(2, |b| *b == b'-');
+    let ty = parts.next().unwrap_or_default();
+    let id = parts.next();
+    if ty != expected_type.as_bytes() {
+        return Some(IdArg::Null);
+    }
+    match id {
+        None | Some([]) => Some(IdArg::Null),
+        Some(id) if id.iter().all(u8::is_ascii_digit) => std::str::from_utf8(id).ok()?.parse().ok().map(IdArg::Id),
+        Some(_) => None,
+    }
+}
+
+/// The id for root field `field` (`course(id: $x)`), or Rails' answer
+/// when the id names nothing: `{"data":{field:null}}` or `Invalid input`.
+pub fn root_id_arg(
+    req: &super::GqlRequest,
+    raw: &str,
+    expected_type: &str,
+    field: &str,
+) -> Result<i64, super::Outcome> {
+    match id_arg(raw, expected_type) {
+        Some(IdArg::Id(id)) => Ok(id),
+        Some(IdArg::Null) => Err(Ok(req.call.json(json!({ "data": { field: null } })))),
+        Some(IdArg::InvalidInput) => Err(field_invalid_input(&req.raw_query, field, raw)
+            .map(|b| req.call.json(b))
+            .ok_or(crate::api::Fallback("graphql: id argument position"))),
+        None => Err(Err(crate::api::Fallback("graphql: id argument decodes to a non-numeric id"))),
+    }
+}
+
 /// `GraphQLHelpers.parse_relay_or_legacy_id(raw, expected_type)`.
 /// Accepts all-ASCII-digit legacy IDs or a Relay global ID of `expected_type`.
 pub fn parse_relay_or_legacy_id(raw: &str, expected_type: &str) -> Result<i64, String> {
@@ -219,6 +336,31 @@ pub fn var_bool(vars: &Map<String, Value>, key: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_input_matches_ruby_urlsafe_decode64() {
+        assert!(relay_id_invalid_input("4"));
+        assert!(!relay_id_invalid_input("U3VibWlzc2lvbi00"));
+        assert!(!relay_id_invalid_input("Q291cnNlLTEyMw=="));
+        assert!(relay_id_invalid_input("44"));
+        assert!(!relay_id_invalid_input("4A"));
+        assert!(relay_id_unsupported_type("1282"));
+        // Rails 12-04 (slot 9): assignment(id:) with these ids.
+        assert_eq!(id_arg("12", "Assignment"), Some(IdArg::Id(12)));
+        assert_eq!(id_arg("abc", "Assignment"), Some(IdArg::Null));
+        assert_eq!(id_arg("1.5", "Assignment"), Some(IdArg::InvalidInput));
+        assert_eq!(id_arg("12abc", "Assignment"), Some(IdArg::InvalidInput));
+        assert_eq!(id_arg("-1", "Assignment"), Some(IdArg::InvalidInput));
+        assert_eq!(id_arg("QXNzaWdubWVudC0xMg==", "Assignment"), Some(IdArg::Id(12)));
+        assert_eq!(id_arg("QXNzaWdubWVudC0xMg==", "Course"), Some(IdArg::Null));
+        assert!(!relay_id_unsupported_type("U3VibWlzc2lvbi00"));
+        assert_eq!(relay_id_type("U3VibWlzc2lvbi00").as_deref(), Some(&b"Submission"[..]));
+        let r = node_invalid_input("query Q($id: ID!) {\n  node(id: $id) { id }\n}", "4").unwrap();
+        assert_eq!(
+            r.to_string(),
+            r#"{"errors":[{"message":"Invalid input: \"4\"","locations":[{"line":2,"column":3}],"path":["node"]}],"data":{"node":null}}"#
+        );
+    }
 
     #[test]
     fn relay_ids_match_graphql_ruby() {

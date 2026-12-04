@@ -22,6 +22,11 @@ use crate::routes::inbox::address_book::AddressBook;
 
 const DOC: &str = include_str!("docs/get_mentionable_users.graphql");
 
+/// Registers this module's documents with `doc::doc_hash`.
+pub(super) fn warm() {
+    hash();
+}
+
 fn hash() -> &'static str {
     static H: OnceLock<String> = OnceLock::new();
     H.get_or_init(|| doc_hash(DOC))
