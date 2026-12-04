@@ -206,6 +206,8 @@ const KNOWN_PREFERENCES: &[&str] = &[
     "create_announcements_unlocked", "show_bouncing_channel_message", "educator_dashboard_config",
     "elementary_dashboard_disabled", "collapse_global_nav", "collapse_course_nav",
     "split_screen_view_deeply_nested_alert", "send_scores_in_emails_override",
+    // read only by the wiki pages under the block editor
+    "text_editor_preference",
     "unread_submission_annotations", "unread_rubric_comments", "manual_mark_as_read",
     // read only by the modules dialog and the tutorial API, which resolve them
     "module_links_default_new_tab", "new_user_tutorial_statuses", "visited_tabs",
@@ -509,7 +511,7 @@ impl Shell {
         ];
         let mut user_target = None;
         for (owner, context, names) in targets {
-            let target = Target::load(&env, context).await?.ok_or(Fallback("flag target"))?;
+            let target = Target::existing(&env, context).await?;
             for name in names {
                 flags.insert((owner, name), env.feature_enabled(&target, name).await?);
             }
@@ -773,7 +775,7 @@ impl Shell {
             (Owner::Root, ContextRef::Account(root.id), [ROOT_ACCOUNT_FEATURES, BRAND_ACCOUNT_FEATURES, OTHER_ROOT_FLAGS].concat()),
         ];
         for (owner, context, names) in targets {
-            let target = Target::load(&env, context).await?.ok_or(Fallback("flag target"))?;
+            let target = Target::existing(&env, context).await?;
             for name in names {
                 flags.insert((owner, name), env.feature_enabled(&target, name).await?);
             }
