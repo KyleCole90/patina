@@ -431,7 +431,7 @@ async fn account_tabs_action(
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = crate::api::find::plain_id(&raw_account)?.map(GlobalId) else {
+    let Some(gid) = crate::api::find::account_id(&call.ctx, &raw_account).await?.map(GlobalId) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let pool = call.ctx.app.db.default_pool();
@@ -558,7 +558,7 @@ async fn group_tabs_action(
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = crate::api::find::plain_id(&raw_group)?.map(GlobalId) else {
+    let Some(gid) = crate::api::find::group_id(&call.ctx, &raw_group).await?.map(GlobalId) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let pool = call.ctx.app.db.default_pool();

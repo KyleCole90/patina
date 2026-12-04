@@ -2197,7 +2197,7 @@ async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // `get_context`: `api_find(Group.active, params[:group_id])`
-    let gid = match crate::api::find::plain_id(&raw_group)? {
+    let gid = match crate::api::find::group_id(&req.ctx, &raw_group).await? {
         Some(id) if cdb::group_by_id(pool, id).await?.is_some_and(|g| g.workflow_state != "deleted") => id,
         _ => return crate::page::error_pages::not_found_page(&req, &headers, None).await,
     };

@@ -2451,7 +2451,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = crate::api::find::plain_id(&raw_account)?.map(GlobalId) else {
+    let Some(gid) = crate::api::find::account_id(&call.ctx, &raw_account).await?.map(GlobalId) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let pool = call.ctx.app.db.default_pool();
@@ -4072,7 +4072,7 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let Some(gid) = crate::api::find::plain_id(&raw_account)?.map(GlobalId) else {
+    let Some(gid) = crate::api::find::account_id(&call.ctx, &raw_account).await?.map(GlobalId) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let pool = call.ctx.app.db.default_pool();

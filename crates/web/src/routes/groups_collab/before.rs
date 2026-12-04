@@ -33,12 +33,12 @@ pub(crate) async fn page_context(
     if kind == Kind::Course {
         return crate::routes::courses::page_course_id(req, raw, headers, None).await;
     }
-    // `api_find_all` maps these account ids to special accounts
-    if kind == Kind::Account && matches!(raw.trim(), "self" | "default" | "site_admin") {
-        return Err(Fallback("account context by special id"));
-    }
     let pool = req.ctx.app.db.default_pool();
-    if let Some(id) = crate::api::find::plain_id(raw)? {
+    let found = match kind {
+        Kind::Group => crate::api::find::group_id(&req.ctx, raw).await?,
+        _ => crate::api::find::account_id(&req.ctx, raw).await?,
+    };
+    if let Some(id) = found {
         let active = match kind {
             Kind::Group => canvas_db::nav_tabs::group(pool, id).await?.is_some_and(|g| g.workflow_state != "deleted"),
             _ => canvas_db::accounts::find(pool, id).await?.is_some_and(|a| a.workflow_state != "deleted"),
@@ -140,14 +140,11 @@ pub(crate) async fn context_not_found(
 
 /// An id as `find` casts it under Switchman (`integral_id_for`): only a
 /// run of digits is an id (`"1x"` and `"abc"` raise `RecordNotFound`, which
-/// is `Ok(None)`). An id on another shard goes to Rails.
+/// is `Ok(None)`). An id on another shard matches no row, as in Rails.
 pub(crate) fn find_id(raw: &str) -> Result<Option<i64>, Fallback> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(None);
     }
     let Ok(id) = raw.parse::<i64>() else { return Ok(None) };
-    if id >= 10_000_000_000_000 {
-        return Err(Fallback("cross-shard id"));
-    }
     Ok(Some(id))
 }

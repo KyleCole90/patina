@@ -1283,7 +1283,7 @@ pub(crate) async fn page_account_id(
     if raw == "self" {
         return Ok(Ok(shell.root.id));
     }
-    if let Some(id) = crate::api::find::plain_id(raw)?
+    if let Some(id) = crate::api::find::account_id(&req.ctx, raw).await?
         && adb::find_account(req.ctx.app.db.default_pool(), id).await?.is_some_and(|a| a.workflow_state != "deleted")
     {
         return Ok(Ok(id));

@@ -51,6 +51,8 @@ pub enum UserColumn {
     LtiContextId,
     LtiId,
     Uuid,
+    /// `lti_user_id`: the user's `lti_context_id` or a past one.
+    LtiUserId,
 }
 
 /// `api_find(User, "<column>:<value>")` within `root_account_id` (at most two
@@ -73,6 +75,48 @@ pub async fn user_id_by(pool: &PgPool, column: UserColumn, value: &str, root_acc
         UserColumn::LtiContextId => unscoped("lti_context_id"),
         UserColumn::LtiId => unscoped("lti_id"),
         UserColumn::Uuid => unscoped("uuid"),
+        UserColumn::LtiUserId => "SELECT DISTINCT u.id FROM public.users u
+             LEFT JOIN public.user_past_lti_ids p ON p.user_id = u.id
+             WHERE (u.lti_context_id = $1 OR p.user_lti_context_id = $1) AND $2::bigint IS NOT NULL
+             ORDER BY u.id LIMIT 2"
+            .to_string(),
     };
     sqlx::query_scalar(&sql).bind(value).bind(root_account_id).fetch_all(pool).await
+}
+
+/// A `SIS_MAPPINGS` table whose lookups are plain columns of that table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SisTable {
+    Accounts,
+    Groups,
+}
+
+/// `api_find(Account or Group, "<name>:<value>")` within `root_account_id`
+/// (at most two ids, lowest first). `Ok(None)` when `name` isn't one of the
+/// table's lookups, so the relation is `none`.
+pub async fn sis_id_by(
+    pool: &PgPool,
+    table: SisTable,
+    name: &str,
+    value: &str,
+    root_account_id: i64,
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    // (column, scoped to the root account)
+    let (tbl, col, scoped) = match (table, name) {
+        (SisTable::Accounts, "sis_account_id") => ("accounts", "sis_source_id", true),
+        (SisTable::Accounts, "sis_integration_id") => ("accounts", "integration_id", true),
+        (SisTable::Accounts, "lti_context_id") => ("accounts", "lti_context_id", false),
+        (SisTable::Accounts, "uuid") => ("accounts", "uuid", false),
+        (SisTable::Groups, "sis_group_id") => ("groups", "sis_source_id", true),
+        (SisTable::Groups, "lti_context_id") => ("groups", "lti_context_id", true),
+        _ => return Ok(None),
+    };
+    let scope = if scoped { "root_account_id = $2" } else { "$2::bigint IS NOT NULL" };
+    let ids: Vec<i64> =
+        sqlx::query_scalar(&format!("SELECT id FROM public.{tbl} WHERE {col} = $1 AND {scope} ORDER BY id LIMIT 2"))
+            .bind(value)
+            .bind(root_account_id)
+            .fetch_all(pool)
+            .await?;
+    Ok(Some(ids))
 }

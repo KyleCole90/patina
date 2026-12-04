@@ -80,7 +80,7 @@ async fn api_show_action(
 
     // If account_id is given, validate Account.active first
     let account_id = if let Some(raw_acct) = raw_account {
-        let Some(gid) = crate::api::find::plain_id(&raw_acct)?.map(GlobalId) else {
+        let Some(gid) = crate::api::find::account_id(&call.ctx, &raw_acct).await?.map(GlobalId) else {
             return Ok(call.error(ApiError::NotFound));
         };
         let chain = cdb::account_chain(pool, gid.0).await?;
