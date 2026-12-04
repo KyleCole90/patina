@@ -155,6 +155,78 @@ pub async fn create_sub_account_web(
     .await
 }
 
+/// `GET /accounts/:account_id/sub_accounts/:id` (`sub_accounts#show`): JSON
+/// outside `/api`. Its errors render HTML there (the login redirect, the 401
+/// and 404 pages), so only a logged-in JSON request is served here.
+pub async fn sub_account_show_web(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let json = req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.starts_with("application/json"));
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve(app, req, move |call| async move {
+        let res = crate::routes::auth::login_redirect::web_not_found(sub_account_show_action(call, account_id, id, json, lang).await?)?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
+}
+
+async fn sub_account_show_action(call: Call, raw_account: String, raw_id: String, json: bool, lang: Option<String>) -> Outcome {
+    if call.ctx.login.is_none() || !json {
+        return Err(Fallback("sub_accounts#show login redirect or HTML error page"));
+    }
+    english(&call, lang.as_deref()).await?;
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    // `require_account_management`
+    let can_manage = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings"))
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+    // `subaccount_or_self(params[:id])`: `to_i`, then `find_child`
+    let sub_id = crate::api::paginate::ruby_to_i(strip_json(&raw_id));
+    if sub_id != account.id {
+        let chain = adb::account_chain(pool, sub_id).await?;
+        if chain.is_empty() || !chain.iter().any(|a| a.id == account.id) {
+            return Ok(call.error(ApiError::NotFound));
+        }
+    }
+    let one = |a: &adb::AccountCounts| {
+        json!({ "account": { "id": a.id, "name": a.name, "course_count": a.course_count, "sub_account_count": a.sub_account_count } })
+    };
+    let Some(row) = adb::account_counts(pool, sub_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let subs: Vec<Value> = adb::sub_account_counts(pool, sub_id).await?.iter().map(one).collect();
+    let mut out = one(&row);
+    out["account"]["sub_accounts"] = Value::Array(subs);
+    Ok(call.json(out))
+}
+
 pub async fn destroy_sub_account_web(
     State(app): State<AppState>,
     Path((account_id, id)): Path<(String, String)>,

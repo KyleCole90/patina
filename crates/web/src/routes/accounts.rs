@@ -143,7 +143,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/accounts/{account_id}/sub_accounts/{id}",
-            ported(delete(accounts_api::destroy_sub_account_web)),
+            ported(get(accounts_api::sub_account_show_web).delete(accounts_api::destroy_sub_account_web)),
         )
         // ---- Admins API & account_users ----
         .route(

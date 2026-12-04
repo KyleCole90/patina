@@ -1389,3 +1389,33 @@ pub async fn update_terms_of_service_content_row(
     .await?;
     Ok(())
 }
+
+/// `account.as_json(only: [:id, :name], methods: [:course_count, :sub_account_count])`'s values.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AccountCounts {
+    pub id: i64,
+    pub name: Option<String>,
+    pub course_count: i64,
+    pub sub_account_count: i64,
+}
+
+const ACCOUNT_COUNTS: &str = "SELECT a.id, a.name,
+        (SELECT COUNT(*) FROM public.courses c WHERE c.account_id = a.id AND c.workflow_state <> 'deleted') AS course_count,
+        (SELECT COUNT(*) FROM public.accounts s WHERE s.parent_account_id = a.id AND s.workflow_state <> 'deleted') AS sub_account_count
+     FROM public.accounts a";
+
+pub async fn account_counts(pool: &PgPool, id: i64) -> Result<Option<AccountCounts>, sqlx::Error> {
+    sqlx::query_as(&format!("{ACCOUNT_COUNTS} WHERE a.id = $1")).bind(id).fetch_optional(pool).await
+}
+
+/// `account.sub_accounts.order(Account.best_unicode_collation_key("accounts.name"))`
+/// with the same counts; ties keep Postgres' order, as in Rails.
+pub async fn sub_account_counts(pool: &PgPool, parent_id: i64) -> Result<Vec<AccountCounts>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{ACCOUNT_COUNTS} WHERE a.parent_account_id = $1 AND a.workflow_state <> 'deleted'
+         ORDER BY (a.name COLLATE public.\"und-u-kn-true\")"
+    ))
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}

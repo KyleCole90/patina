@@ -71,7 +71,8 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/accounts/{account_id}/sis_imports.json",
             ported(get(index).post(create_api)),
         )
-        .route("/accounts/{account_id}/sis_imports", ported(post(create_html)))
+        .route("/accounts/{account_id}/sis_imports", ported(get(web_index).post(create_html)))
+        .route("/accounts/{account_id}/sis_imports/{id}", ported(get(web_show)))
         .route("/accounts/{account_id}/sis_imports.json", ported(post(create_html)))
         .route("/api/v1/accounts/{account_id}/sis_imports/importing", ported(get(importing)))
         .route("/api/v1/accounts/{account_id}/sis_imports/importing.json", ported(get(importing)))
@@ -114,6 +115,57 @@ async fn errors_batch_index(
 
 async fn index(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
     api::serve(app, req, move |call| index_action(call, account_id)).await
+}
+
+/// `index` and `show` outside `/api` answer the same JSON. Their errors are
+/// HTML there (a login redirect, the 401 and 404 pages), so only a logged-in
+/// request for JSON is served here.
+fn web_json(call: &Call, json: bool) -> Result<(), Fallback> {
+    if call.ctx.login.is_none() {
+        return Err(Fallback("sis_imports outside /api logged out"));
+    }
+    if !json {
+        return Err(Fallback("sis_imports outside /api non-JSON format"));
+    }
+    Ok(())
+}
+
+fn is_xhr(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+fn accepts_json(req: &Request) -> bool {
+    req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.starts_with("application/json"))
+}
+
+async fn web_index(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
+    let json = accepts_json(&req);
+    let xhr = is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        web_json(&call, json)?;
+        let res = crate::routes::auth::login_redirect::web_not_found(index_action(call, account_id).await?)?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
+}
+
+async fn web_show(State(app): State<AppState>, Path((account_id, id)): Path<(String, String)>, req: Request) -> Response {
+    let json = accepts_json(&req);
+    let xhr = is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        web_json(&call, json)?;
+        let res = crate::routes::auth::login_redirect::web_not_found(show_action(call, account_id, id).await?)?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
 }
 
 async fn importing(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
