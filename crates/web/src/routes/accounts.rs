@@ -707,16 +707,7 @@ impl<'a> Perm<'a> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
         // `Account.site_admin` creates the account when it is missing (not in production)
-        let site_admin = match canvas_db::accounts::special(pool, "site_admin").await? {
-            Some(a) => a.id,
-            None if app.test_mode => {
-                let (uuid, dummy) = (crate::ctx::random_alnum(40), crate::ctx::random_alnum(40));
-                canvas_db::accounts::ensure_special(pool, "site_admin", "Site Admin", &uuid, &dummy, call.ctx.clock.now_naive())
-                    .await?
-                    .id
-            }
-            None => return Err(Fallback("no site admin")),
-        };
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let mut scope = scope.clone();
         scope
             .accounts

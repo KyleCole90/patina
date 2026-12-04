@@ -525,16 +525,7 @@ impl<'a> Env<'a> {
         let pool = call.ctx.app.db.default_pool();
         // `Account.site_admin` creates the account when it is missing
         // (`get_special_account`; not in production)
-        let site_admin = match canvas_db::accounts::special(pool, "site_admin").await? {
-            Some(a) => a.id,
-            None if call.ctx.app.test_mode => {
-                let (uuid, dummy) = (crate::ctx::random_alnum(40), crate::ctx::random_alnum(40));
-                canvas_db::accounts::ensure_special(pool, "site_admin", "Site Admin", &uuid, &dummy, call.ctx.clock.now_naive())
-                    .await?
-                    .id
-            }
-            None => return Err(Fallback("Account.site_admin creation")),
-        };
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
         Ok(Env { call, pool, site_admin, shard })
     }

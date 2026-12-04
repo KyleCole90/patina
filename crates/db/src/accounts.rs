@@ -39,6 +39,11 @@ pub async fn special(pool: &PgPool, kind: &str) -> Result<Option<Account>, sqlx:
 /// creates the special root account, its default enrollment term, Canvas auth
 /// provider, 8 built-in roles, and `{kind}_account_id`
 /// setting in a single serialized transaction.
+///
+/// Like Rails, it creates only when no `{kind}_account_id` setting exists: a
+/// setting naming a missing account gives `None`. The setting's unique name
+/// index is the guard Rails relies on, so a setting another process wrote
+/// first rolls this transaction back instead of leaving a second account.
 pub async fn ensure_special(
     pool: &PgPool,
     kind: &str,
@@ -46,9 +51,9 @@ pub async fn ensure_special(
     uuid: &str,
     dummy_uuid: &str,
     now: NaiveDateTime,
-) -> Result<Account, sqlx::Error> {
+) -> Result<Option<Account>, sqlx::Error> {
     if let Some(acc) = special(pool, kind).await? {
-        return Ok(acc);
+        return Ok(Some(acc));
     }
     let setting_name = format!("{kind}_account_id");
     let mut tx = pool.begin().await?;
@@ -60,16 +65,12 @@ pub async fn ensure_special(
             .bind(&setting_name)
             .fetch_optional(&mut *tx)
             .await?;
-    if let Some(id) = existing_id.flatten().and_then(|s| s.trim().parse::<i64>().ok())
-        && let Some(acc) = sqlx::query_as::<_, Account>(
-            "SELECT id, root_account_id, workflow_state FROM public.accounts WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-    {
+    if let Some(value) = existing_id.flatten() {
         tx.commit().await?;
-        return Ok(acc);
+        return match value.trim().parse::<i64>() {
+            Ok(id) => find(pool, id).await,
+            Err(_) => Ok(None),
+        };
     }
     let dummy_lti_guid = format!("{dummy_uuid}:canvas-lms");
     sqlx::query(
@@ -161,22 +162,24 @@ pub async fn ensure_special(
         .await?;
     }
 
-    sqlx::query("DELETE FROM public.settings WHERE name = $1")
-        .bind(&setting_name)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO public.settings (name, value, created_at, updated_at, secret)
-         VALUES ($1, $2, $3, $3, false)",
+         VALUES ($1, $2, $3, $3, false)
+         ON CONFLICT (name) DO NOTHING",
     )
     .bind(&setting_name)
     .bind(acc.id.to_string())
     .bind(now)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        tx.rollback().await?;
+        return special(pool, kind).await;
+    }
 
     tx.commit().await?;
-    Ok(acc)
+    Ok(Some(acc))
 }
 
 /// The columns the page layout reads about the domain root account.

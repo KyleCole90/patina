@@ -1295,24 +1295,7 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>
 }
 
 async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
-    let ctx = &req.ctx;
-    let pool = ctx.app.db.default_pool();
-    if let Some(a) = accounts::special(pool, "site_admin").await? {
-        return Ok(a.id);
-    }
-    if !ctx.app.test_mode {
-        return Err(Fallback("no site admin"));
-    }
-    let a = accounts::ensure_special(
-        pool,
-        "site_admin",
-        "Site Admin",
-        &crate::ctx::random_alnum(40),
-        &crate::ctx::random_alnum(40),
-        ctx.clock.now_naive(),
-    )
-    .await?;
-    Ok(a.id)
+    crate::site_admin::id(&req.ctx).await
 }
 
 /// A page renders a locale other than English only when its handler put

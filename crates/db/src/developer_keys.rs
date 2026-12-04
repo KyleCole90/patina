@@ -102,7 +102,8 @@ pub async fn ensure_default(
         dummy_uuid,
         now,
     )
-    .await?;
+    .await?
+    .ok_or(sqlx::Error::RowNotFound)?;
 
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(73829105)")

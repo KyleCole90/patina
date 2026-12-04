@@ -28,6 +28,7 @@ mod rescue;
 mod route_actions;
 mod routes;
 pub mod session;
+pub mod site_admin;
 mod session_sync;
 mod throttle;
 pub mod time_parse;

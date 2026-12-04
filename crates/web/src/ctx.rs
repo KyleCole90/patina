@@ -266,10 +266,18 @@ impl Ctx {
                         clock.now_naive(),
                     )
                     .await?
+                    .ok_or(CtxError::Unsupported("default_account_id names a missing account"))?
                 }
                 None => return Err(CtxError::Unsupported("Account.default creation")),
             },
         };
+        // Every Rails action reads `Account.site_admin` before its own
+        // before_actions, so a missing Site Admin exists once any request ran.
+        if app.test_mode {
+            crate::site_admin::account_at(app, clock.now_naive())
+                .await
+                .map_err(|f| CtxError::Unsupported(f.0))?;
+        }
 
         let raw_session_cookie = cookie(&parts.headers, session::COOKIE);
         let session_expire_after = if raw_session_cookie.is_some() {
