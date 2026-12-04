@@ -1699,6 +1699,25 @@ struct LaunchShape<'a> {
     resource_type: Option<&'a str>,
 }
 
+/// `Lti::V1p1::Asset.opaque_identifier_for(user, context: course)`
+/// (`Lti::LtiUserCreator`): the user's past id in the course or the stored
+/// `lti_context_id`; with none stored, `computed` is saved and used.
+async fn user_opaque_identifier(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    course_id: i64,
+    computed: String,
+    now: chrono::NaiveDateTime,
+) -> Result<String, Fallback> {
+    match db::user_lti_ids(pool, user_id).await?.1 {
+        Some(stored) => Ok(db::find_past_lti_id(pool, user_id, "Course", course_id).await?.unwrap_or(stored)),
+        None => {
+            db::set_user_lti_context_id(pool, user_id, &computed, now).await?;
+            Ok(computed)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn lti1_html_params(
     req: &LaunchReq<'_>,
@@ -1746,7 +1765,8 @@ async fn lti1_html_params(
     if let Some(ref login) = req.ctx.login {
         let user = &login.user;
         let uname = user.name.as_deref().unwrap_or("");
-        let user_opaque = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
+        let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
+        let user_opaque = user_opaque_identifier(pool, user.id, course.id, computed, req.ctx.clock.now_naive()).await?;
         if privacy != "anonymous" || !effective_url.contains("edu-apps.org") {
             out.insert("user_id".into(), user_opaque);
         }
