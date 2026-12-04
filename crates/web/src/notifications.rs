@@ -271,6 +271,7 @@ pub(crate) fn updated_wiki_page(base: &str, p: &WikiPageMsg) -> Result<Rendered,
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(p.course_name.to_string()),
+        reply_to_name: None,
     })
 }
 
@@ -340,6 +341,7 @@ pub(crate) fn appointment_canceled_by_user(
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(m.updating_user.to_string()),
+        reply_to_name: None,
     }
 }
 
@@ -370,6 +372,10 @@ pub(crate) async fn plan_announcement(
     f: &AnnouncementFacts<'_>,
 ) -> Result<Option<AnnouncementBroadcast>, crate::api::Fallback> {
     use crate::api::Fallback;
+    // `send_notification_for_context?`
+    if !ns::course_available(pool, f.course_id).await? {
+        return Ok(None);
+    }
     let mut items = Vec::new();
     // `new_announcement_recipients`: participants (observers too) who can read
     // announcements, minus the author
@@ -501,6 +507,7 @@ fn new_announcement(
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course_name.to_string()),
+        reply_to_name: None,
     })
 }
 
@@ -538,6 +545,7 @@ pub(crate) fn event_date_changed(
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course_name.to_string()),
+        reply_to_name: None,
     }
 }
 
@@ -576,6 +584,7 @@ pub(crate) fn new_event_created(
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course_name.to_string()),
+        reply_to_name: None,
     }
 }
 
@@ -595,6 +604,7 @@ pub(crate) fn web_conference_invitation(base: &str, course_id: i64, course_name:
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course_name.to_string()),
+        reply_to_name: None,
     }
 }
 
@@ -634,6 +644,7 @@ pub(crate) fn rubric_assessment_submission_reminder(
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(course_name.to_string()),
+        reply_to_name: None,
     }
 }
 
@@ -703,6 +714,7 @@ pub(crate) fn appointment_group_published(base: &str, m: &AppointmentGroupMsg, n
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
         from_name: Some(m.courses.to_string()),
+        reply_to_name: None,
     }
 }
 
@@ -770,5 +782,280 @@ pub(crate) fn appointment_reserved(
         url: Some(link),
         // `asset.context`: the participant
         from_name: Some(m.attendee.to_string()),
+        reply_to_name: None,
+    }
+}
+
+/// What `DiscussionEntry`'s broadcast policy reads about a new entry.
+pub(crate) struct EntryFacts<'a> {
+    pub topic_id: i64,
+    pub topic_user_id: Option<i64>,
+    pub title: &'a str,
+    pub is_announcement: bool,
+    pub anonymous: bool,
+    /// `"Course"` or `"Group"`.
+    pub context_type: &'a str,
+    pub context_id: i64,
+    /// The topic's assignment (`for_assignment?`), its own or its root topic's.
+    pub graded: bool,
+    pub root_account_id: i64,
+    pub author: i64,
+    pub message: &'a str,
+}
+
+/// `New Discussion Entry` (to the topic's subscribers but the author) and
+/// `Announcement Reply` (to an announcement's author) for a new active entry,
+/// planned before the entry's writes; [`EntryBroadcast::send`] writes them once the
+/// entry is saved.
+pub(crate) struct EntryBroadcast {
+    items: Vec<(Notification, Plan)>,
+    topic_id: i64,
+    title: String,
+    context_type: String,
+    context_id: i64,
+    context_name: String,
+    author_name: String,
+    root_account_id: i64,
+    message: String,
+}
+
+const ENTRY_NOTIFICATIONS: [&str; 2] = ["New Discussion Entry", "Announcement Reply"];
+
+pub(crate) async fn plan_entry(
+    pool: &canvas_db::PgPool,
+    f: &EntryFacts<'_>,
+) -> Result<Option<EntryBroadcast>, crate::api::Fallback> {
+    use crate::api::Fallback;
+    if !canvas_db::calendar_rows::has_any_notification(pool, &ENTRY_NOTIFICATIONS).await? {
+        return Ok(None);
+    }
+    // `discussion_topic.subscribers - [user] - mentioned_users` (the caller refuses
+    // mentions)
+    let mut subscribers = ns::topic_subscriber_ids(pool, f.topic_id, f.context_type, f.context_id).await?;
+    subscribers.retain(|u| *u != f.author);
+    if f.graded && !subscribers.is_empty() {
+        // `filter_message_users`: only admins are modeled (students need assignment
+        // visibility, observers their students')
+        if f.context_type != "Course" {
+            return Err(Fallback("notification: graded group topic subscribers"));
+        }
+        let admins = ns::course_participating_admin_ids(pool, f.context_id).await?;
+        if subscribers.iter().any(|u| !admins.contains(u)) {
+            return Err(Fallback("notification: graded topic subscribers"));
+        }
+    }
+    let mut items = Vec::new();
+    if let Some(p) = plan(pool, ENTRY_NOTIFICATIONS[0], &subscribers, f.root_account_id).await? {
+        items.push(p);
+    }
+    if let Some(owner) = f.topic_user_id.filter(|_| f.is_announcement) {
+        if let Some(p) = plan(pool, ENTRY_NOTIFICATIONS[1], &[owner], f.root_account_id).await? {
+            items.push(p);
+        }
+    }
+    let author_name = ns::user_short_name(pool, f.author).await?;
+    if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+        if f.anonymous {
+            return Err(Fallback("notification: anonymous topic entry"));
+        }
+        let (services, settings) = ns::account_services_and_settings(pool, f.root_account_id).await?;
+        if canvas_serializers::submissions_ext::avatars_service_enabled(services.as_deref()) {
+            return Err(Fallback("notification: entry message avatars"));
+        }
+        if canvas_policy::facts::Settings::parse(settings.as_deref()).truthy("author_email_in_notifications") {
+            return Err(Fallback("notification: entry message author email"));
+        }
+        // `CanvasTextHelper.truncate_text(name, max_length: 50)`
+        if author_name.chars().count() > 50 {
+            return Err(Fallback("notification: entry message long author name"));
+        }
+        simple_paragraphs(f.message)?;
+    }
+    let table = if f.context_type == "Group" { "groups" } else { "courses" };
+    let context_name = ns::names(pool, table, &[f.context_id]).await?.pop().unwrap_or_default();
+    Ok(Some(EntryBroadcast {
+        items,
+        topic_id: f.topic_id,
+        title: f.title.to_string(),
+        context_type: f.context_type.to_string(),
+        context_id: f.context_id,
+        context_name,
+        author_name,
+        root_account_id: f.root_account_id,
+        message: f.message.to_string(),
+    }))
+}
+
+impl EntryBroadcast {
+    pub(crate) async fn send(
+        self,
+        pool: &canvas_db::PgPool,
+        base: &str,
+        entry_id: i64,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), canvas_db::Error> {
+        let seg = if self.context_type == "Group" { "groups" } else { "courses" };
+        let link = format!(
+            "{base}/{seg}/{}/discussion_topics/{}?entry_id={entry_id}#entry-{entry_id}",
+            self.context_id, self.topic_id
+        );
+        for (n, p) in &self.items {
+            let rendered = if p.deliveries.is_empty() {
+                Vec::new()
+            } else {
+                let r = if n.name == ENTRY_NOTIFICATIONS[0] {
+                    new_discussion_entry(base, &link, &self)
+                } else {
+                    announcement_reply(base, &link, &self)
+                };
+                vec![r; p.deliveries.len()]
+            };
+            ns::write(pool, n, p, "DiscussionEntry", entry_id, Some(self.root_account_id), &rendered, now).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The author block both entry templates show without avatars (and with no
+/// author email).
+fn entry_author_block(name: &str) -> String {
+    format!(
+        "  <p height=\"30px\"></p>\n  <p>\n    <b>{}</b>\n    <br/>\n    <a href=\"mailto:\">\n      \n    </a>\n  </p>\n",
+        html_escape(name)
+    )
+}
+
+/// `new_discussion_entry.email.erb` and `.email.html.erb` for a message
+/// [`simple_paragraphs`] accepted, with reply-by-email on (`reply_to_disabled`
+/// unset in `outgoing_mail.yml`).
+fn new_discussion_entry(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
+    let intro = format!("{} replied to {}, {}", e.author_name, e.title, e.context_name);
+    let text = canvas_a11y::html_text::html_to_text(&e.message).unwrap_or_default();
+    let body = format!(
+        "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}. When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.\n\n"
+    );
+    let inner = format!(
+        "{author}\n<p>{intro}:</p>\n\n<p>\n{msg}\n</p>\n  <p>Join the conversation using the link below, or comment by replying to this message.  When allowed, if you need to include an attachment, please log in to Canvas and reply to the discussion.</p>\n\n",
+        author = entry_author_block(&e.author_name),
+        intro = html_escape(&intro),
+        msg = e.message,
+    );
+    let footer = format!("<a href=\"{}\">\n    Click here to join the conversation\n  </a>", html_escape(link));
+    Rendered {
+        subject: intro,
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link.to_string()),
+        from_name: Some(e.author_name.clone()),
+        reply_to_name: Some(format!("{} via Canvas Notifications", e.author_name)),
+    }
+}
+
+/// `announcement_reply.email.erb` and `.email.html.erb`, as [`new_discussion_entry`].
+fn announcement_reply(base: &str, link: &str, e: &EntryBroadcast) -> Rendered {
+    let intro = format!(
+        "{} posted a new comment on the announcement: {} for {}",
+        e.author_name, e.title, e.context_name
+    );
+    let text = canvas_a11y::html_text::html_to_text(&e.message).unwrap_or_default();
+    let body = format!(
+        "\n{intro}:\n\n{text}\n\n  Comment by replying to this message, or join the conversation using this link: {link}.When allowed, if you need to include an attachment, please log in to Canvas and reply to the announcement.\n"
+    );
+    let inner = format!(
+        "\n<p>{intro}:</p>\n\n<p>\n  {msg}\n</p>\n\n{author}\n<p>Join the conversation using the link below, or comment by replying to this message.  When allowed, if you need to include an attachment, please log in to Canvas and reply to the announcement.</p>\n",
+        intro = html_escape(&intro),
+        msg = e.message,
+        author = entry_author_block(&e.author_name),
+    );
+    let footer = format!("<a href=\"{}\">\n    Click here to view the announcement\n  </a>", html_escape(link));
+    Rendered {
+        subject: format!("New Comment on Announcement {}: {}", e.title, e.context_name),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link.to_string()),
+        from_name: Some(e.context_name.clone()),
+        reply_to_name: None,
+    }
+}
+
+/// `New Discussion Topic` for a new active, ungraded, course-wide topic in an
+/// available course, planned before the topic's writes.
+pub(crate) struct TopicBroadcast {
+    item: (Notification, Plan),
+    course_id: i64,
+    course_name: String,
+    root_account_id: i64,
+}
+
+/// `users_with_permissions(active_participants_with_visibility)`: the course's
+/// participants by date and the author, who can read the forum.
+pub(crate) async fn plan_new_topic(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    author: i64,
+    message: Option<&str>,
+) -> Result<Option<TopicBroadcast>, crate::api::Fallback> {
+    use crate::api::Fallback;
+    if ns::role_overrides_any(pool, &["read_forum"]).await? {
+        return Err(Fallback("notification: discussion topic role overrides"));
+    }
+    let mut users = ns::course_participants_by_date(pool, course_id).await?;
+    if !users.contains(&author) {
+        users.push(author);
+    }
+    let users = ns::course_forum_readers(pool, course_id, &users).await?;
+    let Some(item) = plan(pool, "New Discussion Topic", &users, root_account_id).await? else {
+        return Ok(None);
+    };
+    if !item.1.deliveries.is_empty() {
+        simple_paragraphs(message.unwrap_or(""))?;
+    }
+    let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
+    Ok(Some(TopicBroadcast { item, course_id, course_name, root_account_id }))
+}
+
+impl TopicBroadcast {
+    pub(crate) async fn send(
+        self,
+        pool: &canvas_db::PgPool,
+        base: &str,
+        topic_id: i64,
+        title: &str,
+        message: Option<&str>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), canvas_db::Error> {
+        let (n, p) = &self.item;
+        let rendered = if p.deliveries.is_empty() {
+            Vec::new()
+        } else {
+            let r = new_discussion_topic(base, self.course_id, &self.course_name, topic_id, title, message.unwrap_or(""));
+            vec![r; p.deliveries.len()]
+        };
+        ns::write(pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now).await?;
+        Ok(())
+    }
+}
+
+/// `new_discussion_topic.email.erb` and `.email.html.erb` for an available topic
+/// without an attachment and a message [`simple_paragraphs`] accepted.
+fn new_discussion_topic(base: &str, course_id: i64, course_name: &str, topic_id: i64, title: &str, message: &str) -> Rendered {
+    let link = format!("{base}/courses/{course_id}/discussion_topics/{topic_id}");
+    let text = canvas_a11y::html_text::html_to_text(message).unwrap_or_default();
+    let body = format!(
+        "\nA new discussion has been started that may be interesting to you:\n\n{title}\n\n  {text}\n\n\nJoin the conversation here:\n{link}\n"
+    );
+    let inner = format!(
+        "\n<p>A new discussion has been started that may be interesting to you:</p>\n\n<p><strong>{t}</strong></p>\n\n  {message}\n\n",
+        t = html_escape(title)
+    );
+    let footer = format!("<a href=\"{}\">\n    Click here to join the conversation\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("New Discussion - {title}: {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+        reply_to_name: None,
     }
 }

@@ -29,6 +29,17 @@ pub(crate) async fn topic_stream_recipients(
     if gw7::has_any_notification(pool, TOPIC_NOTIFICATIONS).await? {
         return Err(Fallback("discussion_topic broadcast notification"));
     }
+    topic_stream_participants(pool, ctx, author, section_ids, now).await
+}
+
+/// [`topic_stream_recipients`] for a caller that plans the topic's broadcast itself.
+pub(crate) async fn topic_stream_participants(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    author: i64,
+    section_ids: Option<&[i64]>,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<i64>, Fallback> {
     let mut recips = match ctx {
         ResolvedContext::Course(c) => {
             let course = gdisc::find_course_meta(pool, c.id).await?.ok_or(Fallback("discussion_topic stream course"))?;

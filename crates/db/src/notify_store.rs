@@ -261,6 +261,8 @@ pub struct Rendered {
     pub html_body: String,
     pub url: Option<String>,
     pub from_name: Option<String>,
+    /// `Messages::NameHelper#reply_to_name` (for user-sourced notifications).
+    pub reply_to_name: Option<String>,
 }
 
 /// Writes `plan`: the default policies, then each delivery's staged message
@@ -298,9 +300,9 @@ pub async fn write(
         let id: i64 = sqlx::query_scalar(&format!(
             "INSERT INTO public.{table} (id, \"to\", subject, delay_for, dispatch_at, workflow_state, notification_id, \
                communication_channel_id, context_id, context_type, user_id, created_at, updated_at, notification_name, \
-               url, path_type, from_name, to_email, root_account_id, body, html_body) \
+               url, path_type, from_name, to_email, root_account_id, body, html_body, reply_to_name) \
              VALUES (nextval('public.messages_id_seq'), $1, $2, $3, $4, 'staged', $5, $6, $7, $8, $9, $10, $10, $11, \
-               $12, 'email', $13, true, $14, $15, $16) RETURNING id"
+               $12, 'email', $13, true, $14, $15, $16, $17) RETURNING id"
         ))
         .bind(&d.to)
         .bind(&r.subject)
@@ -318,6 +320,7 @@ pub async fn write(
         .bind(root_account_id)
         .bind(&r.body)
         .bind(&r.html_body)
+        .bind(&r.reply_to_name)
         .fetch_one(&mut *tx)
         .await?;
         ids.push(id);
@@ -611,4 +614,86 @@ pub async fn course_students_and_observers_by_date(pool: &PgPool, course_id: i64
         }
     }
     Ok(out)
+}
+
+/// `DiscussionTopic#subscribers` before `filter_message_users`: participants
+/// subscribed outright, or with no choice made (`subscribed` nil) who have
+/// posted (an entry or the topic itself), who still participate in the
+/// context (`participating_users`: an `active_by_date` course enrollment or an
+/// accepted group membership).
+pub async fn topic_subscriber_ids(
+    pool: &PgPool,
+    topic_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let participating = if context_type == "Group" {
+        "SELECT gm.user_id FROM public.group_memberships gm WHERE gm.group_id = $2 AND gm.workflow_state = 'accepted'"
+    } else {
+        "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $2 AND es.state = 'active'"
+    };
+    sqlx::query_scalar(&format!(
+        "SELECT p.user_id FROM public.discussion_topic_participants p \
+         WHERE p.discussion_topic_id = $1 AND (p.subscribed IS TRUE OR (p.subscribed IS NULL AND ( \
+           p.user_id IN (SELECT de.user_id FROM public.discussion_entries de WHERE de.discussion_topic_id = $1 AND de.user_id IS NOT NULL) \
+           OR p.user_id = (SELECT t.user_id FROM public.discussion_topics t WHERE t.id = $1)))) \
+           AND p.user_id IN ({participating}) \
+         ORDER BY p.id"
+    ))
+    .bind(topic_id)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.participating_admins`: users with an active teacher, TA or designer
+/// enrollment.
+pub async fn course_participating_admin_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
+         AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') ORDER BY e.user_id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// An account's `allowed_services` and `settings` text.
+pub async fn account_services_and_settings(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+    sqlx::query_as("SELECT allowed_services, settings FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::unwrap_or_default)
+}
+
+/// `user.short_name`: the short name, else the name.
+pub async fn user_short_name(pool: &PgPool, user_id: i64) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(|n| n.flatten().unwrap_or_default())
+}
+
+/// `course.filter_users_by_permission(users, :read_forum)` with no role
+/// overrides: the users (in order) with a `not_inactive_by_date` enrollment
+/// in the course.
+pub async fn course_forum_readers(pool: &PgPool, course_id: i64, users: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    let ok: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = ANY($2) AND e.workflow_state <> 'deleted' AND es.restricted_access IS FALSE \
+           AND es.state IN ('active', 'invited', 'completed', 'pending_invited', 'pending_active')",
+    )
+    .bind(course_id)
+    .bind(users)
+    .fetch_all(pool)
+    .await?;
+    Ok(users.iter().copied().filter(|u| ok.contains(u)).collect())
 }
