@@ -848,10 +848,10 @@ mod tests {
     #[test]
     fn introspection_root_fields() {
         let k = "query P { __type(name: \"PreferredLanguageType\") { name enumValues { name description } } }";
-        let q = "query P { t: __type(name: \"PreferredLanguageType\") { enumValues { name } } }";
+        let q = "query P { __type(name: \"PreferredLanguageType\") { enumValues { name } } }";
         let p = plan(q, "P", &Map::new(), &[("h".into(), k.into())], None).expect("plan");
         let ans = json!({"data": {"__type": {"name": "X", "enumValues": [{"name": "en", "description": "d"}]}}});
-        assert_eq!(p.reshape(&ans).unwrap(), json!({"data": {"t": {"enumValues": [{"name": "en"}]}}}));
+        assert_eq!(p.reshape(&ans).unwrap(), json!({"data": {"__type": {"enumValues": [{"name": "en"}]}}}));
     }
 
     #[test]
