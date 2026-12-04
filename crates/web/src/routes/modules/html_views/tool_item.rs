@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::super::{ModPerm, parse_id};
 use crate::api::Fallback;
+use crate::page::error_pages::ErrorAt;
 use crate::page::nav::Crumb;
 use crate::page::{self, CourseShell, Page, Req, Shell};
 use crate::routes::lti::{TagLaunch, tag_launch};
@@ -29,8 +30,10 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     }
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load(&req, &shell, cid, RIGHTS).await?;
+    // `authorized_action(@context, :read)`, then `find(params[:id])`
+    let at = ErrorAt::new("Course", cid, Some("modules"));
     if !ctx.can("read") {
-        return Err(Fallback("item_redirect external tool unauthorized"));
+        return Err(Fallback::unauthorized_at(at));
     }
     let me = shell.user.id;
     let Some(tag) = mdb::content_tags_by_ids(pool, &[tag_id]).await?.into_iter().find(|t| {
@@ -40,7 +43,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
             && !t.deleted()
             && t.content_type_str() == "ContextExternalTool"
     }) else {
-        return Err(Fallback("item_redirect external tool missing tag"));
+        return Err(Fallback::not_found_at(at));
     };
     let cm_id = tag.context_module_id.ok_or(Fallback("item_redirect external tool module"))?;
     let Some(cm) = mdb::context_modules_by_ids(pool, &[cm_id]).await?.into_iter().next() else {
@@ -64,7 +67,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
         })
         .await?;
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
-        return Err(Fallback("item_redirect external tool unpublished unauthorized"));
+        return Err(Fallback::unauthorized_at(at));
     }
     // `@progression = evaluate_for(user)`; `uncollapse!`.
     let now = req.ctx.clock.now_naive();
