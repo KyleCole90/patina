@@ -1878,7 +1878,29 @@ pub(crate) async fn update(
             new_section_ids.clone()
         };
         let sids = new_is_section_specific.then_some(&kept[..]);
-        Some(super::topic_stream::topic_stream_recipients(pool, &ctx, me, sids, now).await?)
+        Some(super::topic_stream::topic_stream_participants(pool, &ctx, me, sids, now).await?)
+    } else {
+        None
+    };
+    // `DiscussionTopic`'s policy on publish (`changed_state(:active, :unpublished)`);
+    // an announcement's activation falls back above
+    let publish_broadcast = if became_active && super::topic_stream::topic_notifications_exist(pool).await? {
+        match &ctx {
+            ResolvedContext::Course(c) if !canvas_db::notify_store::course_available(pool, c.id).await? => None,
+            ResolvedContext::Course(c)
+                if topic.assignment_id.is_none()
+                    && graded.is_none()
+                    && adding.is_none()
+                    && topic.group_category_id.is_none()
+                    && new_group_category.is_none()
+                    && !new_is_section_specific
+                    && !canvas_db::graphql_wave7::has_active_overrides_for_topic(pool, topic.id).await? =>
+            {
+                let author = topic.user_id.ok_or(Fallback("discussion_topic#update publish broadcast without author"))?;
+                crate::notifications::plan_new_topic(pool, c.id, c.root_account_id, author, new_message.as_deref()).await?
+            }
+            _ => return Err(Fallback("discussion_topic#update publish broadcasts/streams")),
+        }
     } else {
         None
     };
@@ -1937,7 +1959,7 @@ pub(crate) async fn update(
             };
             let sids = new_is_section_specific.then_some(&kept[..]);
             let author = topic.user_id.ok_or(Fallback("discussion_topic#update stream clear without author"))?;
-            let participants = super::topic_stream::topic_stream_recipients(pool, &ctx, author, sids, now).await?;
+            let participants = super::topic_stream::topic_stream_participants(pool, &ctx, author, sids, now).await?;
             // both clears run in one pass: keep a user only if neither drops them
             partial_clear_keep = Some(match partial_clear_keep.take() {
                 Some(k) => k.into_iter().filter(|u| participants.contains(u)).collect(),
@@ -2181,6 +2203,11 @@ pub(crate) async fn update(
     }
     if sort_by_rating_changed && ddb::find_materialized_view(pool, topic.id).await?.is_some() {
         super::entries::enqueue_materialized_view_update(pool, topic.id, now).await?;
+    }
+    if let Some(b) = publish_broadcast {
+        b.send(pool, &crate::notifications::base_url(&call.ctx), topic.id, &new_title, new_message.as_deref(), now)
+            .await
+            .map_err(Fallback::after_write)?;
     }
 
     render_saved_topic(&call, &ctx, topic.id, me, now, rewritten_message).await

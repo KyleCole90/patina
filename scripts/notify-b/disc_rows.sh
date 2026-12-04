@@ -2,7 +2,7 @@
 side() {
   local s=$1 c=$2
   local users="u.name ~ '^(teacher|sone|stwo|outsider)$s\$'"
-  local strip="sed -E s/(teacher|sone|stwo|outsider|Course|Unpub|Group|Topic|Ann|GTopic|Projects)\\s?$s\\b/\\1/g"
+  local strip="sed -E s/(teacher|sone|stwo|outsider|Course|Unpub|Group|Topic|Ann|GTopic|Projects|Plan)\\s?$s\\b/\\1/g"
   q "SELECT t.title, t.type, t.workflow_state, t.context_type, (SELECT name FROM users WHERE id = t.user_id), (SELECT count(*) FROM discussion_entries e WHERE e.discussion_topic_id = t.id) FROM discussion_topics t JOIN users u ON u.id = t.user_id WHERE $users ORDER BY t.id" | $strip
   q "SELECT u.name, m.\"to\", m.subject, m.delay_for, round(extract(epoch FROM m.dispatch_at - m.created_at)), m.workflow_state, m.notification_name,
        regexp_replace(m.url, '[0-9]+', 'N', 'g'), m.from_name, m.reply_to_name, m.to_email, m.root_account_id IS NOT NULL, m.context_type, m.tableoid::regclass,

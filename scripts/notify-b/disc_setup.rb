@@ -41,7 +41,8 @@ sides = %w[a b].to_h do |side|
   first = topic.discussion_entries.create!(message: "<p>first</p>", user: s2)
   ann = course.announcements.create!(title: "Ann #{side}", message: "<p>news</p>", user: teacher)
   gtopic = group.discussion_topics.create!(title: "GTopic #{side}", message: "<p>g</p>", user: s1)
-  [side, { course: course.id, unpub: unpub.id, group: group.id, topic: topic.id, first: first.id, ann: ann.id, gtopic: gtopic.id,
+  draft = course.discussion_topics.create!(title: "Plan #{side}", message: "<p>plan</p>", user: teacher, workflow_state: "unpublished")
+  [side, { draft: draft.id, course: course.id, unpub: unpub.id, group: group.id, topic: topic.id, first: first.id, ann: ann.id, gtopic: gtopic.id,
            teacher: teacher.id, s1: s1.id, s2: s2.id, outsider: outsider.id,
            tok: tok[teacher], s1tok: tok[s1], s2tok: tok[s2], otok: tok[outsider] }]
 end

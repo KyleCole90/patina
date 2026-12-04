@@ -3,15 +3,15 @@
 import datetime, json, os, re, sys, urllib.request, urllib.error, urllib.parse
 rails, rust = sys.argv[1], sys.argv[2]
 s = json.load(sys.stdin)
-KEYS = ("course", "unpub", "group", "topic", "first", "ann", "gtopic", "teacher", "s1", "s2", "outsider")
-def req(base, side, tok, path, q, step):
+KEYS = ("draft", "course", "unpub", "group", "topic", "first", "ann", "gtopic", "teacher", "s1", "s2", "outsider")
+def req(base, side, tok, path, q, step, method="POST"):
     d = s["sides"][side]
     # one minute per case: entries made under one frozen clock tie on created_at
     now = (datetime.datetime.fromisoformat(s["now"].replace("Z", "+00:00")) + datetime.timedelta(minutes=step)).isoformat()
     h = {"Host": "www.example.com", "Accept": "application/json", "X-Canvas-Test-Now": now, "X-Canvas-Test-Time-Frozen": "1"}
     if tok: h["Authorization"] = "Bearer " + d[tok]
     for k in KEYS: path = path.replace("{" + k + "}", str(d[k]))
-    r = urllib.request.Request(f"{base}{path}", data=urllib.parse.urlencode(q).encode(), headers=h, method="POST")
+    r = urllib.request.Request(f"{base}{path}", data=urllib.parse.urlencode(q).encode(), headers=h, method=method)
     try: resp = urllib.request.urlopen(r, timeout=60)
     except urllib.error.HTTPError as e: resp = e
     return resp.status, resp.read().decode(), resp.headers
@@ -43,10 +43,15 @@ cases = [
     ("announcement in unpublished course", "tok", "/api/v1/courses/{unpub}/discussion_topics", {"title": "Quiet", "message": "<p>shh</p>", "is_announcement": "true"}),
     ("s1 creates topic", "s1tok", C + "/discussion_topics", {"title": "Student topic", "message": "<p>q</p>"}),
     ("outsider creates topic (401)", "otok", C + "/discussion_topics", {"title": "No", "message": "<p>no</p>"}),
+    ("PUT s1 publishes draft (401)", "s1tok", C + "/discussion_topics/{draft}", {"published": "true"}),
+    ("PUT logged out", None, C + "/discussion_topics/{draft}", {"published": "true"}),
+    ("PUT teacher publishes draft", "tok", C + "/discussion_topics/{draft}", {"published": "true", "message": "<p>plan v2</p>"}),
+    ("PUT teacher edits active topic", "tok", C + "/discussion_topics/{topic}", {"message": "<p>hello again</p>"}),
 ]
 ok = 0
 for step, (name, tok, path, q) in enumerate(cases):
-    a, b = req(rails, "a", tok, path, q, step), req(rust, "b", tok, path, q, step)
+    m = "PUT" if name.startswith("PUT") else "POST"
+    a, b = req(rails, "a", tok, path, q, step, m), req(rust, "b", tok, path, q, step, m)
     same = a[0] == b[0] and norm("a", a[1]) == norm("b", b[1])
     ok += same
     print("SAME" if same else "DIFF", name, a[0], b[0])
