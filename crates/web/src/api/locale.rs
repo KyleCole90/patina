@@ -40,54 +40,103 @@ pub async fn course_locale_wins_for(call: &super::Call, raw_course: &str) -> Res
 /// `browser_locale` even where the course's locale then wins. Run once a
 /// context's locale has settled.
 async fn crumb_pass(call: &super::Call) -> Result<(), super::Fallback> {
+    if call.ctx.login.is_none() {
+        return Ok(());
+    }
+    infer(&call.ctx, Context::None).await.map(drop)
+}
+
+/// The context `get_context` found, as `infer_locale` reads it.
+#[derive(Clone, Copy, Debug)]
+pub enum Context<'a> {
+    /// No context: the home crumb's pass, or an action without one.
+    None,
+    /// A course's own `locale` and its `account_id`.
+    Course(Option<&'a str>, i64),
+    /// An account, by id.
+    Account(i64),
+}
+
+/// One pass of `infer_locale(context:, user: not_fake_student_user,
+/// root_account:, session_locale:, accept_language:)`, with the browser
+/// source's `browser_locale` save.
+pub async fn infer(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<String, super::Fallback> {
     use super::Fallback;
-    let Some(login) = call.ctx.login.as_ref() else {
-        return Ok(());
-    };
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     // `not_fake_student_user`: `@current_user.fake_student? ? logged_in_user : @current_user`
-    let locale_user_id = if let Some(real) = login.real.as_ref() {
-        let (prefs, has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, login.user.id).await?;
-        if has_sv && canvas_policy::facts::Settings::parse(prefs.as_deref()).truthy("fake_student") {
-            real.user.id
-        } else {
-            login.user.id
+    let user = match ctx.login.as_ref() {
+        None => None,
+        Some(login) => {
+            let id = match login.real.as_ref() {
+                Some(real) if crate::auth::is_fake_student(pool, login.user.id).await? => real.user.id,
+                _ => login.user.id,
+            };
+            canvas_db::users::profile(pool, id).await?
         }
-    } else {
-        login.user.id
     };
-    let Some(user) = canvas_db::users::profile(pool, locale_user_id).await? else {
-        return Ok(());
+    let root = canvas_db::serializer_rows::accounts_with_chain(pool, &[ctx.domain_root_account.id]).await?;
+    let root_locale = root.iter().find(|a| a.id == ctx.domain_root_account.id).and_then(|a| a.default_locale.as_deref());
+    let (course, account) = match context {
+        Context::None => (None, None),
+        Context::Course(l, a) => (Some((l, a)), None),
+        Context::Account(a) => (None, Some(a)),
     };
-    if user.locale.as_deref().is_some_and(available) {
-        return Ok(());
+    let u = user.as_ref().map(|u| (u.id, u.locale.as_deref(), u.browser_locale.as_deref()));
+    let (locale, save) =
+        crate::page::locale::sources(ctx, ctx.accept_language.as_deref(), course, account, u, root_locale)
+            .await?;
+    if let (Some(l), Some(u)) = (save, user.as_ref()) {
+        // write-safety: Rails' rerun finds browser_locale already set
+        if !canvas_db::users::set_browser_locale(pool, u.id, &l, ctx.clock.now_naive()).await? {
+            return Err(Fallback("browser_locale save with callbacks"));
+        }
     }
-    if call.ctx.session.as_ref().is_some_and(|s| s.has_locale) {
-        return Err(Fallback("session locale"));
-    }
-    let root = canvas_db::serializer_rows::accounts_with_chain(pool, &[call.ctx.domain_root_account.id]).await?;
-    if root
-        .iter()
-        .find(|a| a.id == call.ctx.domain_root_account.id)
-        .and_then(|a| a.default_locale.as_deref())
-        .is_some_and(available)
-    {
-        return Ok(());
-    }
-    let Some(header) = call.ctx.accept_language.as_deref() else {
-        return Ok(());
+    Ok(locale)
+}
+
+/// `set_locale` for an action that answers in English only: the crumb's
+/// pass (and its `browser_locale` save), then the pass with `context`,
+/// which the action's own text uses. Any locale but `en` goes to Rails.
+pub async fn english(ctx: &crate::ctx::Ctx, context: Context<'_>) -> Result<(), super::Fallback> {
+    let crumb = infer(ctx, Context::None).await?;
+    let locale = match context {
+        Context::None => crumb,
+        _ => infer(ctx, context).await?,
     };
-    let Some(l) = crate::page::locale::infer_browser_locale(header)? else {
-        return Ok(());
-    };
-    if user.browser_locale.as_deref() == Some(l) {
-        return Ok(());
-    }
-    // write-safety: Rails' rerun finds browser_locale already set
-    if !canvas_db::users::set_browser_locale(pool, locale_user_id, l, call.ctx.clock.now_naive()).await? {
-        return Err(Fallback("browser_locale save with callbacks"));
+    if locale != "en" {
+        return Err(super::Fallback("locale other than English"));
     }
     Ok(())
+}
+
+/// `render_json_unauthorized`'s 401 to a logged-out request, in its
+/// locale. Whether `get_context` ran before the refusal decides if the
+/// path's context counts, so where that context would change the locale
+/// the request goes to Rails (nobody is logged in: no write came before).
+pub async fn anonymous_401(
+    ctx: &crate::ctx::Ctx,
+    path: &str,
+    res: axum::response::Response,
+) -> Result<axum::response::Response, super::Fallback> {
+    use crate::page::locale::{context_not_by_id, context_rows};
+    if res.status() != axum::http::StatusCode::UNAUTHORIZED || ctx.login.is_some() {
+        return Ok(res);
+    }
+    let crumb = infer(ctx, Context::None).await?;
+    let with_context = if context_not_by_id(path) {
+        // a context Rust doesn't look up here; English answers as before
+        (crumb == "en").then(|| crumb.clone())
+    } else {
+        match context_rows(ctx, path).await? {
+            (Some((l, a)), _) => Some(infer(ctx, Context::Course(l.as_deref(), a)).await?),
+            (None, Some(a)) => Some(infer(ctx, Context::Account(a)).await?),
+            (None, None) => Some(crumb.clone()),
+        }
+    };
+    if with_context.as_deref() != Some(crumb.as_str()) {
+        return Err(super::Fallback("401 under a context with its own locale"));
+    }
+    localized(res, Some(&crumb)).await
 }
 
 /// Only a successful answer is free of translated text: error messages
@@ -209,8 +258,8 @@ pub async fn settled_locale(
             return Ok(Some(l));
         }
     }
-    if call.ctx.session.as_ref().is_some_and(|s| s.has_locale) {
-        return Ok(None);
+    if let Some(l) = available(call.ctx.session.as_ref().and_then(|s| s.locale.as_deref())) {
+        return Ok(Some(l));
     }
     if let Some((_, account_id)) = course {
         // `Account.recursive_default_locale_for_id`: the nearest available

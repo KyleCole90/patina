@@ -52,9 +52,29 @@ pub(crate) async fn infer(
     user: Option<(i64, Option<&str>, Option<&str>)>,
     root_default_locale: Option<&str>,
 ) -> Result<Inferred, Fallback> {
-    let pool = req.ctx.app.db.default_pool();
-    // the context: a course (a group's course), or an account
-    let (course, account) = match path_context(&req.path) {
+    let (course, account) = context_rows(&req.ctx, &req.path).await?;
+    let lang = req.accept_language.as_deref();
+    let crumb = sources(&req.ctx, lang, None, None, user, root_default_locale).await?;
+    let locale = if course.is_some() || account.is_some() {
+        let course = course.as_ref().map(|(l, a)| (l.as_deref(), *a));
+        // the crumb's pass saved any browser locale already
+        sources(&req.ctx, lang, course, account, user, root_default_locale).await?.0
+    } else {
+        crumb.0.clone()
+    };
+    Ok(Inferred { locale, crumb_locale: crumb.0, save_browser_locale: crumb.1 })
+}
+
+/// The context `get_context` finds for `path` (a page path, or the same
+/// under `/api/v1`): a course's `(locale, account_id)` (a group's course),
+/// or an account's id.
+pub(crate) async fn context_rows(
+    ctx: &crate::ctx::Ctx,
+    path: &str,
+) -> Result<(Option<(Option<String>, i64)>, Option<i64>), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    Ok(match path_context(path) {
         Some(PathContext::Course(id)) => (db::course(pool, id).await?, None),
         Some(PathContext::Account(id)) => (None, Some(id)),
         Some(PathContext::Group(id)) => match db::group_context(pool, id).await?.as_ref().map(|(t, i)| (t.as_str(), *i)) {
@@ -63,28 +83,29 @@ pub(crate) async fn infer(
             _ => (None, None),
         },
         None => (None, None),
-    };
-    let crumb = sources(req, None, None, user, root_default_locale).await?;
-    let locale = if course.is_some() || account.is_some() {
-        let course = course.as_ref().map(|(l, a)| (l.as_deref(), *a));
-        // the crumb's pass saved any browser locale already
-        sources(req, course, account, user, root_default_locale).await?.0
-    } else {
-        crumb.0.clone()
-    };
-    Ok(Inferred { locale, crumb_locale: crumb.0, save_browser_locale: crumb.1 })
+    })
+}
+
+/// `path` names a context `get_context` would look up by something other
+/// than a local id (`sis_course_id:`, `self`, a global id).
+pub(crate) fn context_not_by_id(path: &str) -> bool {
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let mut segs = path.trim_start_matches('/').split('/');
+    matches!(segs.next(), Some("courses" | "accounts" | "groups"))
+        && segs.next().is_some_and(|id| !id.is_empty() && id.parse::<i64>().is_err())
 }
 
 /// One pass of `infer_locale`'s sources: the locale, and the
 /// `browser_locale` its browser source saves.
-async fn sources(
-    req: &Req,
+pub(crate) async fn sources(
+    ctx: &crate::ctx::Ctx,
+    accept_language: Option<&str>,
     course: Option<(Option<&str>, i64)>,
     account: Option<i64>,
     user: Option<(i64, Option<&str>, Option<&str>)>,
     root_default_locale: Option<&str>,
 ) -> Result<(String, Option<String>), Fallback> {
-    let pool = req.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let settled = |l: &str| Ok((l.to_string(), None));
     let ok = |l: Option<&str>| l.filter(|l| available(l)).map(str::to_string);
     if let Some(l) = ok(course.and_then(|(l, _)| l)) {
@@ -93,8 +114,8 @@ async fn sources(
     if let Some(l) = ok(user.and_then(|(_, l, _)| l)) {
         return settled(&l);
     }
-    if req.ctx.session.as_ref().is_some_and(|s| s.has_locale) {
-        return Err(Fallback("session locale"));
+    if let Some(l) = ok(ctx.session.as_ref().and_then(|s| s.locale.as_deref())) {
+        return settled(&l);
     }
     if let Some(account) = course.map(|(_, a)| a).or(account) {
         // `Account.recursive_default_locale_for_id`: the nearest available default
@@ -107,7 +128,7 @@ async fn sources(
     if let Some(l) = ok(root_default_locale) {
         return settled(&l);
     }
-    if let Some(header) = req.accept_language.as_deref()
+    if let Some(header) = accept_language
         && let Some(l) = infer_browser_locale(header)?
     {
         let save = user.filter(|(_, _, b)| *b != Some(l)).map(|_| l.to_string());

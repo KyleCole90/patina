@@ -52,6 +52,8 @@ pub struct Session {
     pub used_remember_me_token: bool,
     /// `session[:locale]`, `infer_locale`'s third source.
     pub has_locale: bool,
+    /// Its value: `store_session_locale` writes an available locale's name.
+    pub locale: Option<String>,
     /// `browser_key`: the user agent checksum `browser_supported?` last saw.
     pub browser_key: Option<i64>,
     /// `browser_supported`, truthy or not, when the key is there.
@@ -324,6 +326,7 @@ pub fn read_with_expiry(
         oauth2_oob: get("oauth2").is_some_and(|v| oauth2_oob(&v)),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_locale: get("locale").is_some_and(|v| *v != Value::Nil),
+        locale: get("locale").and_then(text),
         browser_key: get("browser_key").and_then(Value::as_i64),
         browser_supported: get("browser_supported").map(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),

@@ -219,8 +219,12 @@ where
                         if let Some(slot) = parts.extensions.get::<crate::page_view::Slot>() {
                             slot.note_interaction(params.get("page_view_token"), params.get("interaction_seconds"));
                         }
+                        let anonymous = ctx.login.is_none().then(|| ctx.clone());
                         match call(ctx, &parts, params, check_csrf) {
-                            Ok(Ok(c)) => handler(c).await,
+                            Ok(Ok(c)) => match (handler(c).await, anonymous) {
+                                (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, parts.uri.path(), res).await,
+                                (other, _) => other,
+                            },
                             Ok(Err(resp)) => Ok(resp),
                             Err(f) => Err(f),
                         }
