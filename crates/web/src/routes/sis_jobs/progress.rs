@@ -3,7 +3,7 @@
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::sis_jobs_rows as db;
 use canvas_policy::coursework_facts::{self, CourseworkScope};
@@ -19,7 +19,46 @@ const GRANULAR_FILE_PERMS: &[&str] = &["manage_files_add", "manage_files_edit", 
 const GRANULAR_TAG_PERMS: &[&str] = &["manage_tags_add", "manage_tags_manage", "manage_tags_delete"];
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v1/progress/{id}", ported(get(show)))
+    Router::new()
+        .route("/api/v1/progress/{id}", ported(get(show)))
+        .route("/api/v1/progress/{id}/cancel", ported(post(cancel)))
+}
+
+async fn cancel(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| cancel_action(call, id)).await
+}
+
+/// `ProgressController#cancel`: only the progress's own user may cancel it
+/// (`can :cancel`); it becomes `failed` with `params[:message]`.
+async fn cancel_action(call: Call, raw_id: String) -> Outcome {
+    let id = parse_id(&raw_id)?;
+    let message = match call.params.value("message") {
+        None | Some(api::Param::Null) => None,
+        Some(p) => Some(p.text().ok_or(Fallback("progress cancel non-string message"))?.to_string()),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let mut conn = pool.acquire().await?;
+    let Some(progress) = canvas_jobs::progress::find(&mut conn, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    if progress.user_id.is_none() || progress.user_id != me {
+        return Ok(unauthorized(&call));
+    }
+    canvas_jobs::progress::cancel(&mut conn, id, message.as_deref(), call.ctx.clock.now_naive()).await?;
+    let progress = canvas_jobs::progress::find(&mut conn, id)
+        .await
+        .map_err(Fallback::after_write)?
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let results = match progress.results.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match yaml::decode(raw) {
+            Ok(YVal::Nil) => None,
+            Ok(v) => Some(yaml_to_json(&v).map_err(|_| Fallback::AFTER_WRITE)?),
+            Err(e) => return Err(Fallback::after_write(e)),
+        },
+        None => None,
+    };
+    Ok(call.json(progress.json(results, &call.origin)))
 }
 
 async fn show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {

@@ -157,6 +157,20 @@ pub async fn set_results(conn: &mut PgConnection, id: i64, yaml: &str, now: Naiv
         .map(drop)
 }
 
+/// `update!(workflow_state: "failed", message:)`: a no-op save when nothing changes.
+pub async fn cancel(conn: &mut PgConnection, id: i64, message: Option<&str>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE progresses SET workflow_state = 'failed', message = $2, updated_at = $3 \
+         WHERE id = $1 AND (workflow_state <> 'failed' OR message IS DISTINCT FROM $2)",
+    )
+    .bind(id)
+    .bind(message)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
 /// `message=` then `save`.
 pub async fn set_message(conn: &mut PgConnection, id: i64, message: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE progresses SET message = $2, updated_at = $3 WHERE id = $1 AND message IS DISTINCT FROM $2")
