@@ -361,6 +361,14 @@ pub fn routes() -> Router<AppState> {
         )
         // Learning object dates API (`date_details`, + .json)
         .route(
+            "/api/v1/courses/{course_id}/modules/{context_module_id}/date_details",
+            ported(get(date_details::show_module)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/files/{attachment_id}/date_details",
+            ported(get(date_details::file_date_details).put(date_details::file_date_details)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/date_details",
             ported(get(date_details::show_assignment).put(date_details::update_assignment)),
         )

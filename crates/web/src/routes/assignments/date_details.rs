@@ -2632,3 +2632,141 @@ async fn convert_tag_overrides_quiz_action(
     )
     .await
 }
+
+pub async fn show_module(
+    State(app): State<AppState>,
+    Path((course, module)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_module_action(call, course, module, lang)).await
+}
+
+/// `GET .../files/:attachment_id/date_details` and its `PUT`: both stop in
+/// `check_authorized_action` while `differentiated_files` is off.
+pub async fn file_date_details(
+    State(app): State<AppState>,
+    Path((course, file)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| file_action(call, course, file, lang)).await
+}
+
+async fn file_action(call: Call, raw_course: String, raw_file: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let id = parse_id(&raw_file, "attachment_id")?;
+    if !canvas_db::unreg_a_rows::course_attachment_exists(pool, course.id, id).await.map_err(api::raised::db_err)? {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(api::raised::db_err)?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let env = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let target = canvas_flags::Target::account(&env, site_admin).await.map_err(api::raised::db_err)?;
+    if env.feature_enabled(&target, "differentiated_files").await.map_err(api::raised::db_err)? {
+        return Err(Fallback("file date_details with differentiated_files on"));
+    }
+    Ok(call.error(ApiError::Json(
+        StatusCode::BAD_REQUEST,
+        json!({ "error": "This API does not support files." }),
+    )))
+}
+
+async fn show_module_action(call: Call, raw_course: String, raw_module: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let id = parse_id(&raw_module, "context_module_id")?;
+    let Some((module_id, unlock_at, migration_id)) =
+        canvas_db::unreg_a_rows::course_module(pool, course.id, id).await.map_err(api::raised::db_err)?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    // ContextModule `can :manage_assign_to` when the course grants
+    // `manage_course_content_edit`
+    let gscope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut cperm = crate::routes::courses::Perm::load(&call, &gscope).await?;
+    let allowed = cperm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_course_content_edit"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let route = format!("{}/api/v1/courses/{}/modules/{}/date_details", call.origin, course.id, module_id);
+    let all_ovs =
+        store::active_overrides_for_object_with_modules(pool, "context_module_id", module_id, &[]).await?;
+    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
+    let page_ovs = pager.slice(&all_ovs);
+    let link = pager.link_header(&route, &call.params);
+    let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    let excludes = ruby_array(&call.params, "exclude").unwrap_or_default();
+    let checkpoints_enabled = perm
+        .ask(|p| p.feature_enabled(AccountId(course.account_id), "discussion_checkpoints"))
+        .await?;
+    let include_child_due_dates = checkpoints_enabled && !has_str(&excludes, "child_override_due_dates");
+    let include_child_pr_dates = has_str(&includes, "child_peer_review_override_dates");
+    let visible_users = load_visible_users_for_course(&call, course.id, me, now).await?;
+    let overrides_json = render_date_details_overrides(
+        &call,
+        course.id,
+        page_ovs,
+        &visible_users,
+        &mut perm,
+        me,
+        true,
+        include_child_due_dates,
+        include_child_pr_dates,
+    )
+    .await?;
+    // `ContextModule#only_visible_to_overrides`: `assignment_overrides.active.exists?`
+    let only_visible = !all_ovs.is_empty();
+    let mut hash = Map::new();
+    hash.insert("id".into(), module_id.into());
+    hash.insert("unlock_at".into(), fmt_time(unlock_at));
+    hash.insert("only_visible_to_overrides".into(), only_visible.into());
+    hash.insert("visible_to_everyone".into(), (!only_visible).into());
+    hash.insert("graded".into(), false.into());
+    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, migration_id.as_deref()).await? {
+        hash.insert("blueprint_date_locks".into(), Value::Array(locks));
+    }
+    hash.insert("overrides".into(), Value::Array(overrides_json));
+    Ok(api::with_link(call.json(Value::Object(hash)), &link))
+}

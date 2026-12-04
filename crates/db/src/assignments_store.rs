@@ -1398,6 +1398,7 @@ pub async fn active_overrides_for_object_with_modules(
         "quiz_id" => "quiz_id = $1",
         "discussion_topic_id" => "discussion_topic_id = $1",
         "wiki_page_id" => "wiki_page_id = $1",
+        "context_module_id" => "context_module_id = $1",
         _ => return Ok(vec![]),
     };
     let sql = format!(
