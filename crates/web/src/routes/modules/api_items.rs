@@ -1097,6 +1097,12 @@ pub(crate) async fn destroy_tag_db(
     mdb::update_module_completion_requirements(&mut tx, cm_id, new_reqs_yaml.as_deref(), now)
         .await?;
     let deleted = mdb::soft_delete_content_tag(&mut tx, tag.id, now).await?;
+    // `save!` runs the tag's `after_save` (pace publish) before `destroy`
+    // enqueues the SLM recompute.
+    tx.commit().await?;
+    let saved = [super::course_paces::SavedTag { id: tag.id, deleted: true, position_changed: false }];
+    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
 
     if let Some((aid, auditable, has_subs)) = slm_info {
         if !call.ctx.app.test_mode {
@@ -1125,8 +1131,6 @@ pub(crate) async fn destroy_tag_db(
     }
 
     tx.commit().await?;
-    let saved = [super::course_paces::SavedTag { id: tag.id, deleted: true, position_changed: false }];
-    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     Ok(deleted)
 }
 

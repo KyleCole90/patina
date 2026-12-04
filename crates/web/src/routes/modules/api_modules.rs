@@ -670,7 +670,17 @@ pub(crate) async fn destroy_module_db(
                 mdb::update_module_prerequisites_yaml(&mut tx, dm.id, &dumped, now).await?;
             }
         }
-    } else {
+    }
+    // Each tag's `after_save` publishes its paces before `destroy` enqueues
+    // `update_downstreams` and the SLM recompute, so the pace jobs come first.
+    tx.commit().await?;
+    let saved: Vec<_> = paced_tags
+        .iter()
+        .map(|&id| super::course_paces::SavedTag { id, deleted: true, position_changed: false })
+        .collect();
+    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    if !call.ctx.app.test_mode {
         let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
             canvas_jobs::ruby::PerformableMethod::on_record(
                 "ContextModule",
@@ -707,11 +717,6 @@ pub(crate) async fn destroy_module_db(
     }
 
     tx.commit().await?;
-    let saved: Vec<_> = paced_tags
-        .iter()
-        .map(|&id| super::course_paces::SavedTag { id, deleted: true, position_changed: false })
-        .collect();
-    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     Ok(deleted)
 }
 
