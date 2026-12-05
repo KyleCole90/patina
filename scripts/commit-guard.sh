@@ -19,7 +19,9 @@ else
   patch=$(mktemp /scratch/wt/guard-patch.XXXXXX)
   git diff --cached --binary >"$patch"
 fi
-unset GIT_INDEX_FILE
+# a linked worktree's hook gets GIT_DIR too, which would point the
+# guard's own worktree at this index
+unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
 if [[ -n $sha ]]; then
   # one fixed worktree, taken in turns; its stable path keeps cargo's
   # build incremental between commits
