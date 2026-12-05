@@ -34,6 +34,11 @@ fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     Ok(Some(login.user.id))
 }
 
+/// `RecordNotFound` after `require_context`.
+fn in_context_nf(ctx_type: &'static str, cid: i64) -> Fallback {
+    Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx_type, cid, None))
+}
+
 fn ts_opt(t: Option<chrono::NaiveDateTime>) -> Value {
     t.map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
         .unwrap_or(Value::Null)
@@ -100,14 +105,14 @@ pub(super) async fn web_folders_index(
     });
     let pool = call.ctx.app.db.default_pool();
     let root_account_id = match ctx_type {
-        "Course" => fdb::find_course(pool, cid).await?.ok_or(Fallback("folders#index course not found"))?.root_account_id,
-        "Group" => fdb::find_group(pool, cid).await?.ok_or(Fallback("folders#index group not found"))?.root_account_id,
+        "Course" => fdb::find_course(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?.root_account_id,
+        "Group" => fdb::find_group(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?.root_account_id,
         "User" => {
-            fdb::find_user(pool, cid).await?.ok_or(Fallback("folders#index user not found"))?;
+            fdb::find_user(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             call.ctx.domain_root_account.id
         }
         "Account" => {
-            let a = fdb::find_account(pool, cid).await?.ok_or(Fallback("folders#index account not found"))?;
+            let a = fdb::find_account(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             match a.root_account_id {
                 Some(r) if r % 10_000_000_000_000 != 0 => r,
                 _ => a.id,
@@ -176,6 +181,10 @@ pub(super) async fn web_folder_destroy(
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, fid).await? else {
+        // `Folder.find(params[:id])`, in any context or state
+        if fdb::folder_by_id(pool, fid).await?.is_none() {
+            return Err(in_context_nf(ctx_type, cid));
+        }
         return Err(Fallback("folders#destroy not found"));
     };
     let mut perm = FilePerm::load(
@@ -256,21 +265,41 @@ pub(super) async fn web_folder_create(
     if ptext("source_folder_id").is_some() {
         return Err(Fallback("folders#create source_folder_id"));
     }
+    if fparams.contains_key("folder_id") || fparams.contains_key("parent_folder_path") {
+        return Err(Fallback("folders#create folder_id or parent_folder_path"));
+    }
     let root_account_id = match ctx_type {
-        "Course" => fdb::find_course(pool, cid).await?.ok_or(Fallback("folders#create course not found"))?.root_account_id,
-        "Group" => fdb::find_group(pool, cid).await?.ok_or(Fallback("folders#create group not found"))?.root_account_id,
+        "Course" => fdb::find_course(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?.root_account_id,
+        "Group" => fdb::find_group(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?.root_account_id,
         "User" => {
-            fdb::find_user(pool, cid).await?.ok_or(Fallback("folders#create user not found"))?;
+            fdb::find_user(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             call.ctx.domain_root_account.id
         }
         "Account" => {
-            let a = fdb::find_account(pool, cid).await?.ok_or(Fallback("folders#create account not found"))?;
+            let a = fdb::find_account(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             match a.root_account_id {
                 Some(r) if r % 10_000_000_000_000 != 0 => r,
                 _ => a.id,
             }
         }
         _ => return Err(Fallback("folders#create ctx")),
+    };
+    // `@context.folders.active.find_by(id: parent_folder_id)` answers its
+    // 404 before any `authorized_action`
+    let found_parent = match ptext("parent_folder_id") {
+        Some(pid_raw) => {
+            let pid = parse_numeric_id(pid_raw)?;
+            let Some(pf) = fdb::active_folder_in_context(pool, ctx_type, cid, pid).await? else {
+                let mut res = call.enc.render(
+                    axum::http::StatusCode::NOT_FOUND,
+                    json!({ "errors": [{ "message": "The specified resource does not exist." }] }),
+                );
+                apply_cache_buster(&mut res, xhr);
+                return Ok(res);
+            };
+            Some(pf)
+        }
+        None => None,
     };
     let mut scope = FilesScope::default();
     scope.users.push(UserId(me));
@@ -285,19 +314,9 @@ pub(super) async fn web_folder_create(
     if !perm.ask(|p| p.file_context_grants(fctx, Some(UserId(me)), "manage_files_add")).await? {
         return super::web_refuse(&call, wants_json, "folders#create unauthorized");
     }
-    let parent = if let Some(pid_raw) = ptext("parent_folder_id") {
-        let pid = parse_numeric_id(pid_raw)?;
-        let Some(pf) = fdb::active_folder_in_context(pool, ctx_type, cid, pid).await? else {
-            let mut res = call.enc.render(
-                axum::http::StatusCode::NOT_FOUND,
-                json!({ "errors": [{ "message": "The specified resource does not exist." }] }),
-            );
-            apply_cache_buster(&mut res, xhr);
-            return Ok(res);
-        };
-        pf
-    } else {
-        fdb::get_or_create_unfiled_folder(pool, ctx_type, cid, root_account_id, now).await?
+    let parent = match found_parent {
+        Some(pf) => pf,
+        None => fdb::get_or_create_unfiled_folder(pool, ctx_type, cid, root_account_id, now).await?,
     };
     let name = ptext("name").unwrap_or("unnamed folder");
     let dedup = fdb::deduplicate_folder_name(pool, parent.id, name, None).await?;
@@ -342,7 +361,12 @@ pub(super) async fn web_folder_update(
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, fid).await? else {
-        return Err(Fallback("folders#update not found"));
+        // `@context.folders.find(params[:id])`, in any state
+        let any = fdb::folder_by_id(pool, fid).await?;
+        if !any.is_some_and(|f| f.context_type == ctx_type && f.context_id == cid) {
+            return Err(in_context_nf(ctx_type, cid));
+        }
+        return Err(Fallback("folders#update deleted folder"));
     };
     let mut perm = FilePerm::load(&call, FilesScope { folders: vec![folder.id], ..FilesScope::default() }).await?;
     if !perm.ask(|p| p.grants(&p.facts.files.folders[&folder.id], Some(UserId(me)), "update")).await? {
@@ -365,7 +389,7 @@ pub(super) async fn web_folder_update(
     if let Some(pid_raw) = ptext("parent_folder_id").filter(|s| !s.is_empty()) {
         let pid = parse_numeric_id(pid_raw)?;
         let Some(pf) = fdb::active_folder_in_context(pool, ctx_type, cid, pid).await? else {
-            return Err(Fallback("folders#update parent not found"));
+            return Err(in_context_nf(ctx_type, cid));
         };
         if fdb::would_recurse_folder(pool, folder.id, pf.id).await? {
             return Err(Fallback("folders#update recurse"));

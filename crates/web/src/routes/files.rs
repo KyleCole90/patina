@@ -679,7 +679,7 @@ impl<'a> FilePerm<'a> {
 fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     match &call.ctx.login {
         None => Ok(Some(call.error(ApiError::Unauthenticated))),
-        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without pseudonym")),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
     }
 }
@@ -2310,7 +2310,7 @@ async fn folder_method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => folder_update_inner(call, raw_id).await,
             Some("delete") => folder_api_destroy_inner(call, raw_id).await,
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -3214,7 +3214,7 @@ async fn files_web_quota(
     }
     let rctx = match resolve_context(&call, kind, &raw_cid).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("files#quota context not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let viewer = viewer_id(&call);
     let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
@@ -4728,6 +4728,11 @@ async fn web_files_public_url(
     api::serve(app, req, move |call| files_public_url_inner(call, raw_id, false, xhr, wants_json)).await
 }
 
+/// `files#public_url`'s `RecordNotFound`: no context, the `files` tab.
+fn public_url_nf() -> Fallback {
+    Fallback::not_found_at(crate::page::error_pages::ErrorAt { tab: Some("files"), ..Default::default() })
+}
+
 async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: bool, wants_json: bool) -> Outcome {
     if !is_api
         && call
@@ -4744,7 +4749,7 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
         return if is_api {
             Ok(call.error(ApiError::NotFound))
         } else {
-            Err(Fallback("files#public_url not found HTML"))
+            Err(public_url_nf())
         };
     };
     let viewer = viewer_id(&call);
@@ -4763,14 +4768,14 @@ async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: b
             return if is_api {
                 Ok(call.error(ApiError::NotFound))
             } else {
-                Err(Fallback("files#public_url sub not found HTML"))
+                Err(public_url_nf())
             };
         };
         if sub.workflow_state == "deleted" {
             return if is_api {
                 Ok(call.error(ApiError::NotFound))
             } else {
-                Err(Fallback("files#public_url sub deleted HTML"))
+                Err(public_url_nf())
             };
         }
         if !fdb::submission_includes_attachment(pool, sub_id, att.id).await? {
@@ -6395,7 +6400,7 @@ async fn image_jpg_not_found(state: axum::extract::State<AppState>, mut req: axu
 }
 
 /// `BROWSER_LIKE_ACCEPTS = /,\s*\*\/\*|\*\/\*\s*,/`.
-fn browser_like_accept(accept: &str) -> bool {
+pub(crate) fn browser_like_accept(accept: &str) -> bool {
     let compact: String = accept.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains(",*/*") || compact.contains("*/*,")
 }
