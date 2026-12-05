@@ -9,7 +9,7 @@ mod assignments;
 pub(crate) mod calendar;
 mod audit;
 pub(crate) mod auth;
-mod chrome;
+pub(crate) mod chrome;
 mod courses;
 mod dashboard;
 mod context_pages;

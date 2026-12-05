@@ -549,6 +549,8 @@ async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::Heade
             let a = AccountShell::load_any_root(req, &shell, id, &[]).await?;
             Some(Box::new(move |p| a.page(p)))
         }
+        // an XHR's 404 is JSON: no layout to build
+        Some(_) if is_xhr(headers) => None,
         Some(_) => return Err(Fallback("404 page outside a known context")),
     };
     render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
@@ -556,7 +558,15 @@ async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::Heade
 
 /// `why` as the sentinel [`rescue`] answers, if it is one.
 pub(crate) fn rescued(why: &str) -> Option<&'static str> {
-    [Fallback::NOT_FOUND.0, Fallback::UNAUTHORIZED.0].into_iter().find(|s| *s == why)
+    [
+        Fallback::NOT_FOUND.0,
+        Fallback::UNAUTHORIZED.0,
+        Fallback::INVALID_PAGE.0,
+        Fallback::LOGIN_REQUIRED.0,
+        Fallback::NO_ROUTE.0,
+    ]
+        .into_iter()
+        .find(|s| *s == why)
 }
 
 /// [`Fallback::NOT_FOUND`] and [`Fallback::UNAUTHORIZED`] from any handler:
@@ -569,15 +579,38 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let not_found = why == Fallback::NOT_FOUND.0;
-    if parts.uri.path().starts_with("/api/") {
-        // `rescue_action_in_api`; a refusal needs the user, so it's a page request
-        if not_found {
-            return crate::api::ApiError::NotFound.render(crate::api::Encoding::from_headers(&parts.headers));
+    let enc = crate::api::Encoding::from_headers(&parts.headers);
+    let api = parts.uri.path().starts_with("/api/");
+    if why == Fallback::LOGIN_REQUIRED.0 {
+        return login_required(app, parts, bytes, enc, api).await;
+    }
+    if why == Fallback::NO_ROUTE.0 {
+        if parts.headers.contains_key("x-http-method-override") {
+            // `Rack::MethodOverride` reads the header too
+            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "POST with a method override header").await;
         }
-        return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API unauthorized sentinel").await;
+        let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
+        return crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
+    }
+    let not_found = why != Fallback::UNAUTHORIZED.0;
+    if api {
+        // `rescue_action_in_api`
+        return match why {
+            w if w == Fallback::INVALID_PAGE.0 => crate::api::ApiError::Status(StatusCode::NOT_FOUND).render(enc),
+            w if w == Fallback::NOT_FOUND.0 => crate::api::ApiError::NotFound.render(enc),
+            _ => match crate::after_write::who_user() {
+                Some(user) => json_unauthorized(enc, user.is_some(), true),
+                None => crate::proxy::forward_parts(app, parts, Body::from(bytes), "API unauthorized before a Ctx").await,
+            },
+        };
     }
     let headers = parts.headers.clone();
+    if !not_found && xhr_json(&headers) {
+        // `format.json { render_json_unauthorized }`
+        if let Some(user) = crate::after_write::who_user() {
+            return json_unauthorized(enc, user.is_some(), false);
+        }
+    }
     crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
         if not_found {
             return render_not_found_at(&req, &headers, at).await;
@@ -589,4 +622,72 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         render_unauthorized(req, &headers, at).await
     })
     .await
+}
+
+/// `redirect_to_login`: `format.json` (the API, or an XHR asking for JSON)
+/// renders `render_json_unauthorized` without `set_no_cache_headers`; HTML
+/// with nobody logged in stores the location and redirects with a warning.
+async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::api::Encoding, api: bool) -> Response {
+    let headers = parts.headers.clone();
+    if api || xhr_json(&headers) {
+        if let Some(user) = crate::after_write::who_user().map(|u| u.is_some()) {
+            let mut res = if user {
+                crate::api::ApiError::Unauthorized.render(enc)
+            } else {
+                crate::api::ApiError::Unauthenticated.render(enc)
+            };
+            let h = res.headers_mut();
+            if user {
+                h.remove(header::PRAGMA);
+                h.remove(header::CACHE_CONTROL);
+            } else if !api {
+                h.remove(header::WWW_AUTHENTICATE);
+            }
+            return res;
+        }
+        return crate::proxy::forward_parts(app, parts, Body::from(bytes), "redirect_to_login before a Ctx").await;
+    }
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
+        let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
+        if is_xhr(&headers) || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+            return Err(Fallback("redirect_to_login format"));
+        }
+        crate::routes::auth::login_redirect::redirect_to_login(&req, cookie.as_deref())
+    })
+    .await
+}
+
+fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+/// An XHR whose Accept list starts with JSON: `respond_to` picks `format.json`.
+fn xhr_json(headers: &axum::http::HeaderMap) -> bool {
+    let xhr = is_xhr(headers);
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    xhr && accept.split(',').next().is_some_and(|t| t.trim().starts_with("application/json"))
+}
+
+/// `render_json_unauthorized` and `render_unauthorized_action`'s
+/// `set_no_cache_headers`: 403 for a user, else 401 (with `WWW-Authenticate`
+/// on the API).
+fn json_unauthorized(enc: crate::api::Encoding, user: bool, api: bool) -> Response {
+    use axum::http::HeaderValue;
+    let mut res = if user {
+        crate::api::ApiError::Unauthorized.render(enc)
+    } else {
+        let mut res = crate::api::ApiError::Unauthenticated.render(enc);
+        if !api {
+            res.headers_mut().remove(header::WWW_AUTHENTICATE);
+        }
+        res
+    };
+    let h = res.headers_mut();
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }

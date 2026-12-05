@@ -65,10 +65,47 @@ impl Fallback {
     /// [`Fallback::NOT_FOUND`].
     pub const UNAUTHORIZED: Fallback = Fallback("render_unauthorized_action");
 
+    /// `Folio::InvalidPage` (a `page` param that isn't a positive number):
+    /// Rails' 404, rendered like [`Fallback::NOT_FOUND`] but with the API's
+    /// generic `not_found` body.
+    pub const INVALID_PAGE: Fallback = Fallback("Folio::InvalidPage");
+
+    /// `require_user`'s `redirect_to_login` before any write: the login
+    /// redirect (with its warning flash) for HTML, `render_json_unauthorized`
+    /// for JSON, rendered like [`Fallback::NOT_FOUND`].
+    pub const LOGIN_REQUIRED: Fallback = Fallback("redirect_to_login");
+
+    /// A request no Rails route matches (`ActionController::RoutingError`
+    /// through `ExceptionsApp`), such as a `POST` whose `_method` override
+    /// is missing: the router's 404 page, before any controller runs.
+    pub const NO_ROUTE: Fallback = Fallback("ActionController::RoutingError");
+
+    /// `Rack::MethodOverride`'s verbs: a `POST` with any other `_method`
+    /// (or none) stays a `POST`.
+    pub fn method_override_or_no_route(method: Option<&str>) -> Fallback {
+        match method.map(str::to_ascii_uppercase).as_deref() {
+            None => Fallback::NO_ROUTE,
+            Some("GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "LINK" | "UNLINK") => {
+                Fallback("POST with an unhandled _method")
+            }
+            Some(_) => Fallback::NO_ROUTE,
+        }
+    }
+
     /// [`Fallback::NOT_FOUND`] in `at`'s context: `.ok_or_else(|| Fallback::not_found_at(..))`.
     pub fn not_found_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
         crate::after_write::note_error_at(at);
         Fallback::NOT_FOUND
+    }
+
+    /// A `RecordNotFound` behind the hoisted `require_user`: without a
+    /// pseudonym that filter's login redirect comes first.
+    pub fn not_found_for(login: Option<&crate::auth::Login>) -> Fallback {
+        if login.is_some_and(|l| l.pseudonym.is_some()) {
+            Fallback::NOT_FOUND
+        } else {
+            Fallback::LOGIN_REQUIRED
+        }
     }
 
     /// [`Fallback::UNAUTHORIZED`] in `at`'s context.

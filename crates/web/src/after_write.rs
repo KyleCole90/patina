@@ -44,6 +44,11 @@ pub(crate) fn note_who(user_id: Option<i64>, account_id: i64) {
     let _ = STATE.try_with(|s| s.borrow_mut().who = Some((user_id, account_id)));
 }
 
+/// `@current_user`'s id as `Ctx::build` noted it; `None` before any `Ctx`.
+pub(crate) fn who_user() -> Option<Option<i64>> {
+    STATE.try_with(|s| s.borrow().who.as_ref().map(|w| w.0)).ok().flatten()
+}
+
 pub(crate) fn note_error_at(at: crate::page::error_pages::ErrorAt) {
     let _ = STATE.try_with(|s| s.borrow_mut().error_at = Some(at));
 }
