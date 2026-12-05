@@ -52,7 +52,7 @@ async fn update_post(State(app): State<AppState>, req: Request) -> Response {
                 }
             }
             Some("patch") => {}
-            _ => return Err(Fallback("page_views POST without _method=put|patch")),
+            _ => return Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
         Ok(c.json(json!({ "ok": true })))
     })
@@ -82,6 +82,15 @@ fn wants_html_only(req: &Request) -> bool {
         })
 }
 
+/// Rails reads a browser-like `Accept` (`BROWSER_LIKE_ACCEPTS`) as HTML
+/// unless the request is an XHR or names a `format`.
+fn browser_html(req: &Request) -> bool {
+    let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    !crate::routes::inbox::is_xhr(req)
+        && !req.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("format=")))
+        && crate::routes::files::browser_like_accept(accept)
+}
+
 async fn user_page_views(
     State(app): State<AppState>,
     Path(user_id): Path<String>,
@@ -90,15 +99,8 @@ async fn user_page_views(
     if wants_csv(&req) {
         return user_page_views_csv(State(app), Path(user_id), req).await;
     }
-    if wants_html_only(&req) {
-        // `respond_to` only supports json & csv; let Rails produce 406 or login redirect
-        return api::serve(app, req, move |call| async move {
-            if call.ctx.login.is_none() {
-                return Ok(crate::redirect::found(&format!("{}/login", call.origin)));
-            }
-            Ok(StatusCode::NOT_ACCEPTABLE.into_response())
-        })
-        .await;
+    if wants_html_only(&req) || browser_html(&req) {
+        return crate::routes::users::custom_data::page_views_index_html(State(app), Path(user_id), req).await;
     }
     crate::routes::users::custom_data::page_views_index(State(app), Path(user_id), req).await
 }

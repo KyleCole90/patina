@@ -24,6 +24,7 @@ use super::{
 use super::web_writes;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 
 pub(crate) async fn index(
     State(app): State<AppState>,
@@ -794,6 +795,24 @@ async fn item_redirect_action(
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    // `authorized_action(@context, :read)` comes before the tag's `find`
+    let can_read = ModPerm::load(&call, scope.clone(), None, &[], &[])
+        .await?
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
+        .await?;
+    // Rails' anonymous login redirect here carries `set_no_cache_headers`
+    let refuse = || {
+        Fallback::unauthorized_at(ErrorAt { login_no_store: true, ..ErrorAt::new("Course", course.id, Some("modules")) })
+    };
+    if !can_read {
+        return Err(refuse());
+    }
+    let not_found = || Fallback::not_found_at(ErrorAt::new("Course", course.id, Some("modules")));
     let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
     let Some(tag) = tags.into_iter().find(|t| {
         t.context_id == course.id
@@ -801,37 +820,39 @@ async fn item_redirect_action(
             && t.tag_type.as_deref() == Some("context_module")
             && !t.deleted()
     }) else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(not_found());
     };
     let Some(cm_id) = tag.context_module_id else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback("item_redirect tag without a module"));
     };
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
     let Some(cm) = mods.into_iter().next() else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback("item_redirect tag without a module"));
     };
 
-    let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
-        courses: vec![CourseId(course.id)],
-        ..Default::default()
-    };
     let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[tag.id]).await?;
-    let (can_read, can_view_unpub, can_edit_asgs) = perm
+    let (can_view_unpub, can_edit_asgs) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             (
-                p.grants(c, me.map(UserId), "read"),
                 p.grants(p.context_module(cm.id), me.map(UserId), "view_unpublished_items"),
                 p.grants(c, me.map(UserId), "manage_assignments_edit"),
             )
         })
         .await?;
-    if !can_read {
-        return web_unauthorized_in(&call, false, course.id);
-    }
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
-        return web_unauthorized_in(&call, false, course.id);
+        return Err(refuse());
+    }
+    // `reevaluate_modules_if_locked(@tag)`: content that can be locked
+    // (dates, overrides, module gates, a quiz's own checks) reads the module
+    // YAML and may evaluate every module, so it goes to Rails
+    let content = tag.content_id.unwrap_or(0);
+    let could_be_locked = match tag.content_type_str() {
+        "Quizzes::Quiz" | "Quiz" => None,
+        t => canvas_db::module_item_locks::content_could_be_locked(pool, t, content).await?,
+    };
+    if could_be_locked != Some(false) {
+        return Err(Fallback("item_redirect content that can be locked"));
     }
 
     // Evaluate progression for logged-in user and uncollapse if collapsed.

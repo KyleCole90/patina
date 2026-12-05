@@ -11,6 +11,7 @@ pub mod accounts_roles_rows;
 pub mod accounts_ext_rows;
 pub mod asset_access;
 pub mod module_events;
+pub mod module_item_locks;
 pub mod assignment_versions;
 pub mod quiz_versions;
 pub mod brand_configs_rows;

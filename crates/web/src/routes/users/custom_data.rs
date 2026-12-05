@@ -466,15 +466,26 @@ pub async fn page_views_index(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| page_views_index_action(call, user_id)).await
+    api::serve(app, req, move |call| page_views_index_action(call, user_id, false)).await
 }
 
-async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
+/// `page_views#index` as HTML: `respond_to` has no `html`, so a request that
+/// passes the lookup, the refusal and the time checks raises
+/// `ActionController::UnknownFormat`.
+pub async fn page_views_index_html(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| page_views_index_action(call, user_id, true)).await
+}
+
+async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let pool = call.ctx.app.db.default_pool();
     if canvas_db::settings::get(pool, "read_from_pv4")
         .await?
         .is_some_and(|v| v == "true")
@@ -484,10 +495,10 @@ async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
     // `api_find(User, params[:user_id])`
     let found = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &user_id_raw).await?;
     let Some(target_id) = found else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback::NOT_FOUND);
     };
     if db::find_user(pool, target_id).await?.is_none() {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback::NOT_FOUND);
     }
     let scope = GroupScope {
         users: vec![UserId(me), UserId(target_id)],
@@ -498,11 +509,21 @@ async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "view_statistics"))
         .await?;
     if !allowed {
+        if html {
+            let no_context = crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() };
+            return Err(Fallback::unauthorized_at(no_context));
+        }
         return Ok(unauthorized(&call));
     }
     let start_time = try_parse_time(call.params.get("start_time"))?;
     let end_time = try_parse_time(call.params.get("end_time"))?;
     let now = call.ctx.clock.now_naive();
+    if html {
+        if start_time.is_some() || end_time.is_some() {
+            return Err(Fallback("page_views HTML with times"));
+        }
+        return Err(Fallback("page_views HTML UnknownFormat"));
+    }
     if let Some(st) = start_time {
         if st > now {
             return Ok(call.error(ApiError::Json(
