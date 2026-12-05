@@ -213,6 +213,93 @@ pub fn plain_id(raw: &str) -> Result<Option<i64>, Fallback> {
     }
 }
 
+/// `Model.find(raw)`'s id: Switchman's `integral_id_for`, which takes
+/// `/\A-?\d+\Z/` or `/\A(\d+)~(-?\d+)\Z/` and nothing else (`"12abc"`, `" 12"`
+/// and `"sis_course_id:x"` are all `RecordNotFound`). `Ok(None)` is the
+/// `RecordNotFound` no query can avoid; an id on another shard comes back
+/// whole and matches no row on a single shard, as in Rails. An id past i64
+/// is Rails' `ActiveModel::RangeError` 500, which goes to Rails.
+pub fn find_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    integral_id(raw).map(|id| id.filter(|n| *n > 0))
+}
+
+/// `where(id: raw)`'s id (also `find_by(id: raw)` on a column that isn't
+/// the primary key's cast path): [`find_id`]'s forms first, then
+/// ActiveModel's integer cast, `raw.to_i` when it starts with optional
+/// whitespace, a sign and a digit (`"12abc"` and `" 12"` are 12). Values
+/// past i64 match no row. `None`: no row can match.
+pub fn where_id(raw: &str) -> Option<i64> {
+    if let Ok(Some(id)) = integral_id(raw) {
+        return (id > 0).then_some(id);
+    }
+    if integral_id(raw).is_err() {
+        return None;
+    }
+    let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) || s.starts_with('-') {
+        return None;
+    }
+    // `String#to_i`: digits, with single underscores between them
+    let mut n: i64 = 0;
+    let mut prev_digit = false;
+    let b = digits.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c.is_ascii_digit() {
+            n = n.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+            prev_digit = true;
+        } else if c == b'_' && prev_digit && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            prev_digit = false;
+        } else {
+            break;
+        }
+    }
+    (n > 0).then_some(n)
+}
+
+/// The id a route-local id helper hands its callers when no row can match:
+/// no table has a row with id 0.
+pub const NO_ROW: i64 = 0;
+
+/// [`NO_ROW`] when every way Rails reads an id finds no row for `raw`: `find`,
+/// `where(id:)`, `api_find` (with its SIS, `uuid:` and `self` forms) and
+/// `to_i`. A route-local helper whose callers read their ids in different ways
+/// can then answer `"abc"` or `"-1"` exactly like a missing numeric id,
+/// leaving only the forms the readings disagree on (`"12abc"`, `" 12"`,
+/// `"0~12"`, SIS ids) to the caller or to Rails.
+pub fn no_row(raw: &str) -> Option<i64> {
+    let special = matches!(raw, "self" | "default" | "site_admin");
+    let none = !special
+        && matches!(find_id(raw), Ok(None))
+        && where_id(raw).is_none()
+        && matches!(sis_parse_id(raw), Parsed::Nothing | Parsed::Id(None));
+    none.then_some(NO_ROW)
+}
+
+/// Switchman `integral_id_for` on a string (`\Z` allows one final newline).
+fn integral_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    let s = raw.strip_suffix('\n').unwrap_or(raw);
+    let signed = |p: &str| {
+        let d = p.strip_prefix('-').unwrap_or(p);
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+    };
+    let overflow = || Fallback("find id past i64");
+    match s.split_once('~') {
+        None if signed(s) => s.parse::<i64>().map(Some).map_err(|_| overflow()),
+        Some((shard, local)) if signed(shard) && !shard.starts_with('-') && signed(local) => {
+            let local: i128 = local.parse().map_err(|_| overflow())?;
+            if local.abs() > i128::from(IDS_PER_SHARD) {
+                return Ok(None);
+            }
+            let shard: i128 = shard.parse().map_err(|_| overflow())?;
+            let id = shard * i128::from(IDS_PER_SHARD) + local.abs();
+            let id = if local < 0 { -id } else { id };
+            i64::try_from(id).map(Some).map_err(|_| overflow())
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +328,50 @@ mod tests {
         assert_eq!(sis_parse_id("sis_user_id:a:b"), col("sis_user_id", "a:b"));
         assert_eq!(sis_parse_id(&format!("uuid:{}", "a".repeat(36))), col("uuid", &"a".repeat(36)));
         assert_eq!(sis_parse_id("uuid:short"), Parsed::Nothing);
+    }
+
+    /// The Rails probe of `Course.find` and `Course.where(id:)` on one shard.
+    #[test]
+    fn find_and_where_cast_like_rails() {
+        for (raw, find, wh) in [
+            ("1358", Some(1358), Some(1358)),
+            (" 1358", None, Some(1358)),
+            ("\t1358", None, Some(1358)),
+            ("1358 ", None, Some(1358)),
+            ("1358abc", None, Some(1358)),
+            ("1358.7", None, Some(1358)),
+            ("+1358", None, Some(1358)),
+            ("1_358", None, Some(1358)),
+            ("-1358", None, None),
+            ("abc", None, None),
+            ("", None, None),
+            ("0~1358", Some(1358), Some(1358)),
+            ("0~1358\n", Some(1358), Some(1358)),
+            ("1358\n", Some(1358), Some(1358)),
+            ("1358\n\n", None, Some(1358)),
+            ("1~1358", Some(10000000001358), Some(10000000001358)),
+            ("0~-1358", None, None),
+            ("0~10000000000001", None, None),
+            (" 0~1358", None, None),
+            ("0~1358 ", None, None),
+            ("0~1358abc", None, None),
+            ("1358~", None, Some(1358)),
+            ("~1358", None, None),
+            ("001358", Some(1358), Some(1358)),
+            ("1e1", None, Some(1)),
+            ("sis_course_id:x", None, None),
+            ("99999999999999999999", None, None),
+        ] {
+            assert_eq!(find_id(raw).ok().flatten(), find, "find {raw:?}");
+            assert_eq!(where_id(raw), wh, "where {raw:?}");
+        }
+        assert!(find_id("9999999999999999999").is_err());
+        for raw in ["abc", "-1", "", "~5", "sis_course_id:", "uuid:short"] {
+            assert_eq!(no_row(raw), Some(NO_ROW), "{raw:?}");
+        }
+        for raw in ["5", "0~5", "5abc", " 5", "+5", "self", "default", "sis_course_id:x", "9999999999999999999"] {
+            assert_eq!(no_row(raw), None, "{raw:?}");
+        }
+        assert!(find_id("1000000~1").is_err());
     }
 }
