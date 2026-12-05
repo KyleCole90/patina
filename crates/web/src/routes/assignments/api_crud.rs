@@ -1134,10 +1134,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let Some(Param::Hash(ap)) = call.params.value("assignment") else {
         return Err(Fallback("assignment create missing assignment param"));
     };
-    if !zone.is_utc() && ap.get("assignment_overrides").is_some_and(|v| !is_empty_collection_param(v)) {
-        // override dates are interpreted in UTC by the override planner
-        return Err(Fallback("assignment create non-UTC user time zone"));
-    }
 
     // Validate submission_types early so `check_complex_assignment_params` knows if external_tool is used.
     let sub_types = parse_submission_types_param(ap.get("submission_types"))?;
@@ -1583,6 +1579,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                     due_at,
                     unlock_at,
                     lock_at,
+                    &super::overrides::ZoneNow::of(&call.ctx).await?,
                 )
                 .await?,
             )
@@ -1970,14 +1967,6 @@ async fn update_action_as(
 
     // `fancy_midnight`, `infer_all_day` and `time_zone_edited` read `Time.zone`
     let (zone, zone_name) = super::assignment_zone(&call).await?;
-    if !zone.is_utc() {
-        if let Some(Param::Hash(ap)) = call.params.value("assignment") {
-            if ap.get("assignment_overrides").is_some_and(|v| !is_empty_collection_param(v)) {
-                // override dates are interpreted in UTC by the override planner
-                return Err(Fallback("assignment update non-UTC user time zone"));
-            }
-        }
-    }
 
     let need = AssignmentNeed {
         course: Some(course.id),
@@ -2319,6 +2308,7 @@ async fn update_action_as(
                 new_due,
                 new_unlock,
                 new_lock,
+                &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
         )
@@ -3162,9 +3152,12 @@ async fn write_create_versions_in(
     tx.commit().await?;
     for (id, _) in av::override_stamps(pool, asg_id).await? {
         store::set_override_assignment_version(pool, id, override_version).await?;
-        let o = av::load_override_attrs(pool, id)
+        let mut o = av::load_override_attrs(pool, id)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+        if let Some(z) = zone {
+            o.in_zone(&z.iana, |t| z.utc_to_local(t));
+        }
         let mut tx = pool.begin().await?;
         av::insert_typed_version(&mut tx, "AssignmentOverride", id, &o.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
         tx.commit().await?;
@@ -3174,7 +3167,7 @@ async fn write_create_versions_in(
 
 /// The times a save assigned with more than the column's microseconds: the
 /// version records them as Ruby held them.
-fn precise_times(times: &[(&'static str, Option<chrono::NaiveDateTime>)]) -> Vec<(&'static str, canvas_core::yaml::Value)> {
+pub(super) fn precise_times(times: &[(&'static str, Option<chrono::NaiveDateTime>)]) -> Vec<(&'static str, canvas_core::yaml::Value)> {
     times
         .iter()
         .filter_map(|(k, t)| t.filter(|t| super::micros(*t) != *t).map(|t| (*k, av::yaml_time(t))))
@@ -3212,7 +3205,7 @@ pub(super) async fn write_update_versions(
 
 /// [`write_update_versions`] with the REST version's times in a non-UTC `Time.zone`.
 #[allow(clippy::too_many_arguments)]
-async fn write_update_versions_in(
+pub(super) async fn write_update_versions_in(
     pool: &canvas_db::PgPool,
     caller: UpdateCaller<'_>,
     asg_id: i64,
@@ -3297,9 +3290,12 @@ async fn write_update_versions_in(
             continue;
         }
         store::set_override_assignment_version(pool, id, version).await?;
-        let attrs = av::load_override_attrs(pool, id)
+        let mut attrs = av::load_override_attrs(pool, id)
             .await
             .map_err(crate::api::Fallback::after_write)?;
+        if let Some(z) = zone {
+            attrs.in_zone(&z.iana, |t| z.utc_to_local(t));
+        }
         let body = if before.is_none() {
             attrs.new_record_version_yaml()
         } else {

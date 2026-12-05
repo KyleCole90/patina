@@ -37,6 +37,11 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
     if shell.fake_student() {
         return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;
     }
+    // `@current_user.time_zone || ActiveSupport::TimeZone["America/Denver"]`
+    let notify = match shell.user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+        Some(z) => z,
+        None => crate::routes::calendar::tz::CalTz::resolve(Some("America/Denver"))?,
+    };
     let pool = req.ctx.app.db.default_pool();
     // `@current_user.used_feature(:cc_prefs)` saves the user the first time
     let used = shell.user.features_used.as_deref().unwrap_or("");
@@ -71,7 +76,7 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
     };
     let login_account = canvas_db::users::first_login_account(pool, shell.user.id).await?.unwrap_or(0);
     let (weekday, start, end) =
-        weekly_range(l, req.ctx.clock.now(), weekly_bucket(shell.shard, login_account, shell.user.id));
+        weekly_range(l, req.ctx.clock.now(), weekly_bucket(shell.shard, login_account, shell.user.id), &shell.zone()?, &notify);
     let daily_dt = NaiveDate::from_ymd_opt(2020, 1, 1)
         .expect("date")
         .and_hms_opt(18, 0, 0)
@@ -182,9 +187,16 @@ fn weekly_bucket(shard: i64, login_account: i64, user: i64) -> i64 {
 /// `User#weekly_notification_range` as the page prints it: the UTC weekday,
 /// and the start and end hours in America/Denver. The range is taken in
 /// January, so Eastern is UTC-5 and Denver UTC-7 with no DST.
-fn weekly_range(locale: &str, now: DateTime<Utc>, bucket: i64) -> (String, String, String) {
+/// `weekly_notification_range`: the weekday in `Time.zone` (`zone`), the hours
+/// in the user's zone or Denver (`notify`).
+fn weekly_range(
+    locale: &str,
+    now: DateTime<Utc>,
+    bucket: i64,
+    zone: &crate::routes::calendar::tz::CalTz,
+    notify: &crate::routes::calendar::tz::CalTz,
+) -> (String, String, String) {
     const EST: i64 = -5;
-    const MST: i64 = -7;
     let year = (now + Duration::hours(EST)).year();
     let jan1 = NaiveDate::from_ymd_opt(year, 1, 1).expect("January 1st");
     let monday = jan1 - Duration::days(i64::from(jan1.weekday().num_days_from_monday())) + Duration::days(7);
@@ -194,9 +206,9 @@ fn weekly_range(locale: &str, now: DateTime<Utc>, bucket: i64) -> (String, Strin
     let target = saturday + Duration::minutes(bucket) - Duration::minutes(30);
     let start = target.with_minute(0).and_then(|t| t.with_second(0)).expect("on the hour");
     let end = start + Duration::hours(2);
-    let tiny = |t: DateTime<Utc>| crate::i18n::time_string(locale, (t + Duration::hours(MST)).naive_utc());
+    let tiny = |t: DateTime<Utc>| crate::i18n::time_string(locale, notify.utc_to_local(t.naive_utc()));
     (
-        crate::i18n::date_format(locale, start.naive_utc(), "weekday", "%A"),
+        crate::i18n::date_format(locale, zone.utc_to_local(start.naive_utc()), "weekday", "%A"),
         tiny(start),
         tiny(end),
     )
@@ -211,6 +223,53 @@ mod tests {
         // Rails printed Saturday 2am-4am for user 24791, login account 13426, shard 86
         let bucket = weekly_bucket(86, 13426, 24791);
         let now = Utc.with_ymd_and_hms(2026, 11, 23, 7, 0, 0).unwrap();
-        assert_eq!(weekly_range("en", now, bucket), ("Saturday".into(), "2am".into(), "4am".into()));
+        let utc = crate::routes::calendar::tz::CalTz::utc();
+        let denver = crate::routes::calendar::tz::CalTz::resolve(Some("America/Denver")).unwrap();
+        assert_eq!(weekly_range("en", now, bucket, &utc, &denver), ("Saturday".into(), "2am".into(), "4am".into()));
+    }
+
+    #[test]
+    fn weekly_range_in_zones_matches_rails() {
+        // `weekly_notification_range` and the page's formatting, from Rails at
+        // 2026-12-04 22:00 UTC: (bucket, user zone, Time.zone, weekday, start, end)
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 22, 0, 0).unwrap();
+        let tz = |n: &str| crate::routes::calendar::tz::CalTz::resolve(Some(n)).unwrap();
+        for (bucket, notify, zone, weekday, start, end) in [
+            (0, "America/Denver", "UTC", "Saturday", "9pm", "11pm"),
+            (0, "America/Denver", "Asia/Tokyo", "Saturday", "9pm", "11pm"),
+            (0, "Pacific/Auckland", "UTC", "Saturday", "5pm", "7pm"),
+            (0, "Pacific/Auckland", "Asia/Tokyo", "Saturday", "5pm", "7pm"),
+            (0, "Europe/London", "UTC", "Saturday", "4am", "6am"),
+            (0, "Europe/London", "Asia/Tokyo", "Saturday", "4am", "6am"),
+            (0, "Asia/Tokyo", "UTC", "Saturday", "1pm", "3pm"),
+            (0, "Asia/Tokyo", "Asia/Tokyo", "Saturday", "1pm", "3pm"),
+            (299, "America/Denver", "UTC", "Saturday", "2am", "4am"),
+            (299, "America/Denver", "Asia/Tokyo", "Saturday", "2am", "4am"),
+            (299, "Pacific/Auckland", "UTC", "Saturday", "10pm", "12am"),
+            (299, "Pacific/Auckland", "Asia/Tokyo", "Saturday", "10pm", "12am"),
+            (299, "Europe/London", "UTC", "Saturday", "9am", "11am"),
+            (299, "Europe/London", "Asia/Tokyo", "Saturday", "9am", "11am"),
+            (299, "Asia/Tokyo", "UTC", "Saturday", "6pm", "8pm"),
+            (299, "Asia/Tokyo", "Asia/Tokyo", "Saturday", "6pm", "8pm"),
+            (1235, "America/Denver", "UTC", "Sunday", "6pm", "8pm"),
+            (1235, "America/Denver", "Asia/Tokyo", "Sunday", "6pm", "8pm"),
+            (1235, "Pacific/Auckland", "UTC", "Sunday", "2pm", "4pm"),
+            (1235, "Pacific/Auckland", "Asia/Tokyo", "Sunday", "2pm", "4pm"),
+            (1235, "Europe/London", "UTC", "Sunday", "1am", "3am"),
+            (1235, "Europe/London", "Asia/Tokyo", "Sunday", "1am", "3am"),
+            (1235, "Asia/Tokyo", "UTC", "Sunday", "10am", "12pm"),
+            (1235, "Asia/Tokyo", "Asia/Tokyo", "Sunday", "10am", "12pm"),
+            (1439, "America/Denver", "UTC", "Sunday", "9pm", "11pm"),
+            (1439, "America/Denver", "Asia/Tokyo", "Sunday", "9pm", "11pm"),
+            (1439, "Pacific/Auckland", "UTC", "Sunday", "5pm", "7pm"),
+            (1439, "Pacific/Auckland", "Asia/Tokyo", "Sunday", "5pm", "7pm"),
+            (1439, "Europe/London", "UTC", "Sunday", "4am", "6am"),
+            (1439, "Europe/London", "Asia/Tokyo", "Sunday", "4am", "6am"),
+            (1439, "Asia/Tokyo", "UTC", "Sunday", "1pm", "3pm"),
+            (1439, "Asia/Tokyo", "Asia/Tokyo", "Sunday", "1pm", "3pm"),
+        ] {
+            let got = weekly_range("en", now, bucket, &tz(zone), &tz(notify));
+            assert_eq!(got, (weekday.into(), start.into(), end.into()), "{bucket} {notify} {zone}");
+        }
     }
 }

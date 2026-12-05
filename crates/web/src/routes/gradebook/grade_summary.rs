@@ -575,6 +575,7 @@ async fn handle_grade_summary(
         return Ok(found(&format!("{}/courses/{course_id}/gradebook", shell.base_url)));
     }
     let ctx = CourseShell::load(&req, &shell, course_id, GRADE_SUMMARY_RIGHTS).await?;
+    ctx.utc_only(&shell)?;
     let elevated = ctx.can("manage_grades") || ctx.can("view_all_grades");
 
     // Resolve target student enrollment (matching `GradeSummaryPresenter#student_enrollment`)

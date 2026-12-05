@@ -28,7 +28,7 @@ use crate::policy_flags::PolicyFlags;
 use super::doc::doc_hash;
 use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601_utc};
 use super::ops_discussions::{resolve_topic_context, view_entries};
-use super::ops_wave7::{build_topic_stream_item_yaml, build_topic_stream_item_yaml_ext, parse_id_var, safe_entry_html};
+use super::ops_wave7::{build_topic_stream_item_yaml_ext, parse_id_var, safe_entry_html};
 use super::{GqlRequest, Outcome, flag_env};
 
 const DOC_UPDATE_TOPIC_APOLLO: &str = r#"
@@ -993,9 +993,6 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     let delayed_post_at = opt_dt_map(vars, "delayedPostAt")?;
     let lock_at = opt_dt_map(vars, "lockAt")?;
     let todo_date = opt_dt_map(vars, "todoDate")?;
-    if lock_at.is_some_and(|dt| dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0) {
-        return Err(Fallback("graphql: CreateDiscussionTopic fancy_midnight lock_at"));
-    }
 
     let file_id = parse_id_var(
         vars.get("fileId"),
@@ -1041,18 +1038,30 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         (parent_c, Some(g), raid)
     };
 
-    // UTC timezone check (for lock_at / delayed_post_at / todo_date consistency).
-    let user_tz = canvas_db::graphql_rows::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
-    let acct_tz = gdisc::root_account_default_time_zone(pool, root_account_id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc_tz(user_tz.as_deref())
-        || !is_utc_tz(acct_tz.as_deref())
-        || !is_utc_tz(course_meta.as_ref().and_then(|c| c.time_zone.as_deref()))
-    {
-        return Err(Fallback("graphql: CreateDiscussionTopic non-utc timezone"));
+    // `Time.zone` formats the lock explanation; `lock_at=` applies
+    // `fancy_midnight` in `context.time_zone`
+    let zone = crate::time_parse::request_zone(&req.call.ctx).await?;
+    if let Some(lock) = lock_at {
+        let context_zone = match &course_meta {
+            Some(c) => match c.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+                Some(z) => z,
+                None => crate::time_parse::account_zone(
+                    gdisc::root_account_default_time_zone(pool, root_account_id).await.map_err(db_err)?.as_deref(),
+                ),
+            },
+            None => return Err(Fallback("graphql: CreateDiscussionTopic account group lock_at")),
+        };
+        let local = context_zone.utc_to_local(lock);
+        if local.hour() == 0 && local.minute() == 0 && local.second() == 0 {
+            return Err(Fallback("graphql: CreateDiscussionTopic fancy_midnight lock_at"));
+        }
+    }
+    if create_checkpoints.is_some() && !zone.is_utc() {
+        return Err(Fallback("graphql: CreateDiscussionTopic checkpoints in a non-UTC Time.zone"));
+    }
+    if (graded_input.is_some() || file_id.is_some()) && !zone.is_utc() {
+        // their payloads format times in UTC
+        return Err(Fallback("graphql: CreateDiscussionTopic assignment or file in a non-UTC Time.zone"));
     }
 
     // Load policy facts.
@@ -1378,7 +1387,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     let lock_message = match delayed_post_at {
         Some(d) if !can_read_as_admin && should_not_post_yet => Some(format!(
             "This topic is locked until {}.",
-            canvas_serializers::locked_for::datetime_string_event(d, now)
+            canvas_serializers::locked_for::datetime_string_event(zone.utc_to_local(d), zone.utc_to_local(now))
         )),
         _ => None,
     };
@@ -1689,7 +1698,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     ctx_short_name,
                     None,
                     att_row.as_ref().map(|a| (a.id, a.display_name.as_deref())),
-                    crate::routes::graphql::StreamTimes::Plain,
+                    if zone.is_utc() { crate::routes::graphql::StreamTimes::Plain } else { crate::routes::graphql::StreamTimes::Fresh(&zone) },
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic_id, &stream_recips)
                     .await
@@ -1761,8 +1770,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 anonymous_state.map_or(Value::Null, |s| Value::String(s.to_string()))
             },
         );
-        dt_obj.insert("delayedPostAt".into(), opt_iso8601_utc(delayed_post_at));
-        dt_obj.insert("lockAt".into(), opt_iso8601_utc(lock_at));
+        // `DateTimeType` writes `Time.zone`'s offset
+        let in_zone = |t: Option<NaiveDateTime>| t.map_or(Value::Null, |t| Value::String(crate::page::env_helpers::iso8601_in(&zone, t)));
+        dt_obj.insert("delayedPostAt".into(), in_zone(delayed_post_at));
+        dt_obj.insert("lockAt".into(), in_zone(lock_at));
         dt_obj.insert(
             "discussionType".into(),
             Value::String(discussion_type.to_string()),
@@ -1782,7 +1793,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         );
         dt_obj.insert(
             "todoDate".into(),
-            opt_iso8601_utc(if is_announcement { None } else { todo_date }),
+            in_zone(if is_announcement { None } else { todo_date }),
         );
         dt_obj.insert("podcastEnabled".into(), Value::Bool(podcast_enabled));
         dt_obj.insert(

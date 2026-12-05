@@ -1019,6 +1019,12 @@ fn yaml_to_naive_utc(v: &YVal) -> Result<NaiveDateTime, Fallback> {
 /// Encodes a `WikiPageRow` into `SimplyVersioned::Version#yaml` format
 /// (matching `attributes.except("workflow_state", "editing_roles", "notify_of_update")`).
 pub(crate) fn encode_version_yaml(page: &WikiPageRow) -> String {
+    encode_version_yaml_in(page, &crate::routes::calendar::tz::CalTz::utc())
+}
+
+/// [`encode_version_yaml`] with its times in `Time.zone`.
+pub(crate) fn encode_version_yaml_in(page: &WikiPageRow, zone: &crate::routes::calendar::tz::CalTz) -> String {
+    let naive_to_time_with_zone = |dt: NaiveDateTime| naive_to_time_with_zone(dt, zone);
     let s = |o: &Option<String>| match o {
         Some(v) => YVal::Str(v.clone()),
         None => YVal::Nil,
@@ -1068,8 +1074,8 @@ pub(crate) fn encode_version_yaml(page: &WikiPageRow) -> String {
     yaml::encode(&YVal::Hash(pairs))
 }
 
-fn naive_to_time_with_zone(dt: NaiveDateTime) -> YVal {
-    let t = yaml::Time {
+fn naive_to_time_with_zone(dt: NaiveDateTime, zone: &crate::routes::calendar::tz::CalTz) -> YVal {
+    let time = |dt: NaiveDateTime| yaml::Time {
         year: dt.year(),
         month: dt.month() as u8,
         day: dt.day() as u8,
@@ -1083,15 +1089,15 @@ fn naive_to_time_with_zone(dt: NaiveDateTime) -> YVal {
     YVal::Object {
         class: "ActiveSupport::TimeWithZone".into(),
         ivars: vec![
-            (YVal::Str("utc".into()), YVal::Time(t)),
+            (YVal::Str("utc".into()), YVal::Time(time(dt))),
             (
                 YVal::Str("zone".into()),
                 YVal::Object {
                     class: "ActiveSupport::TimeZone".into(),
-                    ivars: vec![(YVal::Str("name".into()), YVal::Str("Etc/UTC".into()))],
+                    ivars: vec![(YVal::Str("name".into()), YVal::Str(zone.iana.clone()))],
                 },
             ),
-            (YVal::Str("time".into()), YVal::Time(t)),
+            (YVal::Str("time".into()), YVal::Time(time(zone.utc_to_local(dt)))),
         ],
     }
 }

@@ -16,6 +16,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::Unported;
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use chrono::NaiveDateTime;
+use crate::routes::calendar::tz::CalTz;
 use serde_json::{Value, json};
 
 use super::super::courses::{
@@ -23,7 +24,7 @@ use super::super::courses::{
 };
 use super::{
     CwPerm, all_day_interpretation, encryption_key, fancy_midnight, jwt_encryption_key,
-    param_to_bool, parse_id, parse_iso8601_utc, strip_json,
+    param_to_bool, parse_id, strip_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -850,6 +851,62 @@ pub(super) struct ParsedOverrideInput {
     lock_at_overridden: bool,
     lock_at: Option<NaiveDateTime>,
     unassign_item: bool,
+    /// `Time.zone`, which `fancy_midnight` and `all_day` read.
+    zone: CalTz,
+}
+
+impl ParsedOverrideInput {
+    /// `due_at=`'s `CanvasTime.fancy_midnight` in `Time.zone`.
+    fn due_at_fm(&self) -> Option<NaiveDateTime> {
+        self.due_at.map(|d| fancy_midnight_in(&self.zone, d))
+    }
+
+    /// `lock_at=`'s `CanvasTime.fancy_midnight` in `Time.zone`.
+    fn lock_at_fm(&self) -> Option<NaiveDateTime> {
+        self.lock_at.map(|d| fancy_midnight_in(&self.zone, d))
+    }
+
+    /// The fancy-midnight times the save assigned, which the version records
+    /// with Ruby's nanoseconds.
+    fn precise(&self) -> Vec<(&'static str, canvas_core::yaml::Value)> {
+        let mem = |t: Option<NaiveDateTime>, overridden: bool| {
+            t.filter(|_| overridden).map(|d| self.zone.local_to_utc(super::fancy_midnight_mem(self.zone.utc_to_local(d))))
+        };
+        super::api_crud::precise_times(&[
+            ("due_at", mem(self.due_at, self.due_at_overridden)),
+            ("lock_at", mem(self.lock_at, self.lock_at_overridden)),
+        ])
+    }
+
+    /// `Assignment.all_day_interpretation` in `Time.zone`.
+    fn all_day(
+        &self,
+        due_at: Option<NaiveDateTime>,
+        was: Option<NaiveDateTime>,
+        all_day_was: bool,
+        date_was: Option<chrono::NaiveDate>,
+    ) -> (bool, Option<chrono::NaiveDate>) {
+        let local = |d: NaiveDateTime| self.zone.utc_to_local(d);
+        all_day_interpretation(due_at.map(local), was.map(local), all_day_was, date_was)
+    }
+}
+
+/// `Time.zone` and its `now`, for parsing override dates.
+pub(crate) struct ZoneNow {
+    pub zone: CalTz,
+    pub now: NaiveDateTime,
+}
+
+impl ZoneNow {
+    /// `set_time_zone`'s zone for this request.
+    pub(crate) async fn of(ctx: &crate::ctx::Ctx) -> Result<ZoneNow, Fallback> {
+        Ok(ZoneNow { zone: crate::time_parse::request_zone(ctx).await?, now: ctx.clock.now_naive() })
+    }
+}
+
+/// `CanvasTime.fancy_midnight` for a time held in `zone`.
+fn fancy_midnight_in(zone: &CalTz, dt: NaiveDateTime) -> NaiveDateTime {
+    zone.local_to_utc(fancy_midnight(zone.utc_to_local(dt)))
 }
 
 fn title_from_student_count(n: usize) -> String {
@@ -871,6 +928,7 @@ async fn interpret_override_input(
     data_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
+    tz: &ZoneNow,
 ) -> Result<Result<ParsedOverrideInput, Vec<String>>, Fallback> {
     let empty_hash = indexmap::IndexMap::new();
     let data = match data_param {
@@ -1062,14 +1120,8 @@ async fn interpret_override_input(
             None | Some(Param::Null) => (true, None),
             Some(p) => match p.text() {
                 None | Some("") => (true, None),
-                // `Time.zone.parse` also reads the quiz form's `toUTCString()` dates
-                // and Ruby's `Time#to_s` ("2031-06-07 17:00:00 UTC" / "... +0000")
-                Some(s) => match parse_iso8601_utc(s)
-                    .or_else(|| chrono::DateTime::parse_from_rfc2822(s).ok().map(|d| d.naive_utc()))
-                    .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S UTC").ok())
-                    .or_else(|| {
-                        chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z").ok().map(|d| d.naive_utc())
-                    }) {
+                // `Time.zone.parse(data[field].to_s)`; a raise or nil is invalid
+                Some(s) => match crate::time_parse::zone_parse(&tz.zone, s, tz.now).ok().flatten() {
                     Some(dt) => (true, Some(dt)),
                     None => {
                         errs.push(format!("invalid {field} \"{s}\""));
@@ -1130,6 +1182,7 @@ async fn interpret_override_input(
         lock_at_overridden,
         lock_at,
         unassign_item,
+        zone: tz.zone.clone(),
     }))
 }
 
@@ -1179,10 +1232,8 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     };
     english_context(&call, &course).await?;
     let pool = call.ctx.app.db.default_pool();
+    let tz = ZoneNow::of(&call.ctx).await?;
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("override create non-UTC course time zone"));
-    }
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
@@ -1242,6 +1293,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         call.params.value("assignment_override"),
         &mut perm,
         me,
+        &tz,
     )
     .await?
     {
@@ -1278,10 +1330,10 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         }
     }
 
-    let due_at = parsed.due_at.map(fancy_midnight);
-    let lock_at = parsed.lock_at.map(fancy_midnight);
+    let due_at = parsed.due_at_fm();
+    let lock_at = parsed.lock_at_fm();
     let (all_day, all_day_date) = if parsed.due_at_overridden {
-        let (ad, add) = all_day_interpretation(due_at, None, false, None);
+        let (ad, add) = parsed.all_day(due_at, None, false, None);
         (Some(ad), add)
     } else {
         (Some(false), None)
@@ -1312,7 +1364,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         },
     )
     .await?;
-    version_override(pool, ov.id, None, now).await?;
+    version_override(pool, ov.id, None, &tz.zone, &parsed.precise(), now).await?;
 
     if only_vis_slm || due_subs_slm {
         super::enqueue_slm_recompute(
@@ -1348,10 +1400,8 @@ async fn update_action(
     };
     english_context(&call, &course).await?;
     let pool = call.ctx.app.db.default_pool();
+    let tz = ZoneNow::of(&call.ctx).await?;
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("override update non-UTC course time zone"));
-    }
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let ov_id = parse_id(strip_json(&raw_id), "override_id")?;
@@ -1432,6 +1482,7 @@ async fn update_action(
         call.params.value("assignment_override"),
         &mut perm,
         me,
+        &tz,
     )
     .await?
     {
@@ -1460,8 +1511,8 @@ async fn update_action(
     } else {
         None
     };
-    let due_at = parsed.due_at.map(fancy_midnight);
-    let lock_at = parsed.lock_at.map(fancy_midnight);
+    let due_at = parsed.due_at_fm();
+    let lock_at = parsed.lock_at_fm();
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
         || (parsed.due_at_overridden && due_at != existing_ov.due_at);
     let relock_mods = super::relock::plan(&call, asg_id).await?;
@@ -1499,7 +1550,7 @@ async fn update_action(
     };
 
     let (all_day, all_day_date) = if parsed.due_at_overridden {
-        let (ad, add) = all_day_interpretation(
+        let (ad, add) = parsed.all_day(
             due_at,
             existing_ov.due_at,
             existing_ov.all_day.unwrap_or(false),
@@ -1537,7 +1588,7 @@ async fn update_action(
         },
     )
     .await?;
-    version_override(pool, ov_id, Some((&before, &DATES_LEAD)), now).await?;
+    version_override(pool, ov_id, Some((&before, &DATES_LEAD)), &tz.zone, &parsed.precise(), now).await?;
 
     // `run_if_overrides_changed_later!` when the save changed something; an ADHOC
     // student change relocks only `changed_student_ids`
@@ -1694,9 +1745,10 @@ async fn destroy_action(
         return Err(Fallback("override destroy graded submissions score recomputation"));
     }
 
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let before = override_attrs(pool, ov_id).await?;
     store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
-    version_override(pool, ov_id, Some((&before, &DESTROY_LEAD)), now).await?;
+    version_override(pool, ov_id, Some((&before, &DESTROY_LEAD)), &zone, &[], now).await?;
     if has_subs {
         super::enqueue_slm_recompute(
             pool,
@@ -1829,10 +1881,8 @@ async fn batch_update_write(
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    let tz = ZoneNow::of(&call.ctx).await?;
     let cmeta = store::course_write_meta(pool, course_id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("override batch_update non-UTC course time zone"));
-    }
     let text = |item: &Param, k: &str| match item {
         Param::Hash(h) => h.get(k).and_then(Param::text).map(str::to_string),
         _ => None,
@@ -1901,6 +1951,7 @@ async fn batch_update_write(
             Some(item),
             &mut perm,
             me,
+            &tz,
         )
         .await?
         {
@@ -1981,11 +2032,11 @@ async fn batch_update_write(
     let mut ov_versions = Vec::with_capacity(planned.len());
     for (aid, existing_ov, parsed) in &planned {
         let asg = &asgs[aid];
-        ov_versions.push((existing_ov.id, override_attrs(pool, existing_ov.id).await?));
-        let due_at = parsed.due_at.map(fancy_midnight);
-        let lock_at = parsed.lock_at.map(fancy_midnight);
+        ov_versions.push((existing_ov.id, override_attrs(pool, existing_ov.id).await?, parsed.precise()));
+        let due_at = parsed.due_at_fm();
+        let lock_at = parsed.lock_at_fm();
         let (all_day, all_day_date) = if parsed.due_at_overridden {
-            let (ad, add) = all_day_interpretation(
+            let (ad, add) = parsed.all_day(
                 due_at,
                 existing_ov.due_at,
                 existing_ov.all_day.unwrap_or(false),
@@ -2024,8 +2075,8 @@ async fn batch_update_write(
     }
     let mut batch_lead = DATES_LEAD.to_vec();
     batch_lead.extend(["workflow_state", "assignment_version", "quiz_id", "title", "set_id"]);
-    for (id, before) in &ov_versions {
-        version_override(pool, *id, Some((before, &batch_lead)), now).await?;
+    for (id, before, precise) in &ov_versions {
+        version_override(pool, *id, Some((before, &batch_lead)), &tz.zone, precise, now).await?;
     }
 
     for &aid in &slm {
@@ -2068,6 +2119,8 @@ pub(crate) struct PreparedOverrideSync {
     pub(super) to_delete: Vec<i64>,
     pub(super) to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)>,
     pub(super) to_create: Vec<ParsedOverrideInput>,
+    /// `Time.zone`, which the override versions' times are written in.
+    pub(super) zone: CalTz,
 }
 
 pub(super) struct PlannedParentOverride {
@@ -2127,7 +2180,7 @@ impl PreparedOverrideSync {
                 set_id: ex.set_id.or(parsed.set_id),
                 student_ids: sids,
                 due_at: if parsed.due_at_overridden {
-                    parsed.due_at.map(fancy_midnight)
+                    parsed.due_at_fm()
                 } else {
                     None
                 },
@@ -2137,7 +2190,7 @@ impl PreparedOverrideSync {
                     None
                 },
                 lock_at: if parsed.lock_at_overridden {
-                    parsed.lock_at.map(fancy_midnight)
+                    parsed.lock_at_fm()
                 } else {
                     None
                 },
@@ -2152,7 +2205,7 @@ impl PreparedOverrideSync {
                 set_id: parsed.set_id,
                 student_ids: sids,
                 due_at: if parsed.due_at_overridden {
-                    parsed.due_at.map(fancy_midnight)
+                    parsed.due_at_fm()
                 } else {
                     None
                 },
@@ -2162,7 +2215,7 @@ impl PreparedOverrideSync {
                     None
                 },
                 lock_at: if parsed.lock_at_overridden {
-                    parsed.lock_at.map(fancy_midnight)
+                    parsed.lock_at_fm()
                 } else {
                     None
                 },
@@ -2187,6 +2240,7 @@ pub(super) async fn prepare_sync_object_overrides(
     base_due: Option<NaiveDateTime>,
     base_unlock: Option<NaiveDateTime>,
     base_lock: Option<NaiveDateTime>,
+    tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
     prepare_sync_object_overrides_inner(
         pool,
@@ -2201,6 +2255,7 @@ pub(super) async fn prepare_sync_object_overrides(
         base_due,
         base_unlock,
         base_lock,
+        tz,
     )
     .await
 }
@@ -2219,6 +2274,7 @@ async fn prepare_sync_object_overrides_inner(
     base_due: Option<NaiveDateTime>,
     base_unlock: Option<NaiveDateTime>,
     base_lock: Option<NaiveDateTime>,
+    tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
     let Some(items) = deserialize_overrides_param(raw_param) else {
         return Err(Fallback("sync_overrides invalid array"));
@@ -2229,6 +2285,7 @@ async fn prepare_sync_object_overrides_inner(
             to_delete: vec![],
             to_update: vec![],
             to_create: vec![],
+            zone: tz.zone.clone(),
         });
     }
 
@@ -2308,6 +2365,7 @@ async fn prepare_sync_object_overrides_inner(
             Some(*item),
             perm,
             me,
+            tz,
         )
         .await?
         {
@@ -2358,7 +2416,7 @@ async fn prepare_sync_object_overrides_inner(
         let eff_due = if !allow_due_at {
             None
         } else if parsed.due_at_overridden {
-            parsed.due_at.map(fancy_midnight)
+            parsed.due_at_fm()
         } else {
             base_due
         };
@@ -2368,7 +2426,7 @@ async fn prepare_sync_object_overrides_inner(
             base_unlock
         };
         let eff_lock = if parsed.lock_at_overridden {
-            parsed.lock_at.map(fancy_midnight)
+            parsed.lock_at_fm()
         } else {
             base_lock
         };
@@ -2398,6 +2456,7 @@ async fn prepare_sync_object_overrides_inner(
         to_delete,
         to_update,
         to_create,
+        zone: tz.zone.clone(),
     })
 }
 
@@ -2419,14 +2478,14 @@ pub(super) async fn apply_sync_object_overrides(
     for &del_id in &plan.to_delete {
         let before = override_attrs(pool, del_id).await?;
         store::destroy_override_and_peer_review_children(pool, del_id, now).await?;
-        saves.push(OverrideSave { id: del_id, before: Some((before, &DESTROY_LEAD[..])) });
+        saves.push(OverrideSave { id: del_id, before: Some((before, &DESTROY_LEAD[..])), zone: plan.zone.clone(), precise: vec![] });
     }
 
     for (ov_id, ex, parsed) in &plan.to_update {
-        let due_at = parsed.due_at.map(fancy_midnight);
-        let lock_at = parsed.lock_at.map(fancy_midnight);
+        let due_at = parsed.due_at_fm();
+        let lock_at = parsed.lock_at_fm();
         let (all_day, all_day_date) = if parsed.due_at_overridden {
-            let (ad, add) = all_day_interpretation(
+            let (ad, add) = parsed.all_day(
                 due_at,
                 ex.due_at,
                 ex.all_day.unwrap_or(false),
@@ -2462,14 +2521,14 @@ pub(super) async fn apply_sync_object_overrides(
             },
         )
         .await?;
-        saves.push(OverrideSave { id: *ov_id, before: Some((before, &DATES_LEAD[..])) });
+        saves.push(OverrideSave { id: *ov_id, before: Some((before, &DATES_LEAD[..])), zone: plan.zone.clone(), precise: parsed.precise() });
     }
 
     for parsed in &plan.to_create {
-        let due_at = parsed.due_at.map(fancy_midnight);
-        let lock_at = parsed.lock_at.map(fancy_midnight);
+        let due_at = parsed.due_at_fm();
+        let lock_at = parsed.lock_at_fm();
         let (all_day, all_day_date) = if parsed.due_at_overridden {
-            let (ad, add) = all_day_interpretation(due_at, None, false, None);
+            let (ad, add) = parsed.all_day(due_at, None, false, None);
             (Some(ad), add)
         } else {
             (Some(false), None)
@@ -2496,7 +2555,7 @@ pub(super) async fn apply_sync_object_overrides(
             },
         )
         .await?;
-        saves.push(OverrideSave { id: created.id, before: None });
+        saves.push(OverrideSave { id: created.id, before: None, zone: plan.zone.clone(), precise: parsed.precise() });
     }
 
     store::touch_override_object(pool, target, now).await?;
@@ -2517,6 +2576,7 @@ pub(crate) async fn prepare_sync_assignment_overrides(
     base_due: Option<NaiveDateTime>,
     base_unlock: Option<NaiveDateTime>,
     base_lock: Option<NaiveDateTime>,
+    tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
     let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
     prepare_sync_object_overrides_inner(
@@ -2532,6 +2592,7 @@ pub(crate) async fn prepare_sync_assignment_overrides(
         base_due,
         base_unlock,
         base_lock,
+        tz,
     )
     .await
 }
@@ -2572,6 +2633,8 @@ async fn override_attrs(pool: &canvas_db::PgPool, id: i64) -> Result<av::RowAttr
 pub(super) struct OverrideSave {
     id: i64,
     before: Option<(av::RowAttrs, &'static [&'static str])>,
+    zone: CalTz,
+    precise: Vec<(&'static str, canvas_core::yaml::Value)>,
 }
 
 pub(super) async fn write_override_versions(
@@ -2580,7 +2643,7 @@ pub(super) async fn write_override_versions(
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     for s in saves {
-        version_override(pool, s.id, s.before.as_ref().map(|(b, lead)| (b, *lead)), now).await?;
+        version_override(pool, s.id, s.before.as_ref().map(|(b, lead)| (b, *lead)), &s.zone, &s.precise, now).await?;
     }
     Ok(())
 }
@@ -2608,12 +2671,22 @@ async fn version_override(
     pool: &canvas_db::PgPool,
     id: i64,
     before: Option<(&av::RowAttrs, &[&str])>,
+    zone: &CalTz,
+    precise: &[(&str, canvas_core::yaml::Value)],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let after = override_attrs(pool, id).await?;
+    let mut after = override_attrs(pool, id).await?;
+    if before.is_some_and(|(b, _)| b.same_except_updated_at(&after)) {
+        return Ok(());
+    }
+    for (k, v) in precise {
+        after.set(k, v.clone());
+    }
+    if !zone.is_utc() {
+        after.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+    }
     let body = match before {
         None => after.new_record_version_yaml(),
-        Some((b, _)) if b.same_except_updated_at(&after) => return Ok(()),
         // the attributes the save touched first lead the yaml
         Some((_, lead)) => after.version_yaml(lead),
     };

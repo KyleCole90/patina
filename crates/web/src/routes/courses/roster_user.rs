@@ -301,11 +301,7 @@ pub(super) async fn page(
         && facts.viewer_active_enrollment_count > 0
         && facts.viewer_active_enrollment_count == facts.viewer_active_student_count;
     // `@domain_root_account.default_time_zone&.name`
-    let default_tz = match shell.root.default_time_zone.as_deref() {
-        // a null column reads as UTC on the test servers, as in `Shell`
-        None | Some("" | "UTC" | "Etc/UTC") => "UTC".to_string(),
-        Some(_) => return Err(Fallback("roster_user root default time zone")),
-    };
+    let default_tz = crate::time_parse::account_zone_name(shell.root.default_time_zone.as_deref());
     let mut env = serde_json::Map::new();
     env.insert("COURSE_ID".into(), json!(cid));
     env.insert("USER_ID".into(), json!(target));

@@ -435,11 +435,8 @@ async fn gradebook_csv_enqueue(
     use canvas_jobs::ruby;
     let pool = call.ctx.app.db.default_pool();
 
-    let (user_tz, root_tz) = db::user_and_root_time_zones(pool, me, course.root_account_id).await?;
-    let utc = |z: &Option<String>| z.as_deref().is_none_or(|z| z.is_empty() || z == "UTC" || z == "Etc/UTC");
-    if !utc(&user_tz) || !utc(&root_tz) {
-        return Err(Fallback("gradebook_csvs#create non-UTC Time.zone"));
-    }
+    // the filename's `Time.zone.now`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     // The UI posts JSON: `current_view` is a boolean and `student_order` an
     // array of id strings; Rails passes them through as-is.
     fn scalar(p: &api::Param) -> Option<RubyValue> {
@@ -508,7 +505,7 @@ async fn gradebook_csv_enqueue(
 
     let now = call.ctx.clock.now_naive();
     let short_name = course.course_code.clone().unwrap_or_default();
-    let filename = format!("{}_Grades-{short_name}.csv", now.format("%FT%H%M")).replace(['/', ' '], "_");
+    let filename = format!("{}_Grades-{short_name}.csv", zone.utc_to_local(now).format("%FT%H%M")).replace(['/', ' '], "_");
     let root = call.ctx.domain_root_account.id;
     let shard = canvas_db::default_shard_id(pool).await?;
 

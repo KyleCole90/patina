@@ -1906,14 +1906,14 @@ async fn show_assignment_inner(
     let shell = if borderless {
         Shell::load_borderless(&req).await?
     } else {
-        Shell::load_k5_tz(&req).await?
+        Shell::load_k5(&req).await?
     };
     let ctx = CourseShell::load_opts(
         &req,
         &shell,
         course_id,
         SHOW_RIGHTS,
-        crate::page::LoadOpts { k5: true, time_zone: true, borderless, ..Default::default() },
+        crate::page::LoadOpts { k5: true, borderless, ..Default::default() },
     )
     .await?;
     let pool = req.ctx.app.db.default_pool();
@@ -4571,14 +4571,14 @@ async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::h
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     req.ctx.localized = true;
-    let shell = Shell::load_k5_tz(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_opts(
         &req,
         &shell,
         course_id,
         SHOW_RIGHTS,
         // a course under another root account: #new and #edit read `@context.root_account`
-        crate::page::LoadOpts { any_root: true, k5: true, time_zone: true, ..Default::default() },
+        crate::page::LoadOpts { any_root: true, k5: true, ..Default::default() },
     ).await?;
 
     if req.params.get("submission_types") == Some("discussion_topic") {
@@ -4653,14 +4653,14 @@ async fn edit_assignment_inner(
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     req.ctx.localized = true;
-    let shell = Shell::load_k5_tz(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_opts(
         &req,
         &shell,
         course_id,
         SHOW_RIGHTS,
         // a course under another root account: #new and #edit read `@context.root_account`
-        crate::page::LoadOpts { any_root: true, k5: true, time_zone: true, ..Default::default() },
+        crate::page::LoadOpts { any_root: true, k5: true, ..Default::default() },
     ).await?;
 
     let pool = req.ctx.app.db.default_pool();
@@ -5920,7 +5920,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     let course_id = parse_id(&raw_course, "course_id")?;
     // the page's only server-side time is the mini calendar's `Time.zone.today`
     let shell = if req.ctx.login.is_some() {
-        Shell::load_k5_tz(&req).await?
+        Shell::load_k5(&req).await?
     } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await? {
         Shell::load_anonymous(&req).await?
     } else if crate::routes::auth::login_redirect::anon_course_grants(&req, course_id, "read_syllabus").await? {
@@ -5933,7 +5933,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             .map(crate::routes::auth::login_redirect::no_cache);
     };
     let zone = shell.zone()?;
-    let opts = LoadOpts { k5: true, horizon: true, time_zone: true, ..LoadOpts::default() };
+    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, SYLLABUS_RIGHTS, opts).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
         // `rce_js_env` ran first

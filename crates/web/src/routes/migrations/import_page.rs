@@ -67,6 +67,7 @@ async fn index_page(
         "manage",
     ];
     let ctx = CourseShell::load_any_root(&req, &shell, cid, extra).await?;
+    let zone = shell.zone()?;
     // `authorized_action(@context, @current_user, GRANULAR_MANAGE_COURSE_CONTENT_PERMISSIONS)`
     if !(ctx.can("manage_course_content_add")
         || ctx.can("manage_course_content_edit")
@@ -176,10 +177,9 @@ async fn index_page(
         env.insert("NEW_QUIZZES_MIGRATION_REQUIRED".into(), json!(require_migration));
         env.insert("NEW_QUIZZES_UNATTACHED_BANK_MIGRATIONS".into(), json!(unattached_bank));
         env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
-        // `datetime_string(date, :verbose)`; `Shell` and `CourseShell` keep
-        // `Time.zone` at UTC.
-        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
-        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
+        // `datetime_string(date, :verbose)` in `Time.zone`
+        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(dt)))));
+        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(|dt| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(dt)))));
         env.insert("SHOW_SELECT".into(), json!(show_select));
         env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
         "<div id=\"instui_content_migrations\"></div>".to_string()
@@ -267,8 +267,8 @@ async fn index_page(
         env.insert("QUESTION_BANKS".into(), json!([]));
         env.insert("COURSE_ID".into(), json!(cid));
         env.insert("CONTENT_MIGRATIONS".into(), Value::Array(migrations_json));
-        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
-        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
+        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(dt)))));
+        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(|dt| crate::i18n::datetime_string_verbose(l, zone.utc_to_local(dt)))));
         env.insert("SHOW_SELECT".into(), json!(show_select));
         env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
         env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));

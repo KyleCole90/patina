@@ -419,6 +419,7 @@ async fn items_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
+    crate::time_parse::utc_course_only(&call.ctx, course.time_zone.as_deref(), course.root_account_id).await?;
     let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
 
     let pool = call.ctx.app.db.default_pool();
@@ -510,6 +511,7 @@ async fn bulk_items_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
+    crate::time_parse::utc_course_only(&call.ctx, course.time_zone.as_deref(), course.root_account_id).await?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -675,6 +677,7 @@ async fn module_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
+    crate::time_parse::utc_course_only(&call.ctx, course.time_zone.as_deref(), course.root_account_id).await?;
     let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
 
     let pool = call.ctx.app.db.default_pool();
@@ -910,6 +913,7 @@ async fn index_build<'a>(
         let opts = LoadOpts { horizon: !course_home, any_root: true, ..LoadOpts::default() };
         CourseShell::load_opts(req, shell, cid, INDEX_RIGHTS, opts).await?
     };
+    ctx.utc_only(shell)?;
     // `csp_enabled?` reads the course's own root account
     let other_root = course_row.root_account_id != shell.root.id;
     let csp_flag = other_root

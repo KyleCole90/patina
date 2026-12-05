@@ -11,7 +11,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, Unported};
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -1535,6 +1535,7 @@ pub async fn web_show_html(
         return Err(Fallback("sections#show non-plain id"));
     }
     let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;
+    ctx.utc_only(&shell)?;
     // `sections/show` in the page's locale (scope `sections.show`)
     let l = shell.locale.as_str();
     let t = |key: &str, default: &str| html_escape(&crate::i18n::t(l, &format!("sections.show.{key}"), default, &[]));

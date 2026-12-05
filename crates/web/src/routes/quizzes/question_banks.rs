@@ -720,9 +720,7 @@ async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallb
     {
         return Err(Fallback("question_banks#index filtered html"));
     }
-    if !is_utc_tz(shell.user.time_zone.as_deref()) {
-        return Err(Fallback("question_banks#index non-utc timezone"));
-    }
+    shell.utc_only()?;
     let pool = req.ctx.app.db.default_pool();
     let mut banks = qdb::list_bookmarked_banks_for_user(pool, me).await?;
     let mut seen = HashSet::new();
@@ -871,6 +869,7 @@ async fn banks_index_html_inner(
     } else {
         None
     };
+    shell.utc_only()?;
     let eff_tz = shell.user.time_zone.as_deref().or(ctx_tz.as_deref());
     if !is_utc_tz(eff_tz) {
         return Err(Fallback("question_banks#index non-utc timezone"));

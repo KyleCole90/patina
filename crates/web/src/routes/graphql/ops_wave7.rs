@@ -1972,25 +1972,61 @@ fn push_yaml_opt_i32(out: &mut String, indent: &str, key: &str, val: Option<i32>
 /// How a stream item's times are written: plain (`2026-01-01 00:00:00.000000 Z`),
 /// or as Psych dumps a record Rails reloaded: each an
 /// `ActiveSupport::TimeWithZone` whose `utc` and `time` are separate objects,
-/// all sharing one anchored `Etc/UTC` zone.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StreamTimes {
+/// all sharing one anchored `Etc/UTC` zone; or, for a record just created
+/// in a non-UTC `Time.zone`, as the save left them: `created_at` and
+/// `updated_at` share one anchored `utc`, each `time` is the local wall clock.
+#[derive(Clone, Copy)]
+pub(crate) enum StreamTimes<'a> {
     Plain,
     Loaded,
+    Fresh(&'a crate::routes::calendar::tz::CalTz),
 }
 
-struct TimeWriter {
-    style: StreamTimes,
+struct TimeWriter<'a> {
+    style: StreamTimes<'a>,
     zone_written: bool,
+    /// `created_at`, when the save set `updated_at` to the same object
+    shared_stamp: Option<NaiveDateTime>,
+    anchors: u32,
+    zone_anchor: u32,
+    stamp_anchor: u32,
 }
 
-impl TimeWriter {
+impl TimeWriter<'_> {
     fn push(&mut self, out: &mut String, indent: &str, key: &str, val: Option<NaiveDateTime>) {
         let Some(dt) = val else {
             let _ = writeln!(out, "{indent}{key}: ");
             return;
         };
-        if self.style == StreamTimes::Plain {
+        if let StreamTimes::Fresh(zone) = self.style {
+            let utc = dt.format("%Y-%m-%d %H:%M:%S%.9f Z");
+            let _ = writeln!(out, "{indent}{key}: !ruby/object:ActiveSupport::TimeWithZone");
+            match (indent, key, self.shared_stamp) {
+                ("", "created_at", Some(_)) => {
+                    self.anchors += 1;
+                    self.stamp_anchor = self.anchors;
+                    let _ = writeln!(out, "{indent}  utc: &{} {utc}", self.anchors);
+                }
+                ("", "updated_at", Some(_)) => {
+                    let _ = writeln!(out, "{indent}  utc: *{}", self.stamp_anchor);
+                }
+                _ => {
+                    let _ = writeln!(out, "{indent}  utc: {utc}");
+                }
+            }
+            if self.zone_written {
+                let _ = writeln!(out, "{indent}  zone: *{}", self.zone_anchor);
+            } else {
+                self.zone_written = true;
+                self.anchors += 1;
+                self.zone_anchor = self.anchors;
+                let _ = writeln!(out, "{indent}  zone: &{} !ruby/object:ActiveSupport::TimeZone", self.anchors);
+                let _ = writeln!(out, "{indent}    name: {}", zone.iana);
+            }
+            let _ = writeln!(out, "{indent}  time: {}", zone.utc_to_local(dt).format("%Y-%m-%d %H:%M:%S%.9f Z"));
+            return;
+        }
+        if matches!(self.style, StreamTimes::Plain) {
             let _ = writeln!(out, "{indent}{key}: {} Z", dt.format("%Y-%m-%d %H:%M:%S%.6f"));
             return;
         }
@@ -2057,9 +2093,10 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     context_short_name: &str,
     user_ids_can_see: Option<&[i64]>,
     attachment: Option<(i64, Option<&str>)>,
-    times: StreamTimes,
+    times: StreamTimes<'_>,
 ) -> String {
-    let mut tw = TimeWriter { style: times, zone_written: false };
+    let shared_stamp = Some(topic.created_at).filter(|c| *c == topic.updated_at);
+    let mut tw = TimeWriter { style: times, zone_written: false, shared_stamp, anchors: 0, zone_anchor: 0, stamp_anchor: 0 };
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");
     let _ = writeln!(out, "id: {}", topic.id);

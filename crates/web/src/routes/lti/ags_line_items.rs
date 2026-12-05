@@ -6,12 +6,12 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_db::lti_ags::{self as rows, LineItem};
-use chrono::{TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, any_of, not_found, render_error};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
+use crate::routes::calendar::tz::CalTz;
 use crate::api::{Fallback, Page, Param, paginate::ruby_to_i};
 
 pub(super) const LINE_ITEM: &str = "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem";
@@ -88,9 +88,24 @@ fn include_launch_url(call: &ServiceCall) -> bool {
     }
 }
 
-/// `LineItemsSerializer#as_json`
-pub(super) async fn serialize(call: &ServiceCall, li: &LineItem, host: &str, raw_course_id: &str, launch_url: bool) -> Result<Value, Fallback> {
-    let at = |t: Option<chrono::NaiveDateTime>| t.map_or(Value::Null, |t| json!(crate::api::json::time(Utc.from_utc_datetime(&t))));
+/// `Time.zone` for an LTI service call: there's no user, so the domain root
+/// account's zone.
+pub(super) async fn service_zone(call: &ServiceCall, course_root: i64) -> Result<CalTz, Fallback> {
+    let root = call.domain_root_account_id.unwrap_or(course_root);
+    let stored = canvas_db::accounts::layout(&call.pool, root).await?.and_then(|l| l.default_time_zone);
+    Ok(crate::time_parse::account_zone(stored.as_deref()))
+}
+
+/// `LineItemsSerializer#as_json`: dates in `Time.zone`
+pub(super) async fn serialize(
+    call: &ServiceCall,
+    li: &LineItem,
+    host: &str,
+    raw_course_id: &str,
+    launch_url: bool,
+    zone: &CalTz,
+) -> Result<Value, Fallback> {
+    let at = |t: Option<chrono::NaiveDateTime>| t.map_or(Value::Null, |t| json!(crate::page::env_helpers::iso8601_in(zone, t)));
     let mut h = Map::new();
     h.insert("id".into(), json!(format!("http://{host}/api/lti/courses/{raw_course_id}/line_items/{}", li.id)));
     h.insert("scoreMaximum".into(), json!(li.score_maximum));
@@ -132,6 +147,7 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
     if let Some(res) = concluded(call, adv.course.id).await? {
         return Ok(res);
     }
+    let zone = service_zone(call, adv.course.root_account_id).await?;
     let text = |k: &str| match call.params.value(k) {
         None => Ok(None),
         Some(Param::Str(s)) => Ok(Some(s.clone())),
@@ -154,7 +170,7 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
     let launch = include_launch_url(call);
     let mut out = Vec::new();
     for li in page.slice(&items) {
-        out.push(serialize(call, li, host, raw_course_id, launch).await?);
+        out.push(serialize(call, li, host, raw_course_id, launch, &zone).await?);
     }
     let base = format!("{}/api/lti/courses/{}/line_items", call.origin, adv.course.id);
     let mut res = json_with(StatusCode::OK, &Value::Array(out), CONTAINER_MIME_TYPE);
@@ -178,6 +194,7 @@ async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host
     if let Some(res) = concluded(call, adv.course.id).await? {
         return Ok(res);
     }
+    let zone = service_zone(call, adv.course.root_account_id).await?;
     // `verify_line_item_client_id_connection`
     // `Lti::LineItem.active.where(id:).take!`
     let Some(li) = line_item(call, raw_id).await? else {
@@ -202,6 +219,6 @@ async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host
     if li.assignment_workflow_state == "deleted" {
         return Err(Fallback("AGS line item of a deleted assignment (head 404)"));
     }
-    let body = serialize(call, &li, host, raw_course_id, include_launch_url(call)).await?;
+    let body = serialize(call, &li, host, raw_course_id, include_launch_url(call), &zone).await?;
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
 }

@@ -228,6 +228,16 @@ impl Shell {
         crate::routes::calendar::tz::CalTz::resolve(Some(&self.time_zone))
     }
 
+    /// For a page that still formats its times in UTC: refuses any other
+    /// `Time.zone`.
+    pub fn utc_only(&self) -> Result<(), Fallback> {
+        if self.time_zone == "Etc/UTC" {
+            Ok(())
+        } else {
+            Err(Fallback("page formats times in UTC, Time.zone isn't"))
+        }
+    }
+
     /// Refuses K-5 users: their layout differs from the classic one.
     pub async fn load(req: &Req) -> Result<Shell, Fallback> {
         let shell = Self::load_k5(req).await?;
@@ -239,17 +249,7 @@ impl Shell {
 
     /// Like [`Shell::load`] for actions that handle `?embed=true` (`mobile_embed` layout).
     pub async fn load_allow_embed(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, true, false, Allow::default()).await?;
-        if shell.k5_user {
-            return Err(Fallback("k5 user"));
-        }
-        Ok(shell)
-    }
-
-    /// Like [`Shell::load`], allowing non-UTC user time zones when the handler
-    /// formats all server-side times in `shell.time_zone` (or delegates to JS).
-    pub async fn load_tz(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_k5_tz(req).await?;
+        let shell = Self::load_inner(req, false, None, None, true, Allow::default()).await?;
         if shell.k5_user {
             return Err(Fallback("k5 user"));
         }
@@ -259,12 +259,7 @@ impl Shell {
     /// Like [`Shell::load`] but also for K-5 users; the page must render
     /// what `k5_user?` changes.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, false, Allow::default()).await
-    }
-
-    /// Like [`Shell::load_k5`], allowing non-UTC user time zones.
-    pub async fn load_k5_tz(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, true, Allow::default()).await
+        Self::load_inner(req, false, None, None, false, Allow::default()).await
     }
 
     /// Like [`Shell::load_k5`] for pages that handle observers with
@@ -274,16 +269,7 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false, false, Allow::default()).await
-    }
-
-    /// [`Shell::load_k5_observed`] allowing non-UTC user time zones.
-    pub async fn load_k5_observed_tz(
-        req: &Req,
-        course_id: Option<i64>,
-        cookie_hdr: Option<&str>,
-    ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false, true, Allow::default()).await
+        Self::load_inner(req, true, course_id, cookie_hdr, false, Allow::default()).await
     }
 
     /// [`Shell::load_k5_observed`] that also allows `course_nicknames` rows,
@@ -293,7 +279,7 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false, false, Allow { course_nicknames: true, ..Allow::default() }).await
+        Self::load_inner(req, true, course_id, cookie_hdr, false, Allow { course_nicknames: true, ..Allow::default() }).await
     }
 
     /// [`Shell::load_k5_observed_nicknames`] that also ignores `?embed=`, for
@@ -304,45 +290,30 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, true, false, Allow { course_nicknames: true, ..Allow::default() }).await
+        Self::load_inner(req, true, course_id, cookie_hdr, true, Allow { course_nicknames: true, ..Allow::default() }).await
     }
 
     /// Like [`Shell::load_k5`] for pages that read the root's
     /// `allowed_services` themselves (the account settings page).
     pub async fn load_k5_any_services(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, false, Allow { root_services: true, ..Allow::default() }).await
-    }
-
-    /// [`Shell::load_k5_any_services`] that also allows a root time zone
-    /// (the page formats its times in `shell.time_zone`).
-    pub async fn load_k5_any_services_root_tz(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(
-            req,
-            false,
-            None,
-            None,
-            false,
-            false,
-            Allow { root_services: true, root_time_zone: true, ..Allow::default() },
-        )
-        .await
+        Self::load_inner(req, false, None, None, false, Allow { root_services: true, ..Allow::default() }).await
     }
 
     /// Like [`Shell::load_k5`] for pages that read `course_nicknames`
     /// preference rows themselves (`courses#index`).
     pub async fn load_k5_nicknames(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, false, Allow { course_nicknames: true, ..Allow::default() }).await
+        Self::load_inner(req, false, None, None, false, Allow { course_nicknames: true, ..Allow::default() }).await
     }
 
     /// Like [`Shell::load_k5`] for course pages that add `ENV.csp`
     /// themselves ([`super::csp::course_policy`]).
     pub async fn load_k5_csp(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, false, Allow { csp: true, ..Allow::default() }).await
+        Self::load_inner(req, false, None, None, false, Allow { csp: true, ..Allow::default() }).await
     }
 
     /// Like [`Shell::load`] for a `borderless_lti` page.
     pub async fn load_borderless(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, false, false, Allow::default()).await?;
+        let shell = Self::load_inner(req, false, None, None, false, Allow::default()).await?;
         if shell.k5_user {
             return Err(Fallback("k5 user"));
         }
@@ -355,7 +326,6 @@ impl Shell {
         observed_course_id: Option<i64>,
         cookie_hdr: Option<&str>,
         allow_embed: bool,
-        allow_user_tz: bool,
         allow: Allow,
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
@@ -404,25 +374,17 @@ impl Shell {
         if user.uuid.is_none() {
             return Err(Fallback("user without a uuid"));
         }
-        let user_tz = crate::routes::calendar::tz::CalTz::resolve(tz_user.time_zone.as_deref())?;
-        if !allow_user_tz && !user_tz.is_utc() {
-            return Err(Fallback("user locale, time zone or pronouns"));
-        }
-        let mut time_zone = user_tz.iana;
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(root.settings.as_deref());
-        let root_tz = root.default_time_zone.as_deref().filter(|z| !z.is_empty() && *z != "UTC" && *z != "Etc/UTC");
-        if let Some(z) = root_tz.filter(|_| allow.root_time_zone) {
-            if tz_user.time_zone.as_deref().is_none_or(str::is_empty) {
-                time_zone = crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana;
-            }
-        }
-        if (root_tz.is_some() && !allow.root_time_zone)
-            || (!allow.root_services && !root_services_supported(root.allowed_services.as_deref()))
-        {
-            return Err(Fallback("root locale, time zone or services"));
+        // `set_time_zone`: the user's zone, else the root's
+        let time_zone = match tz_user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+            Some(z) => z.iana,
+            None => crate::time_parse::account_zone(root.default_time_zone.as_deref()).iana,
+        };
+        if !allow.root_services && !root_services_supported(root.allowed_services.as_deref()) {
+            return Err(Fallback("root locale or services"));
         }
         let inferred = super::locale::infer(
             req,
@@ -724,14 +686,10 @@ impl Shell {
             .await?
             .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(root.settings.as_deref());
-        if root
-            .default_time_zone
-            .as_deref()
-            .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
-            || !root_services_supported(root.allowed_services.as_deref())
-        {
-            return Err(Fallback("root locale, time zone or services"));
+        if !root_services_supported(root.allowed_services.as_deref()) {
+            return Err(Fallback("root locale or services"));
         }
+        let time_zone = crate::time_parse::account_zone(root.default_time_zone.as_deref()).iana;
         // `infer_locale` without a user; nothing is saved
         let inferred = super::locale::infer(req, None, root.default_locale.as_deref()).await?;
         let locale = page_locale(req, inferred.locale)?;
@@ -845,7 +803,7 @@ impl Shell {
             k5_user: false,
             k5_classic_font: false,
             k5_disabled_user: false,
-            time_zone: "Etc/UTC".into(),
+            time_zone,
             masquerade: None,
             anonymous: true,
             global_nav_tools: vec![],
@@ -1405,10 +1363,6 @@ struct Allow {
     course_nicknames: bool,
     /// The root's `javascript_csp` (the page adds `ENV.csp` itself).
     csp: bool,
-    /// A root `default_time_zone` other than UTC; `time_zone` then follows
-    /// `Time.zone` (the user's zone, else the root's). The page must format
-    /// its own times in `time_zone`.
-    root_time_zone: bool,
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.

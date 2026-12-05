@@ -664,7 +664,7 @@ async fn course_show_inner(
     // Canonical HTML render; logged out, a public course renders for nobody
     use crate::routes::auth::login_redirect as anon;
     let shell = if req.ctx.login.is_some() {
-        Shell::load_tz(&req).await?
+        Shell::load(&req).await?
     } else if anon::anon_can_read_course(&req, cid).await? {
         if req.params.has("module_item_id") {
             return Err(Fallback("page without a login"));

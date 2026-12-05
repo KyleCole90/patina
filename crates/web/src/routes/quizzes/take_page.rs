@@ -922,6 +922,7 @@ async fn quizzes_take_get_inner(
     );
 
     // Non-UTC timezone formatting fallback if we have dates to display
+    shell.utc_only()?;
     let course_tz = qdb::course_time_zone(pool, course_id).await?;
     let user_tz = shell.user.time_zone.as_deref().or(course_tz.as_deref());
     if !is_utc_tz(user_tz) {

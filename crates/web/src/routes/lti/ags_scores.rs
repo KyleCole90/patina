@@ -243,7 +243,10 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if let Some(r) = &result
         && r.updated_at > timestamp
     {
-        let shown_at = r.updated_at.and_utc().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+        // `result.updated_at` interpolated: `TimeWithZone#iso8601(3)` in `Time.zone`
+        let zone = super::ags_line_items::service_zone(call, adv.course.root_account_id).await?;
+        let iso = crate::page::env_helpers::iso8601_in(&zone, r.updated_at);
+        let shown_at = format!("{}{}{}", &iso[..19], r.updated_at.format("%.3f"), &iso[19..]);
         return Ok(bad(
             StatusCode::BAD_REQUEST,
             &format!("Provided timestamp of {ts_raw} before last updated timestamp of {shown_at}"),

@@ -709,6 +709,7 @@ async fn group_show_page(
     let shell = Shell::load(&req).await?;
     let extra = &["update", "create_forum", "read_announcements", "moderate_forum"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    let zone = shell.zone()?;
 
     if ctx.group.non_collaborative {
         return Ok(axum::http::StatusCode::UNAUTHORIZED.into_response());
@@ -939,7 +940,7 @@ async fn group_show_page(
         "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{coming_up}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{}/calendar?include_contexts=group_{gid}'\n      >\n        {view_cal}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n",
         shell.base_url
     ));
-    right_side.push_str(&upcoming_events_html(l, &upcoming, &shell.base_url, now));
+    right_side.push_str(&upcoming_events_html(l, &upcoming, &shell.base_url, now, &zone));
     right_side.push_str("  </ul>\n</div>\n");
 
     let full_name = if let Some(pc) = &ctx.parent_course {
@@ -1531,8 +1532,11 @@ fn upcoming_events_html(
     events: &[(i64, Option<String>, Option<chrono::NaiveDateTime>)],
     base_url: &str,
     now: chrono::NaiveDateTime,
+    zone: &crate::routes::calendar::tz::CalTz,
 ) -> String {
     use chrono::Datelike;
+    // `datetime_string` in `Time.zone`
+    let now = zone.utc_to_local(now);
     if events.is_empty() {
         let nothing = esc(&crate::i18n::t(
             l,
@@ -1550,7 +1554,10 @@ fn upcoming_events_html(
     for (i, (_, title, start)) in sorted.iter().enumerate() {
         let style = if i >= shown { "display: none;" } else { "" };
         let (month, year, when) = match start {
-            Some(t) => (t.month(), t.year(), crate::i18n::datetime_string_event(l, *t, now)),
+            Some(t) => {
+                let t = zone.utc_to_local(*t);
+                (t.month(), t.year(), crate::i18n::datetime_string_event(l, t, now))
+            }
             None => (now.month(), now.year(), String::new()),
         };
         out.push_str(&format!(

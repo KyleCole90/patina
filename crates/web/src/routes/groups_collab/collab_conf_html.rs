@@ -396,6 +396,7 @@ pub(crate) async fn render_collaborations_index(
     shell: &Shell,
     info: CollabContextInfo<'_>,
 ) -> Result<Response, Fallback> {
+    shell.utc_only()?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();

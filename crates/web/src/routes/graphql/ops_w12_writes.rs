@@ -1350,6 +1350,7 @@ pub(crate) async fn plan_graded_remove(
             asg_meta.due_at,
             asg_meta.unlock_at,
             asg_meta.lock_at,
+            &crate::routes::assignments::ZoneNow::of(&call.ctx).await?,
         )
         .await?;
         (Some(plan), asg_meta.root_account_id)

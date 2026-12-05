@@ -592,7 +592,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
 
     // Authorize `read_as_admin` BEFORE loading sensitive details or taking fast paths
     // the course's zone shows only in its `time_zone` select and `ENV.CONTEXT_TIMEZONE`
-    let opts = LoadOpts { any_root: true, k5: true, horizon: true, time_zone: true, ..LoadOpts::default() };
+    let opts = LoadOpts { any_root: true, k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, cid, SETTINGS_COURSE_RIGHTS, opts).await?;
     if !ctx.can("read_as_admin") {
         // `authorized_action`, before any `js_env`
@@ -1703,26 +1703,13 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     content.push_str("      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_time_zone\">Time Zone:</label></div>\n        <div>");
     if can_manage {
         content.push_str("<select name=\"course[time_zone]\" id=\"course_time_zone\">");
-        let mut selected_once = false;
-        // a zone stored by its IANA name selects the first Rails name for it
-        let eff_iana = eff_tz
-            .contains('/')
-            .then(|| crate::routes::calendar::tz::CalTz::resolve(Some(eff_tz)).map(|z| z.iana))
-            .transpose()?;
+        // `time_zone_attribute` reads back `rails_preferred_zone`
+        let selected = crate::time_parse::account_zone_name(Some(eff_tz));
         for &(val, label, is_sep) in TIME_ZONES {
             if is_sep {
                 content.push_str("<option value=\"\" disabled=\"disabled\">-------------</option>");
             } else {
-                let same_zone = match &eff_iana {
-                    Some(iana) => crate::routes::calendar::tz::CalTz::resolve(Some(val)).is_ok_and(|z| z.iana == *iana),
-                    None => false,
-                };
-                let sel = if !selected_once && (val == eff_tz || same_zone) {
-                    selected_once = true;
-                    "selected=\"selected\" "
-                } else {
-                    ""
-                };
+                let sel = if selected.as_deref() == Some(val) { "selected=\"selected\" " } else { "" };
                 let _ = write!(
                     content,
                     "<option {sel}value=\"{}\">{}</option>",
@@ -1913,8 +1900,10 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     content.push_str("</div>\n      </div>\n");
     // Participation (React container + hidden inputs)
     let value_attr = |v: Option<String>| v.map(|v| format!(" value=\"{v}\"")).unwrap_or_default();
-    let start_iso = value_attr(course.start_at.map(iso8601));
-    let end_iso = value_attr(course.conclude_at.map(iso8601));
+    // `TimeWithZone#iso8601` in `Time.zone`
+    let zone = shell.zone()?;
+    let start_iso = value_attr(course.start_at.map(|t| crate::page::env_helpers::iso8601_in(&zone, t)));
+    let end_iso = value_attr(course.conclude_at.map(|t| crate::page::env_helpers::iso8601_in(&zone, t)));
     let restrict_dates = value_attr(course.restrict_enrollments_to_course_dates.map(|b| b.to_string()));
     let restrict_past = course_inherited_bool(course.settings.as_deref(), &account_chain, "restrict_student_past_view", false);
     let restrict_future = course_inherited_bool(course.settings.as_deref(), &account_chain, "restrict_student_future_view", false);
@@ -1925,8 +1914,8 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
             "        <div class=\"form-label\"><label for=\"availability_options_container\"><label for=\"course_participation_id\">Participation:</label></label></div>\n",
             "        <div class=\"nobr\">\n",
             "          <div id=\"availability_options_container\"></div>\n",
-            "          <input autocomplete=\"off\" type=\"hidden\"{start_iso} name=\"course[start_at]\" id=\"course_start_at\" />\n",
-            "          <input autocomplete=\"off\" type=\"hidden\"{end_iso} name=\"course[conclude_at]\" id=\"course_conclude_at\" />\n",
+            "          <input{start_iso} autocomplete=\"off\" type=\"hidden\" name=\"course[start_at]\" id=\"course_start_at\" />\n",
+            "          <input{end_iso} autocomplete=\"off\" type=\"hidden\" name=\"course[conclude_at]\" id=\"course_conclude_at\" />\n",
             "          <input autocomplete=\"off\" type=\"hidden\"{restrict_dates} name=\"course[restrict_enrollments_to_course_dates]\" id=\"course_restrict_enrollments_to_course_dates\" />\n",
             "          <input autocomplete=\"off\" type=\"hidden\" value=\"{restrict_past}\" name=\"course[restrict_student_past_view]\" id=\"course_restrict_student_past_view\" />\n",
             "          <input autocomplete=\"off\" type=\"hidden\" value=\"{restrict_future}\" name=\"course[restrict_student_future_view]\" id=\"course_restrict_student_future_view\" />\n",
@@ -2380,10 +2369,10 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     content.push_str("    </div>\n    </form>\n  </div>\n");
 
     // `#tab-sections-mount`
-    let c_start_str = course.start_at.map(format_date_long).unwrap_or_else(|| "(no date)".into());
-    let c_end_str = course.conclude_at.map(format_date_long).unwrap_or_else(|| "(no date)".into());
-    let t_start_str = term_info.as_ref().and_then(|t| t.start_at).map(format_date_long).unwrap_or_else(|| "(no date)".into());
-    let t_end_str = term_info.as_ref().and_then(|t| t.end_at).map(format_date_long).unwrap_or_else(|| "(no date)".into());
+    let c_start_str = course.start_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
+    let c_end_str = course.conclude_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
+    let t_start_str = term_info.as_ref().and_then(|t| t.start_at).map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
+    let t_end_str = term_info.as_ref().and_then(|t| t.end_at).map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
     let _ = write!(
         content,
         "  <div id=\"tab-sections-mount\">\n    <h2 style=\"margin-top: 10px;\">Course Sections</h2>\n    <div class=\"course_section_dates\">Course Start Date: {c_start_str} | Course End Date: {c_end_str}</div>\n    <div class=\"course_section_dates\">Term Start Date: {t_start_str} | Term End Date: {t_end_str}</div>\n    <ul id=\"sections\">\n"
@@ -2414,8 +2403,8 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
             .filter(|x| !x.is_empty())
             .map(|x| format!(",\n                SIS ID: {}\n              ", html_escape(x)))
             .unwrap_or_default();
-        let s_start = s.start_at.map(format_date_long).unwrap_or_else(|| "(no date)".into());
-        let s_end = s.end_at.map(format_date_long).unwrap_or_else(|| "(no date)".into());
+        let s_start = s.start_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
+        let s_end = s.end_at.map(|t| format_date_long(zone.utc_to_local(t))).unwrap_or_else(|| "(no date)".into());
         content.push_str("      <li class=\"section\">");
         if can_read_sec {
             let _ = write!(content, "<a href=\"/courses/{cid}/sections/{}\" class=\"name\">{sname}</a>", s.id);

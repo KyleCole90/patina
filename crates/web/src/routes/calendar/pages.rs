@@ -51,7 +51,7 @@ pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Respon
 
 async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
     req.ctx.localized = true;
-    let shell = Shell::load_k5_tz(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::multiple_shards(pool).await? {
         return Err(Fallback("multi-shard environment"));
@@ -1338,7 +1338,7 @@ async fn calendar_event_form_page(
     // CalendarEventsController has no K5Mode: a K-5 user gets the classic
     // page, with only the layout's own `k5_user?` changes.
     req.ctx.localized = true;
-    let shell = Shell::load_k5_tz(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let l = shell.locale.as_str();
     let cal_events_crumb = crate::i18n::t(l, "crumbs.calendar_events", "Calendar Events", &[]);
     let new_event_crumb = crate::i18n::t(l, "calendar_events.crumbs.new", "New Calendar Event", &[]);
@@ -1719,7 +1719,7 @@ async fn calendar_event_form_page(
         &shell,
         cid,
         &["manage_calendar", "manage_files_add", "manage_files_edit", "read_as_admin"],
-        page::LoadOpts { k5: true, time_zone: true, ..Default::default() },
+        page::LoadOpts { k5: true, ..Default::default() },
     )
     .await?;
     let title = match event_id {
@@ -1993,7 +1993,7 @@ pub async fn section_calendar_event_show(
         {
             return Err(Fallback("calendar_events#show section event"));
         }
-        let shell = Shell::load_k5_tz(&req).await?;
+        let shell = Shell::load_k5(&req).await?;
         let ctx = page::CourseShell::load_k5(&req, &shell, cid, &["read"]).await?;
         if !ctx.can("read") {
             return Err(Fallback("calendar_events#show not authorized"));
@@ -2007,7 +2007,7 @@ pub async fn section_calendar_event_show(
 /// `calendar_events#show` HTML for a plain event of a course, group, user, or account.
 async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<String, String>) -> Result<Response, Fallback> {
     let id = parse_id(path.get("id").ok_or(Fallback("calendar_events#show id"))?)?;
-    let shell = Shell::load_k5_tz(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // `require_context`, then `CalendarEvent.find`: a course's 404 pages
     let course_id = match path.get("course_id") {

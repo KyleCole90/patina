@@ -11,7 +11,7 @@ use canvas_db::lti_ags::{self as rows, LineItem, LineItemAttrs};
 use chrono::{DateTime, NaiveDateTime};
 
 use super::advantage::{self, Advantage, all_of, not_found, render_error};
-use super::ags_line_items::{LINE_ITEM, MIME_TYPE, cache_headers, concluded, default_host, json_with, serialize};
+use super::ags_line_items::{LINE_ITEM, MIME_TYPE, cache_headers, concluded, default_host, json_with, serialize, service_zone};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::{Fallback, Param};
@@ -225,6 +225,7 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         Err(res) => return Ok(res),
     };
     let p = line_item_params(call)?;
+    let zone = service_zone(call, adv.course.root_account_id).await?;
     let before = attrs_of(&li);
     let score = p.score_maximum.unwrap_or(Some(Score::Num(before.score_maximum)));
     let after = match p.validated(p.apply(before.clone()), score)? {
@@ -243,7 +244,7 @@ async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, ho
         rows::update_line_item(&call.pool, li.id, &after, call.clock.now().naive_utc()).await?;
     }
     let li = rows::active(&call.pool, li.id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let body = serialize(call, &li, host, raw_course_id, false).await?;
+    let body = serialize(call, &li, host, raw_course_id, false, &zone).await?;
     Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
 }
 
@@ -277,6 +278,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> R
     if call.params.value("resourceLinkId").is_some() {
         return Err(Fallback("AGS line item create on a resource link"));
     }
+    let zone = service_zone(call, adv.course.root_account_id).await?;
     let p = line_item_params(call)?;
     let empty = LineItemAttrs { score_maximum: 0.0, label: None, tag: None, resource_id: None, start_date_time: None, end_date_time: None };
     let applied = p.apply(empty);
@@ -300,11 +302,11 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> R
             return Ok(record_invalid(&errors));
         }
     };
-    let asg = create_assignment(call, &adv, &attrs).await?;
+    let asg = create_assignment(call, &adv, &attrs, &zone).await?;
     let now = call.clock.now().naive_utc();
     let id = rows::insert_line_item(&call.pool, asg, adv.course.root_account_id, adv.dk_global, &attrs, now).await?;
     let li = rows::active(&call.pool, id).await?.ok_or(crate::api::Fallback::AFTER_WRITE)?;
-    let body = serialize(call, &li, host, raw_course_id, false).await?;
+    let body = serialize(call, &li, host, raw_course_id, false, &zone).await?;
     Ok(json_with(StatusCode::CREATED, &body, MIME_TYPE))
 }
 
@@ -339,7 +341,12 @@ async fn assignment_checks(call: &ServiceCall, adv: &Advantage, a: &LineItemAttr
 /// score_maximum, submission_types: "none", due_at: end_date_time,
 /// unlock_at: start_date_time)`: the column defaults (published), the
 /// `before_save`s and the `after_save`s a plain new assignment runs.
-async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttrs) -> Result<i64, Fallback> {
+async fn create_assignment(
+    call: &ServiceCall,
+    adv: &Advantage,
+    a: &LineItemAttrs,
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Result<i64, Fallback> {
     let pool = &call.pool;
     let course = &adv.course;
     let now = call.clock.now().naive_utc();
@@ -349,11 +356,7 @@ async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttr
     if course.settings.as_deref().is_some_and(|s| s.contains(":horizon_course: true")) {
         return Err(Fallback("AGS line item create in a horizon course"));
     }
-    // `set_time_zone`: no user, so the domain root account's zone
-    let root = call.domain_root_account_id.unwrap_or(course.root_account_id);
-    if canvas_db::accounts::layout(pool, root).await?.and_then(|l| l.default_time_zone).is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
-        return Err(Fallback("AGS line item create non-UTC time zone"));
-    }
+    // `infer_all_day` reads `Time.zone` (`time_zone_edited` stays nil)
     let title = a.label.as_deref().unwrap_or_default();
     let cmeta = assignment_checks(call, adv, a, a.score_maximum).await?;
     if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
@@ -368,7 +371,7 @@ async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttr
             pool,
             registry: &call.app.flags,
             site_admin_id: adv.site_admin,
-            domain_root_account_id: Some(root),
+            domain_root_account_id: Some(call.domain_root_account_id.unwrap_or(course.root_account_id)),
             local: call.app.test_mode,
         };
         match adv.site_admin {
@@ -385,7 +388,7 @@ async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttr
         .await?
         .id;
     let position = canvas_db::assignments_submittable::acts_as_list_bottom(pool, group).await? + 1;
-    let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(a.end_date_time, None, false, None);
+    let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(a.end_date_time.map(|d| zone.utc_to_local(d)), None, false, None);
     let lti_context_id = crate::routes::assignments::random_uuid_v4()?;
     let id = store::create_assignment(
         pool,

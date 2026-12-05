@@ -31,6 +31,8 @@ pub struct ContextEnv {
     pub asset_processor_course: Value,
     /// `ACCOUNT_ID`: the account, or the course/group's effective account.
     pub account_id: i64,
+    /// `ENV.CONTEXT_TIMEZONE`: `@context.time_zone` (IANA name).
+    pub time_zone: String,
     /// The crumbs' `ic-app-crumbs-enhanced-rubrics` class.
     pub enhanced_rubrics: bool,
     pub course: Option<CourseEnv>,
@@ -75,8 +77,6 @@ pub struct CourseEnv {
     pub use_classic_font_in_k5: bool,
     /// `@context.horizon_course?`.
     pub horizon: bool,
-    /// `ENV.CONTEXT_TIMEZONE`: the course's zone (IANA name).
-    pub time_zone: String,
 }
 
 /// A blueprint master or child course, for a user who can manage it.
@@ -255,11 +255,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("TIMEZONE", json!(s.time_zone));
     put(
         "CONTEXT_TIMEZONE",
-        match (cx, course) {
-            (_, Some(c)) => json!(c.time_zone),
-            (Some(_), None) => json!("Etc/UTC"),
-            (None, None) => Value::Null,
-        },
+        cx.map_or(Value::Null, |c| json!(c.time_zone)),
     );
     let locales = crate::i18n::js_locales(&s.locale);
     put("LOCALES", json!(locales));

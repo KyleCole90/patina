@@ -139,7 +139,7 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
         }
     }
     req.ctx.localized = true;
-    let shell = Shell::load_k5_observed_tz(&req, None, cookie_hdr.as_deref()).await?;
+    let shell = Shell::load_k5_observed(&req, None, cookie_hdr.as_deref()).await?;
     // `reject_student_view_student` on `users#user_dashboard`
     if shell.fake_student() {
         return crate::routes::users::reject_student_view_page(&req, &shell, &headers).await;

@@ -122,6 +122,36 @@ pub fn account_zone(stored: Option<&str>) -> CalTz {
     known_zone(name).unwrap_or_else(CalTz::utc)
 }
 
+/// `Course#time_zone`: its own known zone, else its root account's default.
+pub async fn course_zone(pool: &canvas_db::PgPool, stored: Option<&str>, root_account_id: i64) -> Result<CalTz, crate::api::Fallback> {
+    if let Some(z) = stored.and_then(known_zone) {
+        return Ok(z);
+    }
+    let root = canvas_db::accounts::layout(pool, root_account_id).await?;
+    Ok(account_zone(root.and_then(|r| r.default_time_zone).as_deref()))
+}
+
+/// For a course view that still formats its times in UTC: refuses a
+/// non-UTC `Time.zone` or course zone (`datetime_string`'s course tooltip).
+pub async fn utc_course_only(ctx: &crate::ctx::Ctx, stored: Option<&str>, root_account_id: i64) -> Result<(), crate::api::Fallback> {
+    let pool = ctx.app.db.default_pool();
+    if request_zone(ctx).await?.is_utc() && course_zone(pool, stored, root_account_id).await?.is_utc() {
+        Ok(())
+    } else {
+        Err(crate::api::Fallback("course view formats times in UTC, a zone isn't"))
+    }
+}
+
+/// `account.default_time_zone&.name`: the Rails name, `None` for a name
+/// `ActiveSupport::TimeZone[]` doesn't know.
+pub fn account_zone_name(stored: Option<&str>) -> Option<String> {
+    if stored.is_some_and(|z| known_zone(z).is_none()) {
+        return None;
+    }
+    let zone = account_zone(stored);
+    Some(if zone.is_utc() { "UTC".to_string() } else { crate::routes::calendar::tz::rails_preferred_name(&zone.iana) })
+}
+
 /// `ActiveSupport::TimeZone[name]`, `None` for a name it doesn't know.
 pub fn known_zone(name: &str) -> Option<CalTz> {
     if name.is_empty() {

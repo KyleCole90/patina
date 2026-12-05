@@ -63,9 +63,6 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     if settings.get("password_policy").is_some() || settings.get("registration_summary").is_some() {
         return Err(Fallback("self_enrollments#new password policy"));
     }
-    if root.default_time_zone.as_deref().is_some_and(|z| z != "Etc/UTC" && z != "UTC") {
-        return Err(Fallback("self_enrollments#new root time zone"));
-    }
     let provider = db::first_provider(pool, root_id).await?;
     let (provider_type, jit, provider_settings) = provider.unwrap_or_else(|| ("canvas".into(), Some(false), None));
     if provider_settings.as_deref().is_some_and(|s| s.contains("enable_captcha")) {
@@ -349,7 +346,7 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
             "default_storage_quota_mb": mb(root.default_storage_quota, 500),
             "default_user_storage_quota_mb": mb(root.default_user_storage_quota, 50),
             "default_group_storage_quota_mb": mb(root.default_group_storage_quota, 50),
-            "default_time_zone": "Etc/UTC",
+            "default_time_zone": crate::time_parse::account_zone(root.default_time_zone.as_deref()).iana,
             "course_template_id": root.course_template_id,
             "registration_settings": {
                 "login_handle_name": login_label,

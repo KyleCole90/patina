@@ -325,6 +325,11 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
         }),
     );
     env.insert("FILES_CONTEXTS".into(), Value::Array(contexts));
+    // `@context` is the user: `CONTEXT_TIMEZONE` is `User#time_zone`, when set
+    if let Some(z) = shell.user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+        crate::page::layout::preflight_zone(&z.iana)?;
+        env.insert("CONTEXT_TIMEZONE".into(), json!(z.iana));
+    }
     env.insert("COURSE_ID".into(), json!(me.to_string()));
     let fenv = Env {
         pool,

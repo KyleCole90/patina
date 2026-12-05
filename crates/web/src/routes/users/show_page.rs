@@ -593,11 +593,7 @@ async fn show_page(
     env.insert("PERMISSIONS".into(), Value::Object(perms));
     env.insert("ROOT_ACCOUNT_ID".into(), json!(root_id));
     env.insert("TIMEZONES".into(), timezones().clone());
-    let default_tz = match shell.root.default_time_zone.as_deref() {
-        // unset falls back to `Time.zone`, UTC under the shell's UTC check
-        None | Some("" | "Etc/UTC" | "UTC") => "UTC".to_string(),
-        Some(_) => return Err(Fallback("users#show root default time zone")),
-    };
+    let default_tz = crate::time_parse::account_zone_name(shell.root.default_time_zone.as_deref());
     env.insert("DEFAULT_TIMEZONE_NAME".into(), json!(default_tz));
     env.insert("PV5_ENABLED".into(), json!(false));
     let suspend: Vec<Value> = logins
@@ -635,7 +631,7 @@ async fn show_page(
         ..Page::default()
     };
     let page = match account_id {
-        Some(id) => AccountShell::load_tz(&req, &shell, id, &[]).await?.page(page),
+        Some(id) => AccountShell::load(&req, &shell, id, &[]).await?.page(page),
         None => page,
     };
     page::render(&req, &shell, page).await

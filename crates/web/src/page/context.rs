@@ -62,9 +62,6 @@ pub struct LoadOpts {
     /// The page renders the `borderless_lti` layout, which shows no section
     /// tabs, so tab sources the port can't list don't matter.
     pub borderless: bool,
-    /// A course `time_zone` other than UTC: the shell sets
-    /// `ENV.CONTEXT_TIMEZONE`; the page must format any course-zone times.
-    pub time_zone: bool,
     /// Skip `set_badge_counts_for` until the caller calls
     /// [`CourseShell::set_badge`] (courses#show, which skips get_context).
     pub defer_badge: bool,
@@ -84,6 +81,13 @@ pub struct AccountShell {
 }
 
 impl CourseShell {
+    /// For a course page that still formats its times in UTC: refuses a
+    /// non-UTC `Time.zone` or course zone (`datetime_string`'s course tooltip).
+    pub fn utc_only(&self, shell: &Shell) -> Result<(), Fallback> {
+        shell.utc_only()?;
+        if self.env.time_zone == "Etc/UTC" { Ok(()) } else { Err(Fallback("course page formats times in UTC, the course zone isn't")) }
+    }
+
     /// `badge_counts.submissions` the layout adds (`set_badge_counts_for`),
     /// for actions that call it before other `js_env` keys.
     pub fn badge(&self) -> Option<i32> {
@@ -280,7 +284,7 @@ impl CourseShell {
         extra: &[&'static str],
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
-        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, time_zone: allow_tz, defer_badge } = opts;
+        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, defer_badge } = opts;
         super::layout::preflight_context(req, shell, false)?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
@@ -295,11 +299,8 @@ impl CourseShell {
         if course.homeroom_course && !allow_k5 {
             return Err(Fallback("horizon or homeroom course"));
         }
-        let course_zone = crate::routes::calendar::tz::CalTz::resolve(course.time_zone.as_deref())?;
-        super::layout::preflight_zone(&course_zone.iana)?;
-        if !allow_tz && !course_zone.is_utc() {
-            return Err(Fallback("course time zone"));
-        }
+        let course_zone = course_time_zone(pool, shell, course.time_zone.as_deref(), course.root_account_id).await?;
+        super::layout::preflight_zone(&course_zone)?;
         let config_opt = tab_configuration_opt(course.tab_configuration.as_deref())?;
         let config: Vec<(TabId, bool)> = config_opt.iter().map(|(id, h)| (id.clone(), h.unwrap_or(false))).collect();
         let hidden_tabs: Vec<TabId> = config.iter().filter(|(_, h)| *h).map(|(id, _)| id.clone()).collect();
@@ -484,6 +485,7 @@ impl CourseShell {
             asset_processor_course: json!(flags.get(ctx, "lti_asset_processor_course").await?),
             account_id: course.account_id,
             enhanced_rubrics: flags.get(ctx, "enhanced_rubrics").await?,
+            time_zone: course_zone,
             course: Some(super::env::CourseEnv {
                 paced: cf.course_paces,
                 is_admin,
@@ -498,7 +500,6 @@ impl CourseShell {
                 k5_subject,
                 use_classic_font_in_k5,
                 horizon,
-                time_zone: course_zone.iana,
             }),
             account: None,
             group: None,
@@ -661,7 +662,7 @@ impl AccountShell {
         any_root: bool,
         site_admin: bool,
     ) -> Result<AccountShell, Fallback> {
-        Self::load_with_tz(req, shell, id, extra, any_root, site_admin, false, false).await
+        Self::load_with_opts(req, shell, id, extra, any_root, site_admin, false).await
     }
 
     /// [`AccountShell::load`] for a `borderless_lti` page (see [`LoadOpts::borderless`]).
@@ -669,27 +670,16 @@ impl AccountShell {
         if shell.fake_student() {
             return Err(Fallback("student view user"));
         }
-        Self::load_with_tz(req, shell, id, extra, false, false, false, true).await
+        Self::load_with_opts(req, shell, id, extra, false, false, true).await
     }
 
-    /// [`AccountShell::load`] for a page that sets `ENV.CONTEXT_TIMEZONE` and
-    /// formats its times itself, so the account may have a time zone.
-    pub async fn load_tz(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
-        if shell.fake_student() {
-            return Err(Fallback("student view user"));
-        }
-        Self::load_with_tz(req, shell, id, extra, false, false, true, false).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn load_with_tz(
+    async fn load_with_opts(
         req: &Req,
         shell: &Shell,
         id: i64,
         extra: &[&'static str],
         any_root: bool,
         site_admin: bool,
-        allow_tz: bool,
         borderless: bool,
     ) -> Result<AccountShell, Fallback> {
         super::layout::preflight_context(req, shell, false)?;
@@ -703,10 +693,9 @@ impl AccountShell {
         if (!any_root && root != shell.root.id) || (id == shell.site_admin) != site_admin {
             return Err(Fallback("account outside the domain root"));
         }
-        if !allow_tz && account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
-            return Err(Fallback("account time zone"));
-        }
         let is_root = root == id;
+        let time_zone = account_time_zone(pool, shell, account.default_time_zone.as_deref(), is_root, root).await?;
+        super::layout::preflight_zone(&time_zone)?;
         let facts = load(
             pool,
             &Scope {
@@ -838,6 +827,7 @@ impl AccountShell {
             asset_processor_course: json!(flags.get(ctx, "lti_asset_processor_course").await?),
             account_id: id,
             enhanced_rubrics: flags.get(ctx, "enhanced_rubrics").await?,
+            time_zone,
             course: None,
             account: Some(super::env::AccountEnv {
                 has_courses: db::account_has_courses(pool, id, is_root).await?,
@@ -1002,6 +992,8 @@ impl GroupShell {
             return Err(Fallback("LTI 2 apps or plugin settings"));
         }
 
+        // `Group#time_zone` delegates to the group's context
+        let time_zone;
         let (parent_course, parent_account, account_id, parent_ctx_ref, parent_crumb) =
             match group.context_type.as_str() {
                 "Course" => {
@@ -1011,9 +1003,7 @@ impl GroupShell {
                     if c.workflow_state == "deleted" {
                         return Err(Fallback("group parent course state"));
                     }
-                    if c.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
-                        return Err(Fallback("group time zone"));
-                    }
+                    time_zone = course_time_zone(pool, shell, c.time_zone.as_deref(), c.root_account_id).await?;
                     let crumb = Crumb::link(
                         c.course_code.clone().unwrap_or_default(),
                         format!("/courses/{}", c.id),
@@ -1029,9 +1019,8 @@ impl GroupShell {
                     if a.workflow_state != "active" {
                         return Err(Fallback("group parent account state"));
                     }
-                    if a.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
-                        return Err(Fallback("group time zone"));
-                    }
+                    let a_root = a.root_account_id.filter(|&r| r != 0).unwrap_or(a.id);
+                    time_zone = account_time_zone(pool, shell, a.default_time_zone.as_deref(), a_root == a.id, a_root).await?;
                     let crumb = Crumb::link(
                         a.name.clone().unwrap_or_default(),
                         format!("/accounts/{}", a.id),
@@ -1042,6 +1031,7 @@ impl GroupShell {
                 }
                 _ => return Err(Fallback("group parent context")),
             };
+        super::layout::preflight_zone(&time_zone)?;
 
         let mut accounts = vec![
             AccountId(shell.root.id),
@@ -1170,6 +1160,7 @@ impl GroupShell {
             asset_processor_course: json!(asset_processor_course),
             account_id,
             enhanced_rubrics: false,
+            time_zone,
             course: None,
             account: None,
             group: Some(super::env::GroupEnv { group_information }),
@@ -1904,4 +1895,32 @@ impl BadgeWrite {
             db::update_badge_count(pool, self.course, self.user, self.count, self.now).await
         }
     }
+}
+
+/// `Course#time_zone` as `ENV.CONTEXT_TIMEZONE` names it: the course's
+/// zone, else its root account's `default_time_zone`.
+async fn course_time_zone(pool: &canvas_db::PgPool, shell: &Shell, stored: Option<&str>, root_id: i64) -> Result<String, Fallback> {
+    if let Some(z) = stored.and_then(crate::time_parse::known_zone) {
+        return Ok(z.iana);
+    }
+    account_time_zone(pool, shell, None, false, root_id).await
+}
+
+/// `Account#default_time_zone`: its own, a root's default, else its root's.
+async fn account_time_zone(
+    pool: &canvas_db::PgPool,
+    shell: &Shell,
+    stored: Option<&str>,
+    is_root: bool,
+    root_id: i64,
+) -> Result<String, Fallback> {
+    if stored.is_some() || is_root {
+        return Ok(crate::time_parse::account_zone(stored).iana);
+    }
+    let root_tz = if root_id == shell.root.id {
+        shell.root.default_time_zone.clone()
+    } else {
+        canvas_db::accounts::layout(pool, root_id).await?.ok_or(Fallback("root account row"))?.default_time_zone
+    };
+    Ok(crate::time_parse::account_zone(root_tz.as_deref()).iana)
 }

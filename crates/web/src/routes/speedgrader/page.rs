@@ -745,6 +745,8 @@ async fn speed_grader_page_action(
         )
     };
 
+    // `datetime_string` in `Time.zone`
+    let zone = shell.zone()?;
     let due_date_text = if multiple_due_dates {
         "Due: Multiple Due Dates".to_string()
     } else if assignment.due_at.is_none() && only_overrides {
@@ -754,9 +756,9 @@ async fn speed_grader_page_action(
         if assignment.has_sub_assignments.unwrap_or(false) || dates.contains(&None) || dates.len() > 1 {
             return Err(Fallback("speed_grader assignment overrides"));
         }
-        format_speedgrader_due_date(dates.into_iter().next().flatten(), now)
+        format_speedgrader_due_date(dates.into_iter().next().flatten().map(|d| zone.utc_to_local(d)), zone.utc_to_local(now))
     } else {
-        format_speedgrader_due_date(assignment.due_at, now)
+        format_speedgrader_due_date(assignment.due_at.map(|d| zone.utc_to_local(d)), zone.utc_to_local(now))
     };
     let course_short_name = course
         .course_code

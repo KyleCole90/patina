@@ -409,6 +409,7 @@ async fn editing_templates(
 async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     let session_cookie = v.session_cookie.take();
     let shell = if req.ctx.login.is_some() { Shell::load(req).await? } else { Shell::load_anonymous(req).await? };
+    shell.utc_only()?;
     let l = shell.locale.as_str();
     let rtl = crate::i18n::rtl(l);
     let pool = req.ctx.app.db.default_pool();

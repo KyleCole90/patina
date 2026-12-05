@@ -1374,6 +1374,7 @@ async fn quizzes_history_page_inner(
     }
 
     // Check non-UTC timezone when formatting dates
+    shell.utc_only()?;
     let course_tz = qdb::course_time_zone(pool, course_id).await?;
     if !is_utc_tz(course_tz.as_deref()) {
         return Err(Fallback("quizzes#history non-UTC timezone"));

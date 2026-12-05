@@ -1255,6 +1255,7 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
         &["read_terms", "manage_account_settings", "read_sis", "manage_sis"],
     )
     .await?;
+    shell.utc_only()?;
 
     // `require_root_account` before_action rejects non-root accounts with 400 JSON.
     let is_root = ctx.account.root_account_id.filter(|&r| r != 0).is_none();

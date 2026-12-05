@@ -131,6 +131,7 @@ pub(crate) async fn check_new_topic_overrides(
         None,
         unlock_at,
         lock_at,
+        &super::overrides::ZoneNow::of(&call.ctx).await?,
     )
     .await?;
     Ok(())
@@ -184,6 +185,7 @@ pub(crate) async fn prepare_quiz_override_batch(
     let existing = store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz_id, &module_ids).await?;
     let plan = super::overrides::prepare_sync_object_overrides(
         pool, course_id, existing, group_category_id, true, raw, &mut perm, me, due_at, unlock_at, lock_at,
+        &super::overrides::ZoneNow::of(&call.ctx).await?,
     )
     .await?;
     Ok(QuizOverrideBatch(plan))
@@ -1438,10 +1440,9 @@ async fn update_assignment_inner(
     if store::any_notifications_exist(pool).await? {
         return Err(Fallback("learning_object_dates update assignment notifications"));
     }
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("learning_object_dates update assignment time zone"));
-    }
-
+    // `update_api_assignment`: `fancy_midnight`, `infer_all_day` and
+    // `time_zone_edited` read `Time.zone`
+    let (zone, zone_name) = super::assignment_zone(call).await?;
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
         if !call.params.has(key) {
             return Ok(cur);
@@ -1450,23 +1451,25 @@ async fn update_assignment_inner(
             None | Some(Param::Null) => Ok(None),
             Some(p) => match p.text() {
                 None | Some("") => Ok(None),
-                Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+                Some(s) => super::parse_api_time(&zone, s, now).map(Some).ok_or(Fallback("date_details invalid date")),
             },
         }
     };
-    let raw_due = parse_dt("due_at", existing.due_at)?;
-    let new_due = if raw_due != existing.due_at {
-        raw_due.map(fancy_midnight)
-    } else {
-        existing.due_at
+    // a changed value at midnight in `Time.zone` becomes `fancy_midnight`;
+    // the columns keep microseconds
+    let assigned = |mem: Option<NaiveDateTime>, cur: Option<NaiveDateTime>, fancy: bool| {
+        if mem.map(super::micros) == cur {
+            cur
+        } else if fancy {
+            mem.map(|d| zone.local_to_utc(super::fancy_midnight_mem(zone.utc_to_local(d))))
+        } else {
+            mem
+        }
     };
-    let new_unlock = parse_dt("unlock_at", existing.unlock_at)?;
-    let raw_lock = parse_dt("lock_at", existing.lock_at)?;
-    let new_lock = if raw_lock != existing.lock_at {
-        raw_lock.map(fancy_midnight)
-    } else {
-        existing.lock_at
-    };
+    let due_mem = assigned(parse_dt("due_at", existing.due_at)?, existing.due_at, true);
+    let unlock_mem = assigned(parse_dt("unlock_at", existing.unlock_at)?, existing.unlock_at, false);
+    let lock_mem = assigned(parse_dt("lock_at", existing.lock_at)?, existing.lock_at, true);
+    let (new_due, new_unlock, new_lock) = (due_mem.map(super::micros), unlock_mem.map(super::micros), lock_mem.map(super::micros));
     if let (Some(u), Some(d)) = (new_unlock, new_due) {
         if u > d {
             return Err(Fallback("date_details assignment date ordering validation"));
@@ -1522,6 +1525,7 @@ async fn update_assignment_inner(
                 new_due,
                 new_unlock,
                 new_lock,
+                &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
         )
@@ -1538,19 +1542,15 @@ async fn update_assignment_inner(
 
     // `update_api_assignment` records `Time.zone.name` with an ISO 8601 `due_at`
     let due_given = call.params.value("due_at").and_then(Param::text).is_some_and(|s| !s.is_empty());
-    if due_given {
-        let user_tz = match me {
-            Some(uid) => canvas_db::users::profile(pool, uid).await?.and_then(|u| u.time_zone),
-            None => None,
-        };
-        let request_tz = match user_tz {
-            Some(tz) => Some(tz),
-            None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.default_time_zone),
-        };
-        if request_tz.as_deref().is_some_and(|tz| !matches!(tz, "UTC" | "Etc/UTC")) {
-            return Err(Fallback("learning_object_dates update assignment user time zone"));
+    // `infer_all_day` in the zone of `time_zone_edited` after the update, else `Time.zone`
+    let edited_zone = if due_given {
+        zone.clone()
+    } else {
+        match store::assignment_time_zone_edited(pool, asg_id).await? {
+            Some(name) if !name.is_empty() => crate::routes::calendar::tz::CalTz::resolve(Some(&name))?,
+            _ => zone.clone(),
         }
-    }
+    };
     // `SubmissionLifecycleManager.recompute` runs inline in test mode
     // (`delay_if_production`), as the API update's does
     let needs_slm = store::course_has_student_enrollments(pool, course.id).await?
@@ -1572,8 +1572,8 @@ async fn update_assignment_inner(
         .await?;
     let pre_override_stamps = canvas_db::assignment_versions::override_stamps(pool, asg_id).await?;
     let (all_day, all_day_date) = all_day_interpretation(
-        new_due,
-        existing.due_at,
+        new_due.map(|d| edited_zone.utc_to_local(d)),
+        existing.due_at.map(|d| edited_zone.utc_to_local(d)),
         existing.all_day,
         existing.all_day_date,
     );
@@ -1590,7 +1590,7 @@ async fn update_assignment_inner(
     )
     .await?;
     if due_given {
-        store::set_assignment_time_zone_edited(pool, asg_id, "UTC").await?;
+        store::set_assignment_time_zone_edited(pool, asg_id, &zone_name).await?;
     }
     // `mark_module_progressions_outdated` when `update_cached_due_dates?`
     if new_due != existing.due_at || new_ov != existing.only_visible_to_overrides {
@@ -1609,12 +1609,16 @@ async fn update_assignment_inner(
         )
         .await?;
     }
-    super::api_crud::write_update_versions(
+    // the version holds the times as Ruby assigned them, in `Time.zone`
+    let precise = super::api_crud::precise_times(&[("due_at", due_mem), ("unlock_at", unlock_mem), ("lock_at", lock_mem)]);
+    super::api_crud::write_update_versions_in(
         pool,
         super::api_crud::UpdateCaller::Rest,
         asg_id,
         &pre_attrs,
         &pre_override_stamps,
+        (!zone.is_utc()).then_some(&zone),
+        &precise,
         super::api_crud::RestLead::Plain { due_at: call.params.has("due_at") || !call.params.has("assignment_overrides") },
         &[],
         now,
@@ -1762,10 +1766,8 @@ async fn update_page_action(
         }
     }
 
-    let cmeta = store::course_write_meta(pool, course.id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("learning_object_dates update page tz"));
-    }
+    // `@page.update!(params)`: the attribute cast reads `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     if lod_blueprint_date_lock_blocks(
         &call,
         pool,
@@ -1786,7 +1788,7 @@ async fn update_page_action(
             None | Some(Param::Null) => Ok(None),
             Some(p) => match p.text() {
                 None | Some("") => Ok(None),
-                Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+                Some(s) => crate::time_parse::ar_cast(&zone, s, now).map(Some).ok_or(Fallback("date_details invalid date")),
             },
         }
     };
@@ -1829,6 +1831,7 @@ async fn update_page_action(
                 None,
                 new_unlock,
                 new_lock,
+                &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
         )
@@ -1863,7 +1866,7 @@ async fn update_page_action(
         let saved = canvas_db::pages_store::find_page_by_id(pool, page.wiki_id, page.id, true)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let yaml = crate::routes::pages::json::encode_version_yaml(&saved);
+        let yaml = crate::routes::pages::json::encode_version_yaml_in(&saved, &zone);
         let mut tx = pool.begin().await?;
         canvas_db::pages_store::insert_version(&mut tx, page.id, &yaml, now).await?;
         tx.commit().await?;
@@ -2026,6 +2029,7 @@ async fn update_discussion_action(
                 None,
                 new_unlock,
                 new_lock,
+                &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
         )
@@ -2212,6 +2216,7 @@ async fn update_quiz_action(
                 new_due,
                 new_unlock,
                 new_lock,
+                &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
         )

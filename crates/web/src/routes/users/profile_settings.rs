@@ -1992,15 +1992,15 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         .and_then(|(tz, _)| tz);
     // `I18nTimeZone#to_s` and the display: `time_zones.<keyify>` in the locale
     let tz_name = |name: &str| crate::i18n::t(l, &format!("time_zones.{}", tz_keyify(name)), name, &[]);
-    let tz_display = match user.time_zone.as_deref() {
+    // `User#time_zone` reads back `rails_preferred_zone`; unset, the select
+    // defaults to the root account's
+    let user_tz = user.time_zone.as_deref().filter(|z| crate::time_parse::known_zone(z).is_some()).and_then(|z| crate::time_parse::account_zone_name(Some(z)));
+    let tz_display = match user_tz.as_deref() {
         Some(name) => tz_name(name),
         None => crate::i18n::t(l, "profile.profile.none", "None", &[]),
     };
-    let tz_selected = user
-        .time_zone
-        .as_deref()
-        .or(root_tz.as_deref())
-        .unwrap_or("UTC");
+    let tz_selected = user_tz.or_else(|| crate::time_parse::account_zone_name(root_tz.as_deref())).unwrap_or_default();
+    let tz_selected = tz_selected.as_str();
     let _ = write!(
         out,
         r#"  <tr>

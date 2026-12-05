@@ -36,7 +36,7 @@ pub(crate) use date_details::{
     update_discussion_overrides,
 };
 pub(crate) use overrides::{
-    PreparedOverrideSync, apply_sync_assignment_overrides, prepare_sync_assignment_overrides,
+    PreparedOverrideSync, ZoneNow, apply_sync_assignment_overrides, prepare_sync_assignment_overrides,
 };
 
 use std::collections::HashMap;

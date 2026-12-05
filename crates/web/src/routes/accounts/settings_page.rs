@@ -451,7 +451,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     // followed link gives the same links back
     let only_page_query = query.is_empty()
         || query.split('&').all(|kv| ["page=", "context_id=", "context_type="].iter().any(|k| kv.starts_with(k)));
-    let shell = Shell::load_k5_any_services_root_tz(&req).await?;
+    let shell = Shell::load_k5_any_services(&req).await?;
     let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -483,7 +483,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         "manage_files_add",
         "manage_files_edit",
     ];
-    let ctx = AccountShell::load_tz(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("accounts#settings unauthorized"));
     }
@@ -1188,10 +1188,8 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 
         // Primary root account settings
         if primary_settings_root {
-            let cur_tz = account
-                .default_time_zone
-                .as_deref()
-                .unwrap_or(if req.ctx.app.test_mode { "UTC" } else { "Mountain Time (US & Canada)" });
+            // `time_zone_attribute` reads back `rails_preferred_zone`
+            let cur_tz = crate::time_parse::account_zone_name(account.default_time_zone.as_deref()).unwrap_or_default();
             out.push_str(
                 r#"          <tr>
             <td><label for="account_default_time_zone">Default Time Zone:</label></td>
@@ -1204,7 +1202,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     out.push_str(r#"<option value="" disabled="disabled">-------------</option>"#);
                     out.push('\n');
                 } else {
-                    let sel = if cur_tz == val {
+                    let sel = if cur_tz.as_str() == val {
                         r#" selected="selected""#
                     } else {
                         ""
@@ -2899,19 +2897,7 @@ acknowledge that you have read and agreed to the
         css_bundles.push("user_list_boxes");
     }
 
-    // `@context.time_zone` (the account's, else the root's) for
-    // `ENV.CONTEXT_TIMEZONE`; the base env assumes UTC
-    let context_tz = ctx
-        .account
-        .default_time_zone
-        .clone()
-        .filter(|z| !z.is_empty())
-        .or_else(|| shell.root.default_time_zone.clone().filter(|z| !z.is_empty()));
-    let context_tz = match context_tz.as_deref() {
-        Some(z) if z != "UTC" && z != "Etc/UTC" => Some(crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana),
-        _ => None,
-    };
-    let mut page = ctx.page(Page {
+    let page = ctx.page(Page {
         title: Some("Account Settings".into()),
         js_bundles,
         css_bundles,
@@ -2922,9 +2908,6 @@ acknowledge that you have read and agreed to the
         content: out,
         ..Page::default()
     });
-    if let Some(z) = context_tz {
-        page.env.insert("CONTEXT_TIMEZONE".into(), Value::String(z));
-    }
     page::render(&req, &shell, page).await
 }
 fn present_time_utc(dt: chrono::NaiveDateTime) -> String {

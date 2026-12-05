@@ -597,6 +597,10 @@ async fn quizzes_edit_inner(
         "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
         json!(due_date_required),
     );
+    // `lock_explanation` formats its dates in UTC
+    if quiz_json_val.get("lock_explanation").is_some() {
+        shell.utc_only()?;
+    }
     env.insert("QUIZ".into(), quiz_json_val);
     env.insert(
         "QUIZZES_URL".into(),

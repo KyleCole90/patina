@@ -647,18 +647,9 @@ async fn web_create_assignment_action(
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;
     // `set_time_zone`: Time.zone is the user's zone, else the root account's default
-    // (the course's own time zone does not enter a create)
-    let user_tz = match me {
-        Some(uid) => canvas_db::users::profile(pool, uid).await?.and_then(|u| u.time_zone),
-        None => None,
-    };
-    let request_tz = match user_tz {
-        Some(tz) => Some(tz),
-        None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.default_time_zone),
-    };
-    if request_tz.as_deref().is_some_and(|tz| !matches!(tz, "UTC" | "Etc/UTC")) {
-        return Err(Fallback("assignments#create web non-UTC user time zone"));
-    }
+    // (the course's own time zone does not enter a create); `time_zone_edited`,
+    // the attribute casts, `infer_times` and `infer_all_day` read it
+    let (zone, zone_name) = super::assignment_zone(&call).await?;
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignments#create web grading periods"));
     }
@@ -743,15 +734,17 @@ async fn web_create_assignment_action(
             None | Some(crate::api::Param::Null) => Ok(None),
             Some(p) => match p.text() {
                 None | Some("") => Ok(None),
-                Some(s) => super::parse_iso8601_utc(s)
-                    .map(Some)
+                Some(s) => crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive())
+                    .map(|d| Some(super::micros(d)))
                     .ok_or(Fallback("assignments#create web invalid date")),
             },
         }
     };
-    let due_at = parse_opt_date("due_at")?.map(super::fancy_midnight);
+    // `infer_times`: `CanvasTime.fancy_midnight` in `Time.zone`
+    let fancy = |d: chrono::NaiveDateTime| zone.local_to_utc(super::fancy_midnight(zone.utc_to_local(d)));
+    let due_at = parse_opt_date("due_at")?.map(fancy);
     let unlock_at = parse_opt_date("unlock_at")?;
-    let lock_at = parse_opt_date("lock_at")?.map(super::fancy_midnight);
+    let lock_at = parse_opt_date("lock_at")?.map(fancy);
     if let (Some(u), Some(d)) = (unlock_at, due_at) {
         if u > d {
             return Err(Fallback("assignments#create web date validation"));
@@ -832,7 +825,7 @@ async fn web_create_assignment_action(
         Some(p) => p,
         None => store::next_assignment_position(pool, group_id).await?,
     };
-    let (all_day, all_day_date) = super::all_day_interpretation(due_at, None, false, None);
+    let (all_day, all_day_date) = super::all_day_interpretation(due_at.map(|d| zone.utc_to_local(d)), None, false, None);
     let post_to_sis =
         ap.get("post_to_sis").is_some_and(super::param_to_bool) && grading_type != "not_graded";
     let only_visible_to_overrides = ap
@@ -841,7 +834,7 @@ async fn web_create_assignment_action(
     let important_dates = ap.get("important_dates").is_some_and(super::param_to_bool);
     let description = ap.get("description").and_then(crate::api::Param::text);
     let lti_context_id = super::random_uuid_v4()?;
-    let time_zone_edited = Some("UTC");
+    let time_zone_edited = Some(zone_name.as_str());
     let muted = true;
 
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
@@ -998,7 +991,7 @@ async fn web_create_assignment_action(
     a.insert("migration_id".into(), Value::Null);
     a.insert("grade_group_students_individually".into(), json!(false));
     a.insert("anonymous_peer_reviews".into(), json!(false));
-    a.insert("time_zone_edited".into(), json!("UTC"));
+    a.insert("time_zone_edited".into(), json!(time_zone_edited));
     a.insert("turnitin_enabled".into(), json!(false));
     a.insert("allowed_extensions".into(), json!([]));
     a.insert(

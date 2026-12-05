@@ -155,7 +155,7 @@ async fn account_flag_enabled(req: &Req, shell: &Shell, account_id: i64, name: &
 async fn link_validator_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     // the page shows no times and reads only the domain root
-    let shell = Shell::load_tz(&req).await?;
+    let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),

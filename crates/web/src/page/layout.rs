@@ -398,7 +398,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     let math = js_env["FEATURES"]["new_math_equation_handling"].take();
     js_env["FEATURES"].as_object_mut().expect("FEATURES").shift_remove("new_math_equation_handling");
-    for (k, v) in page.env {
+    // `js_env` writes a `TimeWithZone` in `Time.zone`; the page builders write UTC
+    let zone = shell.zone()?;
+    for (k, mut v) in page.env {
+        super::env_helpers::localize_all_times(&mut v, &zone);
         js_env.insert(k, v);
     }
     for (k, v) in page.extra_features {

@@ -751,6 +751,9 @@ pub(super) async fn quizzes_show_inner(
             .iter()
             .any(|o| o.due_at.is_some() || o.unlock_at.is_some() || o.lock_at.is_some());
     let course_tz = qdb::course_time_zone(pool, course_id).await?;
+    if has_any_date {
+        shell.utc_only()?;
+    }
     if has_any_date && !is_utc_tz(course_tz.as_deref()) {
         return Err(Fallback("quizzes#show non-UTC course dates"));
     }
@@ -924,9 +927,11 @@ pub(super) async fn quizzes_show_inner(
                 } else {
                     None
                 };
-            qdb::quiz_submission_counts(pool, course_id, quiz.id, restricted_secs.as_deref()).await?
+            let (n, pending) = qdb::quiz_submission_counts(pool, course_id, quiz.id, restricted_secs.as_deref()).await?;
+            (Some(n), pending)
         } else {
-            (0, false)
+            // `submission_counts` didn't run: `@submitted_student_count` is nil
+            (None, false)
         };
 
     let excused = if let Some(aid) = quiz.assignment_id {
@@ -1207,6 +1212,9 @@ pub(super) async fn quizzes_show_inner(
     let mut lock_results_sub_id: Option<i64> = None;
     if let Some(ref sub) = submission {
         if sub.is_completed() {
+            if sub.finished_at.is_some() {
+                shell.utc_only()?;
+            }
             if !is_utc_tz(course_tz.as_deref()) && sub.finished_at.is_some() {
                 return Err(Fallback("quizzes#show non-UTC submission finished_at"));
             }
@@ -1311,7 +1319,7 @@ pub(super) async fn quizzes_show_inner(
             course_id,
             &quiz,
             &rights,
-            submitted_student_count,
+            submitted_student_count.unwrap_or(0),
             can_view_speed_grader,
             has_file_upload_download,
         );
@@ -1487,7 +1495,8 @@ pub(super) async fn quizzes_show_inner(
         context_in_env: true,
         content,
         right_side,
-        padless: true,
+        // `@padless = true` runs after `render`, too late for an unstreamed layout
+        padless: false,
         no_headers: !headers,
         student_view_button,
         ..Page::default()
@@ -1624,7 +1633,7 @@ struct ShowContentArgs<'a> {
     is_horizon: bool,
     in_module: bool,
     in_paced: bool,
-    submitted_student_count: i64,
+    submitted_student_count: Option<i64>,
     any_submissions_pending_review: bool,
     lockdown_browser_flag: bool,
     visible_dates: &'a [ResolvedDate],
@@ -1858,10 +1867,11 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                 } else {
                     "Show Student Quiz Results"
                 };
-                let count_txt = if a.submitted_student_count == 1 {
+                let count = a.submitted_student_count.unwrap_or(0);
+                let count_txt = if count == 1 {
                     "1 student submitted so far".to_string()
                 } else {
-                    format!("{} students submitted so far", a.submitted_student_count)
+                    format!("{count} students submitted so far")
                 };
                 out.push_str("<li role=\"presentation\">\n<a href=\"#\" class=\"quiz_details_link\" tabindex=\"-1\" role=\"menuitem\">\n");
                 if a.any_submissions_pending_review {
@@ -1985,7 +1995,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         let _ = write!(
             out,
             "<div id=\"quiz_details_wrapper\" data-submitted-count=\"{}\"></div>\n",
-            a.submitted_student_count
+            a.submitted_student_count.map(|n| n.to_string()).unwrap_or_default()
         );
     }
     out.push_str("</div>\n<div class=\"row-fluid\">\n");
