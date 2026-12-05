@@ -137,14 +137,15 @@ pub(crate) fn course_context_target(
         }
         // `CoursesController#show` HTML (non-XHR, non-.json) sets `@context_enrollment`;
         // `PUT`/`PATCH`/`DELETE /courses/:id` and XHR/JSON do not.
-        if matches!(*method, Method::GET | Method::HEAD)
-            && !is_xhr
-            && !rest.is_empty()
-            && !rest.ends_with(".json")
-        {
-            return Some(CourseTarget::Course(percent_decode(rest)));
+        if !matches!(*method, Method::GET | Method::HEAD) || is_xhr {
+            return None;
         }
-        return None;
+        return match crate::api::format::split(rest) {
+            Ok((id, crate::api::format::Format::None | crate::api::format::Format::Html)) => {
+                Some(CourseTarget::Course(percent_decode(id)))
+            }
+            _ => None,
+        };
     }
 
     // 3. `/api/v1/sections/{section_id}/...` for controllers with
@@ -298,6 +299,10 @@ mod tests {
         assert_eq!(
             course_context_target(&Method::GET, "/courses/42.json", false),
             None
+        );
+        assert_eq!(
+            course_context_target(&Method::GET, "/courses/42.html", false),
+            Some(CourseTarget::Course("42".into()))
         );
     }
 

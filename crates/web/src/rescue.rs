@@ -101,10 +101,24 @@ enum Format {
     All,
 }
 
-fn request_format(f: &RequestFacts, format_json: bool) -> Result<Format, Fallback> {
-    if format_json {
+/// The route's `(.:format)` suffix on the last segment, unless a routed
+/// param holds that segment whole (a page slug may contain a dot).
+fn path_suffix<'a>(f: &'a RequestFacts, act: &Action<'_>) -> Option<&'a str> {
+    let last = f.path().rsplit('/').next()?;
+    (last.contains('.') && !act.path_params.iter().any(|(_, v)| *v == last)).then_some(last)
+}
+
+fn request_format(f: &RequestFacts, act: &Action<'_>) -> Result<Format, Fallback> {
+    if act.format_json {
         // `params[:format]` from the route's defaults decides first
         return Ok(Format::Json);
+    }
+    // then the path's suffix
+    if let Some(last) = path_suffix(f, act) {
+        return match crate::api::format::split(last)? {
+            (_, crate::api::format::Format::Html) => Ok(Format::Html),
+            _ => Err(Fallback("rescue format from a non-HTML path extension")),
+        };
     }
     let accept = f.header("accept").unwrap_or("");
     // `valid_accept_header`: an XHR's Accept, or one that isn't browser-like
@@ -159,7 +173,10 @@ async fn log_exception(
     }
     path_params.extend([("controller", act.controller), ("action", act.action)]);
     path_params.extend(act.path_params.iter().copied());
-    let fmt = request_format(f, act.format_json)?;
+    if path_suffix(f, act).is_some() {
+        path_params.push(("format", "html"));
+    }
+    let fmt = request_format(f, act)?;
     // `fix_xhr_requests`: `request.format = :js if request.xhr? && request.format == :html && !params[:html_xhr]`
     let is_js = fmt == Format::Js || (f.xhr() && fmt == Format::Html && !html_xhr);
     let r = crate::api::error_report::Raised {
@@ -215,7 +232,7 @@ pub(crate) async fn server_error(
         Some(_) => SessionHash::from_headers_with_expiry(key, &f.parts.headers, now_ts, req.ctx.session_expire_after),
         None => SessionHash::default(),
     };
-    let format = if f.xhr() { None } else { Some(request_format(f, act.format_json)?) };
+    let format = if f.xhr() { None } else { Some(request_format(f, act)?) };
     let request_context_id = crate::api::error_report::request_context_id();
     let html_xhr = req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
     let id = log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?;

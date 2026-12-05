@@ -999,7 +999,16 @@ pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Re
     // of the same path can be a real route).
     let (mut parts, _) = req.into_parts();
     let accept = parts.headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
-    let sentry_boot = accept.contains("text/html") || accept.contains("*/*");
+    // Rails takes the format from a registered path extension
+    // (`File.extname`) before the Accept header
+    let ext = parts.uri.path().rsplit('/').next().and_then(|seg| seg.rsplit_once('.')).map(|(_, e)| e.to_string());
+    let sentry_boot = match ext.as_deref().map(crate::api::format::mime_symbol) {
+        Some(sym) if !sym.is_empty() => sym == "html",
+        _ => accept.contains("text/html") || accept.contains("*/*"),
+    };
+    // a `.json` GET goes to Rails from `page::serve`, which must still see
+    // the browser's Accept to take the format from the path
+    let keep_accept = parts.method == axum::http::Method::GET && ext.as_deref() == Some("json");
     if parts.method != axum::http::Method::GET {
         let path = format!("{}/__no_route", parts.uri.path().trim_end_matches('/'));
         let Ok(uri) = path.parse() else {
@@ -1010,7 +1019,9 @@ pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Re
     }
     parts.headers.remove(header::CONTENT_TYPE);
     parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+    if !keep_accept {
+        parts.headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+    }
     not_found_page(app, Request::from_parts(parts, axum::body::Body::empty()), sentry_boot).await
 }
 
