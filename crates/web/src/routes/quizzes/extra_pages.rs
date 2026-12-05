@@ -11,7 +11,7 @@ use canvas_db::page_env_store as penv;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
 use serde_json::{Map, Value, json};
 
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
 use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
 };
@@ -166,10 +166,7 @@ async fn quizzes_statistics_page_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#statistics non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#statistics non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_PAGE_RIGHTS).await?;
@@ -393,10 +390,7 @@ async fn quizzes_moderate_html_inner(
     let Some(course_id) = find_active_course(&req, &raw_course_id, "quizzes#moderate non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz_id)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz_id) {
-        return Err(Fallback("quizzes#moderate non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz_id)?;
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_PAGE_RIGHTS).await?;

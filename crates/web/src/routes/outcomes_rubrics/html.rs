@@ -337,8 +337,45 @@ fn outcomes_index_content(locale: &str, improved: bool, mastery_scales: bool) ->
     (css, js, body)
 }
 
+/// `require_context`'s `api_find(Course.active, params[:course_id])`; its
+/// `RecordNotFound` is the 404 page with no context.
+pub(super) async fn course_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
+    if raw.contains('.') {
+        return Err(Fallback("course id format suffix"));
+    }
+    // `require_user` redirects to the login page before `require_context` looks the id up
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    crate::api::find::course_id_in(&req.ctx, raw).await?.ok_or(Fallback::NOT_FOUND)
+}
+
+/// `require_context`'s `api_find(User.active, params[:user_id])` (`self` is the
+/// viewer); its `RecordNotFound` is the 404 page with no context.
+pub(super) async fn user_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
+    if raw.contains('.') {
+        return Err(Fallback("user id format suffix"));
+    }
+    // `require_user` redirects to the login page before `require_context` looks the id up
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    let pool = req.ctx.app.db.default_pool();
+    crate::api::find::user_id(pool, req.ctx.domain_root_account.id, me, raw).await?.ok_or(Fallback::NOT_FOUND)
+}
+
+/// `rubrics#show` without enhanced rubrics: `params[:id].match?(Api::ID_REGEX)`, then
+/// `find_by(rubric_id: params[:id])`. Any other id is the `RecordNotFound` (`not_found`).
+fn legacy_rubric_id(raw: &str, not_found: &'static str) -> Result<i64, Fallback> {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Fallback(not_found));
+    }
+    crate::api::find::plain_id(raw)?.ok_or(Fallback(not_found))
+}
+
 async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let course_id = course_param(&req, &raw_course).await?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
@@ -671,7 +708,7 @@ async fn course_rubrics_page(
     raw_course: String,
     rubric_id_opt: Option<String>,
 ) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let course_id = course_param(&req, &raw_course).await?;
     let is_show = rubric_id_opt.is_some();
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -682,7 +719,7 @@ async fn course_rubrics_page(
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Course(course_id), "enhanced_rubrics").await?;
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
-        (Some(raw), false) => Some(raw.parse().map_err(|_| Fallback("rubrics#show non-numeric id"))?),
+        (Some(raw), false) => Some(legacy_rubric_id(raw, "legacy rubrics#show not found")?),
         _ => None,
     };
 
@@ -798,7 +835,14 @@ async fn account_rubrics_page(
     raw_account: String,
     rubric_id_opt: Option<String>,
 ) -> Result<Response, Fallback> {
-    let account_id: i64 = raw_account.parse().map_err(|_| Fallback("non-numeric id"))?;
+    if raw_account.contains('.') {
+        return Err(Fallback("account id format suffix"));
+    }
+    // `require_user` redirects to the login page before `require_context` looks the id up
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    let account_id = crate::api::find::account_id(&req.ctx, &raw_account).await?.ok_or(Fallback::NOT_FOUND)?;
     let is_show = rubric_id_opt.is_some();
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -809,7 +853,7 @@ async fn account_rubrics_page(
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Account(account_id), "enhanced_rubrics").await?;
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
-        (Some(raw), false) => Some(raw.parse().map_err(|_| Fallback("rubrics#show non-numeric id"))?),
+        (Some(raw), false) => Some(legacy_rubric_id(raw, "legacy rubrics#show not found")?),
         _ => None,
     };
 
@@ -915,12 +959,8 @@ async fn user_rubrics_page(
     facts_opt: Option<crate::rescue::RequestFacts>,
 ) -> Result<Response, Fallback> {
     let is_show = rubric_id_opt.is_some();
+    let target_uid = user_param(&req, &raw_user).await?;
     let shell = Shell::load(&req).await?;
-    let target_uid: i64 = if raw_user == "self" {
-        shell.user.id
-    } else {
-        raw_user.parse().map_err(|_| Fallback("non-numeric user id"))?
-    };
     let pool = req.ctx.app.db.default_pool();
     let Some(_target_user) = canvas_db::outcomes_rubrics_writes::find_user_basic(pool, target_uid).await? else {
         return Err(Fallback("user rubrics 404"));
@@ -934,7 +974,7 @@ async fn user_rubrics_page(
     let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
     let enhanced = flag_on_target(&fenv, &domain_root_t, "enhanced_rubrics").await?;
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
-        (Some(raw), false) => Some(raw.parse().map_err(|_| Fallback("user rubrics#show non-numeric id"))?),
+        (Some(raw), false) => Some(legacy_rubric_id(raw, "user rubrics#show not found")?),
         _ => None,
     };
 
@@ -2191,8 +2231,9 @@ async fn course_outcome_show_page(
     raw_course: String,
     raw_outcome: String,
 ) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
-    let outcome_id: i64 = raw_outcome.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let course_id = course_param(&req, &raw_course).await?;
+    // `@context.linked_learning_outcomes.find(params[:id])`
+    let outcome_id = crate::api::find::find_id(&raw_outcome)?;
     if req.params.get("sort").is_some() || req.params.get("page").is_some() {
         return Err(Fallback("outcomes#show sort/page"));
     }
@@ -2202,7 +2243,11 @@ async fn course_outcome_show_page(
         return Err(Fallback("outcomes#show unauthorized"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let Some(outcome) = writes::find_course_linked_outcome(pool, course_id, outcome_id).await? else {
+    let outcome = match outcome_id {
+        Some(id) => writes::find_course_linked_outcome(pool, course_id, id).await?,
+        None => None,
+    };
+    let Some(outcome) = outcome else {
         return Err(Fallback("outcomes#show not found"));
     };
     let alignments = writes::outcome_active_alignments_for_course(pool, outcome.id, course_id).await?;
@@ -2362,17 +2407,20 @@ async fn course_user_outcome_results_page(
     raw_course: String,
     raw_user: String,
 ) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
-    let user_id: i64 = raw_user.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let course_id = course_param(&req, &raw_course).await?;
+    // `@context.users.find(user_id)`
+    let user_id = crate::api::find::find_id(&raw_user)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage") {
         return Err(Fallback("outcomes#user_outcome_results unauthorized"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let Some((_, name_opt, short_opt)) =
-        writes::course_user_for_outcome_results(pool, course_id, user_id).await?
-    else {
+    let found = match user_id {
+        Some(id) => writes::course_user_for_outcome_results(pool, course_id, id).await?,
+        None => None,
+    };
+    let Some((user_id, name_opt, short_opt)) = found else {
         return Err(Fallback("outcomes#user_outcome_results user not found"));
     };
     let user_name = name_opt.unwrap_or_default();

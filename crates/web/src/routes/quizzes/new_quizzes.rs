@@ -124,8 +124,13 @@ async fn launch_page(
     if raw_course.contains('.') || raw_asg.contains('.') {
         return Err(Fallback("new_quizzes#launch format suffix"));
     }
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("new_quizzes non-numeric course_id"))?;
-    let aid: i64 = raw_asg.parse().map_err(|_| Fallback("new_quizzes non-numeric assignment_id"))?;
+    // `require_user` redirects to the login page before `require_context` looks the id up
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    // `require_context`: `api_find(Course.active, ..)`; `launch`: `@context.assignments.find(..)`
+    let cid = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
+    let aid = crate::api::find::find_id(&raw_asg)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, NQ_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -153,8 +158,11 @@ async fn launch_page(
         .await;
     }
 
-    let meta = canvas_db::modules_rows::assignments_basic_meta(pool, &[aid]).await?;
-    let Some(asg) = meta.get(&aid) else {
+    let meta = match aid {
+        Some(aid) => canvas_db::modules_rows::assignments_basic_meta(pool, &[aid]).await?,
+        None => Default::default(),
+    };
+    let Some(asg) = aid.and_then(|aid| meta.get(&aid)) else {
         return Err(Fallback("new_quizzes#launch assignment not found"));
     };
     if !asg.quiz_lti {
@@ -184,7 +192,11 @@ async fn course_banks_page(
     if raw_course.contains('.') {
         return Err(Fallback("new_quizzes#banks format suffix"));
     }
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("new_quizzes non-numeric course_id"))?;
+    // `require_user` redirects to the login page before `require_context` looks the id up
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    let cid = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, NQ_RIGHTS).await?;
     let native_enabled = flag_enabled_on(
@@ -219,7 +231,12 @@ async fn account_banks_page(
     if raw_account.contains('.') {
         return Err(Fallback("new_quizzes#banks format suffix"));
     }
-    let aid: i64 = raw_account.parse().map_err(|_| Fallback("new_quizzes non-numeric account_id"))?;
+    // `require_user` redirects to the login page before `require_context` looks the id up
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    // `require_context`: `api_find(Account.active, ..)`
+    let aid = crate::api::find::account_id(&req.ctx, &raw_account).await?.ok_or(Fallback::NOT_FOUND)?;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, aid, &["read"]).await?;
     let native_enabled = flag_enabled_on(

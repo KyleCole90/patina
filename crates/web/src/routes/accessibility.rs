@@ -13,7 +13,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch};
-use canvas_core::id::GlobalId;
 use canvas_db::accessibility_scans::{self as db, Filters, ResourceColumn, ResourceTable, Scan, Sort, SortKey};
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Kind, Lookup, Target};
@@ -141,7 +140,7 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
     }
 
     // require_context: `api_find(Course.active, params[:course_id])`
-    let id = GlobalId::parse(&x.course).ok_or(Fallback("api_find with a non-numeric id"))?;
+    let id = crate::api::find::course_id(call, &x.course).await?.ok_or(Fallback("course not found"))?;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let env = Env {
         pool,
@@ -150,7 +149,7 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
         domain_root_account_id: Some(ctx.domain_root_account.id),
         local: ctx.app.test_mode,
     };
-    let course = Target::load(&env, ContextRef::Course(id.0)).await?.ok_or(Fallback("course not found"))?;
+    let course = Target::load(&env, ContextRef::Course(id)).await?.ok_or(Fallback("course not found"))?;
     let Kind::Course { course: row } = &course.kind else {
         unreachable!("a course target")
     };
@@ -171,14 +170,14 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
     }
 
     // authorized_action(@context, @current_user, [:read, :update])
-    if !grants_any(&env, me, id.0, &["read", "update"], ctx.clock.now_naive()).await? {
+    if !grants_any(&env, me, id, &["read", "update"], ctx.clock.now_naive()).await? {
         return Err(Fallback("not authorized"));
     }
     let site_admin = match site_admin_id {
         Some(sa) => Target::load(&env, ContextRef::Account(sa)).await?,
         None => None,
     };
-    Ok(Checked { course: id.0, env, account, site_admin })
+    Ok(Checked { course: id, env, account, site_admin })
 }
 
 /// `course.grants_any_right?(user, *rights)`.
@@ -564,18 +563,14 @@ fn param_opt_str(p: Option<&Param>) -> Result<Option<String>, Fallback> {
     }
 }
 
-fn param_i64(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
+/// `find_resource`'s `context.<resources>.find(resource_id)`. Its
+/// `RecordNotFound` (an id `find` can't cast, or none) stays in Rails.
+fn resource_id(p: Option<&Param>) -> Result<i64, Fallback> {
     match p {
-        None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(s)) => {
-            if s.trim().is_empty() {
-                return Ok(None);
-            }
-            let id = GlobalId::parse(s).ok_or(Fallback("non-numeric accessibility id"))?;
-            Ok(Some(id.0))
-        }
-        Some(Param::Num(n)) => n.parse::<i64>().map(Some).map_err(|_| Fallback("non-numeric accessibility id")),
-        _ => Err(Fallback("non-numeric accessibility id")),
+        Some(Param::Str(s)) => crate::api::find::find_id(s)?.ok_or(Fallback("preview create resource not found")),
+        Some(Param::Num(n)) => n.parse::<i64>().map_err(|_| Fallback("non-integer accessibility id")),
+        None | Some(Param::Null) => Err(Fallback("preview create without content_id")),
+        _ => Err(Fallback("non-scalar accessibility id")),
     }
 }
 
@@ -586,8 +581,12 @@ async fn show_preview(call: Call, x: Extra) -> Outcome {
     let Some(raw_issue) = raw_issue else {
         return head(&x, StatusCode::BAD_REQUEST);
     };
-    let issue_id = GlobalId::parse(raw_issue).ok_or(Fallback("non-numeric issue_id"))?;
-    let Some(issue) = db::find_issue_by_id(c.env.pool, issue_id.0).await? else {
+    // `AccessibilityIssue.find(issue_id)`
+    let issue = match crate::api::find::find_id(raw_issue)? {
+        Some(id) => db::find_issue_by_id(c.env.pool, id).await?,
+        None => None,
+    };
+    let Some(issue) = issue else {
         return Err(Fallback("preview issue not found"));
     };
     let target = issue_resource(&issue)?;
@@ -630,21 +629,21 @@ async fn create_preview(call: Call, x: Extra) -> Outcome {
     let Some(content_type) = param_opt_str(call.params.value("content_type"))? else {
         return Err(Fallback("preview create without content_type"));
     };
-    let content_id = param_i64(call.params.value("content_id"))?;
+    let content_id = call.params.value("content_id");
     let path = param_opt_str(call.params.value("path"))?;
     let value = param_opt_str(call.params.value("value"))?;
 
     let res = match content_type.as_str() {
         "Page" => {
-            let id = content_id.ok_or(Fallback("preview create without content_id"))?;
+            let id = resource_id(content_id)?;
             db::load_wiki_page(c.env.pool, id, Some(c.course)).await?
         }
         "Assignment" => {
-            let id = content_id.ok_or(Fallback("preview create without content_id"))?;
+            let id = resource_id(content_id)?;
             db::load_assignment(c.env.pool, id, Some(c.course)).await?
         }
         "DiscussionTopic" | "Announcement" => {
-            let id = content_id.ok_or(Fallback("preview create without content_id"))?;
+            let id = resource_id(content_id)?;
             db::load_discussion_topic(c.env.pool, id, Some(c.course)).await?
         }
         "Syllabus" => db::load_syllabus(c.env.pool, c.course).await?,
@@ -695,8 +694,12 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
         return Err(Fallback("accessibility tab unauthorized"));
     }
 
-    let issue_id = GlobalId::parse(&raw_id).ok_or(Fallback("non-numeric issue id"))?;
-    let Some(issue) = db::find_course_issue(c.env.pool, c.course, issue_id.0).await? else {
+    // `@context.accessibility_issues.find(params[:id])`
+    let issue = match crate::api::find::find_id(&raw_id)? {
+        Some(id) => db::find_course_issue(c.env.pool, c.course, id).await?,
+        None => None,
+    };
+    let Some(issue) = issue else {
         return Err(Fallback("issue not found"));
     };
 
@@ -811,7 +814,9 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
         "self" => shell.root.id,
         "site_admin" => crate::site_admin::id(&req.ctx).await?,
         "default" => crate::site_admin::default_id(&req.ctx).await?,
-        raw => raw.parse::<i64>().map_err(|_| Fallback("non-numeric account id"))?,
+        raw if raw.contains('.') => return Err(Fallback("account id with a dot")),
+        // `get_context`: `api_find(Account.active, params[:account_id])`
+        raw => crate::api::find::account_id(&req.ctx, raw).await?.ok_or(Fallback::NOT_FOUND)?,
     };
     let ctx = AccountShell::load(&req, &shell, aid, &["read_course_list"]).await?;
     if !ctx.can("read_course_list") {
@@ -879,10 +884,11 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
         "self" => call.ctx.domain_root_account.id,
         "site_admin" => site_admin_id,
         "default" => crate::site_admin::default_id(&call.ctx).await?,
-        raw => {
-            let gid = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
-            gid.0
-        }
+        // `get_context`: `api_find(Account.active, params[:account_id])`
+        raw => match api::find::account_id(&call.ctx, raw).await? {
+            Some(id) => id,
+            None => return Ok(call.error(ApiError::NotFound)),
+        },
     };
     let Some(acct) = db::find_account(pool, aid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -937,11 +943,12 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
 
     let term_id = match call.params.get("enrollment_term_id") {
         Some(raw) => {
-            let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric enrollment_term_id"))?;
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard enrollment_term_id"));
-            }
-            let Some(tid) = db::find_enrollment_term_id(pool, root_id, gid.0).await? else {
+            // `api_find(@account.root_account.enrollment_terms, ..)`
+            let found = match api::find::plain_id(raw)? {
+                Some(id) => db::find_enrollment_term_id(pool, root_id, id).await?,
+                None => None,
+            };
+            let Some(tid) = found else {
                 return Ok(call.error(ApiError::NotFound));
             };
             Some(tid)

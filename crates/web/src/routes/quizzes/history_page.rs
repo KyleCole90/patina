@@ -19,7 +19,7 @@ use canvas_flags::{Env as FlagEnv, Target};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
 use super::show_page::redirect_with_flash;
 use super::common::{
     decode_yaml_json, eval_quiz_rights, load_submitted_attempts, parse_id,
@@ -1215,10 +1215,7 @@ async fn quizzes_history_page_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#history non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#history non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
     if req.params.get("viewing").is_some() {
         return Err(Fallback("quizzes#history ldb viewing param"));
     }

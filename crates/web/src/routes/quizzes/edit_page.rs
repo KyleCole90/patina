@@ -25,9 +25,9 @@ use canvas_policy::facts::Settings;
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, uncastable_id};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found};
 use super::common::{
-    QuizJsonOpts, decode_yaml_json, eval_quiz_rights, fmt_time, parse_id, quiz_visible_to_user,
+    QuizJsonOpts, decode_yaml_json, eval_quiz_rights, fmt_time, quiz_visible_to_user,
     serialize_quiz_json_parts,
 };
 use super::show_page::{
@@ -153,10 +153,7 @@ async fn quizzes_edit_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#edit non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Edit)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#edit non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, EDIT_RIGHTS).await?;

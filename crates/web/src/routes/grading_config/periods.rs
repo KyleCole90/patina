@@ -129,12 +129,12 @@ pub async fn course_index(call: &Call, ctx: &Context) -> Outcome {
 pub async fn course_show(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let Kind::Course(course) = &ctx.kind else { unreachable!("course route") };
     let pool = call.ctx.app.db.default_pool();
-    let id = api::paginate::ruby_to_i(raw_id);
-    if id.to_string() != raw_id {
-        return Err(Fallback("non-numeric grading period id"));
+    if raw_id.contains('.') {
+        return Err(Fallback("grading period id with a format"));
     }
     // `GradingPeriod.for(@context).find_by(id:)`, else a routing 404
-    let Some(p) = for_course(pool, course).await?.into_iter().find(|p| p.id == id) else {
+    let id = api::find::find_id(raw_id)?;
+    let Some(p) = for_course(pool, course).await?.into_iter().find(|p| Some(p.id) == id) else {
         return super::context::routing_not_found(call);
     };
     let mut perms = Perms::load(call, ctx).await?;

@@ -387,18 +387,15 @@ pub(crate) async fn load_course(
     call: &Call,
     raw_course_id: &str,
 ) -> Result<Result<CourseRow, Response>, Fallback> {
+    // logged out, Rails answers 401 or 403 by the course's visibility
+    if call.ctx.login.is_none() {
+        return Err(Fallback("logged-out course lookup"));
+    }
     let pool = call.ctx.app.db.default_pool();
-    let clean = strip_json_ext(raw_course_id);
-    let row = if let Some(sis) = clean.strip_prefix("sis_course_id:") {
-        db::find_course_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
-    } else if let Ok(id) = clean.parse::<i64>() {
-        if id <= 0 {
-            return Ok(Err(not_found(call)));
-        }
-        db::find_course_by_id(pool, id).await?
-    } else {
-        return Err(Fallback("non-numeric course_id"));
+    let Some(id) = crate::api::find::course_id(call, strip_json_ext(raw_course_id)).await? else {
+        return Ok(Err(not_found(call)));
     };
+    let row = db::find_course_by_id(pool, id).await?;
     match row {
         Some(c) if c.workflow_state != "deleted" => Ok(Ok(c)),
         _ => Ok(Err(not_found(call))),

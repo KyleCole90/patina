@@ -19,7 +19,7 @@ use canvas_serializers::locked_for::{LockInfo, lock_explanation};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
 use super::common::{
     BaseDates, CoursePerms, QuizJsonOpts, ResolvedDate, eval_quiz_rights, fmt_time, parse_id,
     quiz_visible_to_user, resolve_dates_visible_to, serialize_quiz_json_parts,
@@ -556,10 +556,7 @@ pub(super) async fn quizzes_show_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#show non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#show non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
 
     // Query params that mutate session or render special views -> fallback.
     if req.params.get("persist_headless").is_some()
@@ -2518,10 +2515,7 @@ async fn submission_versions_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "submission_versions non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("submission_versions non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
@@ -2749,10 +2743,9 @@ async fn submission_events_log_inner(
         return Box::pin(course_not_found(&req, &headers, Before::NoTab)).await;
     };
     // `require_quiz`, then `require_quiz_submission` (`self` is the caller's)
-    let (quiz_id, qs_id) = (parse_id(&raw_quiz)?, parse_id(&raw_sub)?);
-    if (quiz_id.is_none() && !uncastable_id(&raw_quiz)) || (qs_id.is_none() && (!uncastable_id(&raw_sub) || raw_sub == "self")) {
-        return Err(Fallback("quiz_submission_events#index non-numeric id"));
-    }
+    // `@quiz.quiz_submissions.where(id: id.to_i)`, or `where(user_id: @current_user)` for `self`
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
+    let qs_id = (raw_sub != "self").then(|| crate::api::paginate::ruby_to_i(&raw_sub));
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -2765,7 +2758,7 @@ async fn submission_events_log_inner(
     };
     let qs = match qs_id {
         Some(id) => qdb::find_quiz_submission(pool, Some(quiz.id), id, false).await?,
-        None => None,
+        None => qdb::find_quiz_submission_for_user(pool, quiz.id, shell.user.id, false).await?,
     };
     let Some(qs) = qs else {
         return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;

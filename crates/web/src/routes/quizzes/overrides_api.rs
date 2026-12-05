@@ -66,35 +66,15 @@ fn extract_quiz_ids(call: &Call) -> Result<Option<Vec<i64>>, Fallback> {
     let Some(qids_param) = first.get("quiz_ids") else {
         return Ok(None);
     };
-    let mut ids = Vec::new();
+    // `scope.where(id: quiz_ids) if quiz_ids.present?`: ids `where` can't cast match no row
+    let where_ids = |texts: Vec<&str>| texts.into_iter().filter_map(crate::api::find::where_id).collect();
     match qids_param {
-        Param::List(arr) => {
-            for v in arr {
-                if let Some(s) = v.text() {
-                    if let Ok(id) = s.trim().parse::<i64>() {
-                        ids.push(id);
-                    } else if !s.trim().is_empty() {
-                        return Err(Fallback("non-numeric quiz_ids in assignment_overrides"));
-                    }
-                }
-            }
-        }
-        other => {
-            if let Some(s) = other.text() {
-                if !s.trim().is_empty() {
-                    if let Ok(id) = s.trim().parse::<i64>() {
-                        ids.push(id);
-                    } else {
-                        return Err(Fallback("non-numeric quiz_id in assignment_overrides"));
-                    }
-                }
-            }
-        }
-    }
-    if ids.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ids))
+        Param::List(arr) if !arr.is_empty() => Ok(Some(where_ids(arr.iter().filter_map(|v| v.text()).collect()))),
+        Param::List(_) => Ok(None),
+        other => match other.text() {
+            Some(s) if !s.trim().is_empty() => Ok(Some(where_ids(vec![s]))),
+            _ => Ok(None),
+        },
     }
 }
 

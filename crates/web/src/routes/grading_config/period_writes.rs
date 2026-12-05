@@ -5,7 +5,6 @@
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use canvas_core::id::GlobalId;
 use canvas_db::grading_config_rows::{self as rows, Group, Period, PeriodsOf};
 use canvas_jobs::ruby;
 use chrono::{DateTime, NaiveDateTime, Timelike};
@@ -147,6 +146,14 @@ fn parse_utc(v: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     Err(Fallback("non-ISO8601 grading period date"))
 }
 
+/// `find(raw)`'s id ([`crate::api::find::find_id`]); a `.format` suffix still goes to Rails.
+fn find_param(raw: &str) -> Result<Option<i64>, Fallback> {
+    if raw.contains('.') {
+        return Err(Fallback("id with a format suffix"));
+    }
+    crate::api::find::find_id(raw)
+}
+
 fn parse_term_ids(call: &Call) -> Result<Vec<i64>, Fallback> {
     let Some(v) = call.params.value("enrollment_term_ids") else {
         return Ok(vec![]);
@@ -170,12 +177,12 @@ fn parse_term_ids(call: &Call) -> Result<Vec<i64>, Fallback> {
         if raw.trim().is_empty() {
             continue;
         }
-        let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric term id"))?;
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard term id"));
-        }
-        if !ids.contains(&gid.0) {
-            ids.push(gid.0);
+        // `@context.enrollment_terms.active.find(ids)`: an id on another shard
+        // matches no term ("enrollment term not found"); how `find` on an array
+        // casts the rest ("12abc") wasn't probed
+        let id = find_param(raw)?.ok_or(Fallback("enrollment term id find can't cast"))?;
+        if !ids.contains(&id) {
+            ids.push(id);
         }
     }
     Ok(ids)
@@ -237,9 +244,14 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     if !account.is_root() || !perms.grants(On::Account(account.id), "manage").await? {
         return Ok(render_json_unauthorized(call));
     }
-    let id = GlobalId::parse(raw_id).filter(|g| g.shard() == 0).ok_or(Fallback("non-numeric set id"))?.0;
+    // `GradingPeriodGroup.for(@context).find(params[:id])`
+    let id = find_param(raw_id)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(g) = rows::group_active(pool, id).await?.filter(|g| g.account_id == Some(account.id)) else {
+    let found = match id {
+        Some(id) => rows::group_active(pool, id).await?,
+        None => None,
+    };
+    let Some(g) = found.filter(|g| g.account_id == Some(account.id)) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(Param::Hash(set_map)) = call.params.value("grading_period_set") else {
@@ -297,9 +309,14 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     if !account.is_root() || !perms.grants(On::Account(account.id), "manage").await? {
         return Ok(render_json_unauthorized(call));
     }
-    let id = GlobalId::parse(raw_id).filter(|g| g.shard() == 0).ok_or(Fallback("non-numeric set id"))?.0;
+    // `GradingPeriodGroup.for(@context).find(params[:id])`
+    let id = find_param(raw_id)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(g) = rows::group_active(pool, id).await?.filter(|g| g.account_id == Some(account.id)) else {
+    let found = match id {
+        Some(id) => rows::group_active(pool, id).await?,
+        None => None,
+    };
+    let Some(g) = found.filter(|g| g.account_id == Some(account.id)) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let term_ids = rows::group_term_ids(pool, g.id).await?;
@@ -363,10 +380,10 @@ fn period_errors(
 
 /// Find an active period belonging directly to `ctx` (`inherit: false`).
 async fn find_own_period(pool: &canvas_db::PgPool, ctx: &Context, raw_id: &str) -> Result<Option<(Period, Group)>, Fallback> {
-    let id = crate::api::paginate::ruby_to_i(raw_id);
-    if id.to_string() != raw_id {
-        return Err(Fallback("non-numeric grading period id"));
-    }
+    // `GradingPeriod.for(@context, inherit: false).find_by(id: params[:id])`
+    let Some(id) = find_param(raw_id)? else {
+        return Ok(None);
+    };
     let of = match &ctx.kind {
         Kind::Course(c) => PeriodsOf::Course(c.id),
         Kind::Account(a) => PeriodsOf::Account(a.id),
@@ -509,9 +526,14 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
 
 /// `PATCH /api/v1/grading_period_sets/:set_id/grading_periods/batch_update`
 pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
-    let set_id = GlobalId::parse(raw_set_id).filter(|g| g.shard() == 0).ok_or(Fallback("non-numeric set id"))?.0;
+    // `GradingPeriodGroup.active.find(params.fetch(:set_id))`
+    let set_id = find_param(raw_set_id)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(g) = rows::group_active(pool, set_id).await? else {
+    let found = match set_id {
+        Some(id) => rows::group_active(pool, id).await?,
+        None => None,
+    };
+    let Some(g) = found else {
         return Ok(call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({ "message": "Page not found" }))));
     };
     let Some(account_id) = g.account_id else {
@@ -547,7 +569,9 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
         let pid = match m.get("id") {
             None | Some(Param::Null) => None,
             Some(Param::Str(s)) if s.trim().is_empty() => None,
-            Some(Param::Str(s)) => Some(GlobalId::parse(s).filter(|x| x.shard() == 0).ok_or(Fallback("non-numeric period id"))?.0),
+            // `grading_periods.active.find(period_params[:id])`: an id `find` can't
+            // cast is its `RecordNotFound`, as 0 (no period's id) is below
+            Some(Param::Str(s)) => Some(find_param(s)?.unwrap_or(0)),
             Some(Param::Num(n)) => Some(n.parse::<i64>().map_err(|_| Fallback("non-integer period id"))?),
             _ => return Err(Fallback("invalid period id")),
         };

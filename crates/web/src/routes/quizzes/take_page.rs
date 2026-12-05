@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use axum::extract::{Path, Request, State};
 use axum::http::header;
 use crate::routes::auth::session_cookie::SessionHash;
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, uncastable_id};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found};
 use super::common::{session_access_code, store_session_access_code};
 use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
@@ -516,11 +516,12 @@ async fn quizzes_take_post_action(
     };
     english_context(&call, &course).await?;
 
-    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
-        return Err(Fallback("quizzes#take POST non-numeric quiz_id"));
-    };
     let pool = call.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+    let quiz = match api::find::find_id(&raw_quiz_id)? {
+        Some(quiz_id) => qdb::find_course_quiz(pool, course.id, quiz_id).await?,
+        None => None,
+    };
+    let Some(quiz) = quiz else {
         return Err(Fallback("quizzes#take POST quiz not found"));
     };
     if quiz.workflow_state != "available" {
@@ -769,15 +770,11 @@ async fn quizzes_take_get_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#take non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#take non-numeric quiz_id"));
-    }
-    let req_question_id = match raw_question_id {
-        Some(ref s) => match parse_id(s)? {
-            Some(id) => Some(id),
-            None => return Err(Fallback("quizzes#take non-numeric question_id")),
-        },
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
+    // `submission.question(params[:question_id])`: `q[:id].to_i == id.to_i`
+    let req_question_id = match raw_question_id.as_deref().map(super::super::courses::strip_json) {
+        Some(s) if s.contains('.') => return Err(Fallback("quizzes#take question_id format suffix")),
+        Some(s) => Some(api::paginate::ruby_to_i(s)),
         None => None,
     };
 

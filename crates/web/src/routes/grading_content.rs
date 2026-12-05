@@ -178,7 +178,15 @@ async fn blank_submission(State(app): State<AppState>, Path(course): Path<String
 }
 
 async fn blank_submission_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric course id"))?;
+    if raw_course.contains('.') {
+        return Err(Fallback("blank_submission format suffix"));
+    }
+    // logged out, Rails redirects to the login page before the lookup
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    // `require_context`: `api_find(Course.active, ..)`, `RecordNotFound` the 404 page
+    let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();

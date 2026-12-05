@@ -1225,7 +1225,8 @@ async fn account_outcome_show_page(
     raw_outcome: String,
 ) -> Result<Response, Fallback> {
     let account_id = page::account_id_param(&req, &raw_account).await?;
-    let outcome_id: i64 = raw_outcome.parse().map_err(|_| Fallback("non-numeric id"))?;
+    // `@context.linked_learning_outcomes.find(params[:id])`
+    let outcome_id = api::find::find_id(&raw_outcome)?;
     if req.params.get("sort").is_some() || req.params.get("page").is_some() {
         return Err(Fallback("account outcomes#show sort/page"));
     }
@@ -1235,7 +1236,11 @@ async fn account_outcome_show_page(
         return Err(Fallback("account outcomes#show unauthorized"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let Some(outcome) = edb::find_linked_lo_in_context(pool, "Account", account_id, outcome_id).await? else {
+    let outcome = match outcome_id {
+        Some(id) => edb::find_linked_lo_in_context(pool, "Account", account_id, id).await?,
+        None => None,
+    };
+    let Some(outcome) = outcome else {
         return Err(Fallback("account outcomes#show not found"));
     };
     let alignments = edb::outcome_active_alignments_for_context(pool, outcome.id, "Account", account_id).await?;
@@ -1319,14 +1324,19 @@ async fn account_user_outcome_results_page(
     raw_user: String,
 ) -> Result<Response, Fallback> {
     let account_id = page::account_id_param(&req, &raw_account).await?;
-    let user_id: i64 = raw_user.parse().map_err(|_| Fallback("non-numeric id"))?;
+    // `@context.all_users.find(user_id)`
+    let user_id = api::find::find_id(&raw_user)?;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage") {
         return Err(Fallback("account user_outcome_results unauthorized"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let Some((_, name_opt)) = edb::find_account_user_for_outcome_results(pool, account_id, user_id).await? else {
+    let found = match user_id {
+        Some(id) => edb::find_account_user_for_outcome_results(pool, account_id, id).await?,
+        None => None,
+    };
+    let Some((user_id, name_opt)) = found else {
         return Err(Fallback("account user_outcome_results user not found"));
     };
     let user_name = name_opt.unwrap_or_default();
@@ -1377,12 +1387,8 @@ async fn user_outcomes_page(
     raw_user: String,
     facts: crate::rescue::RequestFacts,
 ) -> Result<Response, Fallback> {
+    let target_uid = super::html::user_param(&req, &raw_user).await?;
     let shell = Shell::load(&req).await?;
-    let target_uid: i64 = if raw_user == "self" {
-        shell.user.id
-    } else {
-        raw_user.parse().map_err(|_| Fallback("non-numeric user id"))?
-    };
     let pool = req.ctx.app.db.default_pool();
     if !writes::user_exists_by_id(pool, target_uid).await? {
         return Err(Fallback("user outcomes 404"));

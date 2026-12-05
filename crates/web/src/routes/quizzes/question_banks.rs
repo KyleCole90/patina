@@ -791,6 +791,16 @@ async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallb
     page::render(&req, &shell, page).await
 }
 
+/// `require_context`'s `api_find(Course.active, ..)` or `api_find(Account.active, ..)`:
+/// `None` is its `RecordNotFound`.
+async fn bank_context_id(req: &Req, kind: BankCtxKind, raw: &str) -> Result<Option<i64>, Fallback> {
+    match kind {
+        BankCtxKind::Course => api::find::course_id_in(&req.ctx, raw).await,
+        BankCtxKind::Account => api::find::account_id(&req.ctx, raw).await,
+        BankCtxKind::User => Err(Fallback("question_banks user context")),
+    }
+}
+
 async fn banks_index_html_inner(
     req: Req,
     headers: axum::http::HeaderMap,
@@ -803,9 +813,8 @@ async fn banks_index_html_inner(
     if kind == BankCtxKind::User {
         return user_banks_index_html(req, &raw_id).await;
     }
-    let Some(ctx_id) = parse_id(&raw_id)? else {
-        return Err(Fallback("question_banks#index non-numeric id"));
-    };
+    // Rails' 404 here has a different `new_math_equation_handling` flag context than ours
+    let ctx_id = bank_context_id(&req, kind, &raw_id).await?.ok_or(Fallback("question_banks#index context not found"))?;
     if req.params.get("include_bookmarked").is_some()
         || req.params.get("inherited").is_some()
         || req.params.get("managed").is_some()
@@ -1219,12 +1228,9 @@ async fn bank_show_html_inner(
     if req.params.get("fixup_quiz_math_questions") == Some("1") {
         return Err(Fallback("question_banks#show fixup_quiz_math_questions"));
     }
-    let Some(ctx_id) = parse_id(&raw_ctx_id)? else {
-        return Err(Fallback("question_banks#show non-numeric ctx_id"));
-    };
-    let Some(bank_id) = parse_id(&raw_bank_id)? else {
-        return Err(Fallback("question_banks#show non-numeric bank_id"));
-    };
+    let ctx_id = bank_context_id(&req, kind, &raw_ctx_id).await?.ok_or(Fallback("question_banks#show context not found"))?;
+    // `@context.assessment_question_banks.find(params[:id])`
+    let bank_id = api::find::find_id(&raw_bank_id)?;
 
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -1284,9 +1290,14 @@ async fn bank_show_html_inner(
         BankCtxKind::User => return Err(Fallback("question_banks#show user context")),
     };
 
-    let Some(bank) = qdb::find_assessment_question_bank(pool, bank_id).await? else {
+    let bank = match bank_id {
+        Some(id) => qdb::find_assessment_question_bank(pool, id).await?,
+        None => None,
+    };
+    let Some(bank) = bank else {
         return Err(Fallback("question_banks#show bank not found"));
     };
+    let bank_id = bank.id;
     if bank.workflow_state == "deleted"
         || bank.context_type.as_deref() != Some(kind.db_type())
         || bank.context_id != Some(ctx_id)
@@ -2097,9 +2108,8 @@ async fn bank_update_action(
         Some(Param::Hash(m)) => {
             let mut out = Vec::with_capacity(m.len());
             for (k, v) in m {
-                let Ok(oid) = k.trim().parse::<i64>() else {
-                    return Err(Fallback("question_banks#update non-numeric outcome id"));
-                };
+                // `where(id: alignments.keys.map(&:to_i))`
+                let oid = api::paginate::ruby_to_i(k);
                 // `mastery_score: mastery_score` assigned only when given (any string is)
                 let score = match v {
                     Param::Str(s) | Param::Num(s) if s.trim().is_empty() => Some(None),

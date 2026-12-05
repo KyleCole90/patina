@@ -13,8 +13,8 @@ use canvas_db::page_env_store as penv;
 use canvas_db::quizzes_store as qdb;
 use serde_json::{Map, Value, json};
 
-use super::common::{eval_quiz_rights, parse_id, quiz_visible_to_user};
-use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized, uncastable_id};
+use super::common::{eval_quiz_rights, quiz_visible_to_user};
+use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized};
 use super::history_page::{
     render_quiz_submission_results_html, results_visible_for_user, show_correct_answers_for_user,
 };
@@ -49,15 +49,21 @@ pub async fn lockdown_browser_required(
     Path((course_id, _quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| lockdown_browser_required_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| lockdown_browser_required_page(r, course_id, headers)).await
 }
 
-async fn lockdown_browser_required_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn lockdown_browser_required_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("lockdown_browser_required format suffix"));
     }
-    let Some(course_id) = parse_id(&raw_course)? else {
-        return Err(Fallback("lockdown_browser_required non-numeric course_id"));
+    // `require_context`: `api_find(Course.active, params[:course_id])`
+    let found = match crate::api::find::course_id_in(&req.ctx, &raw_course).await? {
+        Some(id) => canvas_db::nav_tabs::course(req.ctx.app.db.default_pool(), id).await?,
+        None => None,
+    };
+    let Some(course_id) = found.filter(|c| c.workflow_state != "deleted").map(|c| c.id) else {
+        return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
@@ -121,10 +127,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#read_only non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#read_only non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -319,10 +322,7 @@ async fn submission_html_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#submission_html non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quizzes#submission_html non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -437,10 +437,7 @@ async fn quiz_submissions_index_inner(
     let Some(course_id) = find_active_course(&req, &raw_course, "quiz_submissions#index non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
-    let quiz_id = parse_id(&raw_quiz)?;
-    if quiz_id.is_none() && !uncastable_id(&raw_quiz) {
-        return Err(Fallback("quiz_submissions#index non-numeric quiz_id"));
-    }
+    let quiz_id = crate::api::find::find_id(&raw_quiz)?;
     let shell = Shell::load(&req).await?;
     let _ctx = CourseShell::load_any_root(&req, &shell, course_id, &["read"]).await?;
     let pool = req.ctx.app.db.default_pool();

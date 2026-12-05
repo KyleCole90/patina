@@ -7,12 +7,26 @@ use canvas_db::grading_config_rows as rows;
 use canvas_flags::{Env as FlagEnv, Target};
 use serde_json::{Map, Value, json};
 
+use super::context::Which;
 use super::standards::DEFAULT_SCHEME;
 use crate::api::Fallback;
 use crate::page::{self, AccountShell, CourseShell, Crumb, Page, Req, Shell};
 
-fn id(raw: &str) -> Result<i64, Fallback> {
-    raw.parse().map_err(|_| Fallback("non-numeric id"))
+/// `require_context`'s `api_find(Course.active | Account.active, ..)`: its
+/// `RecordNotFound` is the 404 page.
+async fn context_id(req: &Req, which: Which, raw: &str) -> Result<i64, Fallback> {
+    if raw.contains('.') {
+        return Err(Fallback("context id with a dot"));
+    }
+    // logged out, Rails redirects to the login page before the lookup
+    if req.ctx.login.is_none() {
+        return Err(Fallback("page without a login"));
+    }
+    let id = match which {
+        Which::Course => crate::api::find::course_id_in(&req.ctx, raw).await?,
+        Which::Account => crate::api::find::account_id(&req.ctx, raw).await?,
+    };
+    id.ok_or(Fallback::NOT_FOUND)
 }
 
 fn default_scheme_pairs() -> Value {
@@ -21,7 +35,7 @@ fn default_scheme_pairs() -> Value {
 
 /// `GET /accounts/:account_id/grading_standards` (HTML).
 pub async fn account_grading_standards(mut req: Req, account: String) -> Result<Response, Fallback> {
-    let account = id(&account)?;
+    let account = context_id(&req, Which::Account, &account).await?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account, &["manage_grading_schemes"]).await?;
@@ -69,7 +83,7 @@ pub async fn account_grading_standards(mut req: Req, account: String) -> Result<
 
 /// `GET /courses/:course_id/grading_standards` (HTML).
 pub async fn course_grading_standards(mut req: Req, course: String) -> Result<Response, Fallback> {
-    let course_id = id(&course)?;
+    let course_id = context_id(&req, Which::Course, &course).await?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grading_schemes"]).await?;
@@ -116,7 +130,7 @@ pub async fn course_grading_standards(mut req: Req, course: String) -> Result<Re
 
 /// `GET /accounts/:account_id/grading_settings(/*path)` (HTML).
 pub async fn account_grading_settings(mut req: Req, account: String) -> Result<Response, Fallback> {
-    let account = id(&account)?;
+    let account = context_id(&req, Which::Account, &account).await?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account, &["read_as_admin"]).await?;

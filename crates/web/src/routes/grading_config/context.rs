@@ -5,7 +5,6 @@
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::grading_config_rows::{self as rows, Account, Course};
 use canvas_flags::{Env, Target};
 use canvas_policy::facts::Facts;
@@ -129,14 +128,21 @@ pub enum Which {
 /// `get_context` on `params[:course_id]` or `params[:account_id]`:
 /// `Ok(None)` is the `RecordNotFound` Rails answers 404 for.
 pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option<Context>, Fallback> {
-    let Some(id) = GlobalId::parse(raw) else {
-        return Err(Fallback("api_find with a non-numeric id"));
+    if raw.contains('.') {
+        return Err(Fallback("context id with a dot"));
+    }
+    let id = match which {
+        Which::Course => crate::api::find::course_id(call, raw).await?,
+        Which::Account => crate::api::find::account_id(&call.ctx, raw).await?,
+    };
+    let Some(id) = id else {
+        return Ok(None);
     };
     let pool = call.ctx.app.db.default_pool();
     let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
     match which {
         Which::Course => {
-            let Some(course) = rows::course(pool, id.0).await? else {
+            let Some(course) = rows::course(pool, id).await? else {
                 return Ok(None);
             };
             if course.workflow_state == "deleted" {
@@ -147,7 +153,7 @@ pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option
             Ok(Some(Context { kind: Kind::Course(course), chain }))
         }
         Which::Account => {
-            let chain = rows::account_chain(pool, id.0).await?;
+            let chain = rows::account_chain(pool, id).await?;
             let Some(account) = chain.first().cloned() else {
                 return Ok(None);
             };

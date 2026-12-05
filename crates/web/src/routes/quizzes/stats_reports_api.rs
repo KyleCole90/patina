@@ -1258,11 +1258,12 @@ async fn managed_quiz_data_action(
         Err(resp) => return Ok(resp),
     };
     english_context(&call, &course).await?;
-    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
-        return Err(Fallback("managed_quiz_data non-numeric quiz_id"));
-    };
     let pool = call.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+    let quiz = match crate::api::find::find_id(&raw_quiz_id)? {
+        Some(quiz_id) => qdb::find_course_quiz(pool, course.id, quiz_id).await?,
+        None => None,
+    };
+    let Some(quiz) = quiz else {
         return Err(Fallback("managed_quiz_data quiz not found"));
     };
     let me = call.ctx.login.as_ref().map(|l| l.user.id);

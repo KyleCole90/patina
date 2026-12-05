@@ -391,10 +391,12 @@ pub async fn api_read(call: &Call, ctx: &Context, id: Option<&str>) -> Outcome {
 
 /// `relation.find(params[:id])` over already-loaded rows.
 pub fn find_by_param(rows: Vec<Standard>, raw: &str) -> Result<Option<Standard>, Fallback> {
-    let id = crate::api::paginate::ruby_to_i(raw);
-    if id.to_string() != raw {
-        return Err(Fallback("non-numeric standard id"));
+    if raw.contains('.') {
+        return Err(Fallback("standard id with a format"));
     }
+    let Some(id) = crate::api::find::find_id(raw)? else {
+        return Ok(None);
+    };
     Ok(rows.into_iter().find(|s| s.id == id))
 }
 
@@ -496,11 +498,12 @@ async fn scheme_scope(r: &Render<'_, '_>, call: &Call, ctx: &Context, include_ar
     let Kind::Course(c) = &ctx.kind else {
         return Err(Fallback("assignment_id on an account"));
     };
-    let id = crate::api::paginate::ruby_to_i(raw);
-    if id.to_string() != raw {
-        return Err(Fallback("non-numeric assignment id"));
-    }
-    match rows::course_assignment(call.ctx.app.db.default_pool(), c.id, id).await? {
+    // `@context.assignments.find(params[:assignment_id])`
+    let found = match crate::api::find::find_id(raw)? {
+        Some(id) => rows::course_assignment(call.ctx.app.db.default_pool(), c.id, id).await?,
+        None => None,
+    };
+    match found {
         Some(a) => r.scope_for_assignment(&a, include_archived).await,
         None => Err(Fallback("assignment not found")),
     }

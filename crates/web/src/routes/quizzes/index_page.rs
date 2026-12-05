@@ -730,7 +730,11 @@ async fn quizzes_new_action(
     };
     let assignment_group_id = match call.params.get("assignment_group_id").map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(raw) => Some(raw.parse::<i64>().map_err(|_| Fallback("quizzes#new non-numeric assignment_group_id"))?),
+        // `quiz.assignment_group_id = params[..]`: ActiveModel's integer cast, `to_i`
+        Some(raw) => match crate::api::paginate::ruby_to_i(raw) {
+            i64::MIN | i64::MAX => return Err(Fallback("quizzes#new assignment_group_id past i64")),
+            n => Some(n),
+        },
     };
 
     let title = call
