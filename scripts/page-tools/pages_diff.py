@@ -8,7 +8,7 @@ each Rust response (served.py) and the rows each request wrote
 
 Usage: SLOT=3 TOOLS=1 pages_diff.py [case-substring...]
 """
-import json, os, re, subprocess, sys, urllib.error, urllib.request
+import json, os, re, subprocess, sys, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -20,6 +20,8 @@ import dbchanges as d
 
 SLOT = int(os.environ.get("SLOT", "3"))
 TOOLS = os.environ.get("TOOLS", "1")
+# PT_TZ=1: setup.rb's time zone fixture; its fixed timestamps stay unmasked
+PT_TZ = os.environ.get("PT_TZ", "0")
 RAILS_C = f"canvas-test-server-{SLOT}"
 RUST_C = f"canvas-rust-test-server-{SLOT}"
 os.environ.setdefault("CANVAS_RUST_SERVER_NAME", RUST_C)
@@ -50,7 +52,7 @@ OPENER = urllib.request.build_opener(NoRedirect)
 def setup(mode, side=""):
     with open(os.path.join(HERE, "setup.rb")) as f:
         out = subprocess.run(
-            ["docker", "exec", "-i", "-e", "DISABLE_SPRING=1", "-e", f"TOOLS={TOOLS}", "-e", f"MODE={mode}",
+            ["docker", "exec", "-i", "-e", "DISABLE_SPRING=1", "-e", f"TOOLS={TOOLS}", "-e", f"PT_TZ={PT_TZ}", "-e", f"MODE={mode}",
              "-e", f"SIDE={side}", RAILS_C, "bin/rails", "runner", "-"],
             stdin=f, capture_output=True, text=True,
         )
@@ -111,13 +113,22 @@ def env_diffs(a, b, path, depth=0):
     return [(path, a, b)]
 
 
+def mask_time(m):
+    """An ISO time as TIME. With PT_TZ only run-time stamps are masked, and
+    they keep their offset; the fixture's own times are years away."""
+    if PT_TZ != "1":
+        return "TIME"
+    year = int(m.group(0)[:4])
+    return "TIME" + m.group(2) if abs(year - time.gmtime().tm_year) <= 1 else m.group(0)
+
+
 def rename(text, names):
     """Each side's ids and email tags as shared names."""
     text = re.sub(r"-(rails|rust)@example", "-SIDE@example", text)
     # random per render: the preview iframe's `rand`, a file's signed sf_verifier
     text = re.sub(r"rand=\d+", "rand=RAND", text)
     text = re.sub(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*", "JWT", text)
-    text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", "TIME", text)
+    text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", mask_time, text)
     for i in sorted((i for i in names if isinstance(i, str)), key=len, reverse=True):
         text = text.replace(i, names[i])
     for i in sorted((i for i in names if isinstance(i, int) and i >= 1_000_000), key=lambda i: -len(str(i))):
@@ -317,7 +328,7 @@ def main():
                 i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
                 print("  rails:", x[max(0, i - 200):i + 200])
                 print("  rust: ", y[max(0, i - 200):i + 200])
-    print(f"\nTOOLS={TOOLS}: {same}/{total} identical, {served}/{total} served by Rust")
+    print(f"\nTOOLS={TOOLS} PT_TZ={PT_TZ}: {same}/{total} identical, {served}/{total} served by Rust")
     sys.exit(0 if same == total else 1)
 
 

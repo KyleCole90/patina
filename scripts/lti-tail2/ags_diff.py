@@ -22,6 +22,9 @@ cases = [
     ("create", "POST", L, {"scoreMaximum": 10, "label": "new li", "tag": "tg", "resourceId": "rid"}, "tok"),
     ("create dates", "POST", L, {"scoreMaximum": 4.5, "label": "dated", "startDateTime": "2026-12-01T10:00:00Z",
                                  "endDateTime": "2027-01-15T18:30:00Z"}, "tok"),
+    # 23:59 in Auckland and 05:59 in Denver: `infer_all_day` reads Time.zone
+    ("create end at a zone's 23:59", "POST", L, {"scoreMaximum": 2, "label": "all day?", "endDateTime": "2027-01-15T10:59:00Z"}, "tok"),
+    ("create end at UTC 23:59", "POST", L, {"scoreMaximum": 2, "label": "utc all day", "endDateTime": "2027-01-15T23:59:00Z"}, "tok"),
     ("create with resourceLinkId", "POST", L, lambda w: {"scoreMaximum": 3, "label": "on link", "resourceLinkId": w["rl"]}, "tok"),
     ("index gibberish token", "GET", L, None, "gibberish"),
     ("index wrong aud token", "GET", L, None, "aud"),

@@ -8,6 +8,8 @@ import json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse
 # CASES_DIR: another gate's cases.py (rust/scripts/fault-gate)
 sys.path.insert(0, os.environ.get("CASES_DIR") or __file__.rsplit("/", 1)[0])
 import cases as C
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from served import served_by
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
@@ -20,6 +22,10 @@ def seed():
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
     # the seed wipes the DB; Rails caches the default developer key and accounts
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
+    # a restarted container can come back on another address
+    global RAILS
+    ip = subprocess.check_output(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", RAILS_C], text=True).strip()
+    RAILS = f"http://{ip}:3000"
     for _ in range(100):
         try: urllib.request.urlopen(RAILS + "/health_check", timeout=5); break
         except Exception: time.sleep(2)
@@ -116,9 +122,7 @@ def full_rows():
             cols[1] = "BACKTRACE"
             line = "\t".join(cols)
             line = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "UUID", line)
-            # Mime::Type#hash and the hostname are per process; the session id
-            # (Rust's ctx.rs) is a known shared-layer difference, in the report
-            line = re.sub(r"session_id: [0-9a-f]{32}", "session_id: ", line)
+            # Mime::Type#hash and the hostname are per process
             line = re.sub(r"hash: -?\d+", "hash: H", line)
             line = re.sub(r"hostname: '?[0-9a-f]+'?", "hostname: X", line)
         # random per create: lti_context_id and other uuids
@@ -145,13 +149,16 @@ def compare(name, a, b, a2=None):
         i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
         probs.append(f"body\n   R: {x[max(0, i - 200):i + 300]}\n   S: {y[max(0, i - 200):i + 300]}")
     selfdiff = "" if a2 is None or (a2[0], norm_body(a2[1].get("content-type"), a2[2]), a2[1].get("location")) == (a[0], x, a[1].get("location")) else " (rails differs from itself)"
-    print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}]" + selfdiff)
+    print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}] [{served_by(b[1])}]" + selfdiff)
     for p in probs: print("   " + p)
     return not probs
 
 ok = total = 0
 s = seed()
 cases = C.SETS[caseset](s)
+# ONLY=a,b: just the cases whose name contains one of them
+if os.environ.get("ONLY"):
+    cases = [c for c in cases if any(w in c.name for w in os.environ["ONLY"].split(","))]
 snap = dump_db() if any(c.write for c in cases) else None
 dirty = False
 for c in cases:

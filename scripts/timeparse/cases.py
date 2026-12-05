@@ -128,3 +128,72 @@ def asg(s):
     return out
 
 SETS = {"cc": cc, "tt": tt, "feeds": feeds, "asg": asg}
+
+# --- wave 17 (timeparse-b): seed_w17.rb ---------------------------------
+import json as _json, os as _os, re as _re
+
+def _gql_doc():
+    src = open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "../../crates/web/src/routes/graphql/ops_wave10.rs")).read()
+    return _re.search(r'const DOC_CREATE_TOPIC_PLAIN: &str = r#"(.*?)"#;', src, _re.S).group(1)
+
+OV_TIMES = ["2026-03-08T02:30:00", "2026-03-01T00:00:00", "2026-03-01", "2026-03-08T07:00:00Z",
+            "Mar 8 2026 2am", "2026-03-01 00:00", "garbage", ""]
+WHO = [("tutc", "c_utc", "root"), ("tutc", "c_ny", "root"), ("tden", "c_utc", "root"), ("tak", "c_ny", "root"), ("t2", "c_den", "root2")]
+
+def w17(s):
+    out = []
+    for who, course, root in WHO:
+        h = {**JSON_H, "X-Canvas-Test-Domain-Root-Account": str(s[root])}
+        c, a1, a2 = s[course], s[course + "_a1"], s[course + "_a2"]
+        ovs = f"/api/v1/courses/{c}/assignments/{a1}/overrides"
+        for t in OV_TIMES:
+            out.append(Case(f"ov create due={t!r} {who} {course}", ovs, who, "POST", h,
+                            {"assignment_override[course_section_id]": str(s[course + "_dsec"]),
+                             "assignment_override[due_at]": t, "assignment_override[lock_at]": t}, True))
+            out.append(Case(f"ov update due={t!r} {who} {course}", f"{ovs}/{s[course + '_ov']}", who, "PUT", h,
+                            {"assignment_override[due_at]": t, "assignment_override[unlock_at]": t}, True))
+            out.append(Case(f"ov batch due={t!r} {who} {course}", f"/api/v1/courses/{c}/assignments/overrides", who, "PUT", h,
+                            {"assignment_overrides[][id]": str(s[course + "_ov"]), "assignment_overrides[][assignment_id]": str(a1),
+                             "assignment_overrides[][due_at]": t}, True))
+            out.append(Case(f"lod asg due={t!r} {who} {course}", f"/api/v1/courses/{c}/assignments/{a2}/date_details", who, "PUT", h,
+                            {"due_at": t, "lock_at": t}, True))
+            out.append(Case(f"lod page lock={t!r} {who} {course}", f"/api/v1/courses/{c}/pages/{s[course + '_page']}/date_details",
+                            who, "PUT", h, {"lock_at": t, "unlock_at": t}, True))
+            out.append(Case(f"web create due={t!r} {who} {course}", f"/courses/{c}/assignments", who, "POST", h,
+                            {"assignment[title]": "Web", "assignment[due_at]": t, "assignment[lock_at]": t,
+                             "assignment[submission_types]": "online_text_entry", "assignment[points_possible]": "2"}, True))
+        out.append(Case(f"lod asg unlock only {who} {course}", f"/api/v1/courses/{c}/assignments/{a2}/date_details", who, "PUT", h,
+                        {"unlock_at": "2026-03-01T00:00:00"}, True))
+        out.append(Case(f"gradebook csv {who} {course}", f"/courses/{c}/gradebook_csv", who, "POST", h, {}, True))
+        for lock in [None, "2026-05-01T04:00:00Z", "2026-05-01T00:00:00Z", "2026-05-01T06:00:00Z"]:
+            for delayed in [None, "2030-05-01T15:30:00Z"]:
+                var = {"contextId": str(c), "contextType": "Course", "title": "G", "message": "m", "published": True,
+                       "isAnnouncement": False, "lockAt": lock, "delayedPostAt": delayed}
+                out.append(Case(f"gql create lock={lock} delayed={delayed} {who} {course}", "/api/graphql", who, "POST",
+                                {**h, "Content-Type": "application/json"}, None, True,
+                                raw_body=_json.dumps({"operationName": "CreateDiscussionTopic", "variables": var, "query": _gql_doc()})))
+                if who == "tutc" and course != "c_den":
+                    out.append(Case(f"gql create student lock={lock} delayed={delayed} {course}", "/api/graphql", "stu", "POST",
+                                    {**h, "Content-Type": "application/json"}, None, True,
+                                    raw_body=_json.dumps({"operationName": "CreateDiscussionTopic", "variables": var, "query": _gql_doc()})))
+    h = {**JSON_H, "X-Canvas-Test-Domain-Root-Account": str(s["root"])}
+    c, a1 = s["c_ny"], s["c_ny_a1"]
+    for who in ["stu", None]:
+        out.append(Case(f"ov create {who}", f"/api/v1/courses/{c}/assignments/{a1}/overrides", who, "POST", h,
+                        {"assignment_override[course_section_id]": str(s["c_ny_dsec"]), "assignment_override[due_at]": "2026-03-01T00:00:00"}, True))
+        out.append(Case(f"lod asg {who}", f"/api/v1/courses/{c}/assignments/{s['c_ny_a2']}/date_details", who, "PUT", h,
+                        {"due_at": "2026-03-01T00:00:00"}, True))
+        out.append(Case(f"web create {who}", f"/courses/{c}/assignments", who, "POST", h, {"assignment[title]": "W"}, True))
+        out.append(Case(f"gradebook csv {who}", f"/courses/{c}/gradebook_csv", who, "POST", h, {}, True))
+    for course, root in [("c_utc", "root"), ("c_den", "root2")]:
+        hh = {"X-Canvas-Test-Domain-Root-Account": str(s[root])}
+        for who in [None, "stu", "tak"]:
+            out.append(Case(f"self enroll {who} {course}", f"/enroll/{s[course + '_code']}", who, "GET", hh))
+    # ErrorReport `session_id`: the request's log_session_id cookie, else none
+    base = f"/api/v1/accounts/{s['root']}/unconfirmed_communication_channels/confirm"
+    for cookie in [None, "log_session_id=0123456789abcdef0123456789abcdef"]:
+        hh = dict(h, **({"Cookie": cookie} if cookie else {}))
+        out.append(Case(f"error report cookie={bool(cookie)}", base, "admin", "POST", hh, {"after": "2026-13-45"}, True))
+    return out
+
+SETS["w17"] = w17

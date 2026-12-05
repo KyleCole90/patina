@@ -6,10 +6,14 @@
 # side's identical copy: a sub-account, courses in each, a course outside the
 # pages' chains, users, a group, and (TOOLS=1) tools on the sub-account, a
 # course, the other course and the group. Each side's requests hit its own copy.
+# PT_TZ=1 puts the root, the sub-account, courses and users in different
+# time zones and dates the content, so pages show times in Time.zone and
+# in the course's zone.
 require "json"
 Dir["/usr/src/app/spec/factories/*.rb"].each { |f| require f rescue nil }
 include Factories
 tools = ENV["TOOLS"] == "1"
+tz = ENV["PT_TZ"] == "1"
 a = Account.default
 t11 = lambda do |ctx, name, settings, **over|
   ctx.context_external_tools.create!({ name:, consumer_key: "key", shared_secret: "secret",
@@ -36,6 +40,7 @@ if ENV["MODE"] == "base"
   Rails.cache.clear; LocalCache.reset; MultiCache.reset; Setting.reset_cache!; Account.clear_special_account_cache!(force: true)
   a = Account.default
   a.manually_created_courses_account # Rails' dashboard makes it lazily, once
+  a.update!(default_time_zone: tz ? "America/Chicago" : nil)
   # horizon courses need the account's setting (both sides' horizon course)
   a.enable_feature!(:horizon_course_setting)
   # made lazily by the first outcomes or rubrics page: make it now, so
@@ -109,13 +114,15 @@ if ENV["MODE"] == "base"
   puts JSON.generate({ a: a.id, tools: ContextExternalTool.order(:id).map { |t| [t.id, t.name, t.workflow_state, t.lti_version] } })
 else
   side = ENV.fetch("SIDE")
-  sub = a.sub_accounts.create!(name: "Sub Account")
-  c = a.courses.create!(name: "Root Course", workflow_state: "available")
+  sub = a.sub_accounts.create!(name: "Sub Account", default_time_zone: tz ? "Pacific/Honolulu" : nil)
+  c = a.courses.create!(name: "Root Course", workflow_state: "available", time_zone: tz ? "America/New_York" : nil)
   c2 = sub.courses.create!(name: "Sub Course", workflow_state: "available")
   c3 = a.courses.create!(name: "Other Course", workflow_state: "available")
+  zones = { "pt_teacher" => "Mountain Time (US & Canada)", "pt_student" => "Auckland", "pt_ta" => "Europe/London",
+            "pt_subadmin" => "Asia/Tokyo" }
   user = lambda do |name, login|
     login = "#{login}-#{side}@example.com"
-    u = User.create!(name:, workflow_state: "registered")
+    u = User.create!(name:, workflow_state: "registered", time_zone: (zones[name] if tz))
     u.communication_channels.create!(path: login, path_type: "email", workflow_state: "active")
     [u, u.pseudonyms.create!(unique_id: login, account: a)]
   end
@@ -129,7 +136,7 @@ else
   observer, op = user.call("pt_observer", "pto")
   # an empty course (modules home with no modules), a horizon course and a
   # K-5 subject course in a K-5 sub-account
-  c4 = a.courses.create!(name: "Empty Course", workflow_state: "available", default_view: "modules")
+  c4 = a.courses.create!(name: "Empty Course", workflow_state: "available", default_view: "modules", time_zone: tz ? "Asia/Kolkata" : nil)
   c5 = a.courses.create!(name: "Horizon Course", workflow_state: "available", horizon_course: true)
   k5 = a.sub_accounts.create!(name: "K5 Sub")
   k5.settings[:enable_as_k5_account] = { value: true }
@@ -144,14 +151,24 @@ else
     course.enroll_user(observer, "ObserverEnrollment", associated_user_id: student.id, enrollment_state: "active")
   end
   [c, c2, c3, c4, c5, c6, sub, k5].each(&:root_outcome_group)
-  asg = c.assignments.create!(title: "PT Assignment", points_possible: 10, workflow_state: "published")
-  c.context_modules.create!(name: "PT Module")
-  c.wiki_pages.create!(title: "PT Page", body: "hi")
-  quiz = c.quizzes.create!(title: "PT Quiz", quiz_type: "assignment")
+  # PT_TZ: times that fall on another day, or at a half hour, in some zones
+  at = ->(*t) { Time.utc(*t) if tz }
+  asg = c.assignments.create!(title: "PT Assignment", points_possible: 10, workflow_state: "published",
+                              due_at: at.call(2030, 3, 10, 4, 30), unlock_at: at.call(2030, 3, 1, 23), lock_at: at.call(2030, 3, 20, 5, 59))
+  if tz
+    c.update!(start_at: Time.utc(2030, 1, 6, 3), conclude_at: Time.utc(2030, 6, 1, 4, 30))
+    c.assignments.create!(title: "PT Midnight", points_possible: 1, workflow_state: "published", due_at: Time.utc(2030, 3, 12, 4, 59, 59))
+    c.default_section.update!(start_at: Time.utc(2030, 1, 7, 2), end_at: Time.utc(2030, 5, 30, 22))
+    c.calendar_events.create!(title: "PT All Day", start_at: Time.utc(2030, 1, 3), end_at: Time.utc(2030, 1, 3), all_day: true)
+  end
+  c.context_modules.create!(name: "PT Module", unlock_at: at.call(2030, 2, 2, 5, 30))
+  c.wiki_pages.create!(title: "PT Page", body: "hi", todo_date: at.call(2030, 2, 3, 1))
+  quiz = c.quizzes.create!(title: "PT Quiz", quiz_type: "assignment", due_at: at.call(2030, 3, 11, 0, 15),
+                           unlock_at: at.call(2030, 2, 1, 6), lock_at: at.call(2030, 4, 1, 3, 45))
   quiz.quiz_questions.create!(question_data: { question_name: "Q1", question_type: "essay_question", question_text: "why?", points_possible: 1 })
   quiz.generate_quiz_data
   quiz.publish!
-  topic = c.discussion_topics.create!(title: "PT Topic", message: "hi", user: teacher)
+  topic = c.discussion_topics.create!(title: "PT Topic", message: "hi", user: teacher, lock_at: at.call(2030, 4, 2, 4))
   c.announcements.create!(title: "PT Announcement", message: "hello", user: teacher)
   data = StringIO.new("hello")
   data.define_singleton_method(:original_filename) { "pt.txt" }
