@@ -342,9 +342,7 @@ fn outcomes_index_content(locale: &str, improved: bool, mastery_scales: bool) ->
 /// `require_context`'s `api_find(Course.active, params[:course_id])`; its
 /// `RecordNotFound` is the 404 page with no context.
 pub(super) async fn course_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
-    if raw.contains('.') {
-        return Err(Fallback("course id format suffix"));
-    }
+    crate::api::format::segment(raw)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));
@@ -353,11 +351,10 @@ pub(super) async fn course_param(req: &Req, raw: &str) -> Result<i64, Fallback> 
 }
 
 /// `require_context`'s `api_find(User.active, params[:user_id])` (`self` is the
-/// viewer); its `RecordNotFound` is the 404 page with no context.
+/// viewer); its `RecordNotFound` is the 404 page with no context. Every
+/// caller's `:user_id` comes before another segment.
 pub(super) async fn user_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
-    if raw.contains('.') {
-        return Err(Fallback("user id format suffix"));
-    }
+    crate::api::format::segment(raw)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));
@@ -710,6 +707,11 @@ async fn course_rubrics_page(
     raw_course: String,
     rubric_id_opt: Option<String>,
 ) -> Result<Response, Fallback> {
+    crate::api::format::segment(&raw_course)?;
+    let rubric_id_opt = match rubric_id_opt {
+        Some(r) => Some(crate::api::format::html_id(&r, "rubrics#show non-html format suffix")?.to_string()),
+        None => None,
+    };
     let course_id = course_param(&req, &raw_course).await?;
     let is_show = rubric_id_opt.is_some();
     req.ctx.localized = true;
@@ -837,9 +839,11 @@ async fn account_rubrics_page(
     raw_account: String,
     rubric_id_opt: Option<String>,
 ) -> Result<Response, Fallback> {
-    if raw_account.contains('.') {
-        return Err(Fallback("account id format suffix"));
-    }
+    crate::api::format::segment(&raw_account)?;
+    let rubric_id_opt = match rubric_id_opt {
+        Some(r) => Some(crate::api::format::html_id(&r, "rubrics#show non-html format suffix")?.to_string()),
+        None => None,
+    };
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));
@@ -960,6 +964,11 @@ async fn user_rubrics_page(
     rubric_id_opt: Option<String>,
     facts_opt: Option<crate::rescue::RequestFacts>,
 ) -> Result<Response, Fallback> {
+    crate::api::format::segment(&raw_user)?;
+    let rubric_id_opt = match rubric_id_opt {
+        Some(r) => Some(crate::api::format::html_id(&r, "rubrics#show non-html format suffix")?.to_string()),
+        None => None,
+    };
     let is_show = rubric_id_opt.is_some();
     let target_uid = user_param(&req, &raw_user).await?;
     let shell = Shell::load(&req).await?;
@@ -2412,9 +2421,11 @@ async fn course_user_outcome_results_page(
     raw_user: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
+    crate::api::format::segment(&raw_course)?;
+    let raw_user = crate::api::format::html_id(&raw_user, "outcomes#user_outcome_results non-html format suffix")?;
     let course_id = course_param(&req, &raw_course).await?;
     // `@context.users.find(user_id)`
-    let user_id = crate::api::find::find_id(&raw_user)?;
+    let user_id = crate::api::find::find_id(raw_user)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();

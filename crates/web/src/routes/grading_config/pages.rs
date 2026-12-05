@@ -15,9 +15,8 @@ use crate::page::{self, AccountShell, CourseShell, Crumb, Page, Req, Shell};
 /// `require_context`'s `api_find(Course.active | Account.active, ..)`: its
 /// `RecordNotFound` is the 404 page.
 async fn context_id(req: &Req, which: Which, raw: &str) -> Result<i64, Fallback> {
-    if raw.contains('.') {
-        return Err(Fallback("context id with a dot"));
-    }
+    // page routes only: a dot is Rails' routing 404
+    crate::api::format::segment(raw)?;
     // logged out, Rails redirects to the login page before the lookup
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));

@@ -128,8 +128,12 @@ pub enum Which {
 /// `get_context` on `params[:course_id]` or `params[:account_id]`:
 /// `Ok(None)` is the `RecordNotFound` Rails answers 404 for.
 pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option<Context>, Fallback> {
-    if raw.contains('.') {
-        return Err(Fallback("context id with a dot"));
+    if !call.ctx.api {
+        // a page route's segment: a dot is Rails' routing 404
+        crate::api::format::segment(raw)?;
+    } else if raw.contains('.') {
+        // `ApiRouteSet::ID_REGEX` keeps it in the id `api_find` reads
+        return Err(Fallback("api context id with a dot"));
     }
     let id = match which {
         Which::Course => crate::api::find::course_id(call, raw).await?,

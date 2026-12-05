@@ -807,6 +807,7 @@ async fn account_accessibility_html(
 }
 
 async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
+    crate::api::format::segment(&raw_account)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -814,7 +815,6 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
         "self" => shell.root.id,
         "site_admin" => crate::site_admin::id(&req.ctx).await?,
         "default" => crate::site_admin::default_id(&req.ctx).await?,
-        raw if raw.contains('.') => return Err(Fallback("account id with a dot")),
         // `get_context`: `api_find(Account.active, params[:account_id])`
         raw => crate::api::find::account_id(&req.ctx, raw).await?.ok_or(Fallback::NOT_FOUND)?,
     };

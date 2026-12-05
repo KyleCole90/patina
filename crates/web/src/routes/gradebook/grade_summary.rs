@@ -51,6 +51,9 @@ pub async fn grade_summary_index(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    if crate::api::format::segment(&course_id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         handle_grade_summary(req, headers, course_id, None)
@@ -63,6 +66,16 @@ pub async fn grade_summary_show(
     Path((course_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    // the format is routed before `require_user`: `3.xml` logged out is a 401
+    let user_id = match crate::api::format::segment(&course_id)
+        .and_then(|_| crate::api::format::html_id(&user_id, "gradebooks#grade_summary non-html format suffix"))
+    {
+        Ok(id) => id.to_string(),
+        Err(f) => {
+            let (parts, body) = req.into_parts();
+            return crate::proxy::forward_parts(&app, parts, body, f.0).await;
+        }
+    };
     let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
         handle_grade_summary(req, headers, course_id, Some(user_id))
@@ -541,9 +554,6 @@ async fn handle_grade_summary(
     raw_course_id: String,
     raw_user_id: Option<String>,
 ) -> Result<Response, Fallback> {
-    if raw_course_id.contains('.') || raw_user_id.as_deref().is_some_and(|u| u.contains('.')) {
-        return Err(Fallback("gradebooks#grade_summary format suffix"));
-    }
     let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),

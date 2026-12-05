@@ -72,6 +72,9 @@ pub async fn gradebook_show(
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
+    if crate::api::format::segment(&course_id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_gradebook_show(req, course_id, headers)).await
 }
 
@@ -329,9 +332,6 @@ async fn handle_gradebook_show(
     raw_course_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course_id.contains('.') {
-        return Err(Fallback("gradebooks#show format suffix"));
-    }
     let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),
@@ -1775,15 +1775,15 @@ pub async fn gradebook_history_page(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    if crate::api::format::segment(&course_id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_gradebook_history_page(req, course_id, headers))
     .await
 }
 
 async fn handle_gradebook_history_page(mut req: Req, raw_course_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_course_id.contains('.') {
-        return Err(Fallback("gradebooks#history format suffix"));
-    }
     let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),
@@ -1856,6 +1856,9 @@ pub async fn gradebook_uploads_new(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    if crate::api::format::segment(&course_id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     let headers = req.headers().clone();
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| handle_gradebook_uploads_new(req, course_id, headers)).await
 }
@@ -1865,9 +1868,6 @@ async fn handle_gradebook_uploads_new(
     raw_course_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course_id.contains('.') {
-        return Err(Fallback("gradebook_uploads#new format suffix"));
-    }
     let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),

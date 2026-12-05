@@ -1192,9 +1192,7 @@ async fn course_new_inner(
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("wiki_pages#new format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let cid = parse_id(&raw_course)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;

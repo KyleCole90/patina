@@ -550,9 +550,8 @@ pub(super) async fn quizzes_show_inner(
     raw_quiz: String,
     mode: ShowMode,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#show format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    let raw_quiz = crate::api::format::html_id(&raw_quiz, "quizzes#show non-html format suffix")?.to_string();
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#show non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -2516,9 +2515,8 @@ async fn submission_versions_inner(
     raw_quiz: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("submission_versions format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     if req.params.get("preview").is_some() {
         return Err(Fallback("submission_versions preview"));
     }
@@ -2746,9 +2744,9 @@ async fn submission_events_log_inner(
     raw_sub: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') || raw_sub.contains('.') {
-        return Err(Fallback("quiz_submission_events#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
+    crate::api::format::segment(&raw_sub)?;
     let Some(course_id) = find_active_course(&req, &raw_course, "quiz_submission_events#index non-numeric id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::NoTab)).await;
     };

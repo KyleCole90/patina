@@ -171,12 +171,27 @@ async fn sections_web_show(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if crate::api::format::segment(&course).is_err() || crate::api::format::split(&id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     if !wants_json(&req) {
         let headers = req.headers().clone();
         return crate::page::serve(app, req, move |r| sections::web_show_html(r, course, id, headers)).await;
     }
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| sections::api_show(call, Some(course), id, lang)).await
+    let xhr = req.headers().get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    web_api::serve(app, req, move |call| async move {
+        // `require_user`'s 401 halts before `cache_buster` runs
+        let buster = !xhr && call.ctx.login.is_some();
+        let mut res = super::courses::non_api_json(sections::api_show(call, Some(course), id, lang).await)?;
+        if buster {
+            // `cache_buster`, which the `/api/v1` route skips
+            res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        }
+        Ok(res)
+    })
+    .await
 }
 
 async fn sections_web_method_override(
@@ -293,6 +308,9 @@ async fn terms_api_index(State(app): State<AppState>, Path(account): Path<String
 }
 
 async fn terms_web_index(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+    if crate::api::format::segment(&account).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     if !wants_json(&req) {
         return crate::page::serve(app, req, move |r| terms::web_index_html(r, account)).await;
     }

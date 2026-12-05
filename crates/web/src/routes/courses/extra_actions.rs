@@ -54,15 +54,28 @@ pub async fn course_statistics(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    if course_id.ends_with(".json") {
-        let lang = accept_language(&req);
-        return api::serve(app, req, move |call| {
-            course_statistics_json_action(call, course_id, lang)
-        })
-        .await;
-    }
     let headers = req.headers().clone();
     page::serve(app, req, move |r| course_statistics_page(r, course_id, headers)).await
+}
+
+/// `GET /courses/:id/statistics.json`.
+pub async fn course_statistics_json(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let xhr = req.headers().get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    api::serve(app, req, move |call| async move {
+        // `require_user`'s 401 halts before `cache_buster` runs
+        let buster = !xhr && call.ctx.login.is_some();
+        let mut res = super::non_api_json(course_statistics_json_action(call, course_id, lang).await)?;
+        if buster {
+            super::w16_b2::apply_cache_buster(&mut res, false);
+        }
+        Ok(res)
+    })
+    .await
 }
 
 pub async fn course_copy_get(
@@ -315,6 +328,7 @@ async fn course_statistics_json_action(
     raw_course: String,
     lang: Option<String>,
 ) -> Outcome {
+    crate::api::format::segment(&raw_course)?;
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -342,9 +356,7 @@ async fn course_statistics_json_action(
 }
 
 async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("statistics format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
@@ -544,9 +556,7 @@ fn format_size_mb(bytes: i64) -> String {
 // ============================================================================
 
 async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("courses#copy format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
@@ -1298,9 +1308,8 @@ async fn roster_user_page(
     raw_id: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_id.contains('.') {
-        return Err(Fallback("roster_user format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    let raw_id = crate::api::format::html_id(&raw_id, "roster_user non-html format suffix")?.to_string();
     let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
@@ -2200,9 +2209,7 @@ async fn enrollment_invitation_action(
 
 
 async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("group user_services format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();

@@ -620,9 +620,7 @@ async fn group_announcements_index_inner(
     raw_group: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("announcements#index format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
     let group_id = parse_local_id(&raw_group, "group_id")?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
@@ -745,9 +743,7 @@ async fn course_announcements_index_inner(
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("announcements#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let course_id = parse_local_id(&raw_course, "course_id")?;
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
@@ -1002,9 +998,7 @@ async fn group_topics_index_inner(
     raw_group: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("discussion_topics#index format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
     if req.params.has("only_announcements")
         || req.params.has("search_term")
         || req.params.has("filter_by")
@@ -1323,9 +1317,7 @@ async fn course_topics_index_inner(
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("discussion_topics#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     if req.params.has("only_announcements")
         || req.params.has("root_discussion_topic_id")
         || req.params.has("search_term")
@@ -1711,6 +1703,10 @@ pub(crate) async fn course_topic_show_extras(
     Path((course, id, extras)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
+    // `discussion_topics/:id/*extras`: a dot in `:id` matches no route
+    if crate::api::format::segment(&course).is_err() || crate::api::format::segment(&id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     if wants_non_html(&req) || extras.contains('.') {
         return page::serve(app, req, |_| async {
             Err(Fallback("discussion_topics#show extras non-html"))
@@ -1744,6 +1740,10 @@ pub(crate) async fn group_topic_show_extras(
     Path((group, id, extras)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
+    // `discussion_topics/:id/*extras`: a dot in `:id` matches no route
+    if crate::api::format::segment(&group).is_err() || crate::api::format::segment(&id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     if wants_non_html(&req) || extras.contains('.') {
         return page::serve(app, req, |_| async {
             Err(Fallback("discussion_topics#show extras non-html"))
@@ -1825,9 +1825,8 @@ async fn course_topic_show_inner(
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_id.contains('.') {
-        return Err(Fallback("discussion_topics#show format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    let raw_id = crate::api::format::html_id(&raw_id, "discussion_topics#show non-html format suffix")?.to_string();
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;

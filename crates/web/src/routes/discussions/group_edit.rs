@@ -66,8 +66,9 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     raw_id: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') || raw_id.as_deref().is_some_and(|s| s.contains('.')) {
-        return Err(Fallback("discussion_topics#edit format suffix"));
+    crate::api::format::segment(&raw_group)?;
+    if let Some(id) = &raw_id {
+        crate::api::format::segment(id)?;
     }
     if req.params.get("embed") == Some("true") {
         return Err(Fallback("discussion_topics#edit group mobile_embed"));

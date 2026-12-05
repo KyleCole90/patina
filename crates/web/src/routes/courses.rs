@@ -275,6 +275,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(extra_actions::course_statistics)),
         )
         .route(
+            "/courses/{course_id}/statistics.json",
+            ported(get(extra_actions::course_statistics_json)),
+        )
+        .route(
             "/courses/{course_id}/copy",
             ported(
                 get(extra_actions::course_copy_get).post(extra_actions::course_copy_post),
@@ -631,6 +635,24 @@ pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
         None => Ok(Some(call.error(ApiError::Unauthenticated))),
         Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
+    }
+}
+
+/// An API action's answer on its non-`/api` `.json` route:
+/// `render_json_unauthorized` adds `WWW-Authenticate` only
+/// `if api_request?`, and `RecordNotFound` is the HTML 404 page, which
+/// Rails renders without the head scripts a `.json` path drops (a read,
+/// so Rails answers it).
+pub(crate) fn non_api_json(out: Outcome) -> Outcome {
+    const NOT_FOUND: Fallback = Fallback("RecordNotFound page on a .json route");
+    match out {
+        Err(f) if f.0 == Fallback::NOT_FOUND.0 => Err(NOT_FOUND),
+        Ok(res) if res.status() == axum::http::StatusCode::NOT_FOUND => Err(NOT_FOUND),
+        Ok(mut res) => {
+            res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
+            Ok(res)
+        }
+        err => err,
     }
 }
 

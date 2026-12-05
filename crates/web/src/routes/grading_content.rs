@@ -178,9 +178,7 @@ async fn blank_submission(State(app): State<AppState>, Path(course): Path<String
 }
 
 async fn blank_submission_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("blank_submission format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     // logged out, Rails redirects to the login page before the lookup
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));

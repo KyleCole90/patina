@@ -754,9 +754,13 @@ async fn quizzes_take_get_inner(
     raw_quiz: String,
     raw_question_id: Option<String>,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#take format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
+    // `take/questions/:question_id(.:format)`
+    let raw_question_id = match raw_question_id {
+        Some(q) => Some(crate::api::format::html_id(&q, "quizzes#take question_id non-html format suffix")?.to_string()),
+        None => None,
+    };
     let preview_param = req.params.get("preview").is_some();
     if req.params.get("force_user").is_some()
         || req.params.get("refresh_ldb").is_some()
@@ -772,11 +776,7 @@ async fn quizzes_take_get_inner(
     };
     let quiz_id = crate::api::find::find_id(&raw_quiz)?;
     // `submission.question(params[:question_id])`: `q[:id].to_i == id.to_i`
-    let req_question_id = match raw_question_id.as_deref().map(super::super::courses::strip_json) {
-        Some(s) if s.contains('.') => return Err(Fallback("quizzes#take question_id format suffix")),
-        Some(s) => Some(api::paginate::ruby_to_i(s)),
-        None => None,
-    };
+    let req_question_id = raw_question_id.as_deref().map(api::paginate::ruby_to_i);
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, TAKE_RIGHTS).await?;

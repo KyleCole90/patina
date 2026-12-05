@@ -163,8 +163,9 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     raw_id: Option<String>,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_id.as_deref().is_some_and(|s| s.contains('.')) {
-        return Err(Fallback("discussion_topics#edit format suffix"));
+    crate::api::format::segment(&raw_course)?;
+    if let Some(id) = &raw_id {
+        crate::api::format::segment(id)?;
     }
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;

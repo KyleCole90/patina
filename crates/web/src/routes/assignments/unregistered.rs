@@ -145,7 +145,12 @@ pub async fn no_context_show(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| format!("/assignments/{raw_id}"));
     let req = Request::from_parts(parts, body);
-    let wants_html = request_wants_html(&req);
+    // `/assignments/:id(.:format)`: the suffix decides the format before Accept
+    let wants_html = match api::format::split(&raw_id) {
+        Ok((_, api::format::Format::Html)) => true,
+        Ok((_, api::format::Format::Other(_))) => false,
+        _ => request_wants_html(&req),
+    };
     let lang = accept_language(&req);
     if !wants_html {
         return api::serve_json(app, req, move |call| {
@@ -1252,26 +1257,39 @@ async fn no_context_show_non_html(
     fullpath: String,
     lang: Option<String>,
 ) -> Outcome {
+    let suffix = api::format::split(&raw_id)?.1;
     if call.ctx.login.is_none() {
         english(&call, lang.as_deref()).await?;
         return login_redirect_store_location(&call, &headers, &fullpath);
     }
-    let fmt = if raw_id.ends_with(".json")
-        || headers
+    // `render body: "endpoint does not support #{request.format.symbol}"`
+    let fmt = match suffix {
+        api::format::Format::Other(ext) => api::format::mime_symbol(ext),
+        _ if headers
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("application/json"))
-    {
-        "json"
-    } else {
-        return Err(Fallback("assignments#show non-html format"));
+            .is_some_and(|a| a.contains("application/json")) =>
+        {
+            "json"
+        }
+        _ => return Err(Fallback("assignments#show non-html format")),
     };
-    let mut res = (StatusCode::BAD_REQUEST, format!("endpoint does not support {fmt}")).into_response();
+    let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    Ok(unsupported_format(fmt, xhr))
+}
+
+/// `assignments#show`'s `render body: "endpoint does not support #{request.format.symbol}", status: :bad_request`.
+/// `cache_buster` set `no-store` before it, except on an XHR.
+pub(super) fn unsupported_format(symbol: &str, xhr: bool) -> Response {
+    let mut res = (StatusCode::BAD_REQUEST, format!("endpoint does not support {symbol}")).into_response();
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(res)
+    if !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    res
 }
 
 async fn no_context_show_action(
@@ -1282,6 +1300,7 @@ async fn no_context_show_action(
     facts: crate::rescue::RequestFacts,
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
+    let id = api::format::split(&raw_id)?.0;
     if preq.ctx.login.is_none() {
         let call = Call {
             ctx: preq.ctx.clone(),
@@ -1296,7 +1315,7 @@ async fn no_context_show_action(
     let act = crate::rescue::Action {
         controller: "assignments",
         action: "show",
-        path_params: &[("id", &raw_id)],
+        path_params: &[("id", id)],
         format_json: false,
         context: Some(("User", me)),
     };

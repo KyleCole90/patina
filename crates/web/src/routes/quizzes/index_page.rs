@@ -86,9 +86,7 @@ async fn quizzes_index_inner(
     cookie: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("quizzes#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#index non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };

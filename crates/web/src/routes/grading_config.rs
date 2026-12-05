@@ -210,9 +210,18 @@ route!(account_used_courses, Which::Account, Action::Used(Used::Courses));
 // `require_context` takes `params[:course_id]` before `account_id`, so the course is `@context`
 async fn account_used_course_assignments(
     State(app): State<AppState>,
-    Path((_account, id, course)): Path<(String, String, String)>,
+    Path((account, id, course)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
+    // `:course_id` is the last segment: `1.json` is course 1, and the
+    // action renders JSON for any format
+    let course = match crate::api::format::segment(&account)
+        .and_then(|_| crate::api::format::segment(&id))
+        .and_then(|_| crate::api::format::split(&course))
+    {
+        Ok((course, _)) => course.to_string(),
+        Err(_) => return crate::api::format::no_route(&app, req).await,
+    };
     let meta = Meta::read(&req);
     let params = vec![("course_id".to_string(), course), ("id".to_string(), id)];
     api::serve(app, req, move |call| run(call, meta, Which::Course, Action::Used(Used::CourseAssignments), params)).await

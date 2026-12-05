@@ -1236,9 +1236,7 @@ fn render_term_row(
 }
 
 pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
-    if raw_account.contains('.') {
-        return Err(Fallback("terms_api#index format suffix"));
-    }
+    crate::api::format::segment(&raw_account)?;
     let account_id: i64 = raw_account.parse().map_err(|_| Fallback("terms_api#index non-numeric account_id"))?;
     if let Some(p) = req.params.get("page") {
         if !p.is_empty() && p != "1" {

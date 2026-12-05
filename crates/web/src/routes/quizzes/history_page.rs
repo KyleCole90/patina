@@ -1209,9 +1209,8 @@ async fn quizzes_history_page_inner(
     raw_quiz: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#history format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#history non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };

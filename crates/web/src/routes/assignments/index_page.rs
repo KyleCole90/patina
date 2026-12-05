@@ -69,9 +69,7 @@ pub async fn assignments_index(
 }
 
 async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("assignments#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     req.ctx.localized = true;
     let shell = if req.ctx.login.is_some() {

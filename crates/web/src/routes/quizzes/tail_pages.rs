@@ -46,17 +46,22 @@ const TAIL_RIGHTS: &[&'static str] = &[
 
 pub async fn lockdown_browser_required(
     State(app): State<AppState>,
-    Path((course_id, _quiz_id)): Path<(String, String)>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |r| lockdown_browser_required_page(r, course_id, headers)).await
+    page::serve(app, req, move |r| lockdown_browser_required_page(r, course_id, quiz_id, headers)).await
 }
 
-async fn lockdown_browser_required_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("lockdown_browser_required format suffix"));
-    }
+async fn lockdown_browser_required_page(
+    req: Req,
+    raw_course: String,
+    raw_quiz: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
+    // the action never reads `:quiz_id`, but the router's constraint does
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     // `require_context`: `api_find(Course.active, params[:course_id])`
     let found = match crate::api::find::course_id_in(&req.ctx, &raw_course).await? {
         Some(id) => canvas_db::nav_tabs::course(req.ctx.app.db.default_pool(), id).await?,
@@ -121,9 +126,8 @@ pub async fn read_only(
 }
 
 async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers: HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#read_only format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#read_only non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -313,9 +317,8 @@ async fn submission_html_inner(
     raw_quiz: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#submission_html format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     if req.params.get("preview").is_some() {
         return Err(Fallback("quizzes#submission_html preview"));
     }
@@ -428,9 +431,8 @@ async fn quiz_submissions_index_inner(
     raw_quiz: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quiz_submissions#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     if req.params.get("zip").is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("quiz_submissions#index zip download"));
     }

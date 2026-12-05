@@ -44,9 +44,7 @@ async fn group_index_inner(
     raw_group: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("wiki_pages#index format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
@@ -239,8 +237,10 @@ async fn group_page_inner(
     edit: bool,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') || raw_id == "new" {
-        return Err(Fallback("wiki_pages#show group format or new"));
+    // `:id` is `[^/]+`: a dot is part of the page's url
+    crate::api::format::segment(&raw_group)?;
+    if raw_id == "new" {
+        return Err(Fallback("wiki_pages#show group new"));
     }
     if req.params.has("titleize") || req.params.has("module_item_id") {
         return Err(Fallback("wiki_pages#show group params"));
@@ -566,9 +566,7 @@ async fn group_new_inner(
     raw_group: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("wiki_pages#new format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
@@ -692,9 +690,7 @@ async fn group_front_page_inner(
     raw_group: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("wiki_pages#front_page group format"));
-    }
+    crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
@@ -958,9 +954,8 @@ async fn group_revisions_inner(
     raw_group: String,
     raw_page: String,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') || raw_page.contains('.') {
-        return Err(Fallback("wiki_pages#revisions group format"));
-    }
+    // `:wiki_page_id` is `[^/]+` like the page's `:id`
+    crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`

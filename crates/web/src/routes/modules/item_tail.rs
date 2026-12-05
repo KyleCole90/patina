@@ -42,9 +42,8 @@ async fn choose_mastery_path_page(
     raw_item: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_item.contains('.') {
-        return Err(Fallback("choose_mastery_path format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_item)?;
     req.ctx.localized = true;
     // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;

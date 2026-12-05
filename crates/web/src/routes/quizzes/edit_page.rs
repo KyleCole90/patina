@@ -139,9 +139,8 @@ async fn quizzes_edit_inner(
     raw_course: String,
     raw_quiz: String,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#edit format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     // `@quiz.title = params[:title]` and `@quiz.due_at = params[:due_at]` render
     // unsaved; a real due date or group id still goes to Rails
     if req.params.get("fixup_quiz_math_questions") == Some("1")

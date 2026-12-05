@@ -121,9 +121,8 @@ async fn launch_page(
     raw_asg: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_asg.contains('.') {
-        return Err(Fallback("new_quizzes#launch format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_asg)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));
@@ -189,9 +188,7 @@ async fn course_banks_page(
     raw_course: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("new_quizzes#banks format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));
@@ -228,9 +225,7 @@ async fn account_banks_page(
     raw_account: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_account.contains('.') {
-        return Err(Fallback("new_quizzes#banks format suffix"));
-    }
+    crate::api::format::segment(&raw_account)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
         return Err(Fallback("page without a login"));

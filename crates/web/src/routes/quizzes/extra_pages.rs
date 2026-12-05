@@ -160,9 +160,8 @@ async fn quizzes_statistics_page_inner(
     raw_quiz: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_quiz.contains('.') {
-        return Err(Fallback("quizzes#statistics format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_quiz)?;
     let Some(course_id) = find_active_course(&req, &raw_course, "quizzes#statistics non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -381,9 +380,8 @@ async fn quizzes_moderate_html_inner(
     use std::fmt::Write as _;
     use super::show_page::{html_escape, masked_csrf_token, render_score};
 
-    if raw_course_id.contains('.') || raw_quiz_id.contains('.') {
-        return Err(Fallback("quizzes#moderate format suffix"));
-    }
+    crate::api::format::segment(&raw_course_id)?;
+    crate::api::format::segment(&raw_quiz_id)?;
     if req.params.get("search_term").is_some_and(|s| !s.trim().is_empty()) {
         return Err(Fallback("quizzes#moderate search_term"));
     }

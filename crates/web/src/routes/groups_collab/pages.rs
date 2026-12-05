@@ -637,7 +637,11 @@ pub async fn context_group_show_html(
 ) -> Response {
     let headers = req.headers().clone();
     let context_type = if req.uri().path().starts_with("/courses/") { "Course" } else { "Account" };
+    let routed = crate::api::format::segment(&context_id)
+        .and_then(|_| crate::api::format::html_id(&id, "groups#show non-html format suffix"))
+        .map(str::to_string);
     page::serve(app, req, move |req| async move {
+        let id = routed?;
         // `require_user`, then `get_context`: `api_find(Course.active |
         // Account.active, ...)`, then `find_group`: `api_find(groups, params[:id])`
         let me = req.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
@@ -694,9 +698,7 @@ async fn group_show_page(
     membership_feed: Option<String>,
     course_path: bool,
 ) -> Result<Response, Fallback> {
-    if raw_id.contains('.') {
-        return Err(Fallback("groups#show format suffix"));
-    }
+    let raw_id = crate::api::format::html_id(&raw_id, "groups#show non-html format suffix")?.to_string();
     let gid = match super::before::page_context(&req, super::before::Kind::Group, &raw_id, &headers).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -1052,9 +1054,7 @@ pub(crate) async fn group_roster_page_with_headers(
     raw_group: String,
     headers: Option<axum::http::HeaderMap>,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("group roster format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // `require_context`: `api_find(Group.active, params[:group_id])`

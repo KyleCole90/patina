@@ -577,9 +577,7 @@ fn parse_blueprint_restrictions_by_type_json(raw: Option<&str>) -> Value {
 }
 
 async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_id.contains('.') {
-        return Err(Fallback("courses#settings format suffix"));
-    }
+    crate::api::format::segment(&raw_id)?;
     let shell = Shell::load_k5_csp(&req).await?;
     let cid = match super::page_course_id(&req, &raw_id, &headers, None).await? {
         Ok(id) => id,

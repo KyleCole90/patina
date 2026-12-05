@@ -443,9 +443,8 @@ async fn show_moderate_inner(
     raw_asg: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_asg.contains('.') {
-        return Err(Fallback("assignments#show_moderate format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_asg)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load_k5(&req).await?;
@@ -622,9 +621,8 @@ async fn peer_reviews_inner(
     raw_asg: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_asg.contains('.') {
-        return Err(Fallback("assignments#peer_reviews format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_asg)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load_k5(&req).await?;
@@ -1890,6 +1888,31 @@ fn ruby_round_if_whole_attr(pts: Option<f64>) -> String {
 // 3. `assignments#show` (`GET /courses/:id/assignments/:id`)
 // ---------------------------------------------------------------------------
 
+/// `show`'s first line, for a non-HTML format: `render body: "endpoint does
+/// not support #{request.format.symbol}", status: :bad_request`. Only
+/// `require_context` (`api_find(Course.active, ..)`) and `load_canvas_career`
+/// run before it; no authorization.
+async fn show_unsupported_format(req: &Req, raw_course: &str, raw_asg: &str, symbol: &str, xhr: bool) -> Result<Response, Fallback> {
+    let course_id = parse_id(raw_course, "course_id")?;
+    let asg_id = parse_id(raw_asg, "assignment_id")?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = canvas_db::courses_rows::course_by_id(pool, course_id)
+        .await?
+        .filter(|c| c.workflow_state != "deleted")
+    else {
+        return Err(Fallback("assignments#show non-html format, no course"));
+    };
+    if course.horizon_course && req.ctx.login.is_some() {
+        return Err(Fallback("assignments#show non-html format, load_canvas_career"));
+    }
+    // `redirect_peer_review_sub_assignment` runs first too; its flag
+    // check needs the page shell, so any peer review sub goes to Rails
+    if store::find_peer_review_sub_parent(pool, course_id, asg_id).await?.is_some() {
+        return Err(Fallback("assignments#show non-html format, peer review sub"));
+    }
+    Ok(super::unregistered::unsupported_format(symbol, xhr))
+}
+
 async fn show_assignment_inner(
     mut req: Req,
     raw_course: String,
@@ -1897,9 +1920,19 @@ async fn show_assignment_inner(
     headers: axum::http::HeaderMap,
     borderless: bool,
 ) -> Result<Response, Fallback> {
-    if raw_asg.contains('.') {
-        return Err(Fallback("assignments#show format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    let raw_asg = if borderless {
+        crate::api::format::segment(&raw_asg)?
+    } else {
+        match crate::api::format::split(&raw_asg)? {
+            // `new.xml` is `assignments#new`: Rails routes it before `#show`
+            (id, crate::api::format::Format::Other(ext)) if crate::api::format::numeric(id) => {
+                let xhr = headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+                return show_unsupported_format(&req, &raw_course, id, crate::api::format::mime_symbol(ext), xhr).await;
+            }
+            _ => crate::api::format::html_id(&raw_asg, "assignments#show suffix on a non-numeric id")?,
+        }
+    };
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     req.ctx.localized = true;
@@ -2368,7 +2401,7 @@ async fn show_assignment_inner(
         if let Some(cmi) = mod_item_ctx {
             env.insert("CONTEXT_MODULE_ITEM".into(), cmi);
         }
-        env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg));
+        env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg.to_string()));
         env.insert("CONFETTI_ENABLED".into(), json!(confetti));
         env.insert("EMOJIS_ENABLED".into(), json!(emojis));
         env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(&account_chain));
@@ -4566,9 +4599,7 @@ fn append_index_edit_query(mut loc: String, params: &crate::api::Params) -> Stri
 }
 
 async fn new_assignment_inner(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("assignments#new format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
@@ -4647,9 +4678,8 @@ async fn edit_assignment_inner(
     raw_asg: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_asg.contains('.') {
-        return Err(Fallback("assignments#edit format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_asg)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     req.ctx.localized = true;
@@ -5914,9 +5944,7 @@ async fn build_edit_overrides_json(
 // ---------------------------------------------------------------------------
 
 async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("assignments#syllabus format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     // the page's only server-side time is the mini calendar's `Time.zone.today`
     let shell = if req.ctx.login.is_some() {
@@ -6309,9 +6337,8 @@ async fn rubric_inner(
     raw_asg: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_asg.contains('.') {
-        return Err(Fallback("assignments#rubric format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    crate::api::format::segment(&raw_asg)?;
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load(&req).await?;

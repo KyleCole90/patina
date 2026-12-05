@@ -28,7 +28,8 @@ use crate::AppState;
 use crate::api::{self, Call, Fallback};
 use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
 
-fn apply_cache_buster(res: &mut Response, xhr: bool) {
+/// `cache_buster`: `no-store` on every answer but an XHR's.
+pub(super) fn apply_cache_buster(res: &mut Response, xhr: bool) {
     if !xhr {
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

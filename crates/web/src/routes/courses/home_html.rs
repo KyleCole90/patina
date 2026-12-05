@@ -331,9 +331,7 @@ async fn course_show_page(
     cookie_header: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_id.contains('.') {
-        return Err(Fallback("courses#show format suffix"));
-    }
+    let raw_id = crate::api::format::html_id(&raw_id, "courses#show non-html format suffix")?.to_string();
     let cid = match super::page_course_id(&req, &raw_id, &headers, None).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),

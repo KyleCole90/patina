@@ -29,8 +29,10 @@ pub async fn show_by_id(
     Path((course_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if id.contains('.') {
-        return crate::proxy::forward(State(app), req).await;
+    // `new.html` is `gradebook_uploads#new`, which Rails routes first
+    if let Err(f) = crate::api::format::html_id(&id, "gradebook_uploads#show non-html format suffix") {
+        let (parts, body) = req.into_parts();
+        return crate::proxy::forward_parts(&app, parts, body, f.0).await;
     }
     show(State(app), Path(course_id), req).await
 }
@@ -41,6 +43,9 @@ pub async fn show(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    if crate::api::format::segment(&course_id).is_err() {
+        return crate::api::format::no_route(&app, req).await;
+    }
     let referer = req
         .headers()
         .get("referer")
@@ -56,9 +61,6 @@ async fn handle_show(
     referer: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course_id.contains('.') {
-        return Err(Fallback("gradebook_uploads#show format suffix"));
-    }
     let course_id = match crate::routes::courses::page_course_id(&req, &raw_course_id, &headers, None).await? {
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),

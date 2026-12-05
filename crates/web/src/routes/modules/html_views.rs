@@ -776,9 +776,7 @@ async fn index_page(
     cookie_header: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') {
-        return Err(Fallback("context_modules#index format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let shell = if req.ctx.login.is_some() {
         Shell::load(&req).await?

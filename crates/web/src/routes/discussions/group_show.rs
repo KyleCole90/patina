@@ -100,9 +100,8 @@ pub(crate) async fn group_topic_show_inner(
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_group.contains('.') || raw_id.contains('.') {
-        return Err(Fallback("discussion_topics#show format suffix"));
-    }
+    crate::api::format::segment(&raw_group)?;
+    let raw_id = crate::api::format::html_id(&raw_id, "discussion_topics#show non-html format suffix")?.to_string();
     // `layout: (params[:embed] == "true") ? "mobile_embed" : true`
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let group_id = parse_local_id(&raw_group, "group_id")?;

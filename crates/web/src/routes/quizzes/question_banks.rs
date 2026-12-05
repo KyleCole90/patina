@@ -501,6 +501,8 @@ async fn banks_index_json_action(
     raw_id: String,
     lang: Option<String>,
 ) -> Outcome {
+    // the router's 404 comes before `require_user`
+    crate::api::format::segment(&raw_id)?;
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
     }
@@ -805,9 +807,7 @@ async fn banks_index_html_inner(
     kind: BankCtxKind,
     raw_id: String,
 ) -> Result<Response, Fallback> {
-    if raw_id.contains('.') {
-        return Err(Fallback("question_banks#index format suffix"));
-    }
+    crate::api::format::segment(&raw_id)?;
     if kind == BankCtxKind::User {
         return user_banks_index_html(req, &raw_id).await;
     }
@@ -1221,9 +1221,8 @@ async fn bank_show_html_inner(
     raw_ctx_id: String,
     raw_bank_id: String,
 ) -> Result<Response, Fallback> {
-    if raw_ctx_id.contains('.') || raw_bank_id.contains('.') {
-        return Err(Fallback("question_banks#show format suffix"));
-    }
+    crate::api::format::segment(&raw_ctx_id)?;
+    let raw_bank_id = crate::api::format::html_id(&raw_bank_id, "question_banks#show non-html format suffix")?.to_string();
     if req.params.get("fixup_quiz_math_questions") == Some("1") {
         return Err(Fallback("question_banks#show fixup_quiz_math_questions"));
     }

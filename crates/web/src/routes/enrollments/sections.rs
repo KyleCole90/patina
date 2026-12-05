@@ -1513,9 +1513,8 @@ pub async fn web_show_html(
     raw_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    if raw_course.contains('.') || raw_id.contains('.') {
-        return Err(Fallback("sections#show format suffix"));
-    }
+    crate::api::format::segment(&raw_course)?;
+    let raw_id = crate::api::format::html_id(&raw_id, "sections#show non-html format suffix")?.to_string();
 
     let mut req = req;
     req.ctx.localized = true;
