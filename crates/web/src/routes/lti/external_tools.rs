@@ -1289,13 +1289,13 @@ pub async fn remove_top_nav_favorite(
         }
         let chain = db::account_chain(e.pool, acc.id).await?;
         let mut ids = account_chain_i64_list(&chain, "top_nav_favorite_tool_ids").unwrap_or_default();
-        // `Shard.global_id_for(params[:id])`
-        let gid = match canvas_core::id::GlobalId::parse(&tool_id) {
-            Some(g) if g.shard() == 0 => e.shard * IDS_PER_SHARD + g.local(),
-            Some(g) => g.shard() * IDS_PER_SHARD + g.local(),
-            None => return Err(Fallback("top_nav_favorite non-numeric id")),
-        };
-        if let Some(i) = ids.iter().position(|&x| x == gid) {
+        // `Shard.global_id_for(params[:id])`: an id `integral_id_for` can't
+        // read stays a string, which no favorite equals
+        let gid = crate::api::find::find_id(&tool_id)
+            .ok()
+            .flatten()
+            .map(|id| if id < IDS_PER_SHARD { e.shard * IDS_PER_SHARD + id } else { id });
+        if let Some(i) = gid.and_then(|gid| ids.iter().position(|&x| x == gid)) {
             ids.remove(i);
             save_account_favorites(&e, &acc, "top_nav_favorite_tool_ids", &ids).await?;
         }

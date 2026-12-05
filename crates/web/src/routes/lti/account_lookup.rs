@@ -25,10 +25,9 @@ async fn action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fallback> 
         Ok(k) => k,
         Err(res) => return Ok(res),
     };
-    let shard = call.default_shard().await?;
     // `Account.find(params[:account_id])`
-    let Ok(id) = call.local_id(raw_id, shard) else {
-        return Err(Fallback("account lookup non-numeric id"));
+    let Some(id) = crate::api::find::find_id(raw_id)? else {
+        return Ok(not_found());
     };
     let Some(a) = rows::lookup_account(&call.pool, id).await? else {
         return Ok(not_found());

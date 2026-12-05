@@ -120,11 +120,14 @@ pub enum IdArg {
     InvalidInput,
 }
 
-/// `None` for an id Rust can't tell about (a decoded id that isn't digits,
-/// which ActiveRecord casts with `to_i`).
+/// `None` for an id Rust can't tell about. Probed on Rails 12-04 (slot 3):
+/// a legacy id is `/\A\d+\Z/` (so `"12\n"` is one); anything else is a
+/// relay id whose decoded id goes to `Loaders::IDLoader` ([`loader_id`]).
 pub fn id_arg(raw: &str, expected_type: &str) -> Option<IdArg> {
-    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        return raw.parse().ok().map(IdArg::Id);
+    let loaded = |id: &str| loader_id(id).ok().map(|id| id.map_or(IdArg::Null, IdArg::Id));
+    let legacy = raw.strip_suffix('\n').unwrap_or(raw);
+    if !legacy.is_empty() && legacy.bytes().all(|b| b.is_ascii_digit()) {
+        return loaded(raw);
     }
     if relay_id_invalid_input(raw) {
         return Some(IdArg::InvalidInput);
@@ -142,8 +145,37 @@ pub fn id_arg(raw: &str, expected_type: &str) -> Option<IdArg> {
     }
     match id {
         None | Some([]) => Some(IdArg::Null),
-        Some(id) if id.iter().all(u8::is_ascii_digit) => std::str::from_utf8(id).ok()?.parse().ok().map(IdArg::Id),
-        Some(_) => None,
+        Some(id) => loaded(std::str::from_utf8(id).ok()?),
+    }
+}
+
+/// The row `Loaders::IDLoader` loads for a raw id (`legacyNode(_id:)`, the
+/// id inside a relay id); `Ok(None)` loads nil, so the field is null. It
+/// keys the load by `Shard.global_id_for(raw)` and queries `where(id: raw)`.
+/// Probed on Rails 12-04 (slot 3):
+/// - `find`'s forms (`12`, `012`, `12\n`, `0~12`) load row 12; `1~12` is a
+///   full id no row has; `-12` loads nil.
+/// - Other strings load nil, unless `where(id:)` casts them to an id
+///   (`12abc`, ` 12`): a row found that way is fulfilled under its own id,
+///   not the key, and graphql-batch raises `KeyError` (a 500, left to Rails).
+pub fn loader_id(raw: &str) -> Result<Option<i64>, crate::api::Fallback> {
+    use crate::api::find::{find_id, where_id};
+    match find_id(raw)? {
+        Some(id) => Ok(Some(id)),
+        None if where_id(raw).is_some() => {
+            Err(crate::api::Fallback("graphql: IDLoader KeyError on a cast id"))
+        }
+        None => Ok(None),
+    }
+}
+
+/// [`loader_id`] for `legacyNode(_id: $raw, type: ...)` as the document's
+/// only root field: the id, or `{"data":{"legacyNode":null}}`.
+pub fn legacy_node_id(req: &super::GqlRequest, raw: &str) -> Result<i64, super::Outcome> {
+    match loader_id(raw) {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => Err(Ok(req.call.json(json!({ "data": { "legacyNode": null } })))),
+        Err(f) => Err(Err(f)),
     }
 }
 
@@ -161,7 +193,7 @@ pub fn root_id_arg(
         Some(IdArg::InvalidInput) => Err(field_invalid_input(&req.raw_query, field, raw)
             .map(|b| req.call.json(b))
             .ok_or(crate::api::Fallback("graphql: id argument position"))),
-        None => Err(Err(crate::api::Fallback("graphql: id argument decodes to a non-numeric id"))),
+        None => Err(Err(crate::api::Fallback("graphql: id argument Rails 500s on (KeyError, past i64)"))),
     }
 }
 
@@ -374,6 +406,20 @@ mod tests {
         assert_eq!(id_arg("-1", "Assignment"), Some(IdArg::InvalidInput));
         assert_eq!(id_arg("QXNzaWdubWVudC0xMg==", "Assignment"), Some(IdArg::Id(12)));
         assert_eq!(id_arg("QXNzaWdubWVudC0xMg==", "Course"), Some(IdArg::Null));
+        // Rails 12-04 (slot 3): odd legacy ids and odd ids inside a relay id.
+        let relay = |id: &str| STANDARD.encode(format!("Assignment-{id}"));
+        assert_eq!(id_arg("12\n", "Assignment"), Some(IdArg::Id(12)));
+        assert_eq!(id_arg("012", "Assignment"), Some(IdArg::Id(12)));
+        assert_eq!(id_arg(&relay("0~12"), "Assignment"), Some(IdArg::Id(12)));
+        assert_eq!(id_arg(&relay("012"), "Assignment"), Some(IdArg::Id(12)));
+        assert_eq!(id_arg(&relay("1~12"), "Assignment"), Some(IdArg::Id(10000000000012)));
+        assert_eq!(id_arg(&relay("-12"), "Assignment"), Some(IdArg::Null));
+        assert_eq!(id_arg(&relay("abc"), "Assignment"), Some(IdArg::Null));
+        assert_eq!(id_arg(&relay("12abc"), "Assignment"), None);
+        assert_eq!(id_arg(&relay(" 12"), "Assignment"), None);
+        assert_eq!(loader_id("12\n").ok(), Some(Some(12)));
+        assert_eq!(loader_id("-12").ok(), Some(None));
+        assert!(loader_id("12abc").is_err());
         assert!(!relay_id_unsupported_type("U3VibWlzc2lvbi00"));
         assert_eq!(relay_id_type("U3VibWlzc2lvbi00").as_deref(), Some(&b"Submission"[..]));
         let r = node_invalid_input("query Q($id: ID!) {\n  node(id: $id) { id }\n}", "4").unwrap();

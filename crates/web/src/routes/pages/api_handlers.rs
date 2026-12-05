@@ -2103,12 +2103,13 @@ pub(crate) async fn check_title_availability(
             json!({ "errors": [{ "message": "title is missing" }] }),
         )));
     };
+    // `where.not(id: params[:current_page_id].presence)`: an id no page has
+    // (`abc`, past i64) excludes nothing
     let exclude_id = call
         .params
         .get("current_page_id")
         .filter(|s| !s.trim().is_empty())
-        .map(|s| s.parse::<i64>().map_err(|_| Fallback("non-numeric current_page_id")))
-        .transpose()?;
+        .and_then(crate::api::find::where_id);
     let pool = call.ctx.app.db.default_pool();
     let conflict = db::check_title_conflict(pool, wiki.id, title, exclude_id).await?;
     Ok(call.json(json!({ "conflict": conflict })))

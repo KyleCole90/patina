@@ -132,11 +132,9 @@ async fn show_action(call: &ServiceCall, raw_ctx: &str, raw_tool: &str) -> Resul
         Ok(x) => x,
         Err(res) => return Ok(res),
     };
-    let shard = call.default_shard().await?;
-    let Ok(tool_id) = call.local_id(raw_tool, shard) else {
-        return Err(Fallback("account external tools non-numeric tool id"));
-    };
-    let Some(tool) = tools.into_iter().find(|t| t.id == tool_id) else {
+    // `tools.active.find(params["external_tool_id"])`
+    let tool_id = crate::api::find::find_id(raw_tool)?;
+    let Some(tool) = tools.into_iter().find(|t| Some(t.id) == tool_id) else {
         return Ok(not_found());
     };
     let mut body = serialize(call, &account, &[tool]).await?;

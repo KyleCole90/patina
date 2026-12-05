@@ -50,15 +50,15 @@ async fn action(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Respons
         Err(res) => return Ok(res),
     };
     // `api_find_all(Account.root_accounts.active, [id]).first || ...find_by(lti_context_id:)`
-    let by_id = match raw_id.parse::<i64>() {
-        Ok(_) => {
-            let shard = call.default_shard().await?;
-            db::find_account(pool, call.local_id(raw_id, shard)?).await?
-        }
-        Err(_) if raw_id.starts_with("sis_") || raw_id == "self" || raw_id.contains(':') => {
-            return Err(Fallback("data services api_find_all id form"));
-        }
-        Err(_) => None,
+    let by_id = match raw_id {
+        "self" => call.domain_root_account_id,
+        "default" | "site_admin" => return Err(Fallback("data services special account id")),
+        // SIS ids still go to Rails (`plain_id`)
+        _ => crate::api::find::plain_id(raw_id)?,
+    };
+    let by_id = match by_id {
+        Some(id) => db::find_account(pool, id).await?,
+        None => None,
     };
     let account = match by_id.filter(|a| a.is_root() && a.workflow_state != "deleted") {
         Some(a) => Some(a),

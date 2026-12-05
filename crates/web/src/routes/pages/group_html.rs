@@ -47,9 +47,14 @@ async fn group_index_inner(
     if raw_group.contains('.') {
         return Err(Fallback("wiki_pages#index format suffix"));
     }
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `get_context`: `api_find(Group.active, params[:group_id])`
+    let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if raw_group != gid.to_string() {
+        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
+        return Err(Fallback("group page with a non-canonical id"));
+    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course = ctx.parent_course.as_ref().ok_or(Fallback("wiki_pages#index account group"))?;
     let course_id = course.id;
@@ -240,9 +245,14 @@ async fn group_page_inner(
     if req.params.has("titleize") || req.params.has("module_item_id") {
         return Err(Fallback("wiki_pages#show group params"));
     }
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `get_context`: `api_find(Group.active, params[:group_id])`
+    let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if raw_group != gid.to_string() {
+        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
+        return Err(Fallback("group page with a non-canonical id"));
+    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course_id = ctx
         .parent_course
@@ -559,9 +569,14 @@ async fn group_new_inner(
     if raw_group.contains('.') {
         return Err(Fallback("wiki_pages#new format suffix"));
     }
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `get_context`: `api_find(Group.active, params[:group_id])`
+    let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if raw_group != gid.to_string() {
+        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
+        return Err(Fallback("group page with a non-canonical id"));
+    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
@@ -680,9 +695,14 @@ async fn group_front_page_inner(
     if raw_group.contains('.') {
         return Err(Fallback("wiki_pages#front_page group format"));
     }
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `get_context`: `api_find(Group.active, params[:group_id])`
+    let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if raw_group != gid.to_string() {
+        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
+        return Err(Fallback("group page with a non-canonical id"));
+    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course_id = ctx
         .parent_course
@@ -941,9 +961,14 @@ async fn group_revisions_inner(
     if raw_group.contains('.') || raw_page.contains('.') {
         return Err(Fallback("wiki_pages#revisions group format"));
     }
-    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `get_context`: `api_find(Group.active, params[:group_id])`
+    let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if raw_group != gid.to_string() {
+        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
+        return Err(Fallback("group page with a non-canonical id"));
+    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
     let course_id = ctx
         .parent_course

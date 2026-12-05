@@ -177,13 +177,11 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         }
     }
     // `verify_line_item_in_context`
-    let Some(li_id) = raw_li.parse::<i64>().ok() else {
-        return Err(Fallback("AGS non-numeric line item id"));
-    };
-    let Some(li) = rows::active(pool, li_id).await? else {
+    // `Lti::LineItem.active.where(id:).take!`
+    let Some(li) = super::ags_line_items::line_item(call, raw_li).await? else {
         return Ok(not_found());
     };
-    if Some(li.assignment_context_id) != raw_course_id.parse::<i64>().ok() {
+    if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(not_found());
     }
     if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty()) {

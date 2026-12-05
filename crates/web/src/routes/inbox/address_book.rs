@@ -1112,24 +1112,16 @@ pub async fn recipients_action(call: Call, lang: Option<String>, _xhr: bool) -> 
     let root_settings = Settings::parse(root.settings.as_deref());
     let can_add_pronouns = root_settings.truthy("can_add_pronouns");
 
-    // 1. Optional `user_id` param (supports numeric or `sis_user_id:...`)
-    let target_user_id: Option<i64> = match params.get("user_id").filter(|s| !s.is_empty()) {
+    // 1. Optional `user_id` param: `api_find(User, params[:user_id]).id`
+    let target_user_id: Option<i64> = match params.get("user_id") {
         None => None,
         Some(raw) => {
-            if let Some(sis) = raw.strip_prefix("sis_user_id:") {
-                match inbox_store::find_user_by_sis_id(pool, root.id, sis).await? {
-                    Some(uid) => Some(uid),
-                    None => return Ok(call.error(ApiError::NotFound)),
-                }
-            } else if let Some(id) = parse_local_id(raw)? {
-                let exists = !inbox_store::users_by_ids(pool, &[id]).await?.is_empty();
-                if !exists {
-                    return Ok(call.error(ApiError::NotFound));
-                }
-                Some(id)
-            } else {
-                return Err(Fallback("non-numeric user_id in search/recipients"));
+            let found = crate::api::find::user_id(pool, root.id, Some(me), raw).await?;
+            let Some(id) = found else { return Ok(call.error(ApiError::NotFound)) };
+            if inbox_store::users_by_ids(pool, &[id]).await?.is_empty() {
+                return Ok(call.error(ApiError::NotFound));
             }
+            Some(id)
         }
     };
 

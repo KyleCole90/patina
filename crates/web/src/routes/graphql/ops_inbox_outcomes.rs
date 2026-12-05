@@ -2828,8 +2828,9 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
-        return Err(Fallback("graphql: GetConversationsQuery non-numeric userID"));
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_user_id != req.user_id {
         return Err(Fallback("graphql: GetConversationsQuery other user"));
@@ -3657,8 +3658,9 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
-        return Err(Fallback("graphql: GetUserInboxLabels non-numeric userID"));
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_user_id != req.user_id {
         return Err(Fallback("graphql: GetUserInboxLabels other user"));
@@ -5479,8 +5481,9 @@ async fn get_address_book_recipients(
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return Err(Fallback("graphql: address book missing userID"));
     };
-    let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
-        return Err(Fallback("graphql: address book non-numeric userID"));
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_user_id != req.user_id {
         return Err(Fallback("graphql: address book other user"));
@@ -5797,8 +5800,9 @@ async fn get_total_recipients(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let Some(target_user_id) = parse_legacy_id(&raw_user_id) else {
-        return Err(Fallback("graphql: GetTotalRecipients non-numeric userID"));
+    let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_user_id != req.user_id {
         return Err(Fallback("graphql: GetTotalRecipients other user"));

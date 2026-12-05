@@ -258,8 +258,8 @@ pub(crate) async fn authorize(
         Err(res) => return Ok(Err(res)),
     };
     // `Course.find(params[:course_id])`
-    let Some(course_id) = raw_course_id.parse::<i64>().ok().map(|id| id % canvas_core::id::IDS_PER_SHARD) else {
-        return Err(Fallback("advantage non-numeric course id"));
+    let Some(course_id) = crate::api::find::find_id(raw_course_id)? else {
+        return Ok(Err(not_found()));
     };
     let Some(course) = db::find_course(pool, course_id).await? else {
         return Ok(Err(not_found()));
@@ -322,9 +322,10 @@ pub(crate) struct ToolContext {
 
 pub(crate) async fn tool_context(call: &ServiceCall, raw_tool_id: &str) -> Result<Option<ToolContext>, Fallback> {
     let pool = &call.pool;
-    let shard = call.default_shard().await?;
-    let Ok(tool_id) = call.local_id(raw_tool_id, shard) else {
-        return Err(Fallback("advantage non-numeric tool id"));
+    // `Lti::ToolFinder.find(id, scope: ContextExternalTool.active)` (`find_by`
+    // in the EULA controller): `find`'s ids either way
+    let Some(tool_id) = crate::api::find::find_id(raw_tool_id)? else {
+        return Ok(None);
     };
     let Some(tool) = db::find_external_tool(pool, tool_id).await?.filter(|t| !matches!(t.workflow_state.as_str(), "deleted" | "disabled")) else {
         return Ok(None);

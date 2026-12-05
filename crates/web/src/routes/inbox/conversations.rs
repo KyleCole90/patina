@@ -147,24 +147,12 @@ async fn infer_scope(call: &Call) -> Result<Result<ScopeSpec, Response>, Fallbac
         _ => ConversationScope::Inbox,
     };
     let raw_filters = param_array(&call.params, "filter");
-    // Resolve `uuid:<uuid>`? Wait: `conversations#index` docs mention uuid: in filter, check for it
-    for f in &raw_filters {
-        if f.starts_with("uuid:") {
-            return Err(Fallback("uuid filter in conversations"));
-        }
-        // Check cross-shard ids in filters (`course_10000000000001`)
-        if let Some(rest) = f
-            .strip_prefix("course_")
-            .or_else(|| f.strip_prefix("group_"))
-            .or_else(|| f.strip_prefix("section_"))
-            .or_else(|| f.strip_prefix("user_"))
-        {
-            if let Some(gid) = canvas_core::id::GlobalId::parse(rest) {
-                if gid.shard() != 0 {
-                    return Err(Fallback("cross-shard filter id"));
-                }
-            }
-        }
+    // An id on another shard (`course_10000000000001`) stays whole in
+    // Rails' `tagged` handlers (`relative_id_for` keeps an id of a shard
+    // that doesn't exist; `users_by_conversation_shard` is the current
+    // shard), so it matches no tag or participant, as in the query.
+    if raw_filters.iter().any(|f| f.starts_with("uuid:")) {
+        return Err(Fallback("uuid filter in conversations"));
     }
     let masquerade_roots = masquerade_allowed_roots(call).await?;
     Ok(Ok(ScopeSpec {

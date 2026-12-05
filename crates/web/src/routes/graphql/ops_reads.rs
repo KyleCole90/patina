@@ -399,14 +399,18 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let Some(raw_course) = var_id_str(req, "courseID")? else {
         return required_variable(req, "courseID");
     };
-    let course_id = legacy_id(&raw_course).ok_or(Fallback("graphql: GetAssignments non-numeric courseID"))?;
+    let course_id = match super::helpers::legacy_node_id(req, &raw_course) {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
     let Some(raw_student) = var_id_str(req, "studentId")? else {
         return required_variable(req, "studentId");
     };
-    let student_id = legacy_id(&raw_student).ok_or(Fallback("graphql: GetAssignments non-numeric studentId"))?;
+    // `assignments_scope`: `User.find(user_id)`, `where(grading_period_id:)`.
+    let student_id = crate::api::find::find_id(&raw_student)?;
     let gp_id = match var_id_str(req, "gradingPeriodID")? {
         None => None,
-        Some(s) => Some(legacy_id(&s).ok_or(Fallback("graphql: GetAssignments non-numeric gradingPeriodID"))?),
+        Some(s) => Some(crate::api::find::where_id(&s)),
     };
     let after = var_str(&req.variables, "after");
 
@@ -422,6 +426,10 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     };
     if readable.1 {
         return Err(Fallback("graphql: GetAssignments admin viewer"));
+    }
+    let Some(student_id) = student_id else { return Err(Fallback::NOT_FOUND) };
+    if !canvas_db::graphql_dashboard::user_exists(pool, student_id).await.map_err(db_err)? {
+        return Err(Fallback::NOT_FOUND);
     }
     require_utc(req, "graphql: GetAssignments non-UTC time zone").await?;
 
@@ -457,9 +465,11 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let lti_ap = flag_on(req, course.root_account_id, "lti_asset_processor").await?;
     let lti_ap_disc = lti_ap && flag_on(req, course.root_account_id, "lti_asset_processor_discussions").await?;
 
-    let all = rdb::grade_summary_assignments(pool, course_id, true, hide_zero, gp_id)
-        .await
-        .map_err(db_err)?;
+    let all = match gp_id {
+        // a grading period id no submission can have
+        Some(None) => Vec::new(),
+        gp => rdb::grade_summary_assignments(pool, course_id, true, hide_zero, gp.flatten()).await.map_err(db_err)?,
+    };
     let page = paginate_connection(&all, None, after, None, None, DEFAULT_MAX_PAGE_SIZE);
     let asgs: Vec<&rdb::GradeSummaryAsg> = page.edges.iter().map(|(_, a)| *a).collect();
     let aids: Vec<i64> = asgs.iter().map(|a| a.id).collect();
@@ -856,20 +866,36 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     if ids.len() > 100 {
         return Err(Fallback("graphql: GetProgressOverview more than 100 ids"));
     }
+    // `relay_or_legacy_ids_prepare_func`, then `Course.where(id: ids)`.
+    // Probed on Rails 12-04 (slot 3): `/\A\d+\Z/` ids are legacy (`012`
+    // and `12\n` are 12); an id that isn't base64 (` 12`, `0~12`, `-12`)
+    // is `Invalid input` on `courses`; any other relay id goes to Rails
+    // (one of another type is a `NoMethodError` 500).
     let mut course_ids = Vec::new();
     for v in ids {
         let Value::String(raw) = v else {
             return Err(Fallback("graphql: GetProgressOverview non-string course id"));
         };
-        let id = legacy_id(raw).ok_or(Fallback("graphql: GetProgressOverview non-numeric course id"))?;
+        let legacy = raw.strip_suffix('\n').unwrap_or(raw);
+        if legacy.is_empty() || !legacy.bytes().all(|b| b.is_ascii_digit()) {
+            if super::helpers::relay_id_invalid_input(raw) {
+                return super::helpers::field_invalid_input(&req.raw_query, "courses", raw)
+                    .map(|b| req.call.json(b))
+                    .ok_or(Fallback("graphql: GetProgressOverview id argument position"));
+            }
+            return Err(Fallback("graphql: GetProgressOverview relay course id"));
+        }
+        let Some(id) = crate::api::find::where_id(raw) else { continue };
         if !course_ids.contains(&id) {
             course_ids.push(id);
         }
     }
+    // `observed_user_id.present?`, then `student.id.to_s == observed_user_id`:
+    // only the canonical digits match a student (`Some(None)` matches none).
     let observed = match var_id_str(req, "observedUserId")? {
         None => None,
         Some(s) if s.is_empty() => None,
-        Some(s) => Some(legacy_id(&s).ok_or(Fallback("graphql: GetProgressOverview non-numeric observedUserId"))?),
+        Some(s) => Some(s.parse::<i64>().ok().filter(|id| id.to_string() == s)),
     };
     // `accessible_courses_by_ids`: the readable courses
     let mut readable = Vec::new();
@@ -921,7 +947,7 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
 async fn progress_course(
     req: &GqlRequest,
     course_id: i64,
-    observed: Option<i64>,
+    observed: Option<Option<i64>>,
     name: Option<String>,
     code: Option<String>,
 ) -> Result<Value, Fallback> {
@@ -939,12 +965,12 @@ async fn progress_course(
         .collect();
     students.dedup();
     if let Some(o) = observed {
-        students.retain(|s| *s == o);
+        students.retain(|s| Some(*s) == o);
     }
     let target: Option<i64> = if !students.is_empty() {
         // `ObserverCourseSubmissionDataLoader`
         match observed {
-            Some(o) => Some(o),
+            Some(o) => o,
             None if students.len() == 1 => Some(students[0]),
             None => return Err(Fallback("graphql: GetProgressOverview observer cookie")),
         }
@@ -1525,7 +1551,10 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     let Some(raw_sid) = var_id_str(req, "submissionID")? else {
         return required_variable(req, "submissionID");
     };
-    let aid = legacy_id(&raw_aid).ok_or(Fallback("graphql: GetStudentAssignment non-numeric assignmentLid"))?;
+    // `assignment(id:)`: a null assignment beside the submission isn't built.
+    let Some(super::helpers::IdArg::Id(aid)) = super::helpers::id_arg(&raw_aid, "Assignment") else {
+        return Err(Fallback("graphql: GetStudentAssignment null or invalid assignment"));
+    };
     let sid = decode_submission_id(&raw_sid).ok_or(Fallback("graphql: GetStudentAssignment submission id"))?;
 
     let a = rdb::student_assignment(pool, aid)
@@ -2150,7 +2179,10 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "id")? else {
         return required_variable(req, "id");
     };
-    let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetCourseAlignmentStats non-numeric id"))?;
+    let course_id = match super::helpers::root_id_arg(req, &raw, "Course", "course") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
     let Some(course) = gdb::find_course(pool, course_id).await.map_err(db_err)? else {
         let mut data = Map::new();
         data.insert("course".into(), Value::Null);
@@ -2226,7 +2258,11 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "id")? else {
         return required_variable(req, "id");
     };
-    let group_id = legacy_id(&raw).ok_or(Fallback("graphql: SearchOutcomeAlignments non-numeric id"))?;
+    let Some(group_id) = super::helpers::loader_id(&raw)? else {
+        let mut data = Map::new();
+        data.insert("group".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
     if var_str(&req.variables, "outcomesContextType") != Some("Course") {
         return Err(Fallback("graphql: SearchOutcomeAlignments non-course context"));
     }
@@ -2620,7 +2656,11 @@ async fn get_external_tools(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "courseId")? else {
         return required_variable(req, "courseId");
     };
-    let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetExternalToolsQuery non-numeric courseId"))?;
+    let Some(course_id) = super::helpers::loader_id(&raw)? else {
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
     let course = gdb::find_course(pool, course_id).await.map_err(db_err)?;
     let readable = match &course {
         Some(_) => course_rights(req, course_id).await?.0,
@@ -2979,7 +3019,10 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
     let Some(raw) = var_id_str(req, "submissionID")? else {
         return required_variable(req, "submissionID");
     };
-    let sid = legacy_id(&raw).ok_or(Fallback("graphql: GetInboxSubmissionComments non-numeric id"))?;
+    let sid = match super::helpers::legacy_node_id(req, &raw) {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
     let Some(s) = rdb::viewable_submission_by_id(pool, sid).await.map_err(db_err)? else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);

@@ -638,16 +638,30 @@ pub async fn context_group_show_html(
     let headers = req.headers().clone();
     let context_type = if req.uri().path().starts_with("/courses/") { "Course" } else { "Account" };
     page::serve(app, req, move |req| async move {
-        let cid: i64 = context_id.parse().map_err(|_| Fallback("non-numeric context id"))?;
-        let gid: i64 = id.parse().map_err(|_| Fallback("non-numeric id"))?;
+        // `require_user`, then `get_context`: `api_find(Course.active |
+        // Account.active, ...)`, then `find_group`: `api_find(groups, params[:id])`
+        let me = req.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
+        let cid = match context_type {
+            "Course" => crate::api::find::course_id_in(&req.ctx, &context_id).await?,
+            _ => crate::api::find::account_id(&req.ctx, &context_id).await?,
+        };
+        let cid = cid.ok_or(Fallback::NOT_FOUND)?;
+        if context_id != cid.to_string() {
+            // Rails renders the raw context id (` 1`, `self`) into the crumbs
+            return Err(Fallback("group page with a non-canonical context id"));
+        }
         let pool = req.ctx.app.db.default_pool();
-        match canvas_db::groups_web_rows::group_context(pool, gid).await? {
-            Some((t, c)) if t == context_type && c == cid => {}
+        let gid = crate::api::find::group_id(&req.ctx, &id).await?;
+        let in_context = match gid {
+            Some(gid) => canvas_db::groups_web_rows::group_context(pool, gid).await?,
+            None => None,
+        };
+        match (gid, in_context) {
+            (Some(gid), Some((t, c))) if t == context_type && c == cid && id == gid.to_string() => {}
             _ => return Err(Fallback("group not in the context")),
         }
         // `get_context`: the context must be active, and `@context_membership`
         // replaces the group's own feed code in the head's atom link
-        let me = req.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
         // Rails' `get_context` also adds the course crumb (nickname, link if
         // readable): handled for one active enrollment in an available course
         let feed = if context_type == "Course" {
@@ -1040,11 +1054,14 @@ pub(crate) async fn group_roster_page_with_headers(
     if raw_group.contains('.') {
         return Err(Fallback("group roster format suffix"));
     }
-    let gid: i64 = raw_group
-        .parse()
-        .map_err(|_| Fallback("non-numeric group_id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `require_context`: `api_find(Group.active, params[:group_id])`
+    let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
+    if raw_group != gid.to_string() {
+        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
+        return Err(Fallback("group page with a non-canonical id"));
+    }
     if shell.avatars_enabled {
         return Err(Fallback("group roster with avatars enabled"));
     }

@@ -163,6 +163,13 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
     Ok(res)
 }
 
+/// `Lti::LineItem.active.where(id: raw).take`: `where`'s cast of the id
+/// (`12abc` is 12).
+pub(crate) async fn line_item(call: &ServiceCall, raw_id: &str) -> Result<Option<LineItem>, Fallback> {
+    let Some(id) = crate::api::find::where_id(raw_id) else { return Ok(None) };
+    Ok(rows::active(&call.pool, id).await?)
+}
+
 async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host: &str) -> Result<Response, Fallback> {
     let adv = match advantage::authorize(call, raw_course_id, any_of(&[LINE_ITEM, LINE_ITEM_READ_ONLY])).await? {
         Ok(a) => a,
@@ -172,17 +179,15 @@ async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host
         return Ok(res);
     }
     // `verify_line_item_client_id_connection`
-    let Some(id) = raw_id.parse::<i64>().ok() else {
-        return Err(Fallback("AGS non-numeric line item id"));
-    };
-    let Some(li) = rows::active(&call.pool, id).await? else {
+    // `Lti::LineItem.active.where(id:).take!`
+    let Some(li) = line_item(call, raw_id).await? else {
         return Ok(not_found());
     };
     if li.client_id != Some(adv.dk_global) {
         return Ok(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item"));
     }
     // `verify_line_item_in_context`
-    if Some(li.assignment_context_id) != raw_course_id.parse::<i64>().ok() {
+    if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(not_found());
     }
     if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty())

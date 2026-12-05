@@ -61,9 +61,10 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     }
     let verifier = hint.get("verifier").and_then(Value::as_str).ok_or(Fallback("authorize hint without verifier"))?.to_string();
     let shard = canvas_db::default_shard_id(pool).await?;
-    let local = |gid: i64| if gid >= shard * IDS_PER_SHARD && gid < (shard + 1) * IDS_PER_SHARD { Some(gid - shard * IDS_PER_SHARD) } else { None };
+    // an id on another shard stays whole and matches no row, as in Rails
+    let local = |gid: i64| if gid >= shard * IDS_PER_SHARD && gid < (shard + 1) * IDS_PER_SHARD { gid - shard * IDS_PER_SHARD } else { gid };
     let ctx_gid = hint.get("context_id").and_then(Value::as_i64).ok_or(Fallback("authorize hint context_id"))?;
-    let ctx_id = local(ctx_gid).ok_or(Fallback("authorize cross-shard context"))?;
+    let ctx_id = local(ctx_gid);
     let kind = match hint.get("context_type").and_then(Value::as_str) {
         Some("Course") => "Course",
         Some("Account") => "Account",
@@ -105,7 +106,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     }
     // `validate_client_id!`: `DeveloperKey.find_cached(client_id.to_i).usable_in_context?`
     let client_gid: i64 = param("client_id").unwrap_or_default().parse().map_err(|_| Fallback("authorize client_id"))?;
-    let dk_id = local(client_gid).ok_or(Fallback("authorize cross-shard developer key"))?;
+    let dk_id = local(client_gid);
     let dk = db::find_developer_key(pool, dk_id).await?.ok_or(Fallback("authorize developer key not found"))?;
     if dk.test_cluster_only {
         return Err(Fallback("authorize test_cluster_only developer key"));

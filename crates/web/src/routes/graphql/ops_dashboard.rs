@@ -1594,8 +1594,9 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetUserCourseWork non-numeric userId"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetUserCourseWork non-self user"));
@@ -2089,8 +2090,9 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     let Some(raw_uid) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetUserCourses non-numeric userID"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetUserCourses non-self user"));
@@ -2512,8 +2514,9 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetUserAnnouncements non-numeric userId"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetUserAnnouncements non-self user"));

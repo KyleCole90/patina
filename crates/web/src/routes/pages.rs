@@ -14,7 +14,6 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
-use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::pages_store::{self as db, CourseRow, GroupRow, WikiPageRow, WikiRow};
 use canvas_flags::{Env, Target};
@@ -464,30 +463,42 @@ pub(crate) async fn load_context(
     lang: Option<&str>,
 ) -> Result<Result<PageContext, Response>, Fallback> {
     english(call, lang).await?;
-    let Some(id) = GlobalId::parse(raw_id) else {
-        return Err(Fallback("api_find with a non-numeric id"));
+    // `get_context`: `api_find(Course.active | Group.active, ...)`
+    let id = match kind {
+        ContextKind::Course => crate::api::find::course_id(call, raw_id).await?,
+        ContextKind::Group => crate::api::find::group_id(&call.ctx, raw_id).await?,
     };
     let pool = call.ctx.app.db.default_pool();
     if call.ctx.login.is_none() {
         // `before_action :require_user` runs before `require_context` and `require_wiki_page`
-        // (except `allow_public_horizon_access :index, :show` on horizon courses).
-        if kind == ContextKind::Course {
-            if let Some(c) = db::find_course(pool, id.0).await? {
-                if c.horizon_course {
-                    return Err(Fallback("horizon course public access"));
-                }
-            }
-        }
-        return Ok(Err(call.error(ApiError::Unauthenticated)));
+        // (except `allow_public_horizon_access :index, :show` on horizon courses, whose
+        // `public_horizon_course?` runs `get_context` first: a 404 on index and show).
+        let horizon = match (kind, id) {
+            (ContextKind::Course, Some(id)) => db::find_course(pool, id).await?.map(|c| c.horizon_course),
+            (ContextKind::Group, Some(id)) => db::find_group(pool, id).await?.map(|_| false),
+            (_, None) => None,
+        };
+        return match horizon {
+            None => Err(Fallback("wiki pages api logged out with an unknown context")),
+            Some(true) => Err(Fallback("horizon course public access")),
+            Some(false) => Ok(Err(call.error(ApiError::Unauthenticated))),
+        };
     }
     let token = call
         .ctx
         .login
         .as_ref()
         .is_some_and(|l| matches!(l.source, Source::Token(_)));
+    let Some(id) = id else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
+    if !raw_id.bytes().all(|b| b.is_ascii_digit()) {
+        // gate 1: Rails 404s ` 1` and SIS ids for a student, unexplained
+        return Err(Fallback("wiki pages api with a non-numeric context id"));
+    }
     match kind {
         ContextKind::Course => {
-            let Some(c) = db::find_course(pool, id.0).await? else {
+            let Some(c) = db::find_course(pool, id).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             if c.workflow_state == "deleted" {
@@ -504,7 +515,7 @@ pub(crate) async fn load_context(
             Ok(Ok(PageContext::Course(c)))
         }
         ContextKind::Group => {
-            let Some(g) = db::find_group(pool, id.0).await? else {
+            let Some(g) = db::find_group(pool, id).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             if g.workflow_state == "deleted" {

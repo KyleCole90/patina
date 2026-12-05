@@ -269,11 +269,9 @@ pub async fn validate_lti2_bearer(
             None => None,
         }
     } else if let Some(gid) = GlobalId::parse(&token.sub) {
-        if gid.shard() == 0 || gid.shard() == shard {
-            db::find_developer_key(&call.pool, gid.local()).await?
-        } else {
-            return Err(Fallback("cross-shard developer_key sub"));
-        }
+        // `DeveloperKey.find_cached`: an id on another shard stays whole
+        let id = if gid.shard() == 0 || gid.shard() == shard { gid.local() } else { gid.0 };
+        db::find_developer_key(&call.pool, id).await?
     } else {
         None
     };
@@ -643,7 +641,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
     let mut overridden_due_at: Option<Option<chrono::NaiveDateTime>> = None;
     // `user_related_to_assignment?`
     if let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) {
-        let user = find_lti_user(&call, raw_uid, shard).await?;
+        let user = find_lti_user(&call, raw_uid).await?;
         let Some(u) = user else {
             return Ok(call.error(ApiError::NotFound));
         };
@@ -712,24 +710,18 @@ pub async fn lti_users_group_index(
     serve_lti2_api(app, req, move |call| lti_users_group_index_action(call, group_id)).await
 }
 
-async fn find_lti_user(
-    call: &ServiceCall,
-    raw_id: &str,
-    shard: i64,
-) -> Result<Option<LtiUserRow>, Fallback> {
+async fn find_lti_user(call: &ServiceCall, raw_id: &str) -> Result<Option<LtiUserRow>, Fallback> {
     if let Some(u) = db::find_user_by_past_lti_id(&call.pool, raw_id).await? {
         return Ok(Some(u));
     }
     if let Some(u) = db::find_active_user_by_lti_context_id(&call.pool, raw_id).await? {
         return Ok(Some(u));
     }
-    if let Some(gid) = GlobalId::parse(raw_id) {
-        if gid.shard() != 0 && gid.shard() != shard {
-            return Err(Fallback("cross-shard lti user lookup"));
-        }
-        return Ok(db::find_active_user_by_id(&call.pool, gid.local()).await?);
+    // `User.active.find(params[:id])`
+    match crate::api::find::find_id(raw_id)? {
+        Some(id) => Ok(db::find_active_user_by_id(&call.pool, id).await?),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 async fn lti_users_show_action(call: ServiceCall, raw_id: String) -> Outcome {
@@ -743,7 +735,7 @@ async fn lti_users_show_action(call: ServiceCall, raw_id: String) -> Outcome {
 
     let shard = call.default_shard().await?;
     // `params[:id]` can be overridden by query param `id` (Rails merges query over path in request specs? Wait: in Rails path param wins unless spec passes query `params: { id: ... }` which in Rails request specs IS `params[:id]` only for query? No! In Rails route `/api/lti/users/:id`, path param wins EXCEPT if spec passed query param? Wait: look at `users_api_spec.rb:97`: `get "/api/lti/users/#{student.id}", params: { id: student.lti_context_id }` — Rails merges path params over query params? No, `path_parameters` win in Rails 7+! So `raw_id` is path `:id`.)
-    let Some(user) = find_lti_user(&call, &raw_id, shard).await? else {
+    let Some(user) = find_lti_user(&call, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 

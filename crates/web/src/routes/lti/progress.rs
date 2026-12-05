@@ -28,8 +28,9 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -> Result
     if !rows::course_not_completed(&call.pool, adv.course.id, call.now_naive()).await? {
         return Err(Fallback("LTI progress on a completed course"));
     }
-    let Ok(id) = raw_id.parse::<i64>() else {
-        return Err(Fallback("LTI progress non-numeric id"));
+    // `Progress.find(params[:id])`
+    let Some(id) = crate::api::find::find_id(raw_id)? else {
+        return Ok(not_found());
     };
     let Some(mut p) = gradebook_rows::find_progress(&call.pool, id).await? else {
         return Ok(not_found());

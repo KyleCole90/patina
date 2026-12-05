@@ -1818,8 +1818,9 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetRecentGrades non-numeric userId"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetRecentGrades non-self user"));
@@ -1830,12 +1831,13 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     let first = var_i64(&req.variables, "first");
     let after = var_str(&req.variables, "after");
     let course_filter = var_str(&req.variables, "courseFilter").filter(|s| !s.is_empty());
+    // `observed_user_id.present?`, then `User.find_by(id:)`: none is `[]`.
     let observed_uid = match var_id(&req.variables, "observedUserId") {
         None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => match parse_legacy_id(&s) {
+        Some(ref s) if s.trim().is_empty() => None,
+        Some(s) => match crate::api::find::find_id(&s)? {
             Some(id) => Some(id),
-            None => return Err(Fallback("graphql: GetRecentGrades non-numeric observedUserId")),
+            None => return ok_empty_recent_grades(req, target_uid, include_typename),
         },
     };
 
@@ -2058,8 +2060,9 @@ async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Out
     let Some(raw_uid) = var_id(&req.variables, "userID") else {
         return required_variable(req, "userID");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetUserGroups non-numeric userID"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetUserGroups non-self user"));
@@ -2238,8 +2241,9 @@ async fn handle_get_user_enrollments(req: &GqlRequest, include_typename: bool) -
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetUserEnrollments non-numeric userId"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetUserEnrollments non-self user"));
@@ -2293,8 +2297,9 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback("graphql: GetUserConversations non-numeric userId"));
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     if target_uid != req.user_id {
         return Err(Fallback("graphql: GetUserConversations non-self user"));

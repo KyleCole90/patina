@@ -71,11 +71,8 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
             Some(_) => {}
         }
     }
-    let Some(li_id) = raw_li.parse::<i64>().ok() else {
-        return Err(Fallback("AGS non-numeric line item id"));
-    };
     // `line_item`: `Lti::LineItem.active.where(id:).take!`
-    let Some(li) = rows::active(&call.pool, li_id).await? else {
+    let Some(li) = super::ags_line_items::line_item(call, raw_li).await? else {
         return Ok(not_found());
     };
     // `verify_line_item_client_id_connection` (show only)
@@ -83,7 +80,7 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
         return Ok(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item"));
     }
     // `verify_line_item_in_context`
-    if Some(li.assignment_context_id) != raw_course_id.parse::<i64>().ok() {
+    if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(not_found());
     }
     if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty())
@@ -97,9 +94,9 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
     }
     let li_url = format!("http://{host}/api/lti/courses/{raw_course_id}/line_items/{raw_li}");
     if let Some(raw_id) = raw_id {
-        // `verify_result_in_line_item`
-        let Some(id) = raw_id.parse::<i64>().ok() else {
-            return Err(Fallback("AGS non-numeric result id"));
+        // `verify_result_in_line_item`: `Lti::Result.active.find(params[:id])`
+        let Some(id) = crate::api::find::find_id(raw_id)? else {
+            return Ok(not_found());
         };
         let Some(r) = rows::active_result(&call.pool, id).await?.filter(|r| r.lti_line_item_id == li.id) else {
             return Ok(not_found());

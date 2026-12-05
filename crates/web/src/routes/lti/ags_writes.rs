@@ -179,16 +179,14 @@ fn attrs_of(li: &LineItem) -> LineItemAttrs {
 /// `verify_line_item_client_id_connection` and `verify_line_item_in_context`
 /// for update and destroy, after the Advantage and conclusion checks.
 async fn member(call: &ServiceCall, adv: &Advantage, raw_course_id: &str, raw_id: &str) -> Result<Result<LineItem, Response>, Fallback> {
-    let Some(id) = raw_id.parse::<i64>().ok() else {
-        return Err(Fallback("AGS non-numeric line item id"));
-    };
-    let Some(li) = rows::active(&call.pool, id).await? else {
+    // `Lti::LineItem.active.where(id:).take!`
+    let Some(li) = super::ags_line_items::line_item(call, raw_id).await? else {
         return Ok(Err(not_found()));
     };
     if li.client_id != Some(adv.dk_global) {
         return Ok(Err(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item")));
     }
-    if Some(li.assignment_context_id) != raw_course_id.parse::<i64>().ok() {
+    if li.assignment_context_id != crate::api::paginate::ruby_to_i(raw_course_id) {
         return Ok(Err(not_found()));
     }
     if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty()) {

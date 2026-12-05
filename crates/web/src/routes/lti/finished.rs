@@ -68,9 +68,15 @@ fn content(req: &page::Req, locale: &str) -> Result<String, Fallback> {
 }
 
 async fn finished(mut req: page::Req, kind: Ctx, raw_id: String) -> Result<Response, Fallback> {
-    let id = canvas_core::id::GlobalId::parse(&raw_id).ok_or(Fallback("non-numeric context id"))?.local();
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    // `require_context`: `api_find(Course.active | Account.active | Group.active, ...)`
+    let id = match kind {
+        Ctx::Course => crate::api::find::course_id_in(&req.ctx, &raw_id).await?,
+        Ctx::Account => crate::api::find::account_id(&req.ctx, &raw_id).await?,
+        Ctx::Group => crate::api::find::group_id(&req.ctx, &raw_id).await?,
+    };
+    let id = id.ok_or(Fallback::NOT_FOUND)?;
     let mut page = Page { content: content(&req, &shell.locale)?, no_headers: true, ..Page::default() };
     // `require_context`, then `require_access_to_context`
     page = match kind {
