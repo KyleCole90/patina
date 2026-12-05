@@ -9,7 +9,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::sis_jobs_rows::{
@@ -86,12 +85,10 @@ async fn find_sis_course(call: &Call, raw: &str) -> Result<Result<SisCourseRow, 
             let val = &s["uuid:".len()..];
             db::find_sis_course_by_sis_id(pool, "uuid", val, None).await?
         }
-        s => {
-            let Some(id) = GlobalId::parse(s) else {
-                return Err(Fallback("api_find course with non-numeric id"));
-            };
-            db::find_sis_course(pool, id.0).await?
-        }
+        s => match crate::api::find::course_id(call, s).await? {
+            Some(id) => db::find_sis_course(pool, id).await?,
+            None => None,
+        },
     };
     match row {
         Some(c) => Ok(Ok(c)),

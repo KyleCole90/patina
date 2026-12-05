@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Crumb, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 use crate::redirect;
@@ -94,7 +95,12 @@ pub async fn sis_import(
     let headers = req.headers().clone();
     // `respond_to`: the import page polls `format.json` for the current batch
     if rails_wants_json(&req) {
-        return crate::api::serve(app, req, move |call| sis_import_json(call, account_id)).await;
+        let xhr = crate::routes::inbox::is_xhr(&req);
+        return crate::api::serve(app, req, move |call| async move {
+            let res = sis_import_json(call, account_id).await?;
+            Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+        })
+        .await;
     }
     page::serve(app, req, move |req| sis_import_page(req, account_id, headers)).await
 }
@@ -1728,7 +1734,10 @@ async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<
         return Err(Fallback("sis_import json without a login"));
     };
     let me = login.user.id;
-    let account_id: i64 = account_raw.parse().map_err(|_| Fallback("sis_import json non-numeric account_id"))?;
+    // `get_context`: `api_find(Account.active, ...)`
+    let account_id = crate::api::find::account_id(&call.ctx, &account_raw)
+        .await?
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
     let pool = call.ctx.app.db.default_pool();
     let Some(account) = canvas_db::accounts_rows::find_account(pool, account_id).await? else {
         return Err(Fallback("sis_import json missing account"));

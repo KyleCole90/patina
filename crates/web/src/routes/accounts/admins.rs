@@ -4,7 +4,6 @@
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::accounts_roles_rows::{self as rdb, AccountUserRow, RoleRow};
 use canvas_db::accounts_rows::{self as adb, AccountRow};
 use canvas_policy::Policy;
@@ -17,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::page::error_pages::ErrorAt;
 use crate::routes::accounts::{
     Outcome, Perm, accept_language, apply_test_mode_default_tz, english, english_account,
     generate_uuid, param_to_bool, require_user, resolve_account, ruby_array, status_json,
@@ -297,17 +297,10 @@ async fn index_action(call: Call, raw_account: String, lang: Option<String>) -> 
     let filter_user_ids: Option<Vec<i64>> = if call.params.has("user_id") {
         let raw_uids = ruby_array(&call.params, "user_id").unwrap_or_default();
         let mut parsed_ids = Vec::with_capacity(raw_uids.len());
+        // `api_find_all(User, ...)` drops ids it can't find
+        let root = call.ctx.domain_root_account.id;
         for raw in &raw_uids {
-            if raw == "self" {
-                parsed_ids.push(me);
-            } else if let Some(gid) = GlobalId::parse(raw) {
-                if gid.shard() != 0 {
-                    return Err(Fallback("admins#index cross-shard user_id"));
-                }
-                parsed_ids.push(gid.0);
-            } else {
-                return Err(Fallback("admins#index non-numeric user_id"));
-            }
+            parsed_ids.extend(crate::api::find::user_id(pool, root, Some(me), raw).await?);
         }
         let existing = rdb::find_existing_user_ids(pool, &parsed_ids).await?;
         if existing.is_empty() {
@@ -689,15 +682,13 @@ async fn remove_account_user_action(
     let root_id = account.resolved_root_account_id();
 
     let clean_id = strip_json(&raw_id);
-    let Some(gid) = GlobalId::parse(clean_id) else {
-        return Err(Fallback("remove_account_user non-numeric id"));
+    // `@context.account_users.find(params[:id])`
+    let not_found = || Fallback::not_found_at(ErrorAt::new("Account", account.id, None));
+    let Some(id) = crate::api::find::find_id(clean_id)? else {
+        return Err(not_found());
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("remove_account_user cross-shard id"));
-    }
-    let Some(admin) = rdb::find_account_user_by_id(pool, account.id, gid.0).await? else {
-        // the web (non-API) 404 body
-        return Err(Fallback("remove_account_user missing"));
+    let Some(admin) = rdb::find_account_user_by_id(pool, account.id, id).await? else {
+        return Err(not_found());
     };
 
     let scope = GroupScope {
@@ -807,13 +798,10 @@ async fn resolve_target_user(
         };
         return Ok(Ok(u));
     }
-    let Some(gid) = GlobalId::parse(raw) else {
-        return Err(Fallback("admins api_find non-numeric user_id"));
+    let Some(id) = crate::api::find::plain_id(raw)? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("admins cross-shard user_id"));
-    }
-    let Some(u) = rdb::find_user_by_id(pool, gid.0).await? else {
+    let Some(u) = rdb::find_user_by_id(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     Ok(Ok(u))

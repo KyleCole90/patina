@@ -330,7 +330,9 @@ async fn lookup_action(call: Call, raw_id: String) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
-    let id = parse_id(&raw_id)?;
+    // `Delayed::Job.where(id:)` and `Failed.where(id:).or(where(original_job_id: id))`;
+    // 0 matches no row
+    let id = crate::api::find::where_id(strip_json(&raw_id)).unwrap_or(0);
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let (active, failed) = db::v2_lookup(pool, id).await?;

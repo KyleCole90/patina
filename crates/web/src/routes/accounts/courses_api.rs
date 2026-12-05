@@ -3,7 +3,6 @@
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::accounts_rows::{self as adb, CoursesApiFilter};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
@@ -282,11 +281,9 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                 };
                 if raw == "self" {
                     ids.push(me);
-                } else if let Some(gid) = GlobalId::parse(raw) {
-                    if gid.shard() != 0 {
-                        return Err(Fallback("cross-shard by_teachers"));
-                    }
-                    ids.push(gid.0);
+                } else if !raw.contains(':') {
+                    // `Api::ID_REGEX`; anything else maps to no id
+                    ids.extend(crate::api::find::plain_id(raw)?);
                 } else if let Some((kind, val)) = raw.split_once(':') {
                     if matches!(kind, "sis_user_id" | "sis_login_id" | "sis_integration_id") {
                         let allowed = match checked_domain_sis {
@@ -327,11 +324,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                     crate::api::Param::Str(s) => s.as_str(),
                     _ => return Err(Fallback("courses_api non-string by_subaccounts")),
                 };
-                if let Some(gid) = GlobalId::parse(raw) {
-                    if gid.shard() != 0 {
-                        return Err(Fallback("cross-shard by_subaccounts"));
-                    }
-                    ids.push(gid.0);
+                if !raw.contains(':') {
+                    ids.extend(crate::api::find::plain_id(raw)?);
                 } else if let Some((kind, val)) = raw.split_once(':') {
                     if matches!(kind, "sis_account_id" | "sis_integration_id") {
                         let allowed = match checked_domain_sis {
@@ -376,13 +370,11 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         for t in &raw_terms {
             if let Some(sis) = t.strip_prefix("sis_term_id:") {
                 sis_ids.push(sis.to_string());
-            } else if let Some(gid) = GlobalId::parse(t) {
-                if gid.shard() != 0 {
-                    return Err(Fallback("cross-shard enrollment_term_id"));
-                }
-                numeric_ids.push(gid.0);
+            } else if matches!(t.as_str(), "default" | "current") {
+                return Err(Fallback("enrollment_term_id default or current"));
             } else {
-                return Err(Fallback("non-numeric enrollment_term_id"));
+                // another shard's id or a non-id finds no term
+                numeric_ids.extend(crate::api::find::plain_id(t)?);
             }
         }
         let mut resolved = Vec::new();

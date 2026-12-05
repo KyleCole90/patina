@@ -24,6 +24,7 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
@@ -58,12 +59,11 @@ pub async fn close_notification(
         let Some(me) = require_session_user(&call)? else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
-        let Ok(nid) = id.parse::<i64>() else {
-            return Err(Fallback("users#close_notification non-numeric id"));
-        };
+        // `AccountNotification.find(params[:id])`
+        let nid = crate::api::find::find_id(&id)?.unwrap_or(0);
         let pool = call.ctx.app.db.default_pool();
         if !db::account_notification_exists(pool, nid).await? {
-            return Err(Fallback("users#close_notification not found"));
+            return Err(Fallback::not_found_at(ErrorAt::default()));
         }
         let Some(user) = db::find_user(pool, me).await? else {
             return Err(Fallback("users#close_notification missing user"));
@@ -142,12 +142,11 @@ pub async fn delete_user_service(
             // `reject_student_view_student`
             return crate::routes::modules::web_unauthorized(&call, wants_json);
         }
-        let Ok(sid) = id.parse::<i64>() else {
-            return Err(Fallback("users#delete_user_service non-numeric id"));
-        };
+        // `@current_user.user_services.find(params[:id])`
+        let sid = crate::api::find::find_id(&id)?.unwrap_or(0);
         let Some(service_name) = db::delete_user_service_for_user(pool, me, sid).await? else {
             // write-safety: nothing deleted when not found
-            return Err(Fallback("users#delete_user_service not found"));
+            return Err(Fallback::not_found_at(ErrorAt::default()));
         };
         if service_name == "google_drive" {
             // Rails also deletes `google_drive_tokens` from Rails.cache
@@ -250,9 +249,8 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
             let Some(channel_raw) = call.params.get("channel_id") else {
                 return Err(Fallback("profile#communication_update missing channel_id"));
             };
-            let Ok(channel_id) = channel_raw.parse::<i64>() else {
-                return Err(Fallback("profile#communication_update non-numeric channel_id"));
-            };
+            // `user.communication_channels.find(params[:channel_id])`
+            let channel_id = crate::api::find::find_id(channel_raw)?.unwrap_or(0);
             let Some(category) = call.params.get("category") else {
                 return Err(Fallback("profile#communication_update missing category"));
             };
@@ -263,7 +261,7 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
                 return Err(Fallback("profile#communication_update invalid frequency"));
             }
             let Some(cc) = db::find_communication_channel_by_id(pool, me, channel_id).await? else {
-                return Err(Fallback("profile#communication_update channel not found"));
+                return Err(Fallback::not_found_at(ErrorAt::default()));
             };
             let matching: Vec<db::NotificationRow> = db::list_all_notifications(pool)
                 .await?

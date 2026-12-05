@@ -24,6 +24,7 @@ use super::{
 use canvas_serializers::{Need, Rows};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::page::error_pages::ErrorAt;
 
 // ===========================================================================
 // Axum entrypoints
@@ -1128,9 +1129,12 @@ async fn remove_user_inner(
             _ => return Err(Fallback("accounts#remove_user ambiguous sis_user_id")),
         }
     } else {
-        match GlobalId::parse(raw) {
-            Some(g) => g.0,
-            None => return Err(Fallback("accounts#remove_user non-numeric user id")),
+        let me = call.ctx.login.as_ref().map(|l| l.user.id);
+        let root = call.ctx.domain_root_account.id;
+        match crate::api::find::user_id(pool, root, me, strip_json(&user_id_raw)).await? {
+            Some(id) => id,
+            // Rails' 404 in `@context`: the page (or XHR body) outside /api
+            None => return Err(Fallback::not_found_at(ErrorAt::new("Account", account.id, None))),
         }
     };
     if canvas_db::users::profile(pool, target_uid).await?.is_none() {

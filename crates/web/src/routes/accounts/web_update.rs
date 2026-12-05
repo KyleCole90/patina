@@ -6,7 +6,6 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::accounts_rows::{self as adb, AccountFullRow, AccountRow};
 use canvas_policy::enrollment_facts::GroupScope;
@@ -17,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::page::error_pages::ErrorAt;
 use crate::routes::accounts::settings_data::LOCALES;
 use crate::routes::accounts::{
     Outcome, Perm, accept_language, english, english_account, param_to_bool, rails_tz_to_iana,
@@ -960,16 +960,16 @@ async fn web_update_action(
                 new_course_template_id = if account.is_root() { None } else { Some(0) };
             }
         } else {
-            let Some(gid) = GlobalId::parse(raw_ct) else {
-                return Err(Fallback("accounts#update non-numeric course_template_id"));
-            };
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard course_template_id"));
-            }
-            if full.course_template_id != Some(gid.0) {
-                let Some(cid) = adb::find_template_course(pool, root_id, gid.0).await? else {
+            // `return if @account.course_template_id == param.to_i`, then `api_find`
+            if full.course_template_id != Some(crate::api::paginate::ruby_to_i(raw_ct)) {
+                let found = match crate::api::find::plain_id(raw_ct)? {
+                    Some(id) => adb::find_template_course(pool, root_id, id).await?,
+                    None => None,
+                };
+                let Some(cid) = found else {
+                    // Rails' web 404 (the XHR body; other formats go to Rails)
                     if is_json {
-                        return Ok(call.error(ApiError::NotFound));
+                        return Err(Fallback::not_found_at(ErrorAt::default()));
                     }
                     return Err(Fallback("accounts#update template not found HTML"));
                 };

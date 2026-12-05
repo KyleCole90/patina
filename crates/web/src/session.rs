@@ -521,12 +521,13 @@ pub(crate) async fn initiate_session_from_token(
     let now = req.ctx.clock.now().timestamp();
     let raw_cookie = raw_cookie.filter(|_| req.ctx.session.is_some());
     let shard = canvas_db::default_shard_id(pool).await?;
-    let pseudo_gid = canvas_core::id::GlobalId(token.pseudonym_id);
-    if pseudo_gid.shard() != 0 && pseudo_gid.shard() != shard {
-        return Err(Fallback("session_token cross-shard pseudonym"));
-    }
+    // a local id on this shard; another shard's id stays whole and finds no row
+    let local = |id: i64| {
+        let gid = canvas_core::id::GlobalId(id);
+        if gid.shard() == 0 || gid.shard() == shard { gid.local() } else { id }
+    };
     // `Pseudonym.active`; open-source `works_for_account?` is always true
-    let pseudonym = canvas_db::pseudonyms::find(pool, pseudo_gid.local())
+    let pseudonym = canvas_db::pseudonyms::find(pool, local(token.pseudonym_id))
         .await?
         .filter(|p| p.workflow_state != "deleted");
     let current = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|c| c.id);
@@ -539,11 +540,7 @@ pub(crate) async fn initiate_session_from_token(
     };
     let become_user = match (&pseudonym, token.current_user_id) {
         (Some(p), Some(target_raw)) => {
-            let target_gid = canvas_core::id::GlobalId(target_raw);
-            if target_gid.shard() != 0 && target_gid.shard() != shard {
-                return Err(Fallback("session_token cross-shard target"));
-            }
-            let target = canvas_db::users::find(pool, target_gid.local())
+            let target = canvas_db::users::find(pool, local(target_raw))
                 .await?
                 .ok_or(Fallback("session_token target not found"))?;
             crate::auth::can_masquerade(&req.ctx, target.id, p.user_id)

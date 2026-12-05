@@ -1209,14 +1209,12 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                     }
                 }
             } else {
-                let Some(gid) = GlobalId::parse(&raw_ct) else {
-                    return Err(Fallback("update_api non-numeric course_template_id"));
-                };
-                if gid.shard() != 0 {
-                    return Err(Fallback("cross-shard course_template_id"));
-                }
-                if account.course_template_id != Some(gid.0) {
-                    let Some(cid) = adb::find_template_course(pool, root_id, gid.0).await? else {
+                // `return if @account.course_template_id == param.to_i`, then `api_find`
+                if account.course_template_id != Some(crate::api::paginate::ruby_to_i(&raw_ct)) {
+                    let Some(id) = crate::api::find::plain_id(&raw_ct)? else {
+                        return Ok(call.error(ApiError::NotFound));
+                    };
+                    let Some(cid) = adb::find_template_course(pool, root_id, id).await? else {
                         return Ok(call.error(ApiError::NotFound));
                     };
                     let ok = perm
@@ -1846,11 +1844,17 @@ async fn create_sub_account_action(
     };
 
     let parent_id = if let Some(pid_param) = am.get("parent_account_id") {
+        // `subaccount_or_self`: `account_id.to_i`
         let raw_pid = param_to_opt_str(pid_param).unwrap_or_default();
-        let Some(gid) = GlobalId::parse(&raw_pid) else {
-            return Err(Fallback("sub_accounts#create non-numeric parent_account_id"));
-        };
-        gid.0
+        match crate::api::paginate::ruby_to_i(&raw_pid) {
+            i64::MIN | i64::MAX => return Err(Fallback("sub_accounts#create parent_account_id past i64")),
+            // "4abc" creates the account; Rust's create differs there
+            // (stuck_sis_fields, the cache job): see w17-ids-a.md
+            id if id > 0 && GlobalId::parse(&raw_pid).is_none() => {
+                return Err(Fallback("sub_accounts#create parent_account_id to_i form"));
+            }
+            id => id,
+        }
     } else {
         account.id
     };

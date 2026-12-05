@@ -15,7 +15,6 @@ pub(crate) mod sis_imports;
 
 use axum::Router;
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::Value as YVal;
 use canvas_db::sis_jobs_rows::{self as db, SisAccountRow};
 use canvas_flags::Env;
@@ -133,12 +132,10 @@ pub(crate) fn strip_json(raw: &str) -> &str {
     raw.strip_suffix(".json").unwrap_or(raw)
 }
 
+/// `Model.find(raw)`'s id ([`crate::api::find::find_id`]), with 0, which
+/// matches no row, for the `RecordNotFound` no lookup can avoid.
 pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let clean = strip_json(raw);
-    let Some(id) = GlobalId::parse(clean) else {
-        return Err(Fallback("non-numeric id"));
-    };
-    Ok(id.0)
+    Ok(crate::api::find::find_id(strip_json(raw))?.unwrap_or(0))
 }
 
 pub(crate) fn iso8601(t: NaiveDateTime) -> String {
@@ -277,12 +274,10 @@ pub(crate) async fn find_sis_account(call: &Call, raw: &str) -> Result<Result<Si
             let val = &s["uuid:".len()..];
             db::find_sis_account_by_sis_id(pool, "uuid", val, None).await?
         }
-        s => {
-            let Some(id) = GlobalId::parse(s) else {
-                return Err(Fallback("api_find account with non-numeric id"));
-            };
-            db::find_sis_account(pool, id.0).await?
-        }
+        s => match crate::api::find::account_id(&call.ctx, s).await? {
+            Some(id) => db::find_sis_account(pool, id).await?,
+            None => None,
+        },
     };
     match row {
         Some(a) => Ok(Ok(a)),

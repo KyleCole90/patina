@@ -18,6 +18,7 @@ use serde_json::{Map, json};
 
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
 use crate::redirect;
 use crate::routes::ported;
@@ -48,19 +49,17 @@ async fn manage(
 
 async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
+    // `get_context` (`api_find(Account.active, ...)`) runs before the permission check
+    let found = match crate::api::find::account_id(&req.ctx, &account_id_raw).await? {
+        Some(id) => canvas_db::accounts_rows::find_account(pool, id).await?.filter(|a| a.workflow_state != "deleted"),
+        None => None,
+    };
+    let account_id = found.ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?.id;
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await?
         .ok_or(Fallback("release_notes no site_admin"))?
         .id;
-
-    let account_id = if account_id_raw == "self" {
-        req.ctx.domain_root_account.id
-    } else {
-        account_id_raw
-            .parse::<i64>()
-            .map_err(|_| Fallback("release_notes non-numeric account_id"))?
-    };
 
     // `require_site_admin_with_permission(:manage_release_notes)` runs as before_action
     let scope = GroupScope {
@@ -92,6 +91,10 @@ async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, F
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();
     if account_id != site_admin_id {
+        // the not-site-admin 404 for `self` or a padded id differs from Rails' (cache headers)
+        if account_id_raw != account_id.to_string() {
+            return Err(Fallback("release_notes 404 for a non-canonical account id"));
+        }
         let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
         let nf_h1 = redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
         let mut env = Map::new();

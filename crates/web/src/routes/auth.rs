@@ -344,10 +344,8 @@ pub async fn resolve_user_id(
     if clean == "self" {
         return Ok(Some(current_user_id));
     }
-    let Some(id) = parse_local_id(clean)? else {
-        if clean.contains(':') {
-            return Err(Fallback("SIS/non-numeric user_id"));
-        }
+    // SIS forms still go to Rails: this has no root account to scope them
+    let Some(id) = crate::api::find::plain_id(clean)? else {
         return Ok(None);
     };
     let user = db::find_active_user(pool, id)
@@ -367,20 +365,28 @@ pub async fn resolve_account(
         "self" => ctx.domain_root_account.id,
         "site_admin" => crate::site_admin::id(ctx).await?,
         "default" => crate::site_admin::default_id(ctx).await?,
-        other => {
-            if other.contains(':') {
-                return Err(Fallback("SIS/non-numeric account_id"));
-            }
-            let Some(id) = parse_local_id(other)? else {
-                return Ok(None);
-            };
-            id
-        }
+        other => match crate::api::find::account_id(ctx, other).await? {
+            Some(id) => id,
+            None => return not_found(ctx),
+        },
     };
     let acct = db::find_account(pool, id)
         .await
-        .map_err(|_| Fallback("db error"))?;
-    Ok(acct.filter(|a| a.workflow_state != "deleted"))
+        .map_err(|_| Fallback("db error"))?
+        .filter(|a| a.workflow_state != "deleted");
+    if acct.is_none() {
+        return not_found(ctx);
+    }
+    Ok(acct)
+}
+
+/// A logged-out API request gets Rails' 401 before the lookup raises, which
+/// the callers' `None` (a 404) can't answer: Rails takes it.
+fn not_found(ctx: &Ctx) -> Result<Option<AuthAccountRow>, Fallback> {
+    if ctx.login.is_none() {
+        return Err(Fallback("account lookup miss while logged out"));
+    }
+    Ok(None)
 }
 
 /// Evaluate a `canvas_policy::Policy` predicate using `PolicyFlags`.

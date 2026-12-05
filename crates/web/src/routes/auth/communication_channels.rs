@@ -207,10 +207,13 @@ async fn index_action(call: Call, raw_user_id: String) -> Outcome {
         .iter()
         .map(|cc| communication_channel_json(cc, show_bounce))
         .collect();
-    let base = format!(
-        "{}/api/v1/users/{target_user_id}/communication_channels",
-        call.origin
-    );
+    // `api_v1_communication_channels_url` keeps the raw `user_id` param
+    // (`self`, a SIS id); one that needs escaping goes to Rails
+    let raw_seg = strip_json_ext(&raw_user_id);
+    if !raw_seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:@!$&'()*+,;=".contains(&b)) {
+        return Err(Fallback("communication_channels link with an escaped user_id"));
+    }
+    let base = format!("{}/api/v1/users/{raw_seg}/communication_channels", call.origin);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(items)), &link))
 }

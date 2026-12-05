@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Page, Req, Shell};
 
 pub async fn index(State(app): State<AppState>, Path(account_id): Path<String>, req: Request) -> Response {
@@ -26,7 +27,10 @@ pub async fn index_path(
 async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id: i64 = account_raw.parse().map_err(|_| Fallback("apps non-numeric account id"))?;
+    // `require_account_context`: `api_find(Account.active, ...)`
+    let account_id = crate::api::find::account_id(&req.ctx, &account_raw)
+        .await?
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
     if account_id == shell.site_admin {
         return Err(Fallback("apps on site_admin"));
     }

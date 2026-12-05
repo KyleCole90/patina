@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, Crumb, Page, Req, Shell, assets, nav};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::settings_data::{CROWDSOURCED_LOCALES, LOCALES, TIME_ZONES};
@@ -58,13 +59,17 @@ pub async fn profile_show_about(
 
 /// `GET /about/:id` (`ProfileController#show` with `params[:id]`).
 async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let id = canvas_core::id::GlobalId::parse(&raw_id)
-        .filter(|g| g.shard() == 0)
-        .ok_or(Fallback("profile#show non-numeric id"))?
-        .0;
-    let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    // `require_user_for_private_profile`: `api_find(User, id)`
+    // `require_user_for_private_profile`: `api_find(User, id)`, before any login check
+    let me = req.ctx.login.as_ref().map(|l| l.user.id);
+    if raw_id == "self" && me.is_some() {
+        // Rails' page for `/about/self` differs from `/about/<own id>` (the locale select)
+        return Err(Fallback("profile#show self"));
+    }
+    let Some(id) = crate::api::find::user_id(pool, req.ctx.domain_root_account.id, me, &raw_id).await? else {
+        return Err(Fallback::not_found_at(ErrorAt::default()));
+    };
+    let shell = Shell::load(&req).await?;
     let Some(target) = db::find_user_for_profile_settings(pool, id).await? else {
         return Err(Fallback("profile#show missing user"));
     };

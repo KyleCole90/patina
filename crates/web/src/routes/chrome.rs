@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::accounts;
 use canvas_db::chrome_counts::{self, NewErrorReport};
@@ -33,6 +32,7 @@ use super::ported;
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Param, Params};
 use crate::auth::Login;
 use crate::ctx::{Ctx, CtxError};
+use crate::page::error_pages::ErrorAt;
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, page, proxy};
 
@@ -143,16 +143,12 @@ pub async fn content_shares_unread_count(
 
 /// `get_user_param` then `authorized_action(@user, @current_user, :read)`.
 async fn content_shares(call: Call, user_id: String) -> Outcome {
+    // Rails answers a logged-out API request 401 before `get_user_param`
     let me = authed!(call).user.id;
     let pool = call.ctx.app.db.default_pool();
-    let target_id = if user_id == "self" {
-        me
-    } else {
-        let gid = GlobalId::parse(&user_id).ok_or(Fallback("non-numeric user_id"))?;
-        if gid.shard() != 0 {
-            return Err(Fallback("cross-shard user_id"));
-        }
-        gid.0
+    let Some(target_id) = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &user_id).await?
+    else {
+        return Ok(call.error(ApiError::NotFound));
     };
     if target_id != me {
         if canvas_db::users::profile(pool, target_id).await?.is_none() {
@@ -893,19 +889,21 @@ pub async fn horizon_validate_course(
         if login.pseudonym.is_none() {
             return Err(Fallback("require_user without a pseudonym"));
         }
-        let gid = GlobalId::parse(&course_id).filter(|g| g.shard() == 0).ok_or(Fallback("non-numeric course_id"))?;
+        // `require_context`: `api_find(Course.active, ...)`
+        let not_found = || Fallback::not_found_at(ErrorAt::default());
+        let cid = crate::api::find::course_id(&call, &course_id).await?.ok_or_else(not_found)?;
         let pool = call.ctx.app.db.default_pool();
-        if !chrome_counts::course_active(pool, gid.0).await? {
-            return Err(Fallback("course not found"));
+        if !chrome_counts::course_active(pool, cid).await? {
+            return Err(not_found());
         }
         let me = login.user.id;
         let site_admin_id = accounts::special(pool, "site_admin").await?.map(|a| a.id);
         let facts = load(
             pool,
-            &Scope { users: vec![UserId(me)], accounts: vec![], courses: vec![CourseId(gid.0)] },
+            &Scope { users: vec![UserId(me)], accounts: vec![], courses: vec![CourseId(cid)] },
         )
         .await?;
-        let Some(course) = facts.courses.get(&CourseId(gid.0)) else {
+        let Some(course) = facts.courses.get(&CourseId(cid)) else {
             return Err(Fallback("course facts"));
         };
         let env = Env {
@@ -931,7 +929,7 @@ pub async fn horizon_validate_course(
             }
             return Err(Fallback("unauthorized HTML page"));
         }
-        if chrome_counts::horizon_has_entities(pool, gid.0).await? {
+        if chrome_counts::horizon_has_entities(pool, cid).await? {
             return Err(Fallback("horizon course entities"));
         }
         Ok(call.json(json!({ "errors": {} })))

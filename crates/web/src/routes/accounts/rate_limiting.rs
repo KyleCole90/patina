@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Crumb, Page as HtmlPage, Req, Shell};
 use crate::redirect;
 use crate::routes::accounts::{Outcome, Perm, accept_language, english, resolve_account, strip_json};
@@ -149,13 +150,10 @@ async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Respons
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
-    let account_id = if account_id_raw == "self" {
-        req.ctx.domain_root_account.id
-    } else {
-        account_id_raw
-            .parse::<i64>()
-            .map_err(|_| Fallback("rate_limiting non-numeric account_id"))?
-    };
+    // `get_context`: `api_find(Account.active, ...)`
+    let account_id = crate::api::find::account_id(&req.ctx, &account_id_raw)
+        .await?
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
     let Some(account) = adb::find_account(pool, account_id).await? else {
         return Err(Fallback("rate_limiting account not found"));
     };
@@ -195,6 +193,10 @@ async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Respons
         })
         .await?;
     if !can_manage_acct {
+        // the 401 page for `self` or a padded id differs from Rails' (title, cache headers)
+        if account_id_raw != account.id.to_string() {
+            return Err(Fallback("rate_limiting unauthorized for a non-canonical account id"));
+        }
         let title = crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]);
         let h1 = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "Access Denied", &[]));
         let msg = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "You don't have access to view this resource.", &[]));

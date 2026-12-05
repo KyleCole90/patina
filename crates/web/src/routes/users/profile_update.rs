@@ -257,9 +257,10 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     };
     let default_email = match call.params.get("default_email_id").filter(|s| !s.is_empty()) {
         None => None,
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(id) => form_db::active_email_channel(pool, me, id).await?,
-            Err(_) => return Err(Fallback("profile#update non-numeric default_email_id")),
+        // `.where(id: params[:default_email_id]).first`
+        Some(raw) => match crate::api::find::where_id(raw) {
+            Some(id) => form_db::active_email_channel(pool, me, id).await?,
+            None => None,
         },
     };
 
@@ -461,7 +462,8 @@ async fn password_change(call: &Call, me: i64) -> Result<Result<Option<PwChange>
         return Ok(Ok(None));
     };
     let pool = call.ctx.app.db.default_pool();
-    let pid: i64 = pid_raw.parse().map_err(|_| Fallback("profile#update non-numeric password_id"))?;
+    // `@user.pseudonyms.find(params[:pseudonym][:password_id])`
+    let pid = crate::api::find::find_id(pid_raw)?.unwrap_or(0);
     let Some(ps) = form_db::user_pseudonym(pool, me, pid).await? else {
         // `@user.pseudonyms.find` raises after the user update saved
         return Ok(Ok(Some(PwChange { pseudonym_id: pid, inferred_provider: None, outcome: PwOutcome::NotFound })));

@@ -483,13 +483,21 @@ async fn create_guard(app: AppState, req: Request, account_id: String, api_reque
             let found = match term_raw {
                 None => None,
                 Some(raw) => {
-                    if raw.contains(':') {
+                    if raw.contains(':') || matches!(raw, "default" | "current") {
                         return Err(Fallback("sis_import batch_mode_term_id sis lookup"));
                     }
-                    let Ok(tid) = parse_id(raw) else {
-                        return Err(Fallback("sis_import non-numeric batch_mode_term_id"));
+                    // `api_find` raises `RecordNotFound` before the 400 below
+                    let found = match crate::api::find::plain_id(raw)? {
+                        Some(tid) => db::find_active_enrollment_term_id(pool, account.id, tid).await?,
+                        None => None,
                     };
-                    db::find_active_enrollment_term_id(pool, account.id, tid).await?
+                    if found.is_none() {
+                        if !api_request {
+                            return Err(Fallback::NOT_FOUND);
+                        }
+                        return Ok(Some(call.error(ApiError::NotFound)));
+                    }
+                    found
                 }
             };
             if found.is_none() && !multi_term_present {

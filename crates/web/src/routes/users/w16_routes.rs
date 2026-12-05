@@ -21,6 +21,7 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, Crumb, Page, Req, Shell, nav};
 
 fn apply_cache_buster(res: &mut Response, xhr: bool) {
@@ -246,8 +247,9 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
     api::serve(app, req, move |call| async move {
         let root_id = match &account_raw {
             Some(raw) => {
-                let Ok(aid) = raw.parse::<i64>() else {
-                    return Err(Fallback("users#new non-numeric account_id"));
+                // `require_self_registration`: `get_context`'s `api_find(Account.active, ...)`
+                let Some(aid) = crate::api::find::account_id(&call.ctx, raw).await? else {
+                    return Err(Fallback::not_found_at(ErrorAt::default()));
                 };
                 let pool = call.ctx.app.db.default_pool();
                 let Some(acct) = canvas_db::accounts::find(pool, aid).await? else {

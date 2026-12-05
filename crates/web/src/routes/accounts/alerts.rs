@@ -19,6 +19,8 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::page::error_pages::ErrorAt;
+use crate::routes::auth::login_redirect::cache_buster_after_action;
 
 pub async fn account_create(
     State(app): State<AppState>,
@@ -26,8 +28,9 @@ pub async fn account_create(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        create_inner(call, AlertCtx::Account(account_id), al)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        create_inner(call, AlertCtx::Account(account_id), al).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -38,8 +41,9 @@ pub async fn account_update(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        update_inner(call, AlertCtx::Account(account_id), id, al)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        update_inner(call, AlertCtx::Account(account_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -50,8 +54,9 @@ pub async fn account_destroy(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        destroy_inner(call, AlertCtx::Account(account_id), id, al)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        destroy_inner(call, AlertCtx::Account(account_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -62,8 +67,9 @@ pub async fn course_create(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        create_inner(call, AlertCtx::Course(course_id), al)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        create_inner(call, AlertCtx::Course(course_id), al).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -74,8 +80,9 @@ pub async fn course_update(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        update_inner(call, AlertCtx::Course(course_id), id, al)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        update_inner(call, AlertCtx::Course(course_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -86,8 +93,9 @@ pub async fn course_destroy(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        destroy_inner(call, AlertCtx::Course(course_id), id, al)
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        destroy_inner(call, AlertCtx::Course(course_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -150,13 +158,11 @@ async fn resolve_and_authorize(
         }
         AlertCtx::Course(raw) => {
             let raw = strip_json(&raw);
-            let Some(gid) = GlobalId::parse(raw) else {
-                return Err(Fallback("alerts non-numeric course_id"));
+            // `get_context` raises outside /api: Rails' page 404, no context
+            let Some(id) = crate::api::find::course_id(call, raw).await? else {
+                return Err(Fallback::not_found_at(ErrorAt::default()));
             };
-            if gid.shard() != 0 {
-                return Err(Fallback("alerts cross-shard course_id"));
-            }
-            let Some(course) = edb::find_course_csp(pool, gid.0).await? else {
+            let Some(course) = edb::find_course_csp(pool, id).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             english_account(call, course.account_id).await?;

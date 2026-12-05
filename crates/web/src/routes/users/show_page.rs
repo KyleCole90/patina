@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use super::parse_local_id;
 use crate::AppState;
 use crate::api::Fallback;
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::pages::course_roles_json;
@@ -179,7 +180,10 @@ async fn show_page(
     let account_id = match account_raw.as_deref() {
         None => None,
         Some(raw) => {
-            let id: i64 = raw.parse().map_err(|_| Fallback("users#show non-numeric account_id"))?;
+            // `get_context`: `api_find(Account.active, ...)`
+            let id = crate::api::find::account_id(&req.ctx, raw)
+                .await?
+                .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
             if id != root_id {
                 return Err(Fallback("users#show non-root account context"));
             }

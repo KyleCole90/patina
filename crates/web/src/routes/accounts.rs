@@ -34,7 +34,6 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use canvas_core::id::GlobalId;
 use canvas_db::accounts_rows::{self as adb, AccountRow};
 use canvas_flags::Env;
 use canvas_policy::Policy;
@@ -558,8 +557,8 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     }
 }
 
-/// `resolve_account`: resolves `self`, `site_admin`, `default`, numeric GlobalId,
-/// or `sis_account_id:` / `sis_integration_id:` against `Account.active`.
+/// `api_find(Account.active, raw)`: `self`, `site_admin`, `default`, a plain
+/// id, or `sis_account_id:` / `sis_integration_id:`. Other SIS forms go to Rails.
 pub(crate) async fn resolve_account(
     call: &Call,
     raw: &str,
@@ -646,13 +645,10 @@ pub(crate) async fn resolve_account(
         return Ok(Ok(acct));
     }
 
-    let Some(gid) = GlobalId::parse(raw) else {
-        return Err(Fallback("api_find account with non-numeric id"));
+    let Some(id) = crate::api::find::plain_id(raw)? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard account id"));
-    }
-    let Some(acct) = adb::find_account(pool, gid.0).await? else {
+    let Some(acct) = adb::find_account(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     if acct.workflow_state == "deleted" {

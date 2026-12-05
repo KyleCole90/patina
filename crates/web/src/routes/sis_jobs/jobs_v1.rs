@@ -274,10 +274,8 @@ async fn batch_update_action(call: Call, is_api: bool) -> Outcome {
         if failed && action != BulkAction::Destroy {
             return Err(Fallback("jobs#batch_update non-destroy on failed jobs"));
         }
-        let ids: Vec<i64> = non_empty_ids
-            .iter()
-            .map(|s| s.parse::<i64>().map_err(|_| Fallback("jobs#batch_update non-numeric job_id")))
-            .collect::<Result<_, _>>()?;
+        // `where(id: params[:job_ids])`
+        let ids: Vec<i64> = non_empty_ids.iter().filter_map(|s| crate::api::find::where_id(s)).collect();
         db::bulk_update(pool, action, BulkTarget::Ids { ids: &ids, failed }, now).await?
     } else if let Some(fl) = flavor_param {
         let Some(f) = parse_v1_flavor(fl) else {

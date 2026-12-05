@@ -13,6 +13,7 @@ use super::redis_client::RedisClient;
 use super::{Outcome, resolve_account};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 
 const DEBUG_EXPIRE_SECS: i64 = 30 * 60;
 
@@ -146,9 +147,12 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
     }
     let pool = call.ctx.app.db.default_pool();
     // `authentication_providers.active.find(params[:authentication_provider_id])`
-    let id: i64 = id_raw.parse().map_err(|_| Fallback("debugging non-numeric provider id"))?;
+    let not_found = || Fallback::not_found_at(ErrorAt::new("Account", account.id, None));
+    let Some(id) = crate::api::find::find_id(&id_raw)? else {
+        return Err(not_found());
+    };
     let Some(ap) = db::find_active_auth_provider_by_id(pool, account.id, id).await.map_err(crate::api::raised::db_err)? else {
-        return Err(Fallback("debugging missing provider"));
+        return Err(not_found());
     };
     if canvas_db::default_shard_id(pool).await? != 0 {
         return Err(Fallback("debugging on a sharded provider id"));
