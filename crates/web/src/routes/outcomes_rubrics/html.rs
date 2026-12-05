@@ -80,7 +80,8 @@ pub async fn course_outcomes_show(
     Path((course_id, outcome_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_outcome_show_page(req, course_id, outcome_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_outcome_show_page(req, course_id, outcome_id, headers)).await
 }
 
 pub async fn course_user_outcome_results(
@@ -88,8 +89,9 @@ pub async fn course_user_outcome_results(
     Path((course_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        course_user_outcome_results_page(req, course_id, user_id)
+        course_user_outcome_results_page(req, course_id, user_id, headers)
     })
     .await
 }
@@ -2230,6 +2232,7 @@ async fn course_outcome_show_page(
     req: Req,
     raw_course: String,
     raw_outcome: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let course_id = course_param(&req, &raw_course).await?;
     // `@context.linked_learning_outcomes.find(params[:id])`
@@ -2239,23 +2242,7 @@ async fn course_outcome_show_page(
     }
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
-    if !ctx.can("manage_outcomes") {
-        return Err(Fallback("outcomes#show unauthorized"));
-    }
     let pool = req.ctx.app.db.default_pool();
-    let outcome = match outcome_id {
-        Some(id) => writes::find_course_linked_outcome(pool, course_id, id).await?,
-        None => None,
-    };
-    let Some(outcome) = outcome else {
-        return Err(Fallback("outcomes#show not found"));
-    };
-    let alignments = writes::outcome_active_alignments_for_course(pool, outcome.id, course_id).await?;
-    let results = writes::outcome_active_results_for_course(pool, outcome.id, course_id).await?;
-    if results.len() > 10 {
-        return Err(Fallback("outcomes#show pagination"));
-    }
-
     let mut env = Map::new();
     insert_rce_js_env(
         &mut env,
@@ -2275,6 +2262,23 @@ async fn course_outcome_show_page(
         },
     )
     .await?;
+    // `linked_learning_outcomes.find` comes before `authorized_action`
+    let outcome = match outcome_id {
+        Some(id) => writes::find_course_linked_outcome(pool, course_id, id).await?,
+        None => None,
+    };
+    let Some(outcome) = outcome else {
+        let p = ctx.page(Page { env, active_tab: Some("outcomes"), ..Page::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
+    };
+    if !ctx.can("manage_outcomes") {
+        return Err(Fallback("outcomes#show unauthorized"));
+    }
+    let alignments = writes::outcome_active_alignments_for_course(pool, outcome.id, course_id).await?;
+    let results = writes::outcome_active_results_for_course(pool, outcome.id, course_id).await?;
+    if results.len() > 10 {
+        return Err(Fallback("outcomes#show pagination"));
+    }
     env.insert(
         "PERMISSIONS".into(),
         json!({ "manage_outcomes": ctx.can("manage_outcomes") }),
@@ -2406,23 +2410,26 @@ async fn course_user_outcome_results_page(
     req: Req,
     raw_course: String,
     raw_user: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let course_id = course_param(&req, &raw_course).await?;
     // `@context.users.find(user_id)`
     let user_id = crate::api::find::find_id(&raw_user)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
-    if !ctx.can("manage") {
-        return Err(Fallback("outcomes#user_outcome_results unauthorized"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let found = match user_id {
         Some(id) => writes::course_user_for_outcome_results(pool, course_id, id).await?,
         None => None,
     };
+    // `@context.users.find(user_id)` comes before `authorized_action`
     let Some((user_id, name_opt, short_opt)) = found else {
-        return Err(Fallback("outcomes#user_outcome_results user not found"));
+        let p = ctx.page(Page { active_tab: Some("outcomes"), ..Page::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
+    if !ctx.can("manage") {
+        return Err(Fallback("outcomes#user_outcome_results unauthorized"));
+    }
     let user_name = name_opt.unwrap_or_default();
     let user_short_name = short_opt
         .as_deref()

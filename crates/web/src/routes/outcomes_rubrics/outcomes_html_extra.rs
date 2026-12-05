@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use super::common::{
     ContextObj, Outcome, Perm, ScopeKind, iso8601_utc, json_number_f64, load_context, opt_time,
-    parse_id, scope_for_context, unauthorized,
+    not_found_in, parse_id, require_user, scope_for_context, unauthorized, unauthorized_in,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -259,6 +259,7 @@ async fn og_create(
     facts: crate::rescue::RequestFacts,
     head: ReqHead,
 ) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -267,7 +268,7 @@ async fn og_create(
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, None));
     }
     let Some(Param::Hash(h)) = call.params.value("learning_outcome_group") else {
         return Err(Fallback("outcome_groups#create missing params"));
@@ -279,10 +280,10 @@ async fn og_create(
         .filter(|s| !s.trim().is_empty())
     {
         let Ok(pid) = parse_id(pid_s) else {
-            return Err(Fallback("404 error page"));
+            return Err(not_found_in(&ctx, None));
         };
         if edb::find_og_in_context_any_state(pool, ct, cid, pid).await?.is_none() {
-            return Err(Fallback("404 error page"));
+            return Err(not_found_in(&ctx, None));
         }
     }
     // `OutcomeGroupsController#create:28` passes unpermitted `params[:learning_outcome_group]`
@@ -312,6 +313,7 @@ async fn og_update(
     facts: crate::rescue::RequestFacts,
     head: ReqHead,
 ) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -320,14 +322,14 @@ async fn og_update(
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, None));
     }
     let Ok(id) = parse_id(&raw_id) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, None));
     };
     let pool = call.ctx.app.db.default_pool();
     if edb::find_active_og_in_context(pool, ct, cid, id).await?.is_none() {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, None));
     }
     if !matches!(call.params.value("learning_outcome_group"), Some(Param::Hash(_))) {
         return Err(Fallback("outcome_groups#update missing params"));
@@ -352,6 +354,7 @@ async fn og_update(
 }
 
 async fn og_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -360,14 +363,14 @@ async fn og_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: Strin
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, None));
     }
     let Ok(id) = parse_id(&raw_id) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, None));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = edb::find_active_og_in_context(pool, ct, cid, id).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, None));
     };
     let now = call.ctx.clock.now_naive();
     writes::soft_delete_outcome_group(pool, existing.id, now).await?;
@@ -407,6 +410,9 @@ pub async fn course_outcome_destroy(
     Path((cid, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if destroy_wants_html(&req) {
+        return crate::routes::groups_collab::proxy_with_reason(app, req, "outcomes#destroy HTML redirect").await;
+    }
     api::serve_json(app, req, move |call| outcome_destroy(call, ScopeKind::Course, cid, id)).await
 }
 pub async fn account_outcome_destroy(
@@ -414,6 +420,9 @@ pub async fn account_outcome_destroy(
     Path((aid, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if destroy_wants_html(&req) {
+        return crate::routes::groups_collab::proxy_with_reason(app, req, "outcomes#destroy HTML redirect").await;
+    }
     api::serve_json(app, req, move |call| outcome_destroy(call, ScopeKind::Account, aid, id)).await
 }
 pub async fn course_outcome_details(
@@ -514,6 +523,7 @@ pub async fn account_remove_alignment(
 }
 
 async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -522,7 +532,7 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let Some(Param::Hash(h)) = call.params.value("learning_outcome") else {
         return Err(Fallback("outcomes#create missing learning_outcome"));
@@ -537,10 +547,10 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
         .filter(|s| !s.trim().is_empty())
     {
         let Ok(gid) = parse_id(gid_s) else {
-            return Err(Fallback("404 error page"));
+            return Err(not_found_in(&ctx, Some("outcomes")));
         };
         let Some(g) = edb::find_og_in_context_any_state(pool, ct, cid, gid).await? else {
-            return Err(Fallback("404 error page"));
+            return Err(not_found_in(&ctx, Some("outcomes")));
         };
         g.id
     } else {
@@ -621,6 +631,7 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
 }
 
 async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -629,14 +640,14 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let Ok(id) = parse_id(&raw_id) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = edb::find_created_lo_in_context(pool, ct, cid, id).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(Param::Hash(h)) = call.params.value("learning_outcome") else {
         return Err(Fallback("outcomes#update missing learning_outcome"));
@@ -684,7 +695,19 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
     Ok(call.json(json!({ "learning_outcome": lo_full_json(&full, None, None, None).map_err(crate::api::Fallback::after_write)? })))
 }
 
+/// `outcomes#destroy`'s `respond_to` lists `json` first, so only an
+/// HTML-first or browser-like `Accept` (outside an XHR) gets the redirect,
+/// after the delete.
+fn destroy_wants_html(req: &Request) -> bool {
+    let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !crate::routes::inbox::is_xhr(req) && crate::routes::files::browser_like_accept(accept) {
+        return true;
+    }
+    !crate::routes::inbox::wants_json(req) && accept.contains("text/html")
+}
+
 async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -693,7 +716,7 @@ async fn outcome_destroy(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -736,22 +759,23 @@ async fn result_codes_for_outcome(
 }
 
 async fn outcome_details(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
     let (ct, cid) = ctx.context_pair().unwrap();
     let Ok(oid) = parse_id(&raw_oid) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(outcome) = edb::find_linked_lo_in_context(pool, ct, cid, oid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "read").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let codes = result_codes_for_outcome(pool, &ctx, &outcome).await?;
     let count = edb::count_outcome_results_for_codes(pool, outcome.id, codes.as_deref()).await?;
@@ -761,22 +785,23 @@ async fn outcome_details(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid:
 }
 
 async fn outcome_results(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
     let (ct, cid) = ctx.context_pair().unwrap();
     let Ok(oid) = parse_id(&raw_oid) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(outcome) = edb::find_linked_lo_in_context(pool, ct, cid, oid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "read").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let codes = result_codes_for_outcome(pool, &ctx, &outcome).await?;
     let sort = call.params.get("sort");
@@ -814,6 +839,7 @@ async fn outcome_result_redirect(
     raw_oid: String,
     raw_id: String,
 ) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -822,17 +848,17 @@ async fn outcome_result_redirect(
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let (Ok(oid), Ok(rid)) = (parse_id(&raw_oid), parse_id(&raw_id)) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(outcome) = edb::find_linked_lo_in_context(pool, ct, cid, oid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(result) = edb::find_active_lor_for_outcome(pool, outcome.id, rid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(rcid) = result.context_id else {
         return Err(Fallback("outcome_result missing context"));
@@ -843,7 +869,7 @@ async fn outcome_result_redirect(
     };
     let mut rperm = Perm::load(&call, scope_for_context(&rctx, me), &OutcomesRubricsScope::default()).await?;
     if !rperm.context_grants(&rctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let sub_id = match (result.artifact_type.as_deref(), result.artifact_id) {
         (Some("Submission"), Some(sid)) => Some(sid),
@@ -899,7 +925,7 @@ async fn outcome_list(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let pool = call.ctx.app.db.default_pool();
     let mut outcomes = if ct == "Course" {
@@ -953,6 +979,7 @@ async fn outcome_list(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome 
 }
 
 async fn add_outcome(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -961,24 +988,24 @@ async fn add_outcome(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome {
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let Some(oid_s) = call.params.get("learning_outcome_id").filter(|s| !s.is_empty()) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(gid_s) = call.params.get("learning_outcome_group_id").filter(|s| !s.is_empty()) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let (Ok(oid), Ok(gid)) = (parse_id(oid_s), parse_id(gid_s)) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let codes = associated_account_codes(pool, &ctx, false).await?;
     let Some(outcome) = edb::find_outcome_in_context_codes(pool, &codes, oid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let Some(group) = edb::find_og_in_context_any_state(pool, ct, cid, gid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let now = call.ctx.clock.now_naive();
     let root_account_id = ctx.root_account_id(call.ctx.domain_root_account.id);
@@ -1033,6 +1060,7 @@ async fn add_outcome(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome {
 }
 
 async fn align_outcome(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid: String) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -1041,14 +1069,14 @@ async fn align_outcome(call: Call, scope: ScopeKind, raw_ctx: String, raw_oid: S
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let Ok(oid) = parse_id(&raw_oid) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(outcome) = edb::find_linked_lo_in_context(pool, ct, cid, oid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let asset_str = call.params.get("asset_string").unwrap_or("");
     let Some((atype, aid, atitle, mastery_type)) = resolve_align_asset(pool, ct, cid, asset_str).await? else {
@@ -1116,6 +1144,7 @@ async fn alignment_redirect(
     raw_oid: String,
     raw_id: String,
 ) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -1124,14 +1153,16 @@ async fn alignment_redirect(
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "read").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
+    // a missing outcome is a `NoMethodError` (500) in Rails, a missing
+    // alignment a 404; this lookup can't tell them apart
     let (Ok(oid), Ok(al_id)) = (parse_id(&raw_oid), parse_id(&raw_id)) else {
-        return Err(Fallback("404 error page"));
+        return Err(Fallback("alignment_redirect non-numeric id"));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(al) = edb::find_outcome_alignment_by_id(pool, oid, al_id).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(Fallback("alignment_redirect outcome or alignment missing"));
     };
     let prefix = if ct == "Course" {
         format!("{}/courses/{cid}", call.origin)
@@ -1155,6 +1186,7 @@ async fn remove_alignment(
     raw_oid: String,
     raw_id: String,
 ) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -1163,10 +1195,10 @@ async fn remove_alignment(
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
     let (Ok(oid), Ok(al_id)) = (parse_id(&raw_oid), parse_id(&raw_id)) else {
-        return Err(Fallback("404 error page"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -1194,7 +1226,8 @@ pub async fn account_outcomes_show(
     Path((account_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| account_outcome_show_page(req, account_id, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| account_outcome_show_page(req, account_id, id, headers)).await
 }
 
 pub async fn account_user_outcome_results(
@@ -1202,8 +1235,9 @@ pub async fn account_user_outcome_results(
     Path((account_id, user_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        account_user_outcome_results_page(req, account_id, user_id)
+        account_user_outcome_results_page(req, account_id, user_id, headers)
     })
     .await
 }
@@ -1223,6 +1257,7 @@ async fn account_outcome_show_page(
     req: Req,
     raw_account: String,
     raw_outcome: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let account_id = page::account_id_param(&req, &raw_account).await?;
     // `@context.linked_learning_outcomes.find(params[:id])`
@@ -1232,17 +1267,36 @@ async fn account_outcome_show_page(
     }
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
-    if !ctx.can("manage_outcomes") {
-        return Err(Fallback("account outcomes#show unauthorized"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let outcome = match outcome_id {
         Some(id) => edb::find_linked_lo_in_context(pool, "Account", account_id, id).await?,
         None => None,
     };
+    // `linked_learning_outcomes.find` comes before `authorized_action`
     let Some(outcome) = outcome else {
-        return Err(Fallback("account outcomes#show not found"));
+        let mut env = Map::new();
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &req.host,
+                has_user: true,
+                context: RceContext::Account {
+                    account_id,
+                    can_upload_files: ctx.can("manage_files_add"),
+                    can_edit_files: ctx.can("manage_files_edit"),
+                },
+                account_chain: None,
+            },
+        )
+        .await?;
+        let p = ctx.page(Page { env, active_tab: Some("outcomes"), ..Page::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
+    if !ctx.can("manage_outcomes") {
+        return Err(Fallback("account outcomes#show unauthorized"));
+    }
     let alignments = edb::outcome_active_alignments_for_context(pool, outcome.id, "Account", account_id).await?;
     let codes = if outcome.context_type.as_deref() == Some("Account") && outcome.context_id == Some(account_id) {
         None
@@ -1322,23 +1376,26 @@ async fn account_user_outcome_results_page(
     req: Req,
     raw_account: String,
     raw_user: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let account_id = page::account_id_param(&req, &raw_account).await?;
     // `@context.all_users.find(user_id)`
     let user_id = api::find::find_id(&raw_user)?;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
-    if !ctx.can("manage") {
-        return Err(Fallback("account user_outcome_results unauthorized"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let found = match user_id {
         Some(id) => edb::find_account_user_for_outcome_results(pool, account_id, id).await?,
         None => None,
     };
+    // `@context.all_users.find(user_id)` comes before `authorized_action`
     let Some((user_id, name_opt)) = found else {
-        return Err(Fallback("account user_outcome_results user not found"));
+        let p = ctx.page(Page { active_tab: Some("outcomes"), ..Page::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
+    if !ctx.can("manage") {
+        return Err(Fallback("account user_outcome_results unauthorized"));
+    }
     let user_name = name_opt.unwrap_or_default();
     let title = format!("Outcomes for {user_name}");
     let ancestor_ids = edb::account_ancestor_ids(pool, account_id).await?;

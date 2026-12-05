@@ -1557,7 +1557,7 @@ async fn account_chain(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outc
         ContextObj::Course(c) => db::account_chain_ids(pool, c.account_id).await?,
         ContextObj::Global => return Err(Fallback("account_chain on the global context")),
     };
-    let page = Page::from_params(&call.params, ids.len()).ok_or(Fallback("invalid page"))?;
+    let page = Page::from_params(&call.params, ids.len()).ok_or(Fallback::INVALID_PAGE)?;
     // `root_outcome_group` creates a missing group, but only for the page's
     // accounts as it maps all of them first; any missing one goes to Rails
     let mut all = Vec::new();

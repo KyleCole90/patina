@@ -22,7 +22,8 @@ use serde_json::{Map, Value, json};
 
 use super::common::{
     ContextObj, Outcome, OutcomeCriterion, Perm, ScopeKind, iso8601_utc, json_number_f64,
-    load_context, opt_i64, opt_str, parse_id, scope_for_context, unauthorized,
+    load_context, not_found_in, opt_i64, opt_str, parse_id, require_user, scope_for_context, unauthorized,
+    unauthorized_in,
 };
 use super::rubrics_api::decode_rubric_data;
 use crate::AppState;
@@ -163,42 +164,7 @@ pub async fn account_method_override(
 }
 
 pub async fn course_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| async move {
-        let ctx = call.ctx.clone();
-        let enc = call.enc;
-        let logged_in = ctx.login.is_some();
-        match assoc_upsert(call, ScopeKind::Course, cid, None, false).await {
-            // logged out, Rails' authorized_action answers before the lookup
-            Err(Fallback("404 error page")) if !logged_in => Ok(api::ApiError::Unauthenticated.render(enc)),
-            // write-safety: assoc_upsert's 404 comes before it writes
-            Err(Fallback("404 error page")) => xhr_not_found(&ctx, enc, &headers),
-            other => other,
-        }
-    })
-    .await
-}
-
-/// `rescue_action_in_public` for `RecordNotFound` on an XHR
-/// (`render_xhr_exception`): no ErrorReport, so `session[:last_error_id]`
-/// is nil and the message has no id. Other formats render the 404 page.
-fn xhr_not_found(ctx: &crate::ctx::Ctx, enc: api::Encoding, headers: &axum::http::HeaderMap) -> Outcome {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
-    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
-    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    if !xhr && !h("accept").is_some_and(|a| a.starts_with("text/plain")) {
-        return Err(Fallback("404 error page"));
-    }
-    let key = ctx.app.cookie_key.as_ref().ok_or(Fallback("404 error page"))?;
-    let mut res = enc.render(
-        axum::http::StatusCode::NOT_FOUND,
-        serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" }),
-    );
-    let now = ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, ctx.session_expire_after);
-    sess.set("last_error_id", SessionVal::Nil);
-    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
-    Ok(res)
+    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, None, false)).await
 }
 
 pub async fn course_api_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
@@ -259,9 +225,7 @@ pub async fn assignment_assoc_destroy(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        let Some(id) = call.params.get("id").filter(|s| !s.is_empty()).map(str::to_string) else {
-            return Err(Fallback("404 error page"));
-        };
+        let id = call.params.get("id").unwrap_or_default().to_string();
         assoc_destroy(call, ScopeKind::Course, cid, id).await
     })
     .await
@@ -1273,11 +1237,8 @@ async fn create_or_update(
         None => can_manage_ctx,
     };
     if !authorized {
-        return if is_api || call.ctx.login.is_some() {
-            Ok(unauthorized(&call))
-        } else {
-            Err(Fallback("rubrics web unauthorized"))
-        };
+        // `render_unauthorized_action`: the 401 page (or login) off the API
+        return if is_api { Ok(unauthorized(&call)) } else { Err(unauthorized_in(&ctx, Some("rubrics"))) };
     }
     let Some(login) = &call.ctx.login else {
         return Ok(unauthorized(&call));
@@ -1863,11 +1824,8 @@ async fn destroy(
         .await?;
     let can_manage = perm.context_grants(&ctx, me, "manage_rubrics").await?;
     if !can_del_assoc || !can_manage {
-        return if is_api || call.ctx.login.is_some() {
-            Ok(unauthorized(&call))
-        } else {
-            Err(Fallback("rubrics#destroy web unauthorized"))
-        };
+        // `render_unauthorized_action`: the 401 page (or login) off the API
+        return if is_api { Ok(unauthorized(&call)) } else { Err(unauthorized_in(&ctx, Some("rubrics"))) };
     }
 
     if writes::rubric_has_auditable_assignment_in_context(pool, rubric.id, ct, cid).await? {
@@ -1889,6 +1847,7 @@ async fn assoc_upsert(
     raw_id: Option<String>,
     is_api: bool,
 ) -> Outcome {
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -1947,19 +1906,11 @@ async fn assoc_upsert(
             .and_then(Param::text)
             .filter(|s| !s.trim().is_empty());
         let Some(rid_str) = raw_rubric_id else {
-            return if is_api {
-                Ok(call.error(ApiError::NotFound))
-            } else {
-                Err(Fallback("404 error page"))
-            };
+            return Err(not_found_in(&ctx, None));
         };
         let rubric_id = parse_id(rid_str)?;
         let Some(r) = writes::find_rubric_full(pool, rubric_id).await? else {
-            return if is_api {
-                Ok(call.error(ApiError::NotFound))
-            } else {
-                Err(Fallback("404 error page"))
-            };
+            return Err(not_found_in(&ctx, None));
         };
         r
     };
@@ -1989,11 +1940,8 @@ async fn assoc_upsert(
         can_manage || can_update_obj
     };
     if !authorized {
-        return if is_api || call.ctx.login.is_some() {
-            Ok(unauthorized(&call))
-        } else {
-            Err(Fallback("rubric_associations web unauthorized"))
-        };
+        // `render_unauthorized_action`: the 401 page (or login) off the API
+        return if is_api { Ok(unauthorized(&call)) } else { Err(unauthorized_in(&ctx, None)) };
     }
 
     load_or(
@@ -2259,9 +2207,7 @@ pub async fn account_assoc_destroy(
 }
 
 async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id: String) -> Outcome {
-    if call.ctx.login.is_none() {
-        return Err(Fallback("rubric_associations#destroy logged out"));
-    }
+    require_user(&call)?;
     let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -2272,10 +2218,9 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
     // `@context.rubric_associations.find(params[:id])`
     // (`rubric_associations` is the context's active ones)
-    let not_found = |call: &Call| {
-        if call.ctx.api { Ok(call.error(ApiError::NotFound)) } else { Err(Fallback("404 error page")) }
-    };
-    let id = parse_id(&raw_id)?;
+    let not_found = |_: &Call| Err(not_found_in(&ctx, None));
+    // `find(nil)` raises `RecordNotFound` too
+    let id = if raw_id.is_empty() { 0 } else { parse_id(&raw_id)? };
     let Some(assoc) = writes::find_rubric_association_in_context(pool, ct, cid, id)
         .await?
         .filter(|a| a.workflow_state == "active")
@@ -2288,7 +2233,7 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
     // `authorized_action(@association, :delete)`: the context's manage_rubrics
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
     if !perm.context_grants(&ctx, me, "manage_rubrics").await? {
-        return Ok(unauthorized(&call));
+        return Err(unauthorized_in(&ctx, None));
     }
     let asgn = if assoc.association_type == "Assignment" {
         writes::ra_destroy_assignment(pool, assoc.association_id).await?
@@ -2416,12 +2361,15 @@ async fn resolve_user_ctx_id(call: &Call, raw_uid: &str) -> Result<Option<i64>, 
     }
 }
 
+/// `RecordNotFound` after `require_context` found user `uid`.
+fn user_nf(uid: i64) -> Fallback {
+    Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("User", uid, None))
+}
+
 async fn user_assoc_upsert(call: Call, raw_uid: String, raw_id: Option<String>) -> Outcome {
-    if call.ctx.login.is_none() {
-        return Ok(unauthorized(&call));
-    }
+    require_user(&call)?;
     let Some(uid) = resolve_user_ctx_id(&call, &raw_uid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let pool = call.ctx.app.db.default_pool();
     let existing = if let Some(raw) = raw_id.as_deref().filter(|s| !s.is_empty()) {
@@ -2443,31 +2391,29 @@ async fn user_assoc_upsert(call: Call, raw_uid: String, raw_id: Option<String>) 
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| parse_id(s).ok());
         let Some(rid) = rid else {
-            return Err(Fallback("404 error page"));
+            return Err(user_nf(uid));
         };
         if writes::find_rubric_full(pool, rid).await?.is_none() {
-            return Err(Fallback("404 error page"));
+            return Err(user_nf(uid));
         }
     }
     Ok(unauthorized(&call))
 }
 
 async fn user_assoc_destroy_inner(call: Call, raw_uid: String, raw_id: String) -> Outcome {
-    if call.ctx.login.is_none() {
-        return Ok(unauthorized(&call));
-    }
+    require_user(&call)?;
     let Some(uid) = resolve_user_ctx_id(&call, &raw_uid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let Ok(aid) = parse_id(&raw_id) else {
-        return Err(Fallback("404 error page"));
+        return Err(user_nf(uid));
     };
     let pool = call.ctx.app.db.default_pool();
     let exists = writes::find_rubric_association_in_context(pool, "User", uid, aid)
         .await?
         .is_some_and(|a| a.workflow_state == "active");
     if !exists {
-        return Err(Fallback("404 error page"));
+        return Err(user_nf(uid));
     }
     Ok(unauthorized(&call))
 }
@@ -2478,11 +2424,9 @@ async fn user_rubric_write(
     raw_id: Option<String>,
     is_destroy: bool,
 ) -> Outcome {
-    if call.ctx.login.is_none() {
-        return Ok(unauthorized(&call));
-    }
+    require_user(&call)?;
     let Some(uid) = resolve_user_ctx_id(&call, &raw_uid).await? else {
-        return Err(Fallback("404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     if is_destroy {
         let Some(rid) = raw_id.as_deref().and_then(|s| parse_id(s).ok()) else {

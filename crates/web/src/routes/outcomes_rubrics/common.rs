@@ -83,6 +83,32 @@ impl ContextObj {
     }
 }
 
+/// `ApplicationController`'s `require_user`, which runs before every other
+/// filter of a controller that doesn't skip it.
+pub fn require_user(call: &Call) -> Result<(), crate::api::Fallback> {
+    match &call.ctx.login {
+        Some(l) if l.pseudonym.is_some() => Ok(()),
+        _ => Err(crate::api::Fallback::LOGIN_REQUIRED),
+    }
+}
+
+/// `RecordNotFound` after `require_context`: Rails' 404 in `ctx` with `tab`.
+pub fn not_found_in(ctx: &ContextObj, tab: Option<&'static str>) -> crate::api::Fallback {
+    match ctx.context_pair() {
+        Some((kind, id)) => crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(kind, id, tab)),
+        None => crate::api::Fallback::NOT_FOUND,
+    }
+}
+
+/// `render_unauthorized_action` on a page route: Rails' 401 page (or the
+/// login redirect) in `ctx` with `tab`.
+pub fn unauthorized_in(ctx: &ContextObj, tab: Option<&'static str>) -> crate::api::Fallback {
+    match ctx.context_pair() {
+        Some((kind, id)) => crate::api::Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind, id, tab)),
+        None => crate::api::Fallback("unauthorized page without a context"),
+    }
+}
+
 pub fn unauthorized(call: &Call) -> Response {
     call.error(if call.ctx.login.is_some() {
         ApiError::Unauthorized
@@ -158,20 +184,20 @@ pub async fn load_context(
                 other => parse_id(other)?,
             };
             let Some(acct) = db::find_account(pool, id).await? else {
-                return Ok(Err(call.error(ApiError::NotFound)));
+                return Err(Fallback::NOT_FOUND);
             };
             if acct.workflow_state == "deleted" {
-                return Ok(Err(call.error(ApiError::NotFound)));
+                return Err(Fallback::NOT_FOUND);
             }
             Ok(Ok(ContextObj::Account(acct)))
         }
         ScopeKind::Course => {
             let raw = raw_id.unwrap_or_default();
             let Some(id) = crate::api::find::course_id(call, raw).await? else {
-                return Ok(Err(call.error(ApiError::NotFound)));
+                return Err(Fallback::NOT_FOUND);
             };
             let Some(course) = db::find_course(pool, id).await? else {
-                return Ok(Err(call.error(ApiError::NotFound)));
+                return Err(Fallback::NOT_FOUND);
             };
             if course.workflow_state == "deleted" {
                 let token = call
@@ -182,7 +208,7 @@ pub async fn load_context(
                 return if token {
                     Err(Fallback("deleted course with a token"))
                 } else {
-                    Ok(Err(call.error(ApiError::NotFound)))
+                    Err(Fallback::NOT_FOUND)
                 };
             }
             Ok(Ok(ContextObj::Course(course)))
