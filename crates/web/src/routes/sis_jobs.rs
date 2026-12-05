@@ -80,7 +80,7 @@ impl<'a> Perm<'a> {
 pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     match &call.ctx.login {
         None => Ok(Some(call.error(ApiError::Unauthenticated))),
-        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without a pseudonym")),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
     }
 }

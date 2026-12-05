@@ -6224,14 +6224,14 @@ pub async fn unconclude_course_in_tx(
 
 pub async fn course_has_observer_enrollment(pool: &PgPool, course_id: i64, eid: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE id = $1 AND course_id = $2 AND type = 'ObserverEnrollment')",
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE id = $1 AND course_id = $2 AND type = 'ObserverEnrollment' AND workflow_state NOT IN ('rejected', 'deleted'))",
     )
     .bind(eid).bind(course_id).fetch_one(pool).await
 }
 
 pub async fn course_has_student(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND type = 'StudentEnrollment' AND workflow_state NOT IN ('deleted','rejected'))",
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))",
     )
     .bind(course_id).bind(user_id).fetch_one(pool).await
 }
@@ -6252,7 +6252,7 @@ pub struct MoveEnrollmentBasic {
 }
 
 pub async fn find_course_enrollment_basic(pool: &PgPool, course_id: i64, eid: i64) -> Result<Option<MoveEnrollmentBasic>, sqlx::Error> {
-    sqlx::query_as("SELECT id, user_id, type, associated_user_id, sis_batch_id FROM public.enrollments WHERE id = $1 AND course_id = $2")
+    sqlx::query_as("SELECT id, user_id, type, associated_user_id, sis_batch_id FROM public.enrollments WHERE id = $1 AND course_id = $2 AND workflow_state <> 'deleted'")
         .bind(eid).bind(course_id).fetch_optional(pool).await
 }
 
@@ -6267,7 +6267,7 @@ pub async fn has_duplicate_section_enrollment(
 }
 
 pub async fn course_has_section(pool: &PgPool, course_id: i64, section_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.course_sections WHERE id = $1 AND course_id = $2 AND workflow_state <> 'deleted')")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.course_sections WHERE id = $1 AND course_id = $2)")
         .bind(section_id).bind(course_id).fetch_one(pool).await
 }
 

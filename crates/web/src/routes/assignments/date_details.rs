@@ -721,7 +721,7 @@ async fn build_assignment_date_details_response(
     };
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "assignment_id", asg_id, &module_ids).await?;
-    let page = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
+    let page = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_ovs = page.slice(&all_ovs);
     let link = page.link_header(route_url, &call.params);
 
@@ -1016,7 +1016,7 @@ async fn show_page_action(
     let module_ids = store::context_module_ids_for_content(pool, "WikiPage", page.id).await?;
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "wiki_page_id", page.id, &module_ids).await?;
-    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
+    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
 
@@ -1130,7 +1130,7 @@ async fn show_discussion_action(
     let module_ids = store::context_module_ids_for_content(pool, "DiscussionTopic", topic.id).await?;
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "discussion_topic_id", topic.id, &module_ids).await?;
-    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
+    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
 
@@ -1256,7 +1256,7 @@ async fn show_quiz_action(
     let module_ids = store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz.id).await?;
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz.id, &module_ids).await?;
-    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
+    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
 
@@ -2733,7 +2733,7 @@ async fn show_module_action(call: Call, raw_course: String, raw_module: String, 
     let route = format!("{}/api/v1/courses/{}/modules/{}/date_details", call.origin, course.id, module_id);
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "context_module_id", module_id, &[]).await?;
-    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
+    let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
     let includes = ruby_array(&call.params, "include").unwrap_or_default();

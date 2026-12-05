@@ -270,7 +270,7 @@ async fn overrides_index_action(
 
     let overrides = mdb::module_overrides_active(pool, cm.id).await?;
     let page = Page::from_params(&call.params, overrides.len())
-        .ok_or(Fallback("module_assignment_overrides invalid page"))?;
+        .ok_or(Fallback::INVALID_PAGE)?;
     let page_ovs = page.slice(&overrides);
     let base_url = format!(
         "{}/api/v1/courses/{raw_course}/modules/{raw_module}/assignment_overrides",

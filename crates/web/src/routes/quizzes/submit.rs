@@ -158,7 +158,8 @@ async fn create_action(
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
-        return Err(Fallback("quiz submit quiz not found"));
+        // `require_quiz`; the controller sets no tab
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     };
     let Some(key) = call.ctx.app.cookie_key.as_ref() else {
         return Err(Fallback("quiz submit flash without cookie key"));

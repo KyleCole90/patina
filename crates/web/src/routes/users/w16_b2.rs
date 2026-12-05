@@ -299,7 +299,7 @@ async fn admin_split_page(req: Req, user_id_raw: String, headers: axum::http::He
     let target_id = parse_local_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(target) = db::find_user(pool, target_id).await? else {
-        return Err(Fallback("admin_split user not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let me = shell.user.id;
     let root_id = shell.root.id;

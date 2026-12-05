@@ -212,9 +212,10 @@ async fn relock_action(
 async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
     // `require_user`, skipped by `allow_public_horizon_access` for public horizon courses.
     if call.ctx.login.is_none() {
-        let public = match find_course(&call, &raw_course).await {
-            Ok(Ok(c)) => super::public_horizon_course(&call, &c).await?,
-            _ => false,
+        // `public_horizon_course?` loads the course first, so its 404 wins
+        let public = match find_course(&call, &raw_course).await? {
+            Ok(c) => super::public_horizon_course(&call, &c).await?,
+            Err(res) => return Ok(res),
         };
         if !public {
             return Ok(call.error(ApiError::Unauthenticated));
@@ -298,7 +299,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     }
 
     let page = Page::from_params(&call.params, mods.len())
-        .ok_or(Fallback("context_modules_api invalid page"))?;
+        .ok_or(Fallback::INVALID_PAGE)?;
     let page_mods = page.slice(&mods);
     let base_url = format!("{}/api/v1/courses/{}/modules", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
@@ -427,9 +428,10 @@ async fn show_action(
 ) -> Outcome {
     // `require_user`, skipped by `allow_public_horizon_access` for public horizon courses.
     if call.ctx.login.is_none() {
-        let public = match find_course(&call, &raw_course).await {
-            Ok(Ok(c)) => super::public_horizon_course(&call, &c).await?,
-            _ => false,
+        // `public_horizon_course?` loads the course first, so its 404 wins
+        let public = match find_course(&call, &raw_course).await? {
+            Ok(c) => super::public_horizon_course(&call, &c).await?,
+            Err(res) => return Ok(res),
         };
         if !public {
             return Ok(call.error(ApiError::Unauthenticated));

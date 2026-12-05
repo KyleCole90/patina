@@ -227,7 +227,7 @@ pub(super) async fn web_post_override(
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put" | "patch") => web_update_action(call, course_id, id, lang, headers, json).await,
             Some("delete") => web_destroy_action(call, course_id, id, lang, headers, json).await,
-            _ => Err(Fallback("assignment_groups POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await

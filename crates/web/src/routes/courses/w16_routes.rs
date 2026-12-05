@@ -226,7 +226,7 @@ async fn re_send_invitations_action(
     let me = login.user.id;
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#re_send_invitations course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let scope = GroupScope {
         users: vec![UserId(me)],

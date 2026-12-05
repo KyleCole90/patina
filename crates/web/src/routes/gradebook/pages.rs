@@ -2176,10 +2176,10 @@ async fn handle_show_submissions_upload(
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = canvas_db::speedgrader_rows::assignment_by_id(pool, assignment_id).await? else {
-        return Err(Fallback("show_submissions_upload assignment not found"));
+        return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
     };
     if asg.context_type != "Course" || asg.context_id != course_id || asg.workflow_state == "deleted" {
-        return Err(Fallback("show_submissions_upload assignment not found"));
+        return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
     }
     // `allows_gradebook_uploads?`: `!large_roster?`, a course setting that
     // defaults to the root account's `large_course_rosters?`

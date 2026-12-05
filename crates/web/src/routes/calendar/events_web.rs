@@ -135,6 +135,25 @@ struct ResolvedCtx {
     deleted_course: bool,
 }
 
+impl ResolvedCtx {
+    /// `CalendarEvent.find` raising inside `@context` (no tab, and no
+    /// `rce_js_env` outside `new` and `edit`).
+    fn event_nf(&self) -> Fallback {
+        use crate::page::error_pages::ErrorAt;
+        let (kind, id) = self.asset_string.rsplit_once('_').unwrap_or_default();
+        let kind = match kind {
+            "course" => "Course",
+            "group" => "Group",
+            "account" => "Account",
+            _ => return Fallback("calendar_events web event not found in a user"),
+        };
+        match id.parse() {
+            Ok(id) => Fallback::not_found_at(ErrorAt::new(kind, id, None)),
+            Err(_) => Fallback("calendar_events web event not found"),
+        }
+    }
+}
+
 async fn resolve_context(
     call: &Call,
     kind: CtxKind,
@@ -360,7 +379,7 @@ async fn create_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() && !xhr && !json_fmt {
-        return Err(Fallback("calendar_events web without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -369,7 +388,7 @@ async fn create_action(
     };
     ensure_single_shard(&call).await?;
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
-        return Err(Fallback("calendar_events web context not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     if resolved.deleted_course {
         return Err(Fallback("calendar_events web deleted course"));
@@ -526,7 +545,7 @@ async fn update_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() && !xhr && !json_fmt {
-        return Err(Fallback("calendar_events web without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -535,16 +554,14 @@ async fn update_action(
     };
     ensure_single_shard(&call).await?;
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
-        return Err(Fallback("calendar_events web context not found"));
+        return Err(Fallback::NOT_FOUND);
     };
 
     let pool = call.ctx.app.db.default_pool();
     let id = parse_id(&raw_id)?;
     let Some(mut event) = cdb::calendar_event_by_id(pool, id).await? else {
-        if !json_fmt && !xhr {
-            return Err(Fallback("calendar_events web event not found HTML"));
-        }
-        return Ok(finish_web(call.error(ApiError::NotFound), xhr));
+        // Rails' rescue: the 404 page, or `render_xhr_exception`'s JSON
+        return Err(resolved.event_nf());
     };
     if event.series_uuid.is_some()
         || event.parent_calendar_event_id.is_some()
@@ -709,7 +726,7 @@ async fn destroy_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() && !xhr && !json_fmt {
-        return Err(Fallback("calendar_events web without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -718,16 +735,14 @@ async fn destroy_action(
     };
     ensure_single_shard(&call).await?;
     let Some(resolved) = resolve_context(&call, kind, &raw_ctx, viewer_id).await? else {
-        return Err(Fallback("calendar_events web context not found"));
+        return Err(Fallback::NOT_FOUND);
     };
 
     let pool = call.ctx.app.db.default_pool();
     let id = parse_id(&raw_id)?;
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
-        if !json_fmt && !xhr {
-            return Err(Fallback("calendar_events web event not found HTML"));
-        }
-        return Ok(finish_web(call.error(ApiError::NotFound), xhr));
+        // Rails' rescue: the 404 page, or `render_xhr_exception`'s JSON
+        return Err(resolved.event_nf());
     };
     if event.series_uuid.is_some()
         || event.parent_calendar_event_id.is_some()

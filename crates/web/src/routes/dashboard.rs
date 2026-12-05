@@ -171,7 +171,7 @@ pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, F
         return Ok(Err(call.error(ApiError::Unauthenticated)));
     };
     if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     Ok(Ok(login.user.id))
 }

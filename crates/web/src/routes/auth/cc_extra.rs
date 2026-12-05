@@ -93,7 +93,7 @@ pub async fn index_web(State(app): State<AppState>, req: Request) -> Response {
 
 async fn index_web_action(call: Call, json_fmt: bool, xhr: bool) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("communication_channels web index without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let actor_id = match reject_fake_student(&call).await {
         Ok(id) => id,
@@ -138,21 +138,25 @@ pub async fn destroy_web(
 
 async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: bool) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("communication_channels web destroy without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let actor_id = match reject_fake_student(&call).await {
         Ok(id) => id,
         Err(res) => return res,
     };
+    if call.params.has("type") && call.params.has("address") {
+        // Rails finds the channel by type and path, not by id
+        return Err(Fallback("communication_channels web destroy by type and address"));
+    }
     let pool = call.ctx.app.db.default_pool();
     let Some(cc_id) = parse_local_id(&raw_id)? else {
-        return Err(Fallback("communication_channels web destroy not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let Some(cc) = db::find_comm_channel_by_id_for_user(pool, actor_id, cc_id, true)
         .await
         .map_err(crate::api::raised::db_err)?
     else {
-        return Err(Fallback("communication_channels web destroy not found"));
+        return Err(Fallback::NOT_FOUND);
     };
 
     let manage_details = can_manage_user_details(&call.ctx, actor_id, actor_id).await?;

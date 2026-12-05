@@ -157,7 +157,7 @@ async fn redirect_inner(
     let (segment, context_id, wiki_id) = match kind {
         RedirectCtx::Course => {
             let Some(course) = db::find_course(pool, cid).await? else {
-                return Err(Fallback("course not found"));
+                return Err(Fallback::NOT_FOUND);
             };
             if course.workflow_state == "deleted" {
                 return Err(Fallback("deleted course"));
@@ -181,7 +181,7 @@ async fn redirect_inner(
         }
         RedirectCtx::Group => {
             let Some(group) = db::find_group(pool, cid).await? else {
-                return Err(Fallback("group not found"));
+                return Err(Fallback::NOT_FOUND);
             };
             if group.workflow_state == "deleted" {
                 return Err(Fallback("deleted group"));
@@ -250,7 +250,7 @@ async fn front_page_inner(mut req: Req, raw_course: String) -> Result<Response, 
     let cid = parse_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
         return Err(Fallback("course state or horizon/homeroom"));
@@ -421,7 +421,7 @@ async fn course_index_inner(
     let ctx = CourseShell::load_opts(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS, opts).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let fenv = flag_env(&req, &shell);
@@ -601,7 +601,7 @@ async fn course_show_inner(
     req.ctx.localized = true;
     let pool = req.ctx.app.db.default_pool();
     let Some(mut course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
         return Err(Fallback("course state or horizon/homeroom"));
@@ -899,7 +899,7 @@ async fn course_edit_inner(
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(mut course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let bp_status = pedb::course_blueprint_status(pool, cid).await?;
     let now = req.ctx.clock.now_naive();
@@ -1201,7 +1201,7 @@ async fn course_new_inner(
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let fenv = flag_env(&req, &shell);
@@ -1305,7 +1305,7 @@ async fn course_revisions_inner(
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let Some(wid) = course.wiki_id else {
         return Err(Fallback("wiki_pages#revisions missing wiki"));
@@ -2238,14 +2238,18 @@ async fn page_comment_create_inner(
     raw_entry: String,
     accept: String,
 ) -> Result<Response, Fallback> {
+    // `require_user` runs before the action's finds
+    if !call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_some()) {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     let ep_id = parse_id(&raw_ep)?;
     let entry_id = parse_id(&raw_entry)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ep) = db::find_active_eportfolio(pool, ep_id).await? else {
-        return Err(Fallback("eportfolio not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let Some(entry) = db::find_eportfolio_entry(pool, ep.id, entry_id).await? else {
-        return Err(Fallback("eportfolio entry not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     // EportfolioEntry#set_policy: `given { |user| user && allow_comments } can :comment`
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -2313,7 +2317,7 @@ pub(crate) async fn page_comment_destroy_override(
     let xhr = is_xhr_request(&req);
     api::serve_json(app, req, move |call| async move {
         if !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
-            return Err(Fallback("page_comment POST without _method delete"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         page_comment_destroy_inner(call, ep_id, entry_id, id, xhr).await
     })

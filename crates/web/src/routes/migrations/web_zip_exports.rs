@@ -96,7 +96,7 @@ async fn index_action(call: Call, raw_course: String) -> Outcome {
         Some(uid) => db::course_web_zip_exports(pool, course.id, uid).await?,
         None => Vec::new(),
     };
-    let page = Page::from_params(&call.params, exports.len()).ok_or(Fallback("web_zip_exports invalid page"))?;
+    let page = Page::from_params(&call.params, exports.len()).ok_or(Fallback::INVALID_PAGE)?;
     let base = format!("{}/api/v1/courses/{}/web_zip_exports", call.origin, raw_course);
     let mut out = Vec::new();
     for e in page.slice(&exports) {

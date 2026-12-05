@@ -71,10 +71,10 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
     let course_id = parse_id(raw_course).ok_or(Fallback("submissions_zip_upload course id"))?;
     let asg_id = parse_id(raw_asg).ok_or(Fallback("submissions_zip_upload assignment id"))?;
     let Some(course) = db::find_course_by_id(pool, course_id).await? else {
-        return Err(Fallback("submissions_zip_upload course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" {
-        return Err(Fallback("submissions_zip_upload course not found"));
+        return Err(Fallback::NOT_FOUND);
     }
     let me = call.ctx.login.as_ref().expect("checked").user.id;
     let mut perms = Perms::load(call, &course).await?;
@@ -82,10 +82,10 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
         return Err(Fallback("submissions_zip_upload unauthorized"));
     }
     let Some(asg) = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id).await? else {
-        return Err(Fallback("submissions_zip_upload assignment not found"));
+        return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
     };
     if asg.context_type != "Course" || asg.context_id != course.id || asg.workflow_state == "deleted" {
-        return Err(Fallback("submissions_zip_upload assignment not found"));
+        return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
     }
     let (course_raw, root_raw) = db::course_and_root_settings(pool, course.id)
         .await?

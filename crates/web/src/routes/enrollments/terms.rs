@@ -232,7 +232,7 @@ pub async fn api_index(call: Call, raw_account: String, lang: Option<String>) ->
 
     let term_name_filter = params.get("term_name").filter(|s| !s.is_empty());
     let all_terms = store::list_terms(pool, account.id, state_filter.as_deref(), term_name_filter).await?;
-    let page = Page::from_params(params, all_terms.len()).ok_or(Fallback("terms invalid page"))?;
+    let page = Page::from_params(params, all_terms.len()).ok_or(Fallback::INVALID_PAGE)?;
     let shown = page.slice(&all_terms);
     let shown_ids: Vec<i64> = shown.iter().map(|t| t.id).collect();
 

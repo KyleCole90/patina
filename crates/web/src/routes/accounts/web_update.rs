@@ -308,7 +308,7 @@ async fn web_update_action(
         return Err(Fallback("accounts#update unauthenticated HTML"));
     }
     if call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_none()) {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = reject_student_view(&call).await? {
         return Ok(res);
@@ -317,12 +317,8 @@ async fn web_update_action(
     // `before_action :get_context`
     let account = match resolve_account(&call, &raw_id).await? {
         Ok(a) => a,
-        Err(res) => {
-            if is_json {
-                return Ok(res);
-            }
-            return Err(Fallback("accounts#update not found HTML"));
-        }
+        // a web route: Rails' rescue renders the 404 for JSON too
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     english_account(&call, account.id).await?;
 

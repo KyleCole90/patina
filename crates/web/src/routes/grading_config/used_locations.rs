@@ -70,7 +70,7 @@ pub async fn used(call: &Call, meta: &Meta, ctx: &Context, which: Used, raw: &st
 
 /// `Api.paginate(..., per_page: 50)`: the page param, a fixed page size.
 fn page(call: &Call, total: usize) -> Result<Page, Fallback> {
-    let mut page = Page::from_params(&call.params, total).ok_or(Fallback("invalid page"))?;
+    let mut page = Page::from_params(&call.params, total).ok_or(Fallback::INVALID_PAGE)?;
     page.per_page = PER_PAGE;
     Ok(page)
 }

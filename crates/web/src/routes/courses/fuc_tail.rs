@@ -154,7 +154,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
     super::english(&call, lang.as_deref()).await?;
     let course = match super::find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#locks course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let me = match &call.ctx.login {
         None => None,

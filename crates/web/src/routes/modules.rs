@@ -336,11 +336,11 @@ pub(crate) async fn find_course(
 ) -> Result<Result<CourseRow, Response>, Fallback> {
     // `get_context`'s `api_find(Course.active, params[:course_id])`
     let Some(id) = crate::api::find::course_id(call, raw.strip_suffix(".json").unwrap_or(raw)).await? else {
-        return Ok(Err(call.error(ApiError::NotFound)));
+        return Err(Fallback::NOT_FOUND);
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = mdb::find_course(pool, id).await? else {
-        return Ok(Err(call.error(ApiError::NotFound)));
+        return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" {
         let token = call
@@ -348,11 +348,7 @@ pub(crate) async fn find_course(
             .login
             .as_ref()
             .is_some_and(|l| matches!(l.source, Source::Token(_)));
-        return if token {
-            Err(Fallback("deleted course with a token"))
-        } else {
-            Ok(Err(call.error(ApiError::NotFound)))
-        };
+        return Err(if token { Fallback("deleted course with a token") } else { Fallback::NOT_FOUND });
     }
     Ok(Ok(course))
 }
@@ -370,15 +366,15 @@ pub(crate) async fn check_english(
 pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     match &call.ctx.login {
         None => Ok(Some(call.error(ApiError::Unauthenticated))),
-        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without a pseudonym")),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
     }
 }
 
 pub(crate) fn require_web_user(call: &Call) -> Result<(), Fallback> {
     match &call.ctx.login {
-        None => Err(Fallback("web require_user redirect")),
-        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without a pseudonym")),
+        None => Err(Fallback::LOGIN_REQUIRED),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(()),
     }
 }

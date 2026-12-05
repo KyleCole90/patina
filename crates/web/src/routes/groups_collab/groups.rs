@@ -1558,7 +1558,7 @@ pub async fn method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => update_action(call, group_id, lang, None, None).await,
             Some("delete") => destroy_action(call, group_id, lang, None, None).await,
-            _ => Err(Fallback("groups POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await

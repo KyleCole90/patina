@@ -63,7 +63,7 @@ async fn require_user(call: &Call) -> Result<Result<&Login, ApiError>, Fallback>
         return Ok(Err(ApiError::Unauthenticated));
     };
     if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     Ok(Ok(login))
 }
@@ -887,7 +887,7 @@ pub async fn horizon_validate_course(
             return Err(Fallback("anonymous horizon validation"));
         };
         if login.pseudonym.is_none() {
-            return Err(Fallback("require_user without a pseudonym"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         // `require_context`: `api_find(Course.active, ...)`
         let not_found = || Fallback::not_found_at(ErrorAt::default());
@@ -1123,7 +1123,7 @@ pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response
             return Ok(call.error(ApiError::Unauthenticated));
         };
         if login.pseudonym.is_none() {
-            return Err(Fallback("require_user without a pseudonym"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let jwt = match call.params.value("jwt") {
             None | Some(Param::Null) => {

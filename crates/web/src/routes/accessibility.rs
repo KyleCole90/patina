@@ -392,7 +392,7 @@ async fn index_resource_scans(call: Call, x: Extra) -> Outcome {
     let sort = sort(&call, &c).await?;
     let pool = c.env.pool;
     let total = db::count_scans(pool, c.course, &f).await?;
-    let page = Page::from_params(&call.params, total as usize).ok_or(Fallback("invalid page"))?;
+    let page = Page::from_params(&call.params, total as usize).ok_or(Fallback::INVALID_PAGE)?;
     if page.current > page.last() {
         return Err(Fallback("page past the end"));
     }
@@ -875,7 +875,7 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
         return Ok(call.error(ApiError::Unauthenticated));
     };
     if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();

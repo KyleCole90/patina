@@ -32,7 +32,12 @@ type Assoc = (i64, String, i64);
 async fn handle(call: Call, raw_course_id: String) -> Outcome {
     // Rails renders its HTML 404 page here.
     let Ok(course) = load_course(&call, &raw_course_id).await? else {
-        return Err(Fallback("grading_rubrics course not found page"));
+        return Err(match &call.ctx.login {
+            // the hoisted `require_user`
+            None => Fallback::LOGIN_REQUIRED,
+            Some(l) if matches!(l.source, crate::Source::Session) => Fallback::NOT_FOUND,
+            Some(_) => Fallback("grading_rubrics course not found with a token"),
+        });
     };
     let mut perms = Perms::load(&call, &course).await?;
     let uid = call.ctx.login.as_ref().map(|l| l.user.id);

@@ -3020,7 +3020,7 @@ pub async fn notes_method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => notes_update_action(call, id).await,
             Some("delete") => notes_destroy_action(call, id).await,
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await

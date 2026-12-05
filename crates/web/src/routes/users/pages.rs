@@ -136,7 +136,7 @@ async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response,
     let target_id = parse_local_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
-        return Err(Fallback("admin_merge user not found"));
+        return Err(Fallback::NOT_FOUND);
     }
 
     let me = shell.user.id;

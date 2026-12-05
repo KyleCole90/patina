@@ -273,7 +273,7 @@ pub(crate) async fn ensure_single_shard(call: &Call) -> Result<(), Fallback> {
 pub(crate) fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
     match &call.ctx.login {
         None => Ok(Err(call.error(ApiError::Unauthenticated))),
-        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without pseudonym")),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(l) => Ok(Ok(l.user.id)),
     }
 }

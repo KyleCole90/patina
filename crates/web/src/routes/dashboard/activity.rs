@@ -769,7 +769,7 @@ pub async fn ignore_stream_item_method_override(
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
         match method.as_deref() {
             Some("delete") => ignore_stream_item_action(call, id).await,
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -2052,7 +2052,7 @@ pub async fn ignore_item_method_override(
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
         match method.as_deref() {
             Some("delete") => ignore_item_action(call, asset_string, purpose).await,
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await

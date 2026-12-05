@@ -40,9 +40,9 @@ async fn user_tz(call: &Call, user_id: i64) -> Result<CalTz, Fallback> {
 
 /// Checks `require_user` can't refuse and that the page is a plain GET.
 fn viewer(call: &Call) -> Result<i64, Fallback> {
-    let login = call.ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
+    let login = call.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?;
     if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     Ok(login.user.id)
 }
@@ -94,7 +94,7 @@ async fn web_show_action(call: Call, raw_id: String) -> Outcome {
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
-        return Err(Fallback("appointment group not found HTML"));
+        return Err(Fallback::NOT_FOUND);
     };
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(me), &[]).await?;
     if !data.ag_rights.get(&ag.id).is_some_and(|r| r.read) {

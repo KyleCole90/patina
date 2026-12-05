@@ -314,7 +314,7 @@ async fn index_page(
         return super::login_redirect::redirect_to_login(&req, cookie);
     }
     let Some(account) = resolve_account(&req.ctx, &account_id_raw).await? else {
-        return Err(Fallback("auth_providers account not found"));
+        return Err(Fallback::not_found_for(req.ctx.login.as_ref()));
     };
     if !account.is_root_account() {
         return Ok(redirect::found(&format!(

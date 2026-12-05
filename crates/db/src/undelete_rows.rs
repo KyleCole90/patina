@@ -661,7 +661,8 @@ pub struct CourseMemberRow {
     pub short_name: Option<String>,
 }
 
-/// `@course.users.find(user_id)` (non-deleted user with non-deleted/non-rejected enrollment).
+/// `@course.users.find(user_id)`: any user with an enrollment that isn't
+/// deleted (`Course#enrollments`' only condition).
 pub async fn find_course_user(
     pool: &PgPool,
     course_id: i64,
@@ -672,8 +673,7 @@ pub async fn find_course_user(
          FROM public.users u
          JOIN public.enrollments e ON e.user_id = u.id
          WHERE e.course_id = $1 AND u.id = $2
-           AND u.workflow_state <> 'deleted'
-           AND e.workflow_state NOT IN ('deleted', 'rejected')
+           AND e.workflow_state <> 'deleted'
          LIMIT 1",
     )
     .bind(course_id)

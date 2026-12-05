@@ -242,7 +242,7 @@ pub async fn index(call: Call, lang: Option<String>) -> Outcome {
     if let Some(allowed) = &spec.masquerade_roots {
         all_cps.retain(|r| matches_masquerade_roots(r.root_account_ids.as_deref(), allowed));
     }
-    let page = Page::from_params(&call.params, all_cps.len()).ok_or(Fallback("invalid page"))?;
+    let page = Page::from_params(&call.params, all_cps.len()).ok_or(Fallback::INVALID_PAGE)?;
     let slice = page.slice(&all_cps);
 
     let conv_ids: Vec<i64> = slice.iter().map(|cp| cp.conversation_id).collect();
@@ -1735,7 +1735,7 @@ pub async fn batches(call: Call, lang: Option<String>) -> Outcome {
     };
     let pool = call.ctx.app.db.default_pool();
     let all = inbox_store::in_progress_batches(pool, login.user.id).await?;
-    let page = Page::from_params(&call.params, all.len()).ok_or(Fallback("invalid page"))?;
+    let page = Page::from_params(&call.params, all.len()).ok_or(Fallback::INVALID_PAGE)?;
     let now = call.ctx.clock.now_naive();
     let mut out = Vec::new();
     for b in page.slice(&all) {
@@ -1950,7 +1950,7 @@ pub async fn deleted_index(call: Call, lang: Option<String>) -> Outcome {
         deleted_after,
     )
     .await?;
-    let page = Page::from_params(&call.params, all.len()).ok_or(Fallback("invalid page"))?;
+    let page = Page::from_params(&call.params, all.len()).ok_or(Fallback::INVALID_PAGE)?;
     let mut out = Vec::new();
     for row in page.slice(&all) {
         out.push(deleted_conversation_json(&call, pool, me, row).await?);

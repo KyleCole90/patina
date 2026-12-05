@@ -65,7 +65,7 @@ async fn choose_mastery_path_page(
     let Some(item) = tags.into_iter().find(|t| {
         t.context_id == cid && t.context_type == "Course" && t.workflow_state != "deleted"
     }) else {
-        return Err(Fallback("choose_mastery_path item not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     };
     let cm_id = item.context_module_id.ok_or(Fallback("choose_mastery_path no module"))?;
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;

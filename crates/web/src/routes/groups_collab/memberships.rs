@@ -526,7 +526,7 @@ pub async fn method_override_by_membership(
             Some("delete") => {
                 destroy_action(call, group_id, MembershipLookup::ById, membership_id, lang).await
             }
-            _ => Err(Fallback("membership POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -556,7 +556,7 @@ pub async fn method_override_by_user(
             Some("delete") => {
                 destroy_action(call, group_id, MembershipLookup::ByUser, user_id, lang).await
             }
-            _ => Err(Fallback("membership user POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await

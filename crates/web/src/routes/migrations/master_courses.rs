@@ -148,7 +148,7 @@ async fn restrict_item_method_override(State(app): State<AppState>, Path((cid, t
             .or(hdr_method);
         match method.as_deref() {
             Some("put") | Some("patch") => restrict_item_action(call, cid, tid).await,
-            _ => Err(Fallback("restrict_item POST without _method=put")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await

@@ -1037,7 +1037,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     }
 
     let all_group_ids = adb::course_active_assignment_group_ids(pool, course.id).await?;
-    let page = Page::from_params(params, all_group_ids.len()).ok_or(Fallback("assignment_groups invalid page"))?;
+    let page = Page::from_params(params, all_group_ids.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_groups = page.slice(&all_group_ids);
     let base_url = format!("{}/api/v1/courses/{raw}/assignment_groups", call.origin);
     let link = page.link_header(&base_url, params);
@@ -1538,7 +1538,7 @@ pub(super) async fn assignments_action_for_user(
         all_ids
     };
 
-    let page = Page::from_params(params, visible_ids.len()).ok_or(Fallback("assignments_api invalid page"))?;
+    let page = Page::from_params(params, visible_ids.len()).ok_or(Fallback::INVALID_PAGE)?;
     let page_asgs = page.slice(&visible_ids);
     let base_url = match raw_group_filter {
         Some(g) => format!(

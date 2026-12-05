@@ -207,7 +207,7 @@ pub async fn index(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let (shown, link) = if params.get("all").is_some_and(|a| !a.is_empty()) {
         (&all[..], String::new())
     } else {
-        let page = Page::from_params(params, all.len()).ok_or(Fallback("sections invalid page"))?;
+        let page = Page::from_params(params, all.len()).ok_or(Fallback::INVALID_PAGE)?;
         let base = format!("{}/api/v1/courses/{raw}/sections", call.origin);
         (page.slice(&all), page.link_header(&base, params))
     };

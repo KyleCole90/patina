@@ -373,13 +373,10 @@ pub(crate) type Outcome = Result<Response, Fallback>;
 /// `require_user`: returns `Ok(Ok(user_id))` when authenticated with a pseudonym,
 /// `Ok(Err(401))` when anonymous, or `Err(Fallback)` when pseudonym is absent.
 pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(Err(call.error(ApiError::Unauthenticated)));
-    };
-    if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+    match &call.ctx.login {
+        Some(login) if login.pseudonym.is_some() => Ok(Ok(login.user.id)),
+        _ => Err(Fallback::LOGIN_REQUIRED),
     }
-    Ok(Ok(login.user.id))
 }
 
 /// Non-API web routes (outside `/api/v1/`) only accept session auth in Rails;
@@ -392,7 +389,7 @@ pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
         return Err(Fallback("non-api route bearer token"));
     }
     if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     Ok(login.user.id)
 }

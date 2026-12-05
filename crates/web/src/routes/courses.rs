@@ -385,11 +385,11 @@ pub(crate) async fn find_course_full(
     include_deleted: bool,
 ) -> Result<Result<CourseFull, Response>, Fallback> {
     let Some(id) = crate::api::find::course_id(call, raw).await? else {
-        return Ok(Err(call.error(ApiError::NotFound)));
+        return Err(Fallback::NOT_FOUND);
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, id).await? else {
-        return Ok(Err(call.error(ApiError::NotFound)));
+        return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" && !include_deleted {
         let token = call
@@ -400,7 +400,7 @@ pub(crate) async fn find_course_full(
         return if token {
             Err(Fallback("deleted course with a token"))
         } else {
-            Ok(Err(call.error(ApiError::NotFound)))
+            Err(Fallback::NOT_FOUND)
         };
     }
     Ok(Ok(course))
@@ -629,7 +629,7 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<db::Cou
 pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     match &call.ctx.login {
         None => Ok(Some(call.error(ApiError::Unauthenticated))),
-        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without a pseudonym")),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback::LOGIN_REQUIRED),
         Some(_) => Ok(None),
     }
 }

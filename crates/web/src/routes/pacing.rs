@@ -429,7 +429,7 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
     let (items_json, total, link) = match ctx_type {
         "course" => {
             let total = 1usize;
-            let page = Page::from_params(&call.params, total).ok_or(Fallback("invalid page"))?;
+            let page = Page::from_params(&call.params, total).ok_or(Fallback::INVALID_PAGE)?;
             let link = page.link_header(&base_url, &call.params);
             let shown = if page.range().is_empty() {
                 vec![]
@@ -461,7 +461,7 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
             )
             .await?;
             let total = sections.len();
-            let page = Page::from_params(&call.params, total).ok_or(Fallback("invalid page"))?;
+            let page = Page::from_params(&call.params, total).ok_or(Fallback::INVALID_PAGE)?;
             let link = page.link_header(&base_url, &call.params);
             let slice = page.slice(&sections);
             let slice_ids: Vec<i64> = slice.iter().map(|s| s.id).collect();
@@ -499,7 +499,7 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
             )
             .await?;
             let total = enrollments.len();
-            let page = Page::from_params(&call.params, total).ok_or(Fallback("invalid page"))?;
+            let page = Page::from_params(&call.params, total).ok_or(Fallback::INVALID_PAGE)?;
             let link = page.link_header(&base_url, &call.params);
             let slice = page.slice(&enrollments);
 

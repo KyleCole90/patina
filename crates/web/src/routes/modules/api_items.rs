@@ -610,7 +610,7 @@ async fn index_action(
         (tags.as_slice(), String::new())
     } else {
         let page = Page::from_params(&call.params, tags.len())
-            .ok_or(Fallback("module_items_api invalid page"))?;
+            .ok_or(Fallback::INVALID_PAGE)?;
         let base_url = format!(
             "{}/api/v1/courses/{raw_course}/modules/{raw_module}/items",
             call.origin

@@ -295,10 +295,10 @@ async fn create_inner(
     let account = match resolve_account(&call, &account_id).await? {
         Ok(a) => a,
         Err(r) => {
-            if is_json {
+            if is_api {
                 return Ok(r);
             }
-            return Err(Fallback("account_notifications#create not found HTML"));
+            return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         }
     };
     english_account(&call, account.id).await?;
@@ -450,10 +450,10 @@ async fn update_inner(
     let account = match resolve_account(&call, &account_id).await? {
         Ok(a) => a,
         Err(r) => {
-            if is_json {
+            if is_api {
                 return Ok(r);
             }
-            return Err(Fallback("account_notifications#update not found HTML"));
+            return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         }
     };
     english_account(&call, account.id).await?;
@@ -650,12 +650,8 @@ async fn web_destroy_inner(
     let is_json = wants_json(&headers, &id_raw, &call);
     let account = match resolve_account(&call, &account_id).await? {
         Ok(a) => a,
-        Err(r) => {
-            if is_json {
-                return Ok(r);
-            }
-            return Err(Fallback("account_notifications#destroy not found HTML"));
-        }
+        // the web route: Rails' 404 (or login) in any format
+        Err(_) => return Err(Fallback::not_found_for(call.ctx.login.as_ref())),
     };
     english_account(&call, account.id).await?;
     if let Some(r) = require_user(&call)? {
@@ -1590,3 +1586,4 @@ fn format_iso8601(dt: NaiveDateTime) -> String {
 fn account_root_id(account: &AccountRow) -> i64 {
     account.root_account_id
 }
+

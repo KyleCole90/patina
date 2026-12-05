@@ -2127,7 +2127,7 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
     api::serve(app, req, move |call| async move {
         crate::routes::courses::english(&call, lang.as_deref()).await?;
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
-            return Err(Fallback("test_ldap_connections account not found"));
+            return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
         // `require_root_account_management`; its HTML refusals are pages
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
@@ -2343,7 +2343,7 @@ pub async fn test_ldap_binds(
     api::serve(app, req, move |call| async move {
         crate::routes::courses::english(&call, lang.as_deref()).await?;
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
-            return Err(Fallback("test_ldap_binds account not found"));
+            return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {
@@ -2402,7 +2402,7 @@ pub async fn test_ldap_searches(
     api::serve(app, req, move |call| async move {
         crate::routes::courses::english(&call, lang.as_deref()).await?;
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
-            return Err(Fallback("test_ldap_searches account not found"));
+            return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {
@@ -2467,7 +2467,7 @@ pub async fn test_ldap_logins(
     api::serve_json(app, req, move |call| async move {
         crate::routes::courses::english(&call, lang.as_deref()).await?;
         let Some(account) = resolve_account(&call.ctx, &account).await? else {
-            return Err(Fallback("test_ldap_logins account not found"));
+            return Err(Fallback::not_found_for(call.ctx.login.as_ref()));
         };
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {

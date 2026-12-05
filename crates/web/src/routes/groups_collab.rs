@@ -827,7 +827,7 @@ pub(crate) fn paginate_slice<'a, T>(
     path: &str,
     items: &'a [T],
 ) -> Result<(&'a [T], String), Fallback> {
-    let page = Page::from_params(&call.params, items.len()).ok_or(Fallback("invalid page"))?;
+    let page = Page::from_params(&call.params, items.len()).ok_or(Fallback::INVALID_PAGE)?;
     let base = format!("{}{path}", call.origin);
     Ok((page.slice(items), page.link_header(&base, &call.params)))
 }

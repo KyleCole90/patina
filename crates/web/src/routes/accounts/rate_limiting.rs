@@ -155,7 +155,7 @@ async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Respons
         .await?
         .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
     let Some(account) = adb::find_account(pool, account_id).await? else {
-        return Err(Fallback("rate_limiting account not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")

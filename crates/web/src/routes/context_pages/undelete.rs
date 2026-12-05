@@ -336,7 +336,7 @@ async fn undelete_item_action(
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("undelete_item without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english(&call, lang.as_deref()).await?;
     let Some(login) = &call.ctx.login else {
@@ -358,7 +358,7 @@ async fn undelete_item_action(
     // Verify context exists and check `:manage_course_content_add`
     let (can_add, can_del_gc, can_del_tags) = if is_course {
         let Some(_course) = canvas_db::groups_collab_store::find_course(pool, ctx_id).await? else {
-            return Err(Fallback("undelete_item course not found"));
+            return Err(Fallback::NOT_FOUND);
         };
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -378,7 +378,7 @@ async fn undelete_item_action(
         .await?
     } else {
         let Some(_group) = canvas_db::groups_collab_store::find_group(pool, ctx_id).await? else {
-            return Err(Fallback("undelete_item group not found"));
+            return Err(Fallback::NOT_FOUND);
         };
         let scope = GroupScope {
             users: vec![UserId(me)],

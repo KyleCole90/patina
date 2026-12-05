@@ -126,7 +126,7 @@ async fn sis_publish_action(
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#sis_publish course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -248,7 +248,7 @@ async fn limit_user_action(
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#limit_user course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     // `@context.users.find(params[:id])`
     let Some(uid) = crate::api::find::find_id(&raw_user)? else {

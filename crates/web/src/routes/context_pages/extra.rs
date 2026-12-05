@@ -572,8 +572,7 @@ async fn course_usage_json(
 ) -> Result<Response, Fallback> {
     english(&call, lang.as_deref()).await?;
     let Some(login) = call.ctx.login.as_ref() else {
-        // Rails' 401 here is `unauthenticated` with its own cache headers
-        return Err(Fallback("roster_user_usage logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     let me = login.user.id;
     // a non-API path renders the RecordNotFound HTML page even for JSON: Rails
@@ -605,7 +604,7 @@ async fn course_usage_json(
         return Err(Fallback("course usage user not found"));
     };
     if udb::find_course_user(pool, cid, uid).await?.is_none() {
-        return Err(Fallback("course usage user not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     }
     let all = udb::course_user_usage_rows(pool, cid, uid).await?;
     let mut page = ApiPage::from_params(&call.params, all.len())
@@ -690,7 +689,7 @@ async fn course_usage_html(
         return Err(Fallback("course usage user not found"));
     };
     let Some(user) = udb::find_course_user(pool, cid, uid).await? else {
-        return Err(Fallback("course usage user not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     };
     let all = udb::course_user_usage_rows(pool, cid, uid).await?;
     let total_pages = all.len().div_ceil(50).max(1);
@@ -869,8 +868,7 @@ async fn group_usage_json(
 ) -> Result<Response, Fallback> {
     english(&call, lang.as_deref()).await?;
     let Some(login) = call.ctx.login.as_ref() else {
-        // Rails' 401 here is `unauthenticated` with its own cache headers
-        return Err(Fallback("roster_user_usage logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     let me = login.user.id;
     let Some(gid) = crate::api::find::group_id(&call.ctx, &raw_group).await? else {

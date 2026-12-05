@@ -410,7 +410,7 @@ pub(crate) async fn require_inbox_user<'a>(
         return Ok(Err(call.error(ApiError::Unauthenticated)));
     };
     if login.pseudonym.is_none() {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = login.user.id;
     if reject_fake_student {

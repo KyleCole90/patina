@@ -33,6 +33,11 @@ fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     Ok(Some(login.user.id))
 }
 
+/// `RecordNotFound` after `get_context` found the course.
+fn course_nf(course_id: i64) -> Fallback {
+    Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None))
+}
+
 fn fix_pg_timestamps(v: &mut serde_json::Value) {
     if let Some(obj) = v.as_object_mut() {
         for k in ["uuid", "computed_final_score", "computed_current_score"] {
@@ -81,7 +86,7 @@ async fn observer_pairing_codes_csv_action(
     let me = require_session_user(&call)?;
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#observer_pairing_codes_csv course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let pool = call.ctx.app.db.default_pool();
     // `render_unauthorized_action` for a csv request: `format.all`
@@ -200,7 +205,7 @@ async fn unconclude_action(
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#unconclude course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -289,7 +294,7 @@ async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#link_enrollment course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -309,14 +314,14 @@ async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants
     };
     let pool = call.ctx.app.db.default_pool();
     if !cdb::course_has_observer_enrollment(pool, course.id, eid).await? {
-        return Err(Fallback("courses#link_enrollment observer enrollment not found"));
+        return Err(course_nf(course.id));
     }
     let student_id: Option<i64> = match call.params.get("student_id") {
         Some("none") => None,
         Some(raw) => {
             let sid = raw.parse::<i64>().map_err(|_| Fallback("courses#link_enrollment bad student_id"))?;
             if !cdb::course_has_student(pool, course.id, sid).await? {
-                return Err(Fallback("courses#link_enrollment student not found"));
+                return Err(course_nf(course.id));
             }
             Some(sid)
         }
@@ -374,14 +379,14 @@ async fn move_enrollment_action(
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("courses#move_enrollment course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let Ok(eid) = raw_eid.parse::<i64>() else {
         return Err(Fallback("courses#move_enrollment bad eid"));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(enr) = cdb::find_course_enrollment_basic(pool, course.id, eid).await? else {
-        return Err(Fallback("courses#move_enrollment enrollment not found"));
+        return Err(course_nf(course.id));
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -431,7 +436,7 @@ async fn move_enrollment_action(
         return Ok(res);
     }
     if !cdb::course_has_section(pool, course.id, sec_id).await? {
-        return Err(Fallback("courses#move_enrollment section not found"));
+        return Err(course_nf(course.id));
     }
     let now = call.ctx.clock.now_naive();
     cdb::update_enrollment_section(pool, eid, sec_id, now).await?;

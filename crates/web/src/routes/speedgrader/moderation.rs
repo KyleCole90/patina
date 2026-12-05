@@ -88,7 +88,7 @@ pub async fn select_provisional_grade_override(
     let header = crate::routes::users::method_override_header(&req);
     api::serve_json(app, req, move |call| async move {
         if !crate::routes::users::post_is_put(&call, header.as_deref()) {
-            return Err(Fallback("POST without _method=put"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         select_action(call, course_id, assignment_id, pg_id).await
     })

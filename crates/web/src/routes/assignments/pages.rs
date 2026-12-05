@@ -628,9 +628,19 @@ async fn peer_reviews_inner(
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load_k5(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    // no `authorized_action` before this redirect, and nothing rendered: the
+    // course's nav (and its badge counts) never loads
+    if canvas_db::courses_rows::course_by_id(pool, course_id).await?.is_some_and(|c| c.workflow_state != "deleted")
+        && let Some(a) = store::find_assignment_for_page(pool, course_id, asg_id).await?
+        && a.workflow_state != "deleted"
+        && !a.peer_reviews
+    {
+        let loc = format!("{}/courses/{course_id}/assignments/{}", shell.base_url, a.id);
+        return Ok(crate::routes::auth::login_redirect::no_cache(crate::redirect::found(&loc)));
+    }
     let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
-    let pool = req.ctx.app.db.default_pool();
     // `@context.assignments.active.find` raises `RecordNotFound`
     let asg = match store::find_assignment_for_page(pool, course_id, asg_id).await? {
         Some(a) if a.workflow_state != "deleted" => a,
@@ -639,7 +649,7 @@ async fn peer_reviews_inner(
 
     if !asg.peer_reviews {
         let loc = format!("{}/courses/{course_id}/assignments/{}", shell.base_url, asg.id);
-        return Ok(crate::redirect::found(&loc));
+        return Ok(crate::routes::auth::login_redirect::no_cache(crate::redirect::found(&loc)));
     }
 
     let fenv = flag_env(&req, &shell);
@@ -1033,7 +1043,12 @@ async fn peer_reviews_classic(
     let total_pages = (students.len() as i64 + 9) / 10;
     // `WillPaginate::InvalidPage`: Rails renders its 404 page
     if page_no > total_pages.max(1) {
-        return Err(Fallback("assignments HTML 404 error page"));
+        use crate::page::error_pages::{NotFound, render_not_found};
+        let mut env = Map::new();
+        env.insert("ASSIGNMENT_ID".into(), json!(asg.id));
+        env.insert("COURSE_ID".into(), json!(course_id));
+        let nf = NotFound { layout: Some(Box::new(move |p| ctx.page(p))), active_tab: Some("assignments"), env };
+        return render_not_found(req, Some(shell), headers, nf).await;
     }
     let start = ((page_no - 1) * 10) as usize;
     let mut page_students = Vec::new();

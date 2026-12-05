@@ -41,6 +41,17 @@ fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
     Ok(Some(login.user.id))
 }
 
+/// `require_context` missing: the hoisted `require_user` sends a logged-out
+/// request to login first.
+fn context_nf(me: Option<i64>) -> Fallback {
+    if me.is_none() { Fallback::LOGIN_REQUIRED } else { Fallback::NOT_FOUND }
+}
+
+/// `RecordNotFound` inside a found context (`discussion_entries` sets no tab).
+fn in_context_nf(ctx: &super::ResolvedContext) -> Fallback {
+    Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx.context_type(), ctx.id(), None))
+}
+
 fn refuse(call: &Call, wants_json: bool) -> Outcome {
     crate::routes::files::web_refuse(call, wants_json, "discussion web route unauthorized HTML")
 }
@@ -82,7 +93,7 @@ pub(crate) async fn web_entry_show(
     let me = require_session_user(&call)?;
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("discussion_entries#show context not found")),
+        Err(_) => return Err(context_nf(me)),
     };
     let Some(me) = me else {
         return refuse_in(&call, wants_json, &ctx);
@@ -104,7 +115,7 @@ pub(crate) async fn web_entry_show(
         return refuse_in(&call, wants_json, &ctx);
     }
     let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
-        return Err(Fallback("discussion_entries#show entry not found"));
+        return Err(in_context_nf(&ctx));
     };
     if entry.deleted() {
         // Sets flash[:notice] = "That entry has been deleted" and redirects
@@ -255,7 +266,7 @@ pub(crate) async fn web_topic_destroy(
     };
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("discussion_topics#destroy context not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
     let pool = call.ctx.app.db.default_pool();
@@ -362,7 +373,7 @@ pub(crate) async fn web_entry_update(
     }
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("discussion_entries#update context not found")),
+        Err(_) => return Err(context_nf(me)),
     };
     let Some(me) = me else {
         return refuse(&call, wants_json);
@@ -375,7 +386,7 @@ pub(crate) async fn web_entry_update(
         return refuse(&call, wants_json);
     }
     let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
-        return Err(Fallback("discussion_entries#update entry not found"));
+        return Err(in_context_nf(&ctx));
     };
     if entry.deleted() {
         return Err(Fallback("discussion_entries#update deleted entry"));
@@ -416,7 +427,7 @@ pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_
     let me = require_session_user(&call)?;
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("discussion_entries#create context not found")),
+        Err(_) => return Err(context_nf(me)),
     };
     let Some(crate::api::Param::Hash(h)) = call.params.value("discussion_entry") else {
         return Err(Fallback("discussion_entries#create without discussion_entry"));
@@ -426,6 +437,8 @@ pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_
     };
     let pool = call.ctx.app.db.default_pool();
     if ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await?.is_none() {
+        // `require_context_and_read_access` refuses first, which this
+        // handler doesn't check yet
         return Err(Fallback("discussion_entries#create topic not found"));
     }
     // `can :create` needs `post_to_forum`, or `participate_as_student` on an announcement
