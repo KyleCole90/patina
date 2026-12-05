@@ -1,0 +1,1435 @@
+{
+  "elements": [
+    "a",
+    "abbr",
+    "acronym",
+    "address",
+    "annotation",
+    "annotation-xml",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "bdo",
+    "big",
+    "blockquote",
+    "br",
+    "caption",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "i",
+    "iframe",
+    "img",
+    "ins",
+    "kbd",
+    "legend",
+    "li",
+    "maction",
+    "maligngroup",
+    "malignmark",
+    "map",
+    "mark",
+    "math",
+    "menclose",
+    "merror",
+    "mfenced",
+    "mfrac",
+    "mglyph",
+    "mi",
+    "mlabeledtr",
+    "mlongdiv",
+    "mmultiscripts",
+    "mn",
+    "mo",
+    "mover",
+    "mpadded",
+    "mphantom",
+    "mprescripts",
+    "mroot",
+    "mrow",
+    "ms",
+    "mscarries",
+    "mscarry",
+    "msgroup",
+    "msline",
+    "mspace",
+    "msqrt",
+    "msrow",
+    "mstack",
+    "mstyle",
+    "msub",
+    "msubsup",
+    "msup",
+    "mtable",
+    "mtd",
+    "mtext",
+    "mtr",
+    "munder",
+    "munderover",
+    "nav",
+    "none",
+    "object",
+    "ol",
+    "p",
+    "param",
+    "picture",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "samp",
+    "section",
+    "semantics",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video"
+  ],
+  "attributes": {
+    "all": [
+      "aria-atomic",
+      "aria-autocomplete",
+      "aria-busy",
+      "aria-checked",
+      "aria-controls",
+      "aria-describedby",
+      "aria-description",
+      "aria-disabled",
+      "aria-disabled",
+      "aria-dropeffect",
+      "aria-expanded",
+      "aria-flowto",
+      "aria-grabbed",
+      "aria-haspopup",
+      "aria-haspopup",
+      "aria-hidden",
+      "aria-hidden",
+      "aria-invalid",
+      "aria-invalid",
+      "aria-label",
+      "aria-label",
+      "aria-labelledby",
+      "aria-labelledby",
+      "aria-level",
+      "aria-live",
+      "aria-multiline",
+      "aria-multiselectable",
+      "aria-orientation",
+      "aria-owns",
+      "aria-pressed",
+      "aria-readonly",
+      "aria-relevant",
+      "aria-required",
+      "aria-selected",
+      "aria-sort",
+      "aria-valuemax",
+      "aria-valuemin",
+      "aria-valuenow",
+      "aria-valuetext",
+      "class",
+      "data",
+      "dir",
+      "id",
+      "lang",
+      "role",
+      "style",
+      "title"
+    ],
+    "a": [
+      "href",
+      "name",
+      "target"
+    ],
+    "area": [
+      "alt",
+      "coords",
+      "href",
+      "shape",
+      "target"
+    ],
+    "blockquote": [
+      "cite"
+    ],
+    "col": [
+      "span",
+      "width"
+    ],
+    "colgroup": [
+      "span",
+      "width"
+    ],
+    "img": [
+      "align",
+      "alt",
+      "height",
+      "longdesc",
+      "src",
+      "usemap",
+      "width"
+    ],
+    "iframe": [
+      "align",
+      "allow",
+      "allowfullscreen",
+      "frameborder",
+      "height",
+      "loading",
+      "mozallowfullscreen",
+      "name",
+      "sandbox",
+      "scrolling",
+      "src",
+      "webkitallowfullscreen",
+      "width"
+    ],
+    "ol": [
+      "start",
+      "type"
+    ],
+    "q": [
+      "cite"
+    ],
+    "table": [
+      "border",
+      "cellpadding",
+      "cellspacing",
+      "center",
+      "frame",
+      "rules",
+      "summary",
+      "width"
+    ],
+    "tr": [
+      "align",
+      "dir",
+      "valign"
+    ],
+    "td": [
+      "abbr",
+      "align",
+      "axis",
+      "colspan",
+      "dir",
+      "rowspan",
+      "valign",
+      "width"
+    ],
+    "th": [
+      "abbr",
+      "align",
+      "axis",
+      "colspan",
+      "dir",
+      "rowspan",
+      "scope",
+      "valign",
+      "width"
+    ],
+    "ul": [
+      "type"
+    ],
+    "param": [
+      "name",
+      "value"
+    ],
+    "object": [
+      "classid",
+      "codebase",
+      "data",
+      "height",
+      "style",
+      "type",
+      "width"
+    ],
+    "source": [
+      "height",
+      "media",
+      "sizes",
+      "src",
+      "srcset",
+      "type",
+      "width"
+    ],
+    "embed": [
+      "allowfullscreen",
+      "allowscriptaccess",
+      "height",
+      "name",
+      "pluginspage",
+      "src",
+      "type",
+      "width",
+      "wmode"
+    ],
+    "video": [
+      "allow",
+      "allowfullscreen",
+      "controls",
+      "height",
+      "muted",
+      "name",
+      "playsinline",
+      "poster",
+      "src",
+      "width"
+    ],
+    "track": [
+      "default",
+      "kind",
+      "label",
+      "src",
+      "srclang"
+    ],
+    "audio": [
+      "allow",
+      "allowfullscreen",
+      "controls",
+      "height",
+      "muted",
+      "name",
+      "playsinline",
+      "poster",
+      "src",
+      "width"
+    ],
+    "font": [
+      "color",
+      "face",
+      "size"
+    ],
+    "annotation": [
+      "arg",
+      "cd",
+      "definitionURL",
+      "encoding",
+      "href",
+      "intent",
+      "name",
+      "src",
+      "xref"
+    ],
+    "annotation-xml": [
+      "arg",
+      "cd",
+      "definitionURL",
+      "encoding",
+      "href",
+      "intent",
+      "name",
+      "src",
+      "xref"
+    ],
+    "maction": [
+      "actiontype",
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "selection",
+      "xref"
+    ],
+    "maligngroup": [
+      "arg",
+      "groupalign",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "malignmark": [
+      "arg",
+      "edge",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "map": [
+      "name"
+    ],
+    "math": [
+      "accent",
+      "accentunder",
+      "align",
+      "alignmentscope",
+      "altimg",
+      "altimg-height",
+      "altimg-valign",
+      "altimg-width",
+      "alttext",
+      "arg",
+      "bevelled",
+      "cdgroup",
+      "charalign",
+      "charspacing",
+      "close",
+      "columnalign",
+      "columnlines",
+      "columnspacing",
+      "columnspan",
+      "columnwidth",
+      "crossout",
+      "decimalpoint",
+      "denomalign",
+      "depth",
+      "display",
+      "displaystyle",
+      "edge",
+      "equalcolumns",
+      "equalrows",
+      "fence",
+      "form",
+      "frame",
+      "framespacing",
+      "groupalign",
+      "height",
+      "href",
+      "indentalign",
+      "indentalignfirst",
+      "indentalignlast",
+      "indentshift",
+      "indentshiftfirst",
+      "indentshiftlast",
+      "indenttarget",
+      "infixlinebreakstyle",
+      "intent",
+      "largeop",
+      "leftoverhang",
+      "length",
+      "linebreak",
+      "linebreakmultchar",
+      "linebreakstyle",
+      "lineleading",
+      "linethickness",
+      "location",
+      "longdivstyle",
+      "lquote",
+      "lspace",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "maxsize",
+      "maxwidth",
+      "minlabelspacing",
+      "minsize",
+      "movablelimits",
+      "mslinethickness",
+      "notation",
+      "numalign",
+      "open",
+      "overflow",
+      "position",
+      "rightoverhang",
+      "rowalign",
+      "rowlines",
+      "rowspacing",
+      "rowspan",
+      "rquote",
+      "rspace",
+      "scriptlevel",
+      "scriptminsize",
+      "scriptsizemultiplier",
+      "selection",
+      "separator",
+      "separators",
+      "shift",
+      "side",
+      "stackalign",
+      "stretchy",
+      "subscriptshift",
+      "superscriptshift",
+      "symmetric",
+      "valign",
+      "voffset",
+      "width",
+      "xmlns",
+      "xref"
+    ],
+    "menclose": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "notation",
+      "xref"
+    ],
+    "merror": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "mfenced": [
+      "arg",
+      "close",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "open",
+      "separators",
+      "xref"
+    ],
+    "mfrac": [
+      "arg",
+      "bevelled",
+      "denomalign",
+      "href",
+      "intent",
+      "linethickness",
+      "mathbackground",
+      "mathcolor",
+      "numalign",
+      "xref"
+    ],
+    "mglyph": [
+      "alt",
+      "arg",
+      "height",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "src",
+      "valign",
+      "width",
+      "xref"
+    ],
+    "mi": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "xref"
+    ],
+    "mlabeledtr": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "mlongdiv": [
+      "align",
+      "arg",
+      "charalign",
+      "charspacing",
+      "href",
+      "intent",
+      "longdivstyle",
+      "mathbackground",
+      "mathcolor",
+      "stackalign",
+      "xref"
+    ],
+    "mmultiscripts": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "subscriptshift",
+      "superscriptshift",
+      "xref"
+    ],
+    "mn": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "xref"
+    ],
+    "mo": [
+      "accent",
+      "arg",
+      "fence",
+      "form",
+      "href",
+      "indentalign",
+      "indentalignfirst",
+      "indentalignlast",
+      "indentshift",
+      "indentshiftfirst",
+      "indentshiftlast",
+      "indenttarget",
+      "intent",
+      "largeop",
+      "linebreak",
+      "linebreakmultchar",
+      "linebreakstyle",
+      "lineleading",
+      "lspace",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "maxsize",
+      "minsize",
+      "movablelimits",
+      "rspace",
+      "separator",
+      "stretchy",
+      "symmetric",
+      "xref"
+    ],
+    "mover": [
+      "accent",
+      "align",
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "mpadded": [
+      "arg",
+      "depth",
+      "height",
+      "href",
+      "intent",
+      "lspace",
+      "mathbackground",
+      "mathcolor",
+      "voffset",
+      "width",
+      "xref"
+    ],
+    "mphantom": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "mprescripts": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "mroot": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "mrow": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "ms": [
+      "arg",
+      "href",
+      "intent",
+      "lquote",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "rquote",
+      "xref"
+    ],
+    "mscarries": [
+      "arg",
+      "crossout",
+      "href",
+      "intent",
+      "location",
+      "mathbackground",
+      "mathcolor",
+      "position",
+      "scriptsizemultiplier",
+      "xref"
+    ],
+    "mscarry": [
+      "arg",
+      "crossout",
+      "href",
+      "intent",
+      "location",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "msgroup": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "position",
+      "shift",
+      "xref"
+    ],
+    "msline": [
+      "arg",
+      "href",
+      "intent",
+      "leftoverhang",
+      "length",
+      "mathbackground",
+      "mathcolor",
+      "mslinethickness",
+      "position",
+      "rightoverhang",
+      "xref"
+    ],
+    "mspace": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "xref"
+    ],
+    "msqrt": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "msrow": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "position",
+      "xref"
+    ],
+    "mstack": [
+      "align",
+      "arg",
+      "charalign",
+      "charspacing",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "stackalign",
+      "xref"
+    ],
+    "mstyle": [
+      "accent",
+      "accentunder",
+      "align",
+      "alignmentscope",
+      "arg",
+      "bevelled",
+      "charalign",
+      "charspacing",
+      "close",
+      "columnalign",
+      "columnlines",
+      "columnspacing",
+      "columnspan",
+      "columnwidth",
+      "crossout",
+      "decimalpoint",
+      "denomalign",
+      "depth",
+      "displaystyle",
+      "edge",
+      "equalcolumns",
+      "equalrows",
+      "fence",
+      "form",
+      "frame",
+      "framespacing",
+      "groupalign",
+      "height",
+      "href",
+      "indentalign",
+      "indentalignfirst",
+      "indentalignlast",
+      "indentshift",
+      "indentshiftfirst",
+      "indentshiftlast",
+      "indenttarget",
+      "infixlinebreakstyle",
+      "intent",
+      "largeop",
+      "leftoverhang",
+      "length",
+      "linebreak",
+      "linebreakmultchar",
+      "linebreakstyle",
+      "lineleading",
+      "linethickness",
+      "location",
+      "longdivstyle",
+      "lquote",
+      "lspace",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "maxsize",
+      "minlabelspacing",
+      "minsize",
+      "movablelimits",
+      "mslinethickness",
+      "notation",
+      "numalign",
+      "open",
+      "position",
+      "rightoverhang",
+      "rowalign",
+      "rowlines",
+      "rowspacing",
+      "rowspan",
+      "rquote",
+      "rspace",
+      "scriptlevel",
+      "scriptminsize",
+      "scriptsizemultiplier",
+      "selection",
+      "separator",
+      "separators",
+      "shift",
+      "side",
+      "stackalign",
+      "stretchy",
+      "subscriptshift",
+      "superscriptshift",
+      "symmetric",
+      "valign",
+      "voffset",
+      "width",
+      "xref"
+    ],
+    "msub": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "subscriptshift",
+      "xref"
+    ],
+    "msubsup": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "subscriptshift",
+      "superscriptshift",
+      "xref"
+    ],
+    "msup": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "superscriptshift",
+      "xref"
+    ],
+    "mtable": [
+      "align",
+      "alignmentscope",
+      "arg",
+      "columnalign",
+      "columnlines",
+      "columnspacing",
+      "columnwidth",
+      "displaystyle",
+      "equalcolumns",
+      "equalrows",
+      "frame",
+      "framespacing",
+      "groupalign",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "minlabelspacing",
+      "rowalign",
+      "rowlines",
+      "rowspacing",
+      "side",
+      "width",
+      "xref"
+    ],
+    "mtd": [
+      "arg",
+      "columnalign",
+      "columnspan",
+      "groupalign",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "rowalign",
+      "rowspan",
+      "xref"
+    ],
+    "mtext": [
+      "arg",
+      "depth",
+      "height",
+      "href",
+      "intent",
+      "linebreak",
+      "mathbackground",
+      "mathcolor",
+      "mathsize",
+      "mathvariant",
+      "width",
+      "xref"
+    ],
+    "mtr": [
+      "arg",
+      "columnalign",
+      "groupalign",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "rowalign",
+      "xref"
+    ],
+    "munder": [
+      "accentunder",
+      "align",
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "munderover": [
+      "accent",
+      "accentunder",
+      "align",
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "none": [
+      "arg",
+      "href",
+      "intent",
+      "mathbackground",
+      "mathcolor",
+      "xref"
+    ],
+    "semantics": [
+      "arg",
+      "definitionURL",
+      "encoding",
+      "href",
+      "intent",
+      "xref"
+    ]
+  },
+  "protocols": {
+    "a": {
+      "href": [
+        "ftp",
+        "http",
+        "https",
+        "mailto",
+        "tel",
+        "relative"
+      ],
+      "data-url": [
+        "http",
+        "https",
+        "relative"
+      ],
+      "data-item-href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "blockquote": {
+      "cite": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "img": {
+      "src": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "q": {
+      "cite": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "object": {
+      "data": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "embed": {
+      "src": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "iframe": {
+      "src": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "style": {
+      "any": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "audio": {
+      "src": [
+        "data",
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "video": {
+      "src": [
+        "data",
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "source": {
+      "src": [
+        "data",
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "track": {
+      "src": [
+        "data",
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "area": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "annotation": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ],
+      "src": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "annotation-xml": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ],
+      "src": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "maction": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "maligngroup": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "malignmark": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "math": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "menclose": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "merror": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mfenced": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mfrac": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mglyph": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ],
+      "src": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mi": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mlabeledtr": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mlongdiv": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mmultiscripts": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mn": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mo": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mover": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mpadded": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mphantom": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mprescripts": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mroot": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mrow": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "ms": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mscarries": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mscarry": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msgroup": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msline": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mspace": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msqrt": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msrow": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mstack": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mstyle": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msub": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msubsup": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "msup": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mtable": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mtd": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mtext": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "mtr": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "munder": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "munderover": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "none": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    },
+    "semantics": {
+      "href": [
+        "http",
+        "https",
+        "relative"
+      ]
+    }
+  }
+}

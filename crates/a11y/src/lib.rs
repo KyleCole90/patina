@@ -8,6 +8,7 @@ pub mod fix;
 pub mod html_text;
 pub mod user_content;
 pub mod sanitize;
+mod crass;
 
 use std::collections::HashSet;
 

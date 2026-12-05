@@ -36,9 +36,24 @@ const FORBIDDEN_DATA_PREFIXES: &[&str] = &[
     "method",
 ];
 
-/// `Sanitize::REGEX_PROTOCOL`.
-static REGEX_PROTOCOL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*([^/#]*?)(?::|&#0*58|&#x0*3a)").unwrap());
+/// `Sanitize::REGEX_PROTOCOL` (Ruby's `\s` is ASCII whitespace only).
+static REGEX_PROTOCOL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\t\n\x0B\x0C\r ]*([^/#]*?)(?::|&#0*58|&#x0*3a)").unwrap()
+});
+
+/// `$1.downcase` after `value =~ Sanitize::REGEX_PROTOCOL`, or `None` when
+/// the value has no protocol (`:relative`).
+pub(crate) fn protocol_of(value: &str) -> Option<String> {
+    REGEX_PROTOCOL
+        .captures(value)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_lowercase())
+}
+
+/// Ruby's `\s` (and `String#strip`'s whitespace, less NUL).
+fn is_ruby_space(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ')
+}
 
 /// `Sanitize::Config::DEFAULT[:remove_contents]`.
 const REMOVE_CONTENTS: &[&str] = &[
@@ -341,7 +356,8 @@ fn element_attrs(el: &str) -> &'static [&'static str] {
             "xref",
             "intent",
             "arg",
-            "definitionurl",
+            // Ruby lists `definitionURL`, which never matches the downcased
+            // name, so the attribute is always dropped.
             "encoding",
             "cd",
             "name",
@@ -880,7 +896,7 @@ fn element_attrs(el: &str) -> &'static [&'static str] {
             "accentunder",
             "align",
         ],
-        "semantics" => &["href", "xref", "intent", "arg", "definitionurl", "encoding"],
+        "semantics" => &["href", "xref", "intent", "arg", "encoding"],
         _ => &[],
     }
 }
@@ -981,7 +997,6 @@ const ALLOWED_CSS_PROPS: &[&str] = &[
     "font-stretch",
     "font-style",
     "font-variant",
-    "font-weight",
     "font-width",
     "gap",
     "grid",
@@ -1078,83 +1093,9 @@ fn preprocess(html: &str) -> String {
     html.chars().filter(|&c| !is_unsuitable_char(c)).collect()
 }
 
-/// Sanitizes inline CSS property lists matching `Sanitize::CSS.properties(css, CanvasSanitize::SANITIZE)`.
-/// Returns `Err(Unsupported)` for syntax where Crass tokenization/whitespace preservation could diverge.
-fn clean_inline_css(css: &str) -> Result<String, Unsupported> {
-    if css.contains(['\\', '{', '}', '\n', '\r', '\x0C'])
-        || css.contains("/*")
-        || css.contains("<!--")
-        || css.contains("-->")
-    {
-        return Err(Unsupported("complex-inline-css"));
-    }
-    // Any CSS function call (url(), expression(), rgb(), etc.) is delegated to Ruby's Crass sanitizer
-    if css.contains('(') || css.contains(')') {
-        return Err(Unsupported("css-function-or-url"));
-    }
-
-    let mut out = String::new();
-    let mut i = 0usize;
-    let bytes = css.as_bytes();
-    while i < bytes.len() {
-        // Preserve leading whitespace segments the way Crass does
-        let ws_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let ws = &css[ws_start..i];
-        if i >= bytes.len() {
-            out.push_str(ws);
-            break;
-        }
-        if bytes[i] == b';' {
-            // Bare semicolon with no preceding allowlisted property -> omitted
-            out.push_str(ws);
-            i += 1;
-            continue;
-        }
-        // Scan until ';' (respecting single/double quotes)
-        let decl_start = i;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
-                }
-            } else if b == b'\'' || b == b'"' {
-                quote = Some(b);
-            } else if b == b';' {
-                break;
-            }
-            i += 1;
-        }
-        if quote.is_some() {
-            return Err(Unsupported("unclosed-css-quote"));
-        }
-        let decl = &css[decl_start..i];
-        let has_semi = i < bytes.len() && bytes[i] == b';';
-        if has_semi {
-            i += 1;
-        }
-        out.push_str(ws);
-        let Some(colon) = decl.find(':') else {
-            return Err(Unsupported("malformed-css-decl"));
-        };
-        let prop_name = decl[..colon].trim();
-        let prop_val = decl[colon + 1..].trim();
-        if prop_name.is_empty() || prop_val.is_empty() {
-            return Err(Unsupported("empty-css-decl"));
-        }
-        let prop_lower = prop_name.to_ascii_lowercase();
-        if ALLOWED_CSS_PROPS.binary_search(&prop_lower.as_str()).is_ok() {
-            out.push_str(decl);
-            if has_semi {
-                out.push(';');
-            }
-        }
-    }
-    Ok(out)
+/// `Sanitize::CSS#properties(css)` with `CanvasSanitize::SANITIZE[:css]`.
+fn clean_inline_css(css: &str) -> String {
+    crate::crass::sanitize_properties(css, |p| ALLOWED_CSS_PROPS.binary_search(&p).is_ok())
 }
 
 #[derive(Clone, Debug)]
@@ -1162,6 +1103,8 @@ enum OutNode {
     Text(String),
     Element {
         name: String,
+        /// HTML namespace: only these get void and `<pre>` newline rules.
+        html: bool,
         attrs: Vec<(String, String)>,
         children: Vec<OutNode>,
     },
@@ -1194,9 +1137,11 @@ fn sanitize_children(
                 template_contents,
                 ..
             } => {
-                if template_contents.borrow().is_some() {
-                    return Err(Unsupported("template-element"));
-                }
+                // Gumbo keeps a template's contents as ordinary children.
+                let children_of = || match &*template_contents.borrow() {
+                    Some(frag) => frag.children.borrow().clone(),
+                    None => kid.children.borrow().clone(),
+                };
                 let el_ns = &*name.ns;
                 if el_ns != "http://www.w3.org/1999/xhtml"
                     && el_ns != "http://www.w3.org/1998/Math/MathML"
@@ -1211,7 +1156,7 @@ fn sanitize_children(
                     continue;
                 }
                 if strip_all || ALLOWED_ELEMENTS.binary_search(&lower.as_str()).is_err() {
-                    let inner = kid.children.borrow().clone();
+                    let inner = children_of();
                     let is_ws = WHITESPACE_ELEMENTS.binary_search(&lower.as_str()).is_ok();
                     if is_ws {
                         out.push(OutNode::Text(" ".to_string()));
@@ -1232,10 +1177,17 @@ fn sanitize_children(
                 let el_specific = element_attrs(&lower);
                 let mut clean_attrs: Vec<(String, String)> = Vec::with_capacity(borrowed_attrs.len());
                 for attr in borrowed_attrs.iter() {
-                    if !attr.name.ns.is_empty() && &*attr.name.local != "xmlns" {
-                        return Err(Unsupported("namespaced-attribute"));
-                    }
-                    let attr_name = (&*attr.name.local).to_ascii_lowercase();
+                    // Foreign attributes (`xlink:href`) are checked by local
+                    // name and written back with their prefix.
+                    let prefix = match &*attr.name.ns {
+                        "" => "",
+                        "http://www.w3.org/1999/xlink" => "xlink:",
+                        "http://www.w3.org/XML/1998/namespace" => "xml:",
+                        "http://www.w3.org/2000/xmlns/" if &*attr.name.local != "xmlns" => "xmlns:",
+                        "http://www.w3.org/2000/xmlns/" => "",
+                        _ => return Err(Unsupported("namespaced-attribute")),
+                    };
+                    let attr_name = (&*attr.name.local).to_lowercase();
                     let allowed = ALL_ATTRS.binary_search(&attr_name.as_str()).is_ok()
                         || el_specific.contains(&attr_name.as_str())
                         || is_allowed_data_attr(&attr_name);
@@ -1244,19 +1196,15 @@ fn sanitize_children(
                     }
                     let mut val = attr.value.to_string();
                     // CanvasSanitize custom transformer: `remove_spaces_from_ids`
-                    if attr_name == "id" && val.chars().any(char::is_whitespace) {
-                        val = val.chars().filter(|c| !c.is_whitespace()).collect();
+                    if attr_name == "id" && val.chars().any(is_ruby_space) {
+                        val = val.chars().filter(|&c| !is_ruby_space(c)).collect();
                     }
                     // Protocol check
                     if let Some(rule) = protocol_rule(&lower, &attr_name) {
-                        let proto = REGEX_PROTOCOL
-                            .captures(&val)
-                            .and_then(|c| c.get(1))
-                            .map(|m| m.as_str().to_ascii_lowercase());
-                        if !rule.allows(proto.as_deref()) {
+                        if !rule.allows(protocol_of(&val).as_deref()) {
                             continue;
                         }
-                        val = val.trim().to_string();
+                        val = val.trim_matches(|c| is_ruby_space(c) || c == '\0').to_string();
                     }
                     // Libxml2 workaround escaping
                     if matches!(attr_name.as_str(), "action" | "href" | "src")
@@ -1268,22 +1216,23 @@ fn sanitize_children(
                     }
                     // Inline CSS sanitization
                     if attr_name == "style" {
-                        let cleaned = clean_inline_css(&val)?;
-                        if cleaned.trim().is_empty() {
+                        let cleaned = clean_inline_css(&val);
+                        if cleaned.trim_matches(is_ruby_space).is_empty() {
                             continue;
                         }
                         val = cleaned;
                     }
-                    clean_attrs.push((attr_name, val));
+                    clean_attrs.push((format!("{prefix}{attr_name}"), val));
                 }
 
                 let mut clean_children = Vec::new();
                 if lower != "iframe" {
-                    let inner = kid.children.borrow().clone();
+                    let inner = children_of();
                     sanitize_children(&inner, depth + 1, &mut clean_children, strip_all)?;
                 }
                 out.push(OutNode::Element {
                     name: lower,
+                    html: el_ns == "http://www.w3.org/1999/xhtml",
                     attrs: clean_attrs,
                     children: clean_children,
                 });
@@ -1322,6 +1271,7 @@ fn serialize_nodes(nodes: &[OutNode], out: &mut String) {
             OutNode::Text(t) => escape_text(t, out),
             OutNode::Element {
                 name,
+                html,
                 attrs,
                 children,
             } => {
@@ -1335,7 +1285,13 @@ fn serialize_nodes(nodes: &[OutNode], out: &mut String) {
                     out.push('"');
                 }
                 out.push('>');
-                if VOID_ELEMENTS.binary_search(&name.as_str()).is_err() {
+                if *html
+                    && matches!(name.as_str(), "pre" | "textarea" | "listing")
+                    && matches!(children.first(), Some(OutNode::Text(t)) if t.starts_with('\n'))
+                {
+                    out.push('\n');
+                }
+                if !*html || VOID_ELEMENTS.binary_search(&name.as_str()).is_err() {
                     serialize_nodes(children, out);
                     out.push_str("</");
                     out.push_str(name);
@@ -1361,10 +1317,23 @@ fn clean_with(html: &str, strip_all: bool) -> Result<String, Unsupported> {
     if html.is_empty() {
         return Ok(String::new());
     }
+    // html5ever follows the newer `<select>` content model (it keeps `<a>`,
+    // `<div>` and friends inside a select); Gumbo still drops them.
+    if html.len() >= 7 && html.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"<select")) {
+        return Err(Unsupported("select-element"));
+    }
     let pre = preprocess(html);
+    // Gumbo parses with scripting off: `<noscript>` content is markup.
+    let opts = html5ever::ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let rc = html5ever::parse_fragment(
         RcDom::default(),
-        Default::default(),
+        opts,
         QualName::new(None, ns!(html), local_name!("body")),
         vec![],
         false,
@@ -1417,6 +1386,61 @@ fn collect_text(handle: &Handle, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allowlists match `CanvasSanitize::SANITIZE` (dumped to
+    /// tests/fixtures/sanitize_config.json). Ruby compares downcased
+    /// attribute names, so a mixed-case Ruby entry can never match.
+    #[test]
+    fn allowlists_match_ruby() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sanitize_config.json");
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let strs = |v: &serde_json::Value| -> Vec<String> {
+            let mut v: Vec<String> = v.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+            v.dedup();
+            v
+        };
+        assert_eq!(strs(&cfg["elements"]), ALLOWED_ELEMENTS.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let all = strs(&cfg["attributes"]["all"]);
+        let mut rust_all: Vec<String> = ALL_ATTRS.iter().map(|s| s.to_string()).collect();
+        rust_all.push("data".into());
+        rust_all.sort();
+        assert_eq!(all, rust_all, "attributes[:all]");
+        for (el, attrs) in cfg["attributes"].as_object().unwrap() {
+            if el == "all" {
+                continue;
+            }
+            let mut want: Vec<String> = strs(attrs).into_iter().filter(|a| *a == a.to_lowercase()).collect();
+            let mut got: Vec<String> = element_attrs(el).iter().map(|s| s.to_string()).collect();
+            want.sort();
+            got.sort();
+            assert_eq!(want, got, "attributes[{el}]");
+        }
+        for el in ALLOWED_ELEMENTS {
+            for attr in ["href", "src", "cite", "data", "data-url", "data-item-href", "poster"] {
+                let want = cfg["protocols"][el][attr].as_array().map(|p| p.iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>());
+                let allowed = element_attrs(el).contains(&attr) || ALL_ATTRS.contains(&attr) || attr.starts_with("data-");
+                let got = protocol_rule(el, attr).filter(|_| allowed).map(|r| {
+                    ["ftp", "http", "https", "mailto", "tel", "data"]
+                        .iter()
+                        .filter(|p| r.allows(Some(p)))
+                        .map(|p| p.to_string())
+                        .chain(std::iter::once("relative".to_string()))
+                        .collect::<Vec<_>>()
+                });
+                let want = want.map(|mut w| {
+                    w.sort();
+                    w
+                });
+                let got = got.map(|mut g| {
+                    g.sort();
+                    g
+                });
+                if want.is_some() || allowed {
+                    assert_eq!(want, got, "protocols[{el}][{attr}]");
+                }
+            }
+        }
+    }
 
     #[test]
     fn basic_canvas_sanitize_cases() {
