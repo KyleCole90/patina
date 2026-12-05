@@ -32,7 +32,7 @@ pub(super) async fn reorder_categories(
         let e = Env::new(&call, false, xhr).await?;
         let id = e.local_id(&eportfolio_id)?;
         let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-            return Err(Fallback("eportfolios#reorder_categories not found"));
+            return Err(Fallback::NOT_FOUND);
         };
         let facts = e.load_facts(&[ep.user_id]).await?;
         if !e.ep_grants(&facts, &ep, "update").await? {
@@ -77,14 +77,14 @@ pub(super) async fn reorder_entries(
         let ep_id = e.local_id(&eportfolio_id)?;
         let cat_id = e.local_id(&category_id)?;
         let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-            return Err(Fallback("eportfolios#reorder_entries not found"));
+            return Err(Fallback::NOT_FOUND);
         };
         let facts = e.load_facts(&[ep.user_id]).await?;
         if !e.ep_grants(&facts, &ep, "update").await? {
             return Ok(e.unauthorized());
         }
         if store::find_category(e.pool, ep.id, cat_id).await?.is_none() {
-            return Err(Fallback("eportfolios#reorder_entries category not found"));
+            return Err(Fallback::NOT_FOUND);
         }
         let raw_order = call
             .params
@@ -142,7 +142,7 @@ async fn public_feed_action(call: Call, raw: String, xhr: bool) -> Outcome {
     let e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(id_str)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("eportfolios#public_feed not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let verifier_ok = call.params.get("verifier").is_some()
         && call.params.get("verifier") == ep.uuid.as_deref();

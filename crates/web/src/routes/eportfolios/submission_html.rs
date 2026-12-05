@@ -48,7 +48,10 @@ async fn submission_page(
     let Call { ctx, params, .. } = call;
     let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     req.ctx.localized = true;
-    render(&req, view?).await
+    match view {
+        Err(f) if f.0 == Fallback::NOT_FOUND.0 => super::not_found_after_rce(&req, &headers, true).await,
+        view => render(&req, view?).await,
+    }
 }
 
 async fn load(
@@ -61,13 +64,13 @@ async fn load(
 ) -> Result<View, Fallback> {
     // Rails redirects a logged-out request to the login page, even for a public portfolio
     if call.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let mut e = Env::new(call, false, false).await?;
     // `get_eportfolio`: `Eportfolio.active.find`
     let id = e.local_id(raw_ep)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     e.session_ep_ids = super::session_eportfolio_ids(call, headers)?.map(|(_, ids)| ids);
     let facts = e.load_facts(&[ep.user_id]).await?;
@@ -76,11 +79,11 @@ async fn load(
     }
     let entry_id = e.local_id(raw_entry)?;
     if store::find_entry(e.pool, ep.id, entry_id).await?.is_none() {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     }
     let sub_id = e.local_id(raw_sub)?;
     let Some((asg_id, context_type, course_id)) = store::owner_submission_assignment(e.pool, ep.user_id, sub_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     if context_type != "Course" {
         return Err(Fallback("eportfolio submission outside a course"));

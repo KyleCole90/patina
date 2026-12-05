@@ -34,7 +34,7 @@ async fn user_index_page(req: Req) -> Result<Response, Fallback> {
 }
 
 async fn load(call: &Call) -> Result<View, Fallback> {
-    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("page without a login"))?;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback::LOGIN_REQUIRED)?;
     // `before_action :verified_user_check`
     let e = Env::new(call, true, false).await?;
     if e.root_settings.truthy("horizon_account") {

@@ -190,7 +190,7 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     use canvas_jobs::ruby::{self as ruby_jobs, shard_id_from_default};
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
@@ -614,6 +614,10 @@ async fn web_method_override(
     let xhr = is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        // the router 404s an un-overridden POST before any filter runs
+        if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
+            return Err(Fallback::method_override_or_no_route(method.as_deref()));
+        }
         if call.ctx.login.is_none() {
             return Ok(web_unauthenticated(&call));
         }
@@ -624,7 +628,7 @@ async fn web_method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => web_update_action(&e, params).await.map(|r| e.finish(r)),
             Some("delete") => web_destroy_action(&e, params).await.map(|r| e.finish(r)),
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -641,6 +645,10 @@ async fn cat_method_override(
     let xhr = is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        // the router 404s an un-overridden POST before any filter runs
+        if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
+            return Err(Fallback::method_override_or_no_route(method.as_deref()));
+        }
         if call.ctx.login.is_none() {
             return Ok(web_unauthenticated(&call));
         }
@@ -651,7 +659,7 @@ async fn cat_method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => cat_update_action(&e, params).await.map(|r| e.finish(r)),
             Some("delete") => cat_destroy_action(&e, params).await.map(|r| e.finish(r)),
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -668,6 +676,10 @@ async fn entry_method_override(
     let xhr = is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        // the router 404s an un-overridden POST before any filter runs
+        if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
+            return Err(Fallback::method_override_or_no_route(method.as_deref()));
+        }
         if call.ctx.login.is_none() {
             return Ok(web_unauthenticated(&call));
         }
@@ -678,10 +690,45 @@ async fn entry_method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => entry_update_action(&e, params).await.map(|r| e.finish(r)),
             Some("delete") => entry_destroy_action(&e, params).await.map(|r| e.finish(r)),
-            _ => Err(Fallback("POST without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
+}
+
+/// `RecordNotFound` after `rce_js_env` (the categories and entries
+/// controllers run it before `get_eportfolio`): the 404 page with its env.
+/// `legacy_math`: the action is in `eportfolio_entries`, where
+/// `use_new_math_equation_handling?` is false.
+async fn not_found_after_rce(
+    req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    legacy_math: bool,
+) -> Result<Response, Fallback> {
+    use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
+    let shell = match req.ctx.login {
+        Some(_) => crate::page::Shell::load(req).await?,
+        None => crate::page::Shell::load_anonymous(req).await?,
+    };
+    let mut env = Map::new();
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool: req.ctx.app.db.default_pool(),
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: req.ctx.login.is_some(),
+            context: RceContext::None,
+            account_chain: None,
+        },
+    )
+    .await?;
+    let layout = move |mut p: crate::page::Page| {
+        p.legacy_math = legacy_math;
+        p
+    };
+    let nf = crate::page::error_pages::NotFound { env, layout: Some(Box::new(layout)), ..Default::default() };
+    crate::page::error_pages::render_not_found(req, Some(&shell), headers, nf).await
 }
 
 /// The session and its `eportfolio_ids` (Integers), or `None` without a
@@ -1174,7 +1221,7 @@ async fn api_restore_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
 async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     if e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref() {
         return Err(Fallback("verifier writes session"));
@@ -1251,7 +1298,7 @@ async fn web_create_action(e: &Env<'_>) -> Outcome {
 async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     let (new_name, new_public, new_spam) = if e.ep_grants(&facts, &ep, "update").await? {
@@ -1302,7 +1349,7 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
 async fn web_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "delete").await? {
@@ -1320,7 +1367,7 @@ async fn web_destroy_html(e: &Env<'_>, params: Vec<(String, String)>, headers: &
     use crate::routes::auth::session_cookie::SessionHash;
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "delete").await? {
@@ -1413,7 +1460,7 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
     let raw_id = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
     let id = e.local_id(raw_id)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
@@ -1441,7 +1488,7 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
 async fn cat_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
@@ -1456,7 +1503,7 @@ async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     if e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref() {
         return Err(Fallback("verifier writes session"));
@@ -1500,7 +1547,7 @@ async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
 async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
@@ -1547,14 +1594,14 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let new_name = e
         .nested_param("eportfolio_category", "name")
@@ -1585,14 +1632,14 @@ async fn cat_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     store::delete_category(e.pool, &cat).await?;
     Ok(e.call.json(eportfolio_category_as_json(&cat)))
@@ -1603,14 +1650,14 @@ async fn cat_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
     let ep_id = e.local_id(raw_ep)?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let entries = store::list_entries_for_category(e.pool, cat.id).await?;
     let Some(page) = Page::from_params(&e.call.params, entries.len()) else {
@@ -1641,7 +1688,7 @@ async fn cat_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
 async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
@@ -1652,7 +1699,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         .ok_or(Fallback("missing eportfolio_category_id"))?;
     let cat_id = e.local_id(&raw_cat_id)?;
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let name = e
         .nested_param("eportfolio_entry", "name")
@@ -1716,14 +1763,14 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let entry_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let content_yaml = if e.top_param("section_count").is_some() {
         Some(parse_content(e, &ep).await?)
@@ -1735,7 +1782,7 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         let cid = e.local_id(&raw_cat)?;
         if cid != target_cat_id {
             if store::find_category(e.pool, ep.id, cid).await?.is_none() {
-                return Err(Fallback("non-API 404 error page"));
+                return Err(Fallback::NOT_FOUND);
             }
             target_cat_id = cid;
         }
@@ -1800,14 +1847,14 @@ async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Out
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let entry_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     store::delete_entry(e.pool, &entry).await?;
     Ok(e.call.json(eportfolio_entry_as_json(&entry).map_err(Fallback::after_write)?))

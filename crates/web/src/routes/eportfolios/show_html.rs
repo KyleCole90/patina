@@ -100,7 +100,12 @@ async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::Heade
     let view = load(&call, &raw, &pick, &headers).await;
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
-    render(&req, view?).await
+    match view {
+        Err(f) if f.0 == Fallback::NOT_FOUND.0 && !matches!(pick, Pick::First) => {
+            super::not_found_after_rce(&req, &headers, matches!(pick, Pick::Entry(..) | Pick::EntryId(_))).await
+        }
+        view => render(&req, view?).await,
+    }
 }
 
 async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderMap) -> Result<View, Fallback> {
@@ -114,7 +119,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
     }
     let id = e.local_id(raw)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
-        return Err(Fallback("non-API 404 error page"));
+        return Err(Fallback::NOT_FOUND);
     };
     // `session[:eportfolio_ids]`, which the read right checks
     let mut session = super::session_eportfolio_ids(call, headers)?;
