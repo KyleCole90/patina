@@ -21,9 +21,13 @@ publish = false
 # release profile's full canvas-web rebuild. opt-level 1 keeps async
 # frames small enough for musl's 2 MiB thread stacks (opt-level 0
 # overflowed on course pages). CANVAS_BUILD_PROFILE=release for release.
+# codegen-units above canvas_web's ~1,200 per-module units: at 256 rustc
+# merges modules by size, so an edit that changes one function's size
+# (a new await) reshuffled the merges and recompiled most of the crate
+# (24 min instead of 72s).
 [profile.gate]
 inherits = "dev"
 opt-level = 1
 debug = 0
 incremental = true
-codegen-units = 256
+codegen-units = 4096

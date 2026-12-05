@@ -32,5 +32,8 @@ Briefs: /scratch/w17-briefs/<worker>.txt.
 - A site the check suite never reaches still needs a gate-1
   case: seed the rows with rails runner and build the request.
 - Reuse the wave 16 shared helpers; never write local copies.
+- Build with the `gate` profile in one reused target dir, run
+  selenium on it too, and run gate 4 with `rust/scripts/gate4.sh`
+  (group-worker.md, Infrastructure and Gates).
 - Workers delete their own target dirs and worktrees when done.
 - Checkpoint 17 runs when wave 17 ends.

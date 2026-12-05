@@ -34,14 +34,20 @@ If the shared checkout doesn't build because of someone else's file, build from 
 
 ## Infrastructure
 - Your slot number `n` is in your brief. Use DB `canvas_test_<n>`, Redis DB `<n>+1`, Rails server `canvas-test-server-<n>`, Rust server `canvas-rust-test-server-<n>` (`rust/scripts/rust-test-server.sh` with `CANVAS_RUST_SERVER_ARGS`, `rust/scripts/both-modes.sh` with `SLOT=<n>`).
-- Build with `/home/kyle/dev/canvas-lms/rust/scripts/cargo-slot.sh nice mise exec rust@stable -- cargo ...` and `CARGO_TARGET_DIR=/scratch/cargo/<group>`. `cargo-slot.sh` lets only 6 builds run at once, because 16 at once exhausted memory in wave 12 (`rust-test-server.sh` already nices its build). `nice` keeps the commit guard, which every queued commit waits on, ahead of worker builds.
+- Build with the `gate` profile in one stable target dir of your own, reused for every build (incremental: an edit rebuilds in 1-5 minutes; the first build, or one after rebasing onto a much newer HEAD, takes 35-40 and peaks near 28 GB):
+  ```
+  CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 CARGO_TARGET_DIR=/scratch/cargo/<group> \
+    /home/kyle/dev/canvas-lms/rust/scripts/cargo-slot.sh nice mise exec rust@stable -- \
+    cargo build --quiet --profile gate --target x86_64-unknown-linux-musl -p canvas-server
+  ```
+  The binary is `/scratch/cargo/<group>/x86_64-unknown-linux-musl/gate/canvas-server`; pass it as `CANVAS_RUST_BIN` (an absolute path works). Gate 1, gate 2 and selenium all run on it. `CANVAS_BUILD_PROFILE=release` (`--release`) only if a gate profile result looks suspect. `cargo-slot.sh` lets only 4 builds run at once, because 16 at once exhausted memory in wave 12 (`rust-test-server.sh` already nices its build). `nice` keeps the commit guard, which every queued commit waits on, ahead of worker builds.
 - Don't touch `canvas_bench`, `bench-*` containers, other slots, or `*_spec.rb` files. Keep load moderate (no more than 2 spec processes at once).
 
 ## Gates (all required, run them yourself and read the real output)
 1. **HTTP parity**: a script `rust/scripts/<group>/http_diff.*` (pattern: `rust/scripts/flags/http_diff.py`) sends each ported action's requests, the ones the check suite sends, to Rails and to Rust on the same DB state and diffs status, relevant headers and body. Report N of N identical, and explain every allowed difference.
 2. **Check suite**: every check-suite example in the spec files that hit your group passes with Rust serving (`both-modes.sh` rust mode, check-suite ids only). Compare against the same files Rails-only in the same session; an example failing in both is not yours, so list it.
 3. **Served by Rust**: from the Rust server log, count `served="rust"` vs fallbacks for your routes during gate 2, with the top fallback reasons.
-4. **Negative control**: break one handler, show which examples fail, revert.
+4. **Negative control**: break one handler, show which examples fail, revert. Save the break as a patch (`git diff > mut.patch`, then undo it) and run `CARGO_TARGET_DIR=/scratch/cargo/<group> rust/scripts/gate4.sh mut.patch <gate 1 command>`: it rebuilds incrementally with the patch, copies the binary out as `gate4/canvas-server.mutant`, reverts and rebuilds, then runs gate 1 on the mutant. No second target dir.
 
 ## Report (under 30 lines) and cost file
 Write `rust/docs/groups/<group>.md` (commit it) with: actions ported / fallback (with reasons), the gate results, and a cost table: wall-clock start and end (UTC), Ruby lines this group covered (from route-groups.md), Rust lines you added (`git diff --stat` over your commits), commit SHAs, shared-layer changes you made, and what blocked or slowed you. Your reply repeats the headline numbers.
