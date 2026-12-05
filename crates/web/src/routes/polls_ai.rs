@@ -215,10 +215,10 @@ pub(super) fn eval_fallback(e: EvalError) -> Fallback {
 }
 
 pub(super) fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(id) = GlobalId::parse(raw) else {
+    let Some(id) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
         return Err(Fallback("non-numeric id"));
     };
-    Ok(id.0)
+    Ok(id)
 }
 
 pub(super) fn accepts_jsonapi(req: &Request) -> bool {

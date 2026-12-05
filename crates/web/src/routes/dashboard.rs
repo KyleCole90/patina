@@ -187,8 +187,8 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
 
 /// Parse a local integer ID (falling back on cross-shard or SIS/non-numeric IDs).
 pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
-    let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
-    Ok(id.0)
+    let id = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw));
+    id.ok_or(Fallback("non-numeric id"))
 }
 
 /// Parse a `user_id` param: `"self"` -> `me`, numeric -> local id.

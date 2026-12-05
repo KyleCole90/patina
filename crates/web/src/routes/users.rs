@@ -427,8 +427,8 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
     if raw.starts_with("sis_") || raw.starts_with("hex:") {
         return Err(Fallback("sis or special id lookup"));
     }
-    let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
-    Ok(id.0)
+    let id = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw));
+    id.ok_or(Fallback("non-numeric id"))
 }
 
 /// Parse a `user_id` param: `"self"` -> `me`, numeric -> local id.

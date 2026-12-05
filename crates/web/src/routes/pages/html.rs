@@ -2385,8 +2385,8 @@ pub(super) fn needs_prerequisites_lookup(page_json: &Value) -> bool {
 }
 
 fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(g) = GlobalId::parse(raw) else {
+    let Some(g) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
         return Err(Fallback("non-numeric id"));
     };
-    Ok(g.0)
+    Ok(g)
 }

@@ -164,10 +164,10 @@ pub(crate) fn strip_json(raw: &str) -> &str {
 
 pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
     let clean = strip_json(raw);
-    let Some(id) = GlobalId::parse(clean) else {
+    let Some(id) = GlobalId::parse(clean).map(|g| g.0).or_else(|| crate::api::find::no_row(clean)) else {
         return Err(Fallback("non-numeric id"));
     };
-    Ok(id.0)
+    Ok(id)
 }
 
 pub(crate) fn parse_id_or_self(raw: &str, me: Option<i64>) -> Result<i64, Fallback> {

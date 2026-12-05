@@ -584,10 +584,10 @@ pub(crate) fn strip_ext(raw: &str) -> (&str, Option<&str>) {
 }
 
 pub(crate) fn local_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(gid) = GlobalId::parse(raw) else {
+    let Some(gid) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
         return Err(Fallback("non-numeric id"));
     };
-    Ok(gid.0)
+    Ok(gid)
 }
 
 pub(crate) fn generate_uuid() -> String {

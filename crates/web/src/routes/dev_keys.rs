@@ -111,6 +111,9 @@ impl<'a> Env<'a> {
 
     /// A numeric or `shard~id` param on the default shard.
     fn local_id(&self, raw: &str) -> Result<i64, Fallback> {
+        if let Some(none) = crate::api::find::no_row(raw) {
+            return Ok(none);
+        }
         let id = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
         if id.shard() != 0 && id.shard() != self.shard {
             return Ok(id.0);
