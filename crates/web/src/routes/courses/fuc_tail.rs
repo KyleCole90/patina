@@ -196,10 +196,8 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         let Some(me) = me else {
             return Err(Fallback("courses#locks logged out"));
         };
-        let ids: Vec<i64> = ids
-            .iter()
-            .map(|i| i.parse::<i64>().map_err(|_| Fallback("courses#locks non-numeric id")))
-            .collect::<Result<_, _>>()?;
+        // `where(id: ids)`: an id `where` can't cast matches no row
+        let ids: Vec<i64> = ids.iter().filter_map(|i| crate::api::find::where_id(i)).collect();
         let pool = call.ctx.app.db.default_pool();
         match kind.as_str() {
             "assignment" => {
@@ -258,17 +256,24 @@ pub(super) async fn render_404_message(
 }
 
 pub async fn start_offline_web_export(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
-    let referer = req.headers().contains_key(axum::http::header::REFERER);
-    crate::page::serve(app, req, move |req| start_offline_web_export_page(req, course_id, referer)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| start_offline_web_export_page(req, course_id, headers)).await
 }
 
 /// `courses#start_offline_web_export`: the 404 page unless
 /// `allow_web_export_download?`; creating the export stays in Rails.
-async fn start_offline_web_export_page(req: crate::page::Req, raw_course: String, referer: bool) -> Result<Response, Fallback> {
-    let Ok(cid) = raw_course.parse::<i64>() else {
-        return Err(Fallback("courses#start_offline_web_export non-numeric course_id"));
-    };
+async fn start_offline_web_export_page(
+    req: crate::page::Req,
+    raw_course: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    let referer = headers.contains_key(axum::http::header::REFERER);
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = crate::page::Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = crate::page::CourseShell::load(&req, &shell, cid, &["participate_as_student", "read_as_admin"]).await?;
     let pool = req.ctx.app.db.default_pool();
     let acct_enabled = super::w16_b2::account_offline_web_export_enabled(pool, ctx.course.account_id).await?;

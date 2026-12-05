@@ -16,7 +16,7 @@
 //! - `GET /api/v1/courses/:course_id/youtube_migration/conversion_status`
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use canvas_db::courses_rows as cdb;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -250,8 +250,9 @@ async fn limit_user_action(
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#limit_user course not found")),
     };
-    let Ok(uid) = raw_user.parse::<i64>() else {
-        return Err(Fallback("courses#limit_user non-numeric user"));
+    // `@context.users.find(params[:id])`
+    let Some(uid) = crate::api::find::find_id(&raw_user)? else {
+        return Err(Fallback("courses#limit_user user not in course"));
     };
     let pool = call.ctx.app.db.default_pool();
     if !cdb::course_has_user_enrollment(pool, course.id, uid).await? {
@@ -304,8 +305,8 @@ pub async fn offline_web_exports(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    let referer = req.headers().contains_key(header::REFERER);
-    page::serve(app, req, move |r| offline_web_exports_page(r, course_id, referer)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| offline_web_exports_page(r, course_id, headers)).await
 }
 
 pub(super) async fn account_offline_web_export_enabled(
@@ -347,11 +348,14 @@ pub(crate) async fn offline_web_export_enabled(
     Ok((acct_enabled, course_enabled))
 }
 
-async fn offline_web_exports_page(req: Req, raw_course: String, referer: bool) -> Result<Response, Fallback> {
-    let Ok(cid) = raw_course.parse::<i64>() else {
-        return Err(Fallback("courses#offline_web_exports non-numeric course_id"));
-    };
+async fn offline_web_exports_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
+    let referer = headers.contains_key(header::REFERER);
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = CourseShell::load(&req, &shell, cid, &["participate_as_student", "read_as_admin"]).await?;
     let pool = req.ctx.app.db.default_pool();
     let (acct_enabled, course_enabled) = offline_web_export_enabled(pool, cid, ctx.course.account_id).await?;
@@ -379,7 +383,8 @@ pub async fn youtube_migration_page_handler(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| youtube_migration_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| youtube_migration_page(r, course_id, headers)).await
 }
 
 async fn course_flag_enabled(
@@ -407,11 +412,13 @@ async fn course_flag_enabled(
         .map_err(crate::routes::courses::flag_error)
 }
 
-async fn youtube_migration_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let Ok(cid) = raw_course.parse::<i64>() else {
-        return Err(Fallback("courses#youtube_migration non-numeric course_id"));
-    };
+async fn youtube_migration_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
+    // require_user (a logged-out viewer falls back here), then get_context
     let shell = Shell::load(&req).await?;
+    let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = CourseShell::load(
         &req,
         &shell,

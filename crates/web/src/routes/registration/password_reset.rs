@@ -58,7 +58,9 @@ async fn change(call: Call, raw_id: String, nonce: String, headers: HeaderMap) -
     if call.params.get("pseudonym[id]").is_some() {
         return Err(Fallback("change_password pseudonym[id]"));
     }
-    let id: i64 = raw_id.parse().map_err(|_| Fallback("change_password non-numeric id"))?;
+    let Some(id) = crate::api::find::find_id(&raw_id)? else {
+        return Err(Fallback("change_password missing pseudonym"));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some((user_id, account_id)) = db::pseudonym_owner(pool, id).await? else {
         return Err(Fallback("change_password missing pseudonym"));

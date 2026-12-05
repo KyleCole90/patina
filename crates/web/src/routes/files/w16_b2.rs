@@ -168,8 +168,9 @@ async fn show_thumbnail_action(
     uuid: Option<String>,
     origin: Option<HeaderValue>,
 ) -> Result<Response, Fallback> {
-    let Ok(tid) = raw_id.parse::<i64>() else {
-        return Err(Fallback("files#show_thumbnail non-numeric id"));
+    // `Thumbnail.find_by(id: params[:id])`; a missing one is the 404 page, in Rails
+    let Some(tid) = crate::api::find::find_id(&raw_id)? else {
+        return Err(Fallback("files#show_thumbnail not found HTML"));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(thumb) = fdb::find_thumbnail_by_id(pool, tid).await? else {

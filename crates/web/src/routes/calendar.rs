@@ -255,10 +255,10 @@ pub(crate) type Outcome = Result<Response, Fallback>;
 
 /// Parses a Canvas numeric ID (rejecting cross-shard or non-numeric IDs via Fallback).
 pub(crate) fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    let Some(gid) = GlobalId::parse(raw) else {
+    let Some(gid) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
         return Err(Fallback("non-numeric id"));
     };
-    Ok(gid.0)
+    Ok(gid)
 }
 
 /// Checks if multiple shards exist in DB; falls back if so.
@@ -429,13 +429,8 @@ impl ContextRef {
             if rest.is_empty() {
                 return Ok(None);
             }
-            let Some(gid) = GlobalId::parse(rest) else {
-                return Ok(None);
-            };
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard context_code"));
-            }
-            Ok(Some(gid.0))
+            // an id on another shard stays whole and matches no row, as on one shard in Rails
+            Ok(GlobalId::parse(rest).map(|gid| gid.0))
         };
         if let Some(id) = parse_suffix("course_section_")? {
             return Ok(Some(ContextRef::CourseSection(id)));

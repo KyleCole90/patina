@@ -58,10 +58,9 @@ fn recognize(url: &str) -> Result<Option<FileUrl>, Fallback> {
         _ => None,
     };
     match hit {
-        Some((id, context)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
-            Ok(Some(FileUrl { id, context }))
-        }
-        Some(_) => Err(Fallback("rce_linked non-numeric file id")),
+        // a non-numeric id never equals an `att.id.to_s` key, so it finds nothing
+        Some((id, context)) if !id.is_empty() => Ok(Some(FileUrl { id, context })),
+        Some(_) => Err(Fallback("rce_linked empty file id")),
         // No segment that ActiveRecord could cast to an id: nothing to find.
         None if !segs.iter().any(|s| s.starts_with(|c: char| c.is_ascii_digit())) => Ok(None),
         None => Err(Fallback("rce_linked unmodeled url shape")),
@@ -128,7 +127,8 @@ pub(super) async fn rce_linked_file_instfs_ids(State(app): State<AppState>, req:
         // context -> [(url, attachment)], in first-seen order
         let mut by_context: Vec<(FileContext, Vec<(&str, &fdb::AttachmentRow)>)> = Vec::new();
         for (url, f) in &parsed {
-            let Some(att) = f.id.parse().ok().and_then(found) else { continue };
+            // `att_hash_list[file_id]`, keyed by `att.id.to_s`
+            let Some(att) = f.id.parse().ok().and_then(found).filter(|a| a.id.to_string() == f.id) else { continue };
             if att.file_state.as_deref() == Some("deleted") && att.replacement_attachment_id.is_none() {
                 continue;
             }

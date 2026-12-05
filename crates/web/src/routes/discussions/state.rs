@@ -1292,7 +1292,8 @@ pub(crate) async fn update_discussion_types(
         return Ok(unauthorized(&call));
     }
 
-    let parse_id_list = |key: &str| -> Result<Option<Vec<i64>>, Fallback> {
+    // `where(id: threaded)`: each id cast as `where` casts it, `None` matching no row
+    let parse_id_list = |key: &str| -> Result<Option<Vec<Option<i64>>>, Fallback> {
         let Some(p) = call.params.value(key) else {
             return Ok(None);
         };
@@ -1302,8 +1303,7 @@ pub(crate) async fn update_discussion_types(
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let s = item.text().ok_or(Fallback("update_discussion_types non-scalar id"))?;
-            let id = s.parse::<i64>().map_err(|_| Fallback("update_discussion_types non-numeric id"))?;
-            out.push(id);
+            out.push(crate::api::find::where_id(s));
         }
         Ok(Some(out))
     };
@@ -1328,13 +1328,13 @@ pub(crate) async fn update_discussion_types(
         .into_iter()
         .collect();
     let mut t_matched = std::collections::HashSet::new();
-    for &id in &threaded_ids {
+    for &id in threaded_ids.iter().flatten() {
         if existing.contains(&id) {
             t_matched.insert(id);
         }
     }
     let mut nt_matched = std::collections::HashSet::new();
-    for &id in &not_threaded_ids {
+    for &id in not_threaded_ids.iter().flatten() {
         if existing.contains(&id) {
             nt_matched.insert(id);
         }
@@ -1349,6 +1349,8 @@ pub(crate) async fn update_discussion_types(
         ));
     }
     let now = call.ctx.clock.now_naive();
+    let threaded_ids: Vec<i64> = threaded_ids.into_iter().flatten().collect();
+    let not_threaded_ids: Vec<i64> = not_threaded_ids.into_iter().flatten().collect();
     ddb::update_topics_discussion_type(pool, ctx.id(), &threaded_ids, "threaded", now).await?;
     ddb::update_topics_discussion_type(pool, ctx.id(), &not_threaded_ids, "not_threaded", now).await?;
     Ok(call.json(json!({ "success": "true" })))

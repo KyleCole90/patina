@@ -474,8 +474,9 @@ pub(crate) use layout::uuid_v4;
 pub(crate) use layout::json_env;
 
 /// `api_find(Account, id)` for a page's `:account_id`: `self` is the domain
-/// root account, `default` and `site_admin` the special accounts, else a
-/// plain numeric id. SIS and other lookups stay with Rails.
+/// root account, `default` and `site_admin` the special accounts, else
+/// [`crate::api::find::account_id`]. An id no account has (`RecordNotFound`)
+/// goes to Rails, as a missing account row does in `AccountShell::load`.
 pub async fn account_id_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     match raw {
@@ -484,6 +485,6 @@ pub async fn account_id_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
             .await?
             .ok_or(Fallback("special account creation"))?
             .id),
-        _ => raw.parse().map_err(|_| Fallback("non-numeric id")),
+        _ => crate::api::find::account_id(&req.ctx, raw).await?.ok_or(Fallback("account row")),
     }
 }

@@ -762,13 +762,11 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     if raw_ids.is_empty() {
         return Ok(bad_request_msg(&call, "must specify module_ids[]"));
     }
-    // `Api.map_non_sis_ids`: keep purely numeric IDs, ignore non-numeric strings.
+    // `Api.map_non_sis_ids`: keep purely numeric IDs (`ID_REGEX`), drop the rest
+    // (`0~5` too); an id past i64 matches no row.
     let mut parsed_ids = Vec::with_capacity(raw_ids.len());
     for raw in &raw_ids {
         let s = raw.trim();
-        if s.contains('~') {
-            return Err(Fallback("cross-shard module_ids"));
-        }
         if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
             if let Ok(id) = s.parse::<i64>() {
                 parsed_ids.push(id);

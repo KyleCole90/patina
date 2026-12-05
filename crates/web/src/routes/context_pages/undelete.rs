@@ -37,10 +37,6 @@ fn wants_json(req: &Request) -> bool {
         || is_xhr(req)
 }
 
-fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    raw.parse().map_err(|_| Fallback("non-numeric id"))
-}
-
 pub async fn course_undelete_index(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -171,9 +167,13 @@ async fn course_undelete_page(
     raw_course: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let cid = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let extra = &[
         "manage_course_content_add",
         "manage_course_content_edit",
@@ -228,9 +228,12 @@ async fn group_undelete_page(
     raw_group: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    let gid = parse_id(&raw_group)?;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let Some(gid) = crate::api::find::group_id(&req.ctx, &raw_group).await? else {
+        return crate::page::error_pages::not_found_page(&req, &headers, None).await;
+    };
     let extra = &[
         "manage_course_content_add",
         "manage_course_content_edit",
@@ -340,7 +343,16 @@ async fn undelete_item_action(
         return Ok(call.error(ApiError::Unauthenticated));
     };
     let me = login.user.id;
-    let ctx_id = parse_id(&raw_ctx)?;
+    // get_context: `api_find` of the course or group
+    let found = if is_course {
+        crate::api::find::course_id(&call, &raw_ctx).await?
+    } else {
+        crate::api::find::group_id(&call.ctx, &raw_ctx).await?
+    };
+    // a missing context or item is the RecordNotFound HTML page, even for JSON: Rails
+    let Some(ctx_id) = found else {
+        return Err(Fallback("undelete_item not found HTML"));
+    };
     let pool = call.ctx.app.db.default_pool();
 
     // Verify context exists and check `:manage_course_content_add`
@@ -396,18 +408,17 @@ async fn undelete_item_action(
     let Some((kind, raw_item_id)) = asset_string.rsplit_once('_') else {
         return Err(Fallback("undelete_item invalid asset_string"));
     };
-    let item_id: i64 = raw_item_id
-        .parse()
-        .map_err(|_| Fallback("undelete_item non-numeric item id"))?;
+    // `scope.association(type).reader.find(id)`
+    let Some(item_id) = crate::api::find::find_id(raw_item_id)? else {
+        return Err(Fallback("undelete_item not found HTML"));
+    };
     let now = call.ctx.clock.now_naive();
 
     match (is_course, kind) {
         (true, "group_category") => {
             let Some(gc) = udb::find_group_category_any_state(pool, "Course", ctx_id, item_id).await? else {
-                if !json_fmt && !xhr {
-                    return Err(Fallback("undelete_item not found HTML"));
-                }
-                return Ok(finish_web(call.error(ApiError::NotFound), xhr));
+                // the RecordNotFound HTML page, even for JSON: Rails
+                return Err(Fallback("undelete_item not found HTML"));
             };
             let allowed = if gc.non_collaborative {
                 can_del_tags
@@ -447,21 +458,20 @@ async fn undelete_item_action(
             Ok(finish_web(call.json(body), xhr))
         }
         (true, "assignment_group") => {
+            // write-safety-reset: the group_category arm's restore never reaches here
             let Some(ag) = udb::find_assignment_group_any_state(pool, ctx_id, item_id).await? else {
-                if !json_fmt && !xhr {
-                    return Err(Fallback::after_write(Fallback("undelete_item not found HTML")));
-                }
-                return Ok(finish_web(call.error(ApiError::NotFound), xhr));
+                // the RecordNotFound HTML page, even for JSON: Rails
+                return Err(Fallback("undelete_item not found HTML"));
             };
             if udb::assignment_group_has_assignments(pool, ag.id).await? {
-                return Err(Fallback::after_write(Fallback("undelete_item assignment_group with assignments")));
+                return Err(Fallback("undelete_item assignment_group with assignments"));
             }
             if ag
                 .integration_data
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- {}")
             {
-                return Err(Fallback::after_write(Fallback("undelete_item assignment_group non-empty integration_data")));
+                return Err(Fallback("undelete_item assignment_group non-empty integration_data"));
             }
             let restored = udb::restore_assignment_group(pool, ag.id, now).await?;
             let body = json!({

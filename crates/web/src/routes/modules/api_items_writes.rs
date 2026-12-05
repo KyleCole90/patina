@@ -335,14 +335,18 @@ pub(super) async fn create_action(
         } else if matches!(kind.as_str(), "wiki_page" | "attachment" | "assignment" | "quiz" | "discussion_topic") {
             match item.get("content_id").and_then(Param::text) {
                 None | Some("") => None,
-                Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
-                    let id: i64 = raw
-                        .parse()
-                        .map_err(|_| Fallback("module_items_api content_id overflow"))?;
-                    mdb::add_item_asset(pool, course.id, &kind, id).await?
-                }
-                Some(_) => {
-                    return Err(Fallback("module_items_api non-numeric content_id"));
+                Some(raw) => {
+                    // `ContextModule#add_item`: `attachments.not_deleted.find_by(id:)`,
+                    // the others `where(id:).first`
+                    let id = if kind == "attachment" {
+                        crate::api::find::find_id(raw)?
+                    } else {
+                        crate::api::find::where_id(raw)
+                    };
+                    match id {
+                        Some(id) => mdb::add_item_asset(pool, course.id, &kind, id).await?,
+                        None => None,
+                    }
                 }
             }
         } else {

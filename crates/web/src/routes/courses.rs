@@ -887,14 +887,10 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
         (None, t)
     };
 
-    let section_ids: Option<Vec<i64>> = match ruby_array(params, "section_ids").filter(|l| !l.is_empty()) {
-        Some(l) => Some(
-            l.iter()
-                .map(|s| s.parse().map_err(|_| Fallback("non-numeric section_ids")))
-                .collect::<Result<_, _>>()?,
-        ),
-        None => None,
-    };
+    // `where(course_section_id: section_ids)`: an id `where` can't cast matches no row
+    let section_ids: Option<Vec<i64>> = ruby_array(params, "section_ids")
+        .filter(|l| !l.is_empty())
+        .map(|l| l.iter().filter_map(|s| api::find::where_id(s)).collect());
 
     let diff_tag_ids: Option<Vec<i64>> = match ruby_array(params, "differentiation_tag_id").filter(|l| !l.is_empty()) {
         Some(l) if rights.any_manage_tags => {
@@ -906,11 +902,8 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
             )?
             .0;
             if allowed {
-                Some(
-                    l.iter()
-                        .map(|s| s.parse().map_err(|_| Fallback("non-numeric differentiation_tag_id")))
-                        .collect::<Result<_, _>>()?,
-                )
+                // `Group...where(id: differentiation_tag_ids)`
+                Some(l.iter().filter_map(|s| api::find::where_id(s)).collect())
             } else {
                 None
             }
@@ -944,7 +937,8 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
     };
 
     let user_ids: Option<Vec<i64>> = match split_csv_or_array(params, "user_ids").filter(|l| !l.is_empty()) {
-        Some(l) => Some(l.iter().map(|s| s.parse().map_err(|_| Fallback("non-numeric user_ids"))).collect::<Result<_, _>>()?),
+        // `users.where(id: user_ids)`
+        Some(l) => Some(l.iter().filter_map(|s| api::find::where_id(s)).collect()),
         None => None,
     };
     let user_uuids: Option<Vec<String>> = split_csv_or_array(params, "user_uuids").filter(|l| !l.is_empty());

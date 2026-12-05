@@ -29,7 +29,8 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn index_html(State(app): State<AppState>, Path(raw_cid): Path<String>, req: Request) -> Response {
-    crate::page::serve(app, req, move |req| index_page(req, raw_cid)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| index_page(req, raw_cid, headers)).await
 }
 
 fn legacy_content(locale: &str) -> String {
@@ -46,10 +47,18 @@ fn legacy_content(locale: &str) -> String {
     )
 }
 
-async fn index_page(mut req: crate::page::Req, raw_cid: String) -> Result<Response, Fallback> {
-    let cid: i64 = raw_cid.parse().map_err(|_| Fallback("non-numeric id"))?;
+async fn index_page(
+    mut req: crate::page::Req,
+    raw_cid: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then the context
     let shell = Shell::load(&req).await?;
+    let cid = match crate::routes::courses::page_course_id(&req, &raw_cid, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let pool = req.ctx.app.db.default_pool();
     let extra = &[
         "manage_course_content_add",

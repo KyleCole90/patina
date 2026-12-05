@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::bookmark::{self, MergedPage, SimplePage, parse_query_time, ruby_time_to_s};
 use super::linked::{
-    ApiId, apply_test_mode_utc_default, check_request_env, parse_api_id, parse_ar_find_id,
+    ApiId, apply_test_mode_utc_default, check_request_env, parse_api_id,
     page_view_json, pseudonym_json,
 };
 use crate::api::{self, ApiError, Call, Fallback};
@@ -27,7 +27,9 @@ pub async fn for_login(call: Call, raw_login_id: String, lang: Option<String>) -
         return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
-    let Some(id) = parse_ar_find_id(&raw_login_id)? else {
+    // `Pseudonym.active.find(params[:login_id])` casts as `where` does (the
+    // Rails probe: `2abc` and ` 2` find pseudonym 2)
+    let Some(id) = crate::api::find::where_id(&raw_login_id) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(pseudonym) = audit_rows::find_active_pseudonym(pool, id).await? else {
@@ -303,17 +305,13 @@ pub async fn find_account(
     }
 }
 
+/// `api_find(User.active, raw)`.
 pub async fn find_active_user(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if raw == "self" {
-        if let Some(l) = &call.ctx.login {
-            return Ok(audit_rows::find_active_user_by_id(pool, l.user.id).await?);
-        }
-    }
-    match parse_api_id(raw)? {
-        ApiId::Numeric(n) => Ok(audit_rows::find_active_user_by_id(pool, n).await?),
-        ApiId::Invalid => Ok(None),
-        ApiId::Sis { .. } | ApiId::Uuid(_) => Err(Fallback("user api_find by sis/uuid")),
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, me, raw).await? {
+        Some(id) => Ok(audit_rows::find_active_user_by_id(pool, id).await?),
+        None => Ok(None),
     }
 }
 

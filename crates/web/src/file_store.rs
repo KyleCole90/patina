@@ -366,11 +366,13 @@ pub async fn preflight_with_url_opts(
     let has_folders = matches!(opts.context_type, "Course" | "Group" | "User" | "Account");
     if has_folders {
         if let Some(fid_raw) = parent_folder_id_raw {
-            let fid = fid_raw
-                .parse::<i64>()
-                .map_err(|_| Fallback("non-numeric parent_folder_id"))?;
-            folder = fdb::active_folder_in_context(pool, opts.context_type, opts.context_id, fid)
-                .await?;
+            // `context.folders.active.find_by(id: params[:parent_folder_id])`
+            folder = match crate::api::find::find_id(fid_raw)? {
+                Some(fid) => {
+                    fdb::active_folder_in_context(pool, opts.context_type, opts.context_id, fid).await?
+                }
+                None => None,
+            };
             if folder.is_none() {
                 return Ok(PreflightOutcome {
                     response: call.error(ApiError::Json(
@@ -492,12 +494,11 @@ pub async fn preflight_with_url_opts(
             } else if opts.context_type == "Assignment" {
                 ("Assignment", opts.context_id)
             } else if let Some(raw_asg_id) = params.get("assignment_id").filter(|s| !s.is_empty()) {
-                let asg_id = raw_asg_id
-                    .parse::<i64>()
-                    .map_err(|_| Fallback("upload via url non-numeric assignment_id"))?;
-                if !canvas_db::submissions_grading::assignment_exists(pool, asg_id).await? {
-                    return Err(Fallback("upload via url missing assignment"));
-                }
+                // `Assignment.find_by(id: params[:assignment_id])`
+                let asg_id = match crate::api::find::find_id(raw_asg_id)? {
+                    Some(id) if canvas_db::submissions_grading::assignment_exists(pool, id).await? => id,
+                    _ => return Err(Fallback("upload via url missing assignment")),
+                };
                 ("Assignment", asg_id)
             } else {
                 let uid = current_user_id.ok_or(Fallback("upload via url missing user"))?;

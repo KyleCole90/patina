@@ -59,7 +59,9 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
 
     let row = match raw_id {
         Some(raw) => {
-            let id = local_id(&call, &raw).await?;
+            let Some(id) = local_id(&raw)? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
             match db::find(pool, context.kind, context.id, id).await? {
                 Some(r) => Some(r),
                 None => return Ok(call.error(ApiError::NotFound)),

@@ -3,7 +3,6 @@
 //! temporary-file intents (`submissions_zip_upload`, ...).
 
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::submissions_grading as sg;
 use canvas_db::submissions_rows as sdb;
 use canvas_policy::coursework_facts::{CourseworkScope, DiscussionEntry, DiscussionTopic, TopicContext};
@@ -44,13 +43,12 @@ async fn find_assignment(call: &Call, raw: &str) -> Result<Option<sg::PendingAss
             Ok(None)
         };
     }
-    let Some(gid) = GlobalId::parse(id) else {
+    // `parse_asset_string`'s `id.presence.try(:to_i)`: `12abc` is 12, `0~5` is 0
+    let id = crate::api::paginate::ruby_to_i(id);
+    if id <= 0 {
         return Ok(None);
-    };
-    if gid.shard() != 0 {
-        return Err(Fallback("cross-shard asset_string"));
     }
-    Ok(sg::pending_asset_assignment(call.ctx.app.db.default_pool(), gid.0).await?)
+    Ok(sg::pending_asset_assignment(call.ctx.app.db.default_pool(), id).await?)
 }
 
 /// Handles a `create_pending` intent, or says how the caller's upload path should run it.

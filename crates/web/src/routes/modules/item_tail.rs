@@ -32,26 +32,35 @@ pub(crate) async fn choose_mastery_path(
     Path((course_id, item_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| choose_mastery_path_page(r, course_id, item_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| choose_mastery_path_page(r, course_id, item_id, headers)).await
 }
 
 async fn choose_mastery_path_page(
     mut req: Req,
     raw_course: String,
     raw_item: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_item.contains('.') {
         return Err(Fallback("choose_mastery_path format suffix"));
     }
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric course_id"))?;
-    let tid: i64 = raw_item.parse().map_err(|_| Fallback("non-numeric item_id"))?;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let cid = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = CourseShell::load_any_root(&req, &shell, cid, &["participate_as_student"]).await?;
     if !ctx.can("participate_as_student") {
         return Err(Fallback("choose_mastery_path unauthorized"));
     }
     let pool = req.ctx.app.db.default_pool();
+    // `@context.context_module_tags.not_deleted.find(params[:id])`
+    let Some(tid) = crate::api::find::find_id(&raw_item)? else {
+        return Err(Fallback("choose_mastery_path item not found"));
+    };
     let tags = mdb::content_tags_by_ids(pool, &[tid]).await?;
     let Some(item) = tags.into_iter().find(|t| {
         t.context_id == cid && t.context_type == "Course" && t.workflow_state != "deleted"

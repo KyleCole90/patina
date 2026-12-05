@@ -1299,9 +1299,6 @@ async fn roster_user_page(
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("roster_user format suffix"));
     }
-    let uid: i64 = raw_id
-        .parse()
-        .map_err(|_| Fallback("non-numeric user_id"))?;
     let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
@@ -1319,6 +1316,13 @@ async fn roster_user_page(
         )
         .await;
     }
+    // `raise ActiveRecord::RecordNotFound unless Api::ID_REGEX.match?(params[:id])`
+    // the 404 page's mobile header carries the student view button, which
+    // `ErrorAt` doesn't render: that page stays in Rails
+    if raw_id.is_empty() || raw_id.len() > 19 || !raw_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Fallback("roster_user RecordNotFound page"));
+    }
+    let uid: i64 = raw_id.parse().map_err(|_| Fallback("roster_user id past i64"))?;
     super::roster_user::page(req, shell, ctx, uid, &headers).await
 }
 
@@ -1343,12 +1347,14 @@ async fn unenroll_user_action(
         Err(res) => return Ok(res),
     };
     let clean_id = strip_json(&raw_id);
-    let eid: i64 = clean_id
-        .parse()
-        .map_err(|_| Fallback("unenroll_user non-numeric id"))?;
+    // `@context.enrollments.find(params[:id])`; a non-API path renders the
+    // RecordNotFound HTML page even for JSON, which stays in Rails
+    let Some(eid) = crate::api::find::find_id(clean_id)? else {
+        return Err(Fallback("enrollment RecordNotFound page"));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(enr) = cdb::course_enrollment_by_id(pool, course.id, eid).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback("enrollment RecordNotFound page"));
     };
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -1436,12 +1442,14 @@ async fn conclude_user_action(
         Err(res) => return Ok(res),
     };
     let clean_id = strip_json(&raw_id);
-    let eid: i64 = clean_id
-        .parse()
-        .map_err(|_| Fallback("conclude_user non-numeric id"))?;
+    // `@context.enrollments.find(params[:id])`; a non-API path renders the
+    // RecordNotFound HTML page even for JSON, which stays in Rails
+    let Some(eid) = crate::api::find::find_id(clean_id)? else {
+        return Err(Fallback("enrollment RecordNotFound page"));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(enr) = cdb::course_enrollment_by_id(pool, course.id, eid).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback("enrollment RecordNotFound page"));
     };
 
     let me = call.ctx.login.as_ref().unwrap().user.id;

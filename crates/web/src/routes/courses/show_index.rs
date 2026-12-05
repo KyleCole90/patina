@@ -452,16 +452,9 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     if param_to_bool(params.value("current_domain_only"))? {
         filtered.retain(|e| e.root_account_id == call.ctx.domain_root_account.id);
     } else if let Some(raw_ra) = params.get("root_account_id") {
-        // `api_find_all(Account, [id])`: `self` is the domain root account
-        let ra = if raw_ra == "self" {
-            call.ctx.domain_root_account.id
-        } else {
-            let Some(gid) = GlobalId::parse(raw_ra) else {
-                return Err(Fallback("courses_for_user non-numeric root_account_id"));
-            };
-            gid.0
-        };
-        filtered.retain(|e| e.root_account_id == ra);
+        // `api_find_all(Account, [id]).take`, `Enrollment.none` when it finds nothing
+        let ra = crate::api::find::account_id(&call.ctx, raw_ra).await?;
+        filtered.retain(|e| Some(e.root_account_id) == ra);
     }
 
     // Honor `restrict_future_listing?` when `params[:state]` is set and `enrollment_state` is not active/completed
@@ -508,14 +501,15 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
 
     // `account_id`
     if let Some(raw_aid) = params.get("account_id") {
-        let Some(gid) = GlobalId::parse(raw_aid) else {
-            return Err(Fallback("courses_for_user non-numeric account_id"));
+        // `api_find(Account.active, params[:account_id])`
+        let Some(aid) = crate::api::find::account_id(&call.ctx, raw_aid).await? else {
+            return Ok(call.error(ApiError::NotFound));
         };
-        let chain = cdb::account_chain(pool, gid.0).await?;
+        let chain = cdb::account_chain(pool, aid).await?;
         if chain.first().is_none_or(|a| a.workflow_state == "deleted") {
             return Ok(call.error(ApiError::NotFound));
         }
-        filtered.retain(|e| e.course_account_id == gid.0);
+        filtered.retain(|e| e.course_account_id == aid);
     }
 
     // Group by course_id

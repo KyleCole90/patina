@@ -45,10 +45,6 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-fn id(raw: &str) -> Result<i64, Fallback> {
-    raw.parse().map_err(|_| Fallback("non-numeric id"))
-}
-
 async fn developer_keys(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
     page::serve(app, req, move |req| developer_keys_page(req, account)).await
 }
@@ -156,8 +152,12 @@ const MAX_SCAN_RESOURCES: i64 = 1000;
 
 async fn accessibility_page(mut req: Req, course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
-    let course = id(&course)?;
+    // require_user (a logged-out viewer falls back in `Shell::load`), then require_context
     let shell = Shell::load(&req).await?;
+    let course = match crate::routes::courses::page_course_id(&req, &course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let ctx = CourseShell::load(&req, &shell, course, &["update"]).await?;
     // check_authorized_action: the tab, then [:read, :update]
     let tab = ctx.tabs().iter().any(|t| t.id == page::nav::TabId::Builtin(page::nav::TAB_ACCESSIBILITY));

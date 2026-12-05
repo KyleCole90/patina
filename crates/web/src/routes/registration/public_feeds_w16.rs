@@ -288,8 +288,9 @@ async fn topic_entries_feed_action(
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("topic_entries feed non-atom format"));
     };
-    let Ok(topic_id) = topic_raw.parse::<i64>() else {
-        return Err(Fallback("topic_entries feed non-numeric topic_id"));
+    // `@context.discussion_topics.active.find(params[:discussion_topic_id])`
+    let Some(topic_id) = crate::api::find::find_id(&topic_raw)? else {
+        return Err(Fallback("topic_entries feed topic not found"));
     };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();

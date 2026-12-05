@@ -769,21 +769,19 @@ async fn run_course_update(
     let mut term_changed = false;
     if let Some(ts) = raw_term {
         if can_manage_courses_admin {
-            let Some(gid) = GlobalId::parse(&ts) else {
-                return Err(Fallback("course update non-numeric term_id"));
+            // `api_find(@course.root_account.enrollment_terms, enrollment_term_id)`
+            let Some(term_id) = crate::api::find::plain_id(&ts)? else {
+                return Ok(call.error(ApiError::NotFound));
             };
-            if gid.shard() != 0 {
-                return Err(Fallback("course update cross-shard term_id"));
-            }
-            if !cdb::enrollment_term_exists_in_root(pool, course.root_account_id, gid.0).await? {
+            if !cdb::enrollment_term_exists_in_root(pool, course.root_account_id, term_id).await? {
                 return Ok(call.error(ApiError::NotFound));
             }
-            if gid.0 != fields.enrollment_term_id {
+            if term_id != fields.enrollment_term_id {
                 audit_changes.insert(
                     "enrollment_term_id".into(),
-                    json!([fields.enrollment_term_id, gid.0]),
+                    json!([fields.enrollment_term_id, term_id]),
                 );
-                fields.enrollment_term_id = gid.0;
+                fields.enrollment_term_id = term_id;
                 term_changed = true;
             }
         }
@@ -2623,16 +2621,14 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         .filter(|s| !s.is_empty())
         .or_else(|| get_str("enrollment_term_id").filter(|s| !s.is_empty()));
     let explicit_term_id = if let Some(ts) = raw_term {
-        let Some(tgid) = GlobalId::parse(&ts) else {
-            return Err(Fallback("courses#create non-numeric term_id"));
+        // `api_find(@account.root_account.enrollment_terms, term_id)`
+        let Some(term_id) = crate::api::find::plain_id(&ts)? else {
+            return Ok(call.error(ApiError::NotFound));
         };
-        if tgid.shard() != 0 {
-            return Err(Fallback("courses#create cross-shard term_id"));
-        }
-        if !cdb::enrollment_term_exists_in_root(pool, target_root_id, tgid.0).await? {
+        if !cdb::enrollment_term_exists_in_root(pool, target_root_id, term_id).await? {
             return Ok(call.error(ApiError::NotFound));
         }
-        Some(tgid.0)
+        Some(term_id)
     } else {
         None
     };
@@ -4126,7 +4122,8 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
     }
 
     // Map numeric course_ids[] matching Api.map_ids (dedup preserving order);
-    // fall back on SIS/UUID/cross-shard identifiers.
+    // fall back on the other SIS/UUID identifiers. `sis_parse_id` skips what
+    // is neither (`0~5`, `12abc`, `+5`, `-1`).
     // `sis_course_id:X` resolves within the domain root account and is
     // appended after the numeric ids, as `Api.map_ids` does.
     let mut mapped_ids: Vec<i64> = Vec::with_capacity(course_ids.len());
@@ -4139,11 +4136,13 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
             }
             continue;
         }
-        if trimmed.contains(':') || trimmed.contains('~') {
-            return Err(Fallback("batch_update sis or cross-shard course_id"));
+        if trimmed.contains(':') {
+            return Err(Fallback("batch_update sis course_id"));
         }
-        if let Ok(n) = trimmed.parse::<i64>() {
-            if n >= 0 && !mapped_ids.contains(&n) {
+        // `ID_REGEX`
+        if !trimmed.is_empty() && trimmed.len() <= 19 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            let n: i64 = trimmed.parse().map_err(|_| Fallback("batch_update course_id past i64"))?;
+            if !mapped_ids.contains(&n) {
                 mapped_ids.push(n);
             }
         }

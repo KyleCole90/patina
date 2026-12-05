@@ -1186,22 +1186,11 @@ async fn render_todo_items_with(
     } else if call.params.has("course_ids") {
         let raw = ruby_array(&call.params, "course_ids");
         let mut parsed = Vec::with_capacity(raw.len());
-        // `api_find_all(Course, course_ids)`: ids, `sis_course_id:` references, and
-        // anything else unparseable dropped
+        // `api_find_all(Course, course_ids)`: ids and SIS references, anything
+        // `sis_parse_id` can't read dropped
         for r in &raw {
-            let r = r.trim();
-            if r.contains('~') {
-                return Err(Fallback("non-numeric id"));
-            }
-            if r.bytes().all(|b| b.is_ascii_digit()) && !r.is_empty() {
-                parsed.push(parse_local_id(r)?);
-            } else if let Some(sis) = r.strip_prefix("sis_course_id:") {
-                if sis.is_empty() || sis.contains(['%', ':']) {
-                    return Err(Fallback("non-numeric id"));
-                }
-                parsed.extend(db::course_ids_by_sis_source_id(pool, domain_root, sis).await?);
-            } else if r.contains(':') {
-                return Err(Fallback("non-numeric id"));
+            if let Some(id) = crate::api::find::course_id(call, r).await? {
+                parsed.push(id);
             }
         }
         let existing: HashSet<i64> = db::course_basic_info(pool, &parsed)

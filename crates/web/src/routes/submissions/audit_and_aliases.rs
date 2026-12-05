@@ -466,7 +466,7 @@ async fn account_submissions_no_assignments(
     let facts = RequestFacts::new(&parts);
     let req = Request::from_parts(parts, body);
     page::serve(app, req, move |r| async move {
-        let aid: i64 = raw_account.parse().map_err(|_| Fallback("account_submissions non-numeric"))?;
+        let aid = page::account_id_param(&r, &raw_account).await?;
         let shell = Shell::load(&r).await?;
         let ctx = AccountShell::load(&r, &shell, aid, &["read"]).await?;
         let act = Action {

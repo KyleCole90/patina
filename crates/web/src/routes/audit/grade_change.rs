@@ -448,21 +448,13 @@ async fn find_assignment(
     }
 }
 
+/// `api_find(course.all_users, raw)`.
 async fn find_course_user(call: &Call, course_id: i64, raw: &str) -> Result<Option<i64>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if raw == "self" {
-        if let Some(l) = &call.ctx.login {
-            return Ok(audit_rows::course_has_user(pool, course_id, l.user.id)
-                .await?
-                .then_some(l.user.id));
-        }
-    }
-    match parse_api_id(raw)? {
-        ApiId::Numeric(n) => Ok(audit_rows::course_has_user(pool, course_id, n)
-            .await?
-            .then_some(n)),
-        ApiId::Invalid => Ok(None),
-        ApiId::Sis { .. } | ApiId::Uuid(_) => Err(Fallback("course user api_find by sis/uuid")),
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    match crate::api::find::user_id(pool, call.ctx.domain_root_account.id, me, raw).await? {
+        Some(n) => Ok(audit_rows::course_has_user(pool, course_id, n).await?.then_some(n)),
+        None => Ok(None),
     }
 }
 

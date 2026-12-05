@@ -527,7 +527,9 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     if let Some(res) = ensure_pacing_enabled(&call, &course) {
         return Ok(res);
     }
-    let pace_id = super::local_id(&call, &raw_id).await?;
+    let Some(pace_id) = super::local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = db::find_course_pace(pool, course.id, pace_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -729,7 +731,9 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     if let Some(res) = ensure_pacing_enabled(&call, &course) {
         return Ok(res);
     }
-    let pace_id = super::local_id(&call, &raw_id).await?;
+    let Some(pace_id) = super::local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = db::find_course_pace(pool, course.id, pace_id).await? else {
         return Ok(call.error(ApiError::NotFound));

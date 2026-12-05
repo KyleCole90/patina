@@ -604,10 +604,10 @@ pub(crate) fn strip_json_suffix(raw: &str) -> &str {
 /// Parses a numeric local-shard ID (bails to Rails on SIS/non-numeric or cross-shard IDs).
 pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
     let raw = strip_json_suffix(raw);
-    let Some(id) = GlobalId::parse(raw) else {
+    let Some(id) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
         return Err(Fallback("api_find with a non-numeric id"));
     };
-    Ok(Some(id.0))
+    Ok(Some(id))
 }
 
 /// `api_find` with a `sis_user_id:` / `sis_login_id:` / `sis_integration_id:` id in
@@ -665,7 +665,8 @@ pub(crate) async fn map_student_ids(call: &Call, raw_ids: &[String]) -> Result<V
     Ok(out)
 }
 
-/// Maps `params[:student_ids]` (`self` -> viewer, numeric IDs -> i64; bails on SIS IDs).
+/// Maps `params[:student_ids]` (`self` -> viewer, `ID_REGEX` ids -> i64; bails on
+/// other SIS-style ids). `sis_parse_id` skips anything else (`0~5`, `12abc`, `-1`).
 pub(crate) fn parse_student_ids(call: &Call, raw_ids: &[String]) -> Result<Vec<i64>, Fallback> {
     let mut out = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
@@ -677,13 +678,13 @@ pub(crate) fn parse_student_ids(call: &Call, raw_ids: &[String]) -> Result<Vec<i
                 .map(|l| l.user.id)
                 .ok_or(Fallback("self without login"))?;
             out.push(uid);
-        } else if let Some(gid) = GlobalId::parse(raw) {
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard student_id"));
-            }
-            out.push(gid.0);
         } else {
-            return Err(Fallback("non-numeric student_id (e.g. sis_user_id)"));
+            let s = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\0'));
+            if !s.is_empty() && s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()) {
+                out.push(s.parse().map_err(|_| Fallback("student_id past i64"))?);
+            } else if s.contains(':') {
+                return Err(Fallback("student_ids sis lookup"));
+            }
         }
     }
     Ok(out)

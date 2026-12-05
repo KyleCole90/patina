@@ -24,7 +24,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::pacing_rows::{self as db, AccountRow, CoursePaceRow, CourseRow};
 use canvas_flags::{Env as FlagEnv, Target};
@@ -129,7 +128,8 @@ blackout_handlers! {
 }
 
 async fn html_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |req| index_page::course_pacing_page(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| index_page::course_pacing_page(req, course, headers)).await
 }
 
 async fn pace_contexts_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -216,18 +216,16 @@ async fn blackout_dates_bulk_update(State(app): State<AppState>, Path(course): P
     .await
 }
 
-pub(crate) async fn local_id(call: &Call, raw: &str) -> Result<i64, Fallback> {
-    let id = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
-    let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
-    if id.shard() != 0 && id.shard() != shard {
-        return Err(Fallback("cross-shard id"));
-    }
-    Ok(id.local())
+/// `Model.find(raw)`'s id; `None` is the `RecordNotFound`.
+pub(crate) fn local_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    crate::api::find::find_id(raw)
 }
 
 /// `require_context` for a `Course`.
 pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseRow, Response>, Fallback> {
-    let id = local_id(call, raw).await?;
+    let Some(id) = crate::api::find::course_id(call, raw).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
@@ -571,7 +569,9 @@ async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome 
     if let Some(res) = ensure_pacing_enabled(&call, &course) {
         return Ok(res);
     }
-    let pace_id = local_id(&call, &raw_id).await?;
+    let Some(pace_id) = local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(pace) = db::find_course_pace(pool, course.id, pace_id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -615,7 +615,9 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
     }
 
     let resolved = if let Some(raw_enr) = call.params.get("enrollment_id").filter(|s| !s.is_empty()) {
-        let eid = local_id(&call, raw_enr).await?;
+        let Some(eid) = local_id(raw_enr)? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
         let Some(enr) = db::find_enrollment(pool, eid).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
@@ -625,7 +627,9 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
         Ctx::Enrollment { course, user_id: enr.user_id, section_id: enr.course_section_id }
     } else if let Some(raw_sec) = call.params.get("course_section_id").filter(|s| !s.is_empty()) {
-        let sid = local_id(&call, raw_sec).await?;
+        let Some(sid) = local_id(raw_sec)? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
         let Some(sec) = db::find_section(pool, sid).await? else {
             return Ok(call.error(ApiError::NotFound));
         };

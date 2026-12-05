@@ -24,10 +24,18 @@ use crate::api::Fallback;
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
-pub async fn course_pacing_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+pub async fn course_pacing_page(
+    mut req: Req,
+    raw_course: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let extra_rights: &[&'static str] = &[
         "manage_course_content_add",
         "manage_course_content_edit",

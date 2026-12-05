@@ -265,17 +265,22 @@ pub async fn user_count(call: Call, raw_course: String, lang: Option<String>) ->
 
     let search = call.params.get("search").filter(|s| !s.is_empty());
     let exclude_raw = ruby_array(&call.params, "exclude").unwrap_or_default();
-    let mut exclude_ids = Vec::new();
-    for item in &exclude_raw {
-        let stripped = item.replace("section_", "");
-        if let Ok(id) = stripped.parse::<i64>() {
-            exclude_ids.push(id);
-        } else {
-            return Err(Fallback("non-numeric exclude in sections#user_count"));
-        }
-    }
+    // `where.not(id: exclude_ids)`: an id `where` can't cast binds NULL, so
+    // `NOT (id IN (..., NULL))` matches no section. "-1" casts (to an id no section has).
+    let casts = |s: &str| {
+        let t = s.trim_start();
+        t.strip_prefix(['+', '-']).unwrap_or(t).starts_with(|c: char| c.is_ascii_digit())
+    };
+    let raw_ids: Vec<String> = exclude_raw.iter().map(|item| item.replace("section_", "")).collect();
+    let exclude_ids: Option<Vec<i64>> = raw_ids
+        .iter()
+        .all(|r| casts(r))
+        .then(|| raw_ids.iter().filter_map(|r| crate::api::find::where_id(r)).collect());
     let pool = call.ctx.app.db.default_pool();
-    let rows = store::sections_with_user_count(pool, course.id, search, &exclude_ids).await?;
+    let rows = match exclude_ids {
+        Some(ids) => store::sections_with_user_count(pool, course.id, search, &ids).await?,
+        None => Vec::new(),
+    };
     let avatar_url = format!("{}/images/messages/avatar-group-50.png", call.origin);
     let sections: Vec<Value> = rows
         .into_iter()
@@ -1502,16 +1507,33 @@ fn pluralize_enrollment(locale: &str, count: i64, kind: &str) -> String {
     crate::i18n::t_count(locale, &key, &format!("1 {kind} Enrollment"), &format!("%{{count}} {kind} Enrollments"), count, &[])
 }
 
-pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
+pub async fn web_show_html(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("sections#show format suffix"));
     }
-    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("sections#show non-numeric course_id"))?;
-    let section_id: i64 = raw_id.parse().map_err(|_| Fallback("sections#show non-numeric section_id"))?;
 
     let mut req = req;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), require_context, then
+    // require_section's `api_find(@context.active_course_sections, id)`
     let shell = Shell::load(&req).await?;
+    let course_id = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let Some(section_id) = crate::api::find::plain_id(&raw_id)? else {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
+    };
+    // the page itself is only checked against Rails for plain ids (` 1` renders differently)
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(&raw_course) || !digits(&raw_id) {
+        return Err(Fallback("sections#show non-plain id"));
+    }
     let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;
     // `sections/show` in the page's locale (scope `sections.show`)
     let l = shell.locale.as_str();

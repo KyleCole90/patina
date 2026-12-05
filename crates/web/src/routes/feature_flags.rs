@@ -7,7 +7,6 @@ mod writes;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
-use canvas_core::id::GlobalId;
 use canvas_db::accounts;
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Definition, Env, EvalError, Kind, Lookup, Resolved, Target};
@@ -126,14 +125,16 @@ async fn load_context<'a>(
         }
         (Scope::User, "self") => ContextRef::User(user),
         (scope, raw) => {
-            let Some(id) = GlobalId::parse(raw) else {
-                return Err(Fallback("api_find with a non-numeric id"));
+            let root = call.ctx.domain_root_account.id;
+            let found = match scope {
+                Scope::Account => crate::api::find::account_id(&call.ctx, raw).await?.map(ContextRef::Account),
+                Scope::Course => crate::api::find::course_id(call, raw).await?.map(ContextRef::Course),
+                Scope::User => crate::api::find::user_id(pool, root, Some(user), raw).await?.map(ContextRef::User),
             };
-            match scope {
-                Scope::Account => ContextRef::Account(id.0),
-                Scope::Course => ContextRef::Course(id.0),
-                Scope::User => ContextRef::User(id.0),
-            }
+            let Some(context) = found else {
+                return Ok(Err(ApiError::NotFound));
+            };
+            context
         }
     };
     let Some(target) = Target::load(&env, context).await? else {

@@ -172,7 +172,8 @@ async fn sections_web_show(
     req: Request,
 ) -> Response {
     if !wants_json(&req) {
-        return crate::page::serve(app, req, move |r| sections::web_show_html(r, course, id)).await;
+        let headers = req.headers().clone();
+        return crate::page::serve(app, req, move |r| sections::web_show_html(r, course, id, headers)).await;
     }
     let lang = accept_language(&req);
     web_api::serve(app, req, move |call| sections::api_show(call, Some(course), id, lang)).await
@@ -560,6 +561,9 @@ pub(self) fn strip_json_suffix(raw: &str) -> Result<&str, Fallback> {
 }
 
 pub(self) async fn local_id(call: &Call, raw: &str) -> Result<i64, Fallback> {
+    if let Some(none) = crate::api::find::no_row(raw) {
+        return Ok(none);
+    }
     let Some(id) = GlobalId::parse(raw) else {
         return Err(Fallback("api_find with a non-numeric id"));
     };

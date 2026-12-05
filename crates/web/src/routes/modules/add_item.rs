@@ -133,11 +133,14 @@ pub(crate) async fn add_item_action(
     let asset = match kind.as_str() {
         "wiki_page" | "attachment" | "assignment" | "quiz" | "discussion_topic" => match p("id") {
             None | Some("new") | Some("") => None,
-            Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
-                let id: i64 = raw.parse().map_err(|_| Fallback("add_item id overflow"))?;
-                mdb::add_item_asset(pool, course.id, &kind, id).await?
+            Some(raw) => {
+                // `attachments.not_deleted.find_by(id:)`, the others `where(id:).first`
+                let id = if kind == "attachment" { crate::api::find::find_id(raw)? } else { crate::api::find::where_id(raw) };
+                match id {
+                    Some(id) => mdb::add_item_asset(pool, course.id, &kind, id).await?,
+                    None => None,
+                }
             }
-            Some(_) => return Err(Fallback("add_item non-numeric item id")),
         },
         "external_url" | "context_module_sub_header" => None,
         "lti/message_handler" => return Err(Fallback("add_item lti message handler")),

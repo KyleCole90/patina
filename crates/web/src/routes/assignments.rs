@@ -555,8 +555,8 @@ pub(super) fn strip_json(raw: &str) -> &str {
 
 /// Parse a local-shard numeric global ID; non-numeric or cross-shard IDs fall back to Rails.
 pub(super) fn parse_id(raw: &str, _what: &'static str) -> Result<i64, Fallback> {
-    let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
-    Ok(id.0)
+    let id = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw));
+    id.ok_or(Fallback("non-numeric id"))
 }
 
 pub(super) fn param_to_bool(p: &Param) -> bool {
@@ -813,7 +813,9 @@ pub(super) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
     Ok(call.ctx.app.encryption_keys.current())
 }
 
-fn parse_assignment_ids(params: &Params) -> Result<Option<Vec<i64>>, Fallback> {
+/// `where(id: params[:assignment_ids])`: each id cast as `where` casts it;
+/// `None` matches no row.
+fn parse_assignment_ids(params: &Params) -> Result<Option<Vec<Option<i64>>>, Fallback> {
     let raw_list = if !params.list("assignment_ids").is_empty() {
         params
             .list("assignment_ids")
@@ -831,15 +833,7 @@ fn parse_assignment_ids(params: &Params) -> Result<Option<Vec<i64>>, Fallback> {
     if raw_list.is_empty() {
         return Ok(None);
     }
-    let mut ids = Vec::with_capacity(raw_list.len());
-    for raw in raw_list {
-        let id = GlobalId::parse(&raw).ok_or(Fallback("non-numeric assignment_ids"))?;
-        if id.shard() != 0 {
-            return Err(Fallback("cross-shard assignment_ids"));
-        }
-        ids.push(id.0);
-    }
-    Ok(Some(ids))
+    Ok(Some(raw_list.iter().map(|raw| crate::api::find::where_id(raw)).collect()))
 }
 
 fn is_new_quizzes_ungraded_survey(settings: Option<&str>) -> bool {
@@ -1091,7 +1085,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                 }
             }
             if let Some(ref ids) = filter_asg_ids {
-                if !ids.contains(&a.id) {
+                if !ids.contains(&Some(a.id)) {
                     return false;
                 }
             }
@@ -1401,16 +1395,9 @@ pub(super) async fn assignments_action_for_user(
         }
     }
 
-    let group_id_filter: Option<i64> = match raw_group.as_deref().or_else(|| params.get("assignment_group_id")) {
-        Some(g) if !g.is_empty() => {
-            let gid = GlobalId::parse(g).ok_or(Fallback("non-numeric assignment_group_id"))?;
-            if gid.shard() != 0 {
-                return Err(Fallback("cross-shard assignment_group_id"));
-            }
-            Some(gid.0)
-        }
-        _ => None,
-    };
+    // `scope.where(assignment_group_id:)` when present; `Some(None)` matches no row
+    let raw_group_filter = raw_group.as_deref().or_else(|| params.get("assignment_group_id")).filter(|g| !g.is_empty());
+    let group_id_filter: Option<Option<i64>> = raw_group_filter.map(crate::api::find::where_id);
 
     let raw_asg_ids = ruby_array(params, "assignment_ids");
     let filter_asg_ids = parse_assignment_ids(params)?;
@@ -1443,12 +1430,12 @@ pub(super) async fn assignments_action_for_user(
             return false;
         }
         if let Some(gid) = group_id_filter {
-            if a.assignment_group_id != Some(gid) {
+            if gid.is_none() || a.assignment_group_id != gid {
                 return false;
             }
         }
         if let Some(ref ids) = filter_asg_ids {
-            if !ids.contains(&a.id) {
+            if !ids.contains(&Some(a.id)) {
                 return false;
             }
         }
@@ -1553,8 +1540,12 @@ pub(super) async fn assignments_action_for_user(
 
     let page = Page::from_params(params, visible_ids.len()).ok_or(Fallback("assignments_api invalid page"))?;
     let page_asgs = page.slice(&visible_ids);
-    let base_url = match group_id_filter {
-        Some(gid) => format!("{}/api/v1/courses/{raw}/assignment_groups/{gid}/assignments", call.origin),
+    let base_url = match raw_group_filter {
+        Some(g) => format!(
+            "{}/api/v1/courses/{raw}/assignment_groups/{}/assignments",
+            call.origin,
+            crate::routes::pages::json::escape_url_segment(g)
+        ),
         None => format!("{}/api/v1/courses/{raw}/assignments", call.origin),
     };
     let link = page.link_header(&base_url, params);
@@ -1567,9 +1558,13 @@ pub(super) async fn assignments_action_for_user(
                 .map(String::as_str)
                 .filter(|id| !present.iter().any(|p| p == id))
                 .collect();
-            return Ok(call.enc.render(
-                StatusCode::BAD_REQUEST,
-                json!({ "message": format!("Invalid assignment_ids: {}", invalid.join(",")) }),
+            // `Api.paginate` ran first, so the 400 carries its Link header
+            return Ok(api::with_link(
+                call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": format!("Invalid assignment_ids: {}", invalid.join(",")) }),
+                ),
+                &link,
             ));
         }
     }

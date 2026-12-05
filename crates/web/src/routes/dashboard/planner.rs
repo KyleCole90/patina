@@ -368,16 +368,12 @@ async fn planner_items_action(
                 .into_iter()
                 .collect();
             let mut narrowed = Vec::with_capacity(raw_context_codes.len());
+            // `type, id = code.split("_", 2)`, kept when `valid_course_ids.include?(id.to_i)`
             for code in raw_context_codes {
-                if let Some(rest) = code.strip_prefix("course_") {
-                    if let Some(gid) = canvas_core::id::GlobalId::parse(rest) {
-                        if gid.shard() != 0 {
-                            return Err(Fallback("cross-shard id"));
-                        }
-                        if valid_course_ids.contains(&gid.0) {
-                            narrowed.push(code);
-                        }
-                    }
+                if let Some(rest) = code.strip_prefix("course_")
+                    && valid_course_ids.contains(&crate::api::paginate::ruby_to_i(rest))
+                {
+                    narrowed.push(code);
                 }
             }
             raw_context_codes = narrowed;

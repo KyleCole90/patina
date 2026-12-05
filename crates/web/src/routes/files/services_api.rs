@@ -99,8 +99,9 @@ async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
     let course = match req.params.get("course_id") {
         None => None,
         Some(raw) => {
-            let Ok(id) = raw.parse::<i64>() else {
-                return Err(Fallback("rce_config non-numeric course_id"));
+            // get_context's `api_find`
+            let Some(id) = crate::api::find::course_id_in(&req.ctx, raw).await? else {
+                return Ok(Err(ApiError::NotFound));
             };
             if canvas_db::page_env_store::course_env(pool, id).await?.is_none() {
                 return Ok(Err(ApiError::NotFound));

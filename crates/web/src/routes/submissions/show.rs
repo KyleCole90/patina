@@ -116,9 +116,8 @@ async fn download_show_action(
         .get("download")
         .filter(|s| !s.is_empty())
         .ok_or(Fallback("submissions/downloads#show empty download"))?;
-    let download_id: i64 = download_raw
-        .parse()
-        .map_err(|_| Fallback("submissions/downloads#show non-numeric download"))?;
+    // `options[:download].to_i`
+    let download_id = crate::api::paginate::ruby_to_i(download_raw);
 
     let Some(viewer) = call.ctx.login.as_ref().map(|l| l.user.id) else {
         return Err(Fallback("submissions/downloads#show unauthenticated"));

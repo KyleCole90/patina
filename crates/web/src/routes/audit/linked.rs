@@ -118,19 +118,10 @@ pub fn parse_api_id(raw: &str) -> Result<ApiId, Fallback> {
     Ok(ApiId::Invalid)
 }
 
-/// Parses a plain ActiveRecord `.find(param)` numeric ID (e.g. `Pseudonym.active.find`).
-/// Matches Ruby's `param.to_i` behavior for non-cross-shard IDs: negative or non-numeric -> `None` (404).
+/// A plain ActiveRecord `.find(param)` id (e.g. `Pseudonym.active.find`):
+/// [`crate::api::find::find_id`].
 pub fn parse_ar_find_id(raw: &str) -> Result<Option<i64>, Fallback> {
-    if let Some(gid) = GlobalId::parse(raw.trim()) {
-        return Ok(Some(gid.0));
-    }
-    // `String#to_i`: negative or non-numeric never matches a positive bigint PK.
-    let n = crate::api::paginate::ruby_to_i(raw);
-    if n > 0 {
-        // e.g. "123abc" -> Rails casts to 123; hand off to Rails to be safe
-        return Err(Fallback("non-numeric AR find id with leading digits"));
-    }
-    Ok(None)
+    crate::api::find::find_id(raw)
 }
 
 /// `Api::V1::Pseudonym#pseudonym_json`.

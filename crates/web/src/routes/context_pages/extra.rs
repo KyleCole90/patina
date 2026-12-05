@@ -50,10 +50,6 @@ fn finish_web(res: Response, xhr: bool) -> Response {
     if xhr { res } else { no_cache(res) }
 }
 
-fn parse_id(raw: &str) -> Result<i64, Fallback> {
-    raw.parse().map_err(|_| Fallback("non-numeric id"))
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -167,10 +163,12 @@ async fn group_roster_user_page(
     raw_user: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    let gid = parse_id(&raw_group)?;
-    let target = parse_id(&raw_user)?;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let Some(gid) = crate::api::find::group_id(&req.ctx, &raw_group).await? else {
+        return page::error_pages::not_found_page(&req, &headers, None).await;
+    };
     let ctx = GroupShell::load(
         &req,
         &shell,
@@ -200,6 +198,11 @@ async fn group_roster_user_page(
         .await;
     }
 
+    // `raise ActiveRecord::RecordNotFound unless Api::ID_REGEX.match?(params[:id])`
+    if raw_user.is_empty() || raw_user.len() > 19 || !raw_user.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Fallback::not_found_at(page::error_pages::ErrorAt::new("Group", gid, None)));
+    }
+    let target: i64 = raw_user.parse().map_err(|_| Fallback("roster_user id past i64"))?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let base = req.base_url();
@@ -569,11 +572,17 @@ async fn course_usage_json(
 ) -> Result<Response, Fallback> {
     english(&call, lang.as_deref()).await?;
     let Some(login) = call.ctx.login.as_ref() else {
-        return Ok(call.error(crate::api::ApiError::Unauthorized));
+        // Rails' 401 here is `unauthenticated` with its own cache headers
+        return Err(Fallback("roster_user_usage logged out"));
     };
     let me = login.user.id;
-    let cid = parse_id(&raw_course)?;
-    let uid = parse_id(&raw_user)?;
+    // a non-API path renders the RecordNotFound HTML page even for JSON: Rails
+    let cid = match crate::routes::courses::find_course(&call, &raw_course).await? {
+        Ok(course) => course.id,
+        Err(_) => return Err(Fallback("course usage course not found")),
+    };
+    // `@context.users.find(params[:user_id])`
+    let uid = crate::api::find::find_id(&raw_user)?;
     let pool = call.ctx.app.db.default_pool();
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -592,6 +601,9 @@ async fn course_usage_json(
     if !can_read {
         return Ok(finish_web(unauthorized(&call), xhr));
     }
+    let Some(uid) = uid else {
+        return Err(Fallback("course usage user not found"));
+    };
     if udb::find_course_user(pool, cid, uid).await?.is_none() {
         return Err(Fallback("course usage user not found"));
     }
@@ -651,10 +663,14 @@ async fn course_usage_html(
     raw_user: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
-    let uid = parse_id(&raw_user)?;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let cid = match crate::routes::courses::page_course_id(&req, &raw_course, &headers, None).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let uid = crate::api::find::find_id(&raw_user)?;
     let ctx = CourseShell::load(&req, &shell, cid, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
         let opts = crate::routes::discussions::pages::CourseUnauthOpts {
@@ -670,6 +686,9 @@ async fn course_usage_html(
         return Err(Fallback("course usage non-UTC time zone"));
     }
     let pool = req.ctx.app.db.default_pool();
+    let Some(uid) = uid else {
+        return Err(Fallback("course usage user not found"));
+    };
     let Some(user) = udb::find_course_user(pool, cid, uid).await? else {
         return Err(Fallback("course usage user not found"));
     };
@@ -850,10 +869,14 @@ async fn group_usage_json(
 ) -> Result<Response, Fallback> {
     english(&call, lang.as_deref()).await?;
     let Some(login) = call.ctx.login.as_ref() else {
-        return Ok(call.error(crate::api::ApiError::Unauthorized));
+        // Rails' 401 here is `unauthenticated` with its own cache headers
+        return Err(Fallback("roster_user_usage logged out"));
     };
     let me = login.user.id;
-    let gid = parse_id(&raw_group)?;
+    let Some(gid) = crate::api::find::group_id(&call.ctx, &raw_group).await? else {
+        // the RecordNotFound HTML page, even for JSON: Rails
+        return Err(Fallback("group usage group not found"));
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some(group) = canvas_db::groups_collab_store::find_group(pool, gid).await? else {
         return Err(Fallback("group usage group not found"));
@@ -891,9 +914,12 @@ async fn group_usage_html(
     _raw_user: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
-    let gid = parse_id(&raw_group)?;
     req.ctx.localized = true;
+    // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
+    let Some(gid) = crate::api::find::group_id(&req.ctx, &raw_group).await? else {
+        return page::error_pages::not_found_page(&req, &headers, None).await;
+    };
     let ctx = GroupShell::load(&req, &shell, gid, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
         let public = ctx
