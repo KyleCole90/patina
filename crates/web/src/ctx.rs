@@ -318,7 +318,6 @@ impl Ctx {
                 let who = crate::api::error_report::Who {
                     user_id: Some(user_id),
                     account_id: domain_root_account.id,
-                    session_id: None,
                 };
                 let raised = crate::api::error_report::Raised {
                     class: "AuthenticationMethods::AccessTokenScopeError",
@@ -405,7 +404,6 @@ impl Ctx {
         crate::after_write::note_who(
             login.as_ref().map(|l| l.user.id),
             domain_root_account.id,
-            session_id.clone(),
         );
         // `get_context`'s course
         let context_course =

@@ -189,11 +189,10 @@ fn mime(json: bool, js: bool, accept: Option<&str>) -> Y {
     }
 }
 
-/// Who raised: `Canvas::Errors::Info`'s tags and the session.
+/// Who raised: `Canvas::Errors::Info`'s tags.
 pub struct Who {
     pub user_id: Option<i64>,
     pub account_id: i64,
-    pub session_id: Option<String>,
 }
 
 /// Writes the row and answers its id (`error_report_id` in the JSON body).
@@ -206,7 +205,6 @@ pub async fn log_js(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_conte
     let who = Who {
         user_id: ctx.login.as_ref().map(|l| l.user.id),
         account_id: ctx.domain_root_account.id,
-        session_id: ctx.session.as_ref().and_then(|x| x.session_id.clone()),
     };
     Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, "unknown", true).await?)
 }
@@ -217,7 +215,6 @@ pub async fn log_team(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_con
     let who = Who {
         user_id: ctx.login.as_ref().map(|l| l.user.id),
         account_id: ctx.domain_root_account.id,
-        session_id: ctx.session.as_ref().and_then(|x| x.session_id.clone()),
     };
     Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team, false).await?)
 }
@@ -257,6 +254,13 @@ pub async fn log_for_team(
     .await
 }
 
+/// `cookie_jar[:log_session_id]`, unescaped as Rack does.
+fn log_session_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    let raw = crate::routes::auth::session_cookie::cookie_raw(headers, "log_session_id")?;
+    let raw = raw.replace('&', "%26");
+    form_urlencoded::parse(format!("v={raw}").as_bytes()).next().map(|(_, v)| v.into_owned())
+}
+
 async fn log_for_team_fmt(
     pool: &canvas_db::PgPool,
     now: chrono::NaiveDateTime,
@@ -284,7 +288,9 @@ async fn log_for_team_fmt(
         (s("type"), Y::Nil),
         (s("response_code"), Y::Int(raised.response_code.into())),
         (s("request_id"), s(request_context_id)),
-        (s("session_id"), who.session_id.clone().map_or(Y::Nil, Y::Str)),
+        // `RequestContext::Generator`: the `log_session_id` cookie the
+        // request came with, not the session it loads
+        (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(raised.meta_headers)),
         (s("format"), mime(raised.json, js, header("accept").as_deref())),
     ];

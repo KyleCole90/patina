@@ -22,7 +22,7 @@ use crate::api::error_report::{self, Raised, Who};
 #[derive(Default)]
 struct State {
     /// `@current_user`, `@domain_root_account` and the session's id.
-    who: Option<(Option<i64>, i64, Option<String>)>,
+    who: Option<(Option<i64>, i64)>,
     /// `exception.class.name` and the report's message.
     raised: Option<(String, String)>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
@@ -40,8 +40,8 @@ pub async fn scope<F: std::future::Future>(f: F) -> F::Output {
     STATE.scope(RefCell::new(State::default()), f).await
 }
 
-pub(crate) fn note_who(user_id: Option<i64>, account_id: i64, session_id: Option<String>) {
-    let _ = STATE.try_with(|s| s.borrow_mut().who = Some((user_id, account_id, session_id)));
+pub(crate) fn note_who(user_id: Option<i64>, account_id: i64) {
+    let _ = STATE.try_with(|s| s.borrow_mut().who = Some((user_id, account_id)));
 }
 
 pub(crate) fn note_error_at(at: crate::page::error_pages::ErrorAt) {
@@ -281,7 +281,7 @@ async fn report(
     }) else {
         return Ok(None);
     };
-    let (Some((user_id, account_id, session_id)), Some((class, message))) = (who, raised) else {
+    let (Some((user_id, account_id)), Some((class, message))) = (who, raised) else {
         return Ok(None);
     };
     let rc = parts
@@ -316,7 +316,6 @@ async fn report(
     let who = Who {
         user_id,
         account_id,
-        session_id,
     };
     let request_context_id = rc
         .map(|rc| rc.id())
