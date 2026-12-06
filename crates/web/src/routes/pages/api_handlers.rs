@@ -1248,7 +1248,7 @@ async fn perform_save(
 
     // `block_editor_attributes`
     if let Some((time, version, blocks)) = block_editor_input {
-        let blocks_str = serde_json::to_string(&blocks).map_err(|_| Fallback("block_editor serialize"))?;
+        let blocks_str = serde_json::to_string(&blocks).expect("a serde_json Value serializes");
         db::upsert_block_editor(
             &mut tx,
             saved.id,

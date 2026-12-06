@@ -55,16 +55,17 @@ pub async fn course_pacing_page(
     let course = db::find_course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(course.settings.as_deref());
     if !settings.truthy("enable_course_paces") {
-        return Err(Fallback("course pacing disabled (HTML 404)"));
+        // `require_feature_flag`: `not_found`
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     }
     if !GRANULAR_MANAGE_COURSE_CONTENT.iter().any(|r| ctx.can(r)) {
-        return Err(Fallback("not authorized (HTML)"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     }
     let blueprint = db::blueprint_status(pool, course_id).await?;
 
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     if db::course_has_grading_periods(pool, course_id, term.grading_period_group_id).await? {
         return Err(Fallback("course has grading periods"));
     }

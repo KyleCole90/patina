@@ -1307,7 +1307,7 @@ async fn course_revisions_inner(
     let Some(wid) = course.wiki_id else {
         return Err(Fallback("wiki_pages#revisions missing wiki"));
     };
-    let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
+    let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback::NOT_FOUND)?;
     let fenv = flag_env(&req, &shell);
     let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
     let Some(pg) = find_wiki_page(pool, wid, &raw_page, perm_links).await? else {

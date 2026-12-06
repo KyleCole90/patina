@@ -263,7 +263,7 @@ async fn api_course_method_override(State(app): State<AppState>, Path((id, url))
     api::serve_json(app, req, move |call| async move {
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref().filter(|_| form) {
             Some("put") | Some("patch") => api_handlers::update(call, ContextKind::Course, id, Some(strip_json_ext(url)), lang).await,
-            _ => Err(Fallback("POST wiki page without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method").filter(|_| form))),
         }
     })
     .await

@@ -1394,7 +1394,7 @@ async fn account_user_outcome_results_page(
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage") {
-        return Err(Fallback("account user_outcome_results unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Account", account_id, Some("outcomes"))));
     }
     let user_name = name_opt.unwrap_or_default();
     let title = format!("Outcomes for {user_name}");

@@ -345,7 +345,7 @@ pub(super) async fn course_param(req: &Req, raw: &str) -> Result<i64, Fallback> 
     crate::api::format::segment(raw)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     crate::api::find::course_id_in(&req.ctx, raw).await?.ok_or(Fallback::NOT_FOUND)
 }
@@ -357,7 +357,7 @@ pub(super) async fn user_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
     crate::api::format::segment(raw)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     let pool = req.ctx.app.db.default_pool();
@@ -718,7 +718,7 @@ async fn course_rubrics_page(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage_rubrics") && !ctx.can("read_rubrics") {
-        return Err(Fallback("rubrics HTML unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("rubrics"))));
     }
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Course(course_id), "enhanced_rubrics").await?;
@@ -846,7 +846,7 @@ async fn account_rubrics_page(
     };
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let account_id = crate::api::find::account_id(&req.ctx, &raw_account).await?.ok_or(Fallback::NOT_FOUND)?;
     let is_show = rubric_id_opt.is_some();
@@ -854,7 +854,7 @@ async fn account_rubrics_page(
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage_rubrics") && !ctx.can("read_rubrics") {
-        return Err(Fallback("account rubrics HTML unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Account", account_id, Some("rubrics"))));
     }
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Account(account_id), "enhanced_rubrics").await?;
@@ -2438,7 +2438,7 @@ async fn course_user_outcome_results_page(
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage") {
-        return Err(Fallback("outcomes#user_outcome_results unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("outcomes"))));
     }
     let user_name = name_opt.unwrap_or_default();
     let user_short_name = short_opt

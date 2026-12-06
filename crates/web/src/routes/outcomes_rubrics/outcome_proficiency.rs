@@ -126,7 +126,7 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
     }
 
     let root_id = ctx.root_account_id(call.ctx.domain_root_account.id);
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("global outcome_proficiency"))?;
+    let (ct, cid) = ctx.context_pair().expect("only called for a Course or an Account");
     let pool = call.ctx.app.db.default_pool();
 
     let mastery_scales_on = perm

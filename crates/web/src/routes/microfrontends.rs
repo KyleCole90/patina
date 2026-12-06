@@ -44,7 +44,7 @@ async fn enabled(call: &Call) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let v = canvas_db::settings::get(pool, "allow_microfrontend_release_tag_override").await?;
     if v.as_deref() != Some("true") {
-        return Err(Fallback("microfrontends override disabled"));
+        return Err(Fallback::NOT_FOUND);
     }
     Ok(())
 }
@@ -62,7 +62,7 @@ fn host_of(url: &str) -> Option<&str> {
 async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
     // `ApplicationController`'s `require_user` refuses anyone else first
     if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
-        return Err(Fallback("microfrontends override require_user"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     enabled(&call).await?;
     // `validate_params!`: a hash of supported apps to allowed-host URLs
@@ -103,10 +103,10 @@ async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
 async fn destroy_action(call: Call, headers: HeaderMap, delete: bool) -> Outcome {
     // `button_to ..., method: :delete` posts `_method=delete` (Rack::MethodOverride)
     if !delete && !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
-        return Err(Fallback("microfrontends override POST"));
+        return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
     }
     if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
-        return Err(Fallback("microfrontends override require_user"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     enabled(&call).await?;
     let (mut session, before) = load(&call, &headers).await?;

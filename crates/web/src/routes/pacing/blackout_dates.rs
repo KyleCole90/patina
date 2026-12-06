@@ -111,7 +111,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
                 )));
             }
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
-                return Err(Fallback("blackout_date validation"));
+                unreachable!("validate rejects a missing start, end or title");
             };
             let created = db::insert(pool, context.kind, context.id, s, e, &t, context.root_account_id, now).await?;
             let mut res = call.json(json!({ "blackout_date": blackout_date_json(&created) }));
@@ -132,7 +132,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
                 return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!(errors))));
             }
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
-                return Err(Fallback::after_write(Fallback("blackout_date validation")));
+                unreachable!("validate rejects a missing start, end or title");
             };
             let saved = if (s, e, t.as_str()) == (old.start_date, old.end_date, old.event_title.as_str()) {
                 old
@@ -273,7 +273,7 @@ async fn authorize_account(call: &Call, account_id: i64, rights: &[&str]) -> Res
         courses: vec![],
     };
     let facts = load(pool, &scope).await?;
-    let target = facts.accounts.get(&AccountId(account_id)).ok_or(Fallback("account facts"))?;
+    let target = facts.accounts.get(&AccountId(account_id)).ok_or(Fallback::NOT_FOUND)?;
     let env = FlagEnv {
         pool,
         registry: &call.ctx.app.flags,

@@ -1538,7 +1538,7 @@ async fn account_chain(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outc
     };
     let gctx = crate::routes::grading_config::context::load_context(&call, which, &raw_ctx_id)
         .await?
-        .ok_or(Fallback("context for the locale"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     if !gctx.english(&call).await? {
         return Err(Fallback("translated account_chain description"));
     }
@@ -1546,14 +1546,14 @@ async fn account_chain(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outc
     let ids = match &ctx {
         ContextObj::Account(a) => db::account_chain_ids(pool, a.id).await?.into_iter().skip(1).collect::<Vec<_>>(),
         ContextObj::Course(c) => db::account_chain_ids(pool, c.account_id).await?,
-        ContextObj::Global => return Err(Fallback("account_chain on the global context")),
+        ContextObj::Global => unreachable!("account_chain is called for a Course or an Account"),
     };
     let page = Page::from_params(&call.params, ids.len()).ok_or(Fallback::INVALID_PAGE)?;
     // `root_outcome_group` creates a missing group, but only for the page's
     // accounts as it maps all of them first; any missing one goes to Rails
     let mut all = Vec::new();
     for id in &ids {
-        let acct = db::find_account(pool, *id).await?.ok_or(Fallback("account in the chain"))?;
+        let acct = db::find_account(pool, *id).await?.ok_or(Fallback::NOT_FOUND)?;
         let Some(g) = db::find_root_outcome_group(pool, Some(("Account", *id))).await? else {
             return Err(Fallback("account_chain creates a root outcome group"));
         };

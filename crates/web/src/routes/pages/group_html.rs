@@ -342,7 +342,7 @@ async fn group_page_inner(
     }
 
     // `wiki_page_json(@page, include_body: true, deep_check_if_needed: true)`
-    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback("group row"))?;
+    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
     let lookup_slug = if perm_links {
         match pg.current_lookup_id {
             Some(lid) => canvas_db::pages_store::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s),
@@ -787,7 +787,7 @@ async fn group_front_page_inner(
         return Err(Fallback("block_editor feature flag"));
     }
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
-    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback("group row"))?;
+    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
     let lookup_slug = if perm_links {
         match pg.current_lookup_id {
             Some(lid) => canvas_db::pages_store::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s),
@@ -1013,7 +1013,7 @@ async fn group_revisions_inner(
     }
 
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
-    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback("group row"))?;
+    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
     let lookup_slug = if perm_links {
         match pg.current_lookup_id {
             Some(lid) => canvas_db::pages_store::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s),

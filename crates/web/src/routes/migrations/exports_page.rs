@@ -33,7 +33,10 @@ async fn index_page(mut req: Req, raw_cid: String, headers: axum::http::HeaderMa
     let ctx = CourseShell::load_any_root(&req, &shell, cid, &["read_as_admin"]).await?;
     // `authorized_action(@context, @current_user, [:read, :read_as_admin], all_rights: true)`
     if !(ctx.can("read") && ctx.can("read_as_admin")) {
-        return Err(Fallback("content_exports#index unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", cid, None)
+        }));
     }
     let course = canvas_db::page_env_store::course_env(pool, cid)
         .await?

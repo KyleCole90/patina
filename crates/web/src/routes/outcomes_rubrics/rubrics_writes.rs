@@ -129,12 +129,13 @@ pub async fn course_method_override(
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
     api::serve_json(app, req, move |call| async move {
         if is_json_ct {
-            return Err(Fallback("POST rubrics/:id with JSON body (Rack::MethodOverride ignores JSON)"));
+            // `Rack::MethodOverride` reads no JSON body, so the POST matches no route
+            return Err(Fallback::NO_ROUTE);
         }
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put") | Some("patch") => create_or_update(call, ScopeKind::Course, cid, Some(id), false).await,
             Some("delete") => destroy(call, ScopeKind::Course, cid, id, false).await,
-            _ => Err(Fallback("POST rubrics/:id without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -152,12 +153,13 @@ pub async fn account_method_override(
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
     api::serve_json(app, req, move |call| async move {
         if is_json_ct {
-            return Err(Fallback("POST rubrics/:id with JSON body (Rack::MethodOverride ignores JSON)"));
+            // `Rack::MethodOverride` reads no JSON body, so the POST matches no route
+            return Err(Fallback::NO_ROUTE);
         }
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put") | Some("patch") => create_or_update(call, ScopeKind::Account, aid, Some(id), false).await,
             Some("delete") => destroy(call, ScopeKind::Account, aid, id, false).await,
-            _ => Err(Fallback("POST rubrics/:id without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -277,13 +279,12 @@ pub async fn user_method_override(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.is_none() {
-            return Err(Fallback("POST user rubrics/:id logged out"));
-        }
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            // routed, then `require_user`
+            Some("put" | "patch" | "delete") if call.ctx.login.is_none() => Err(Fallback::LOGIN_REQUIRED),
             Some("put") | Some("patch") => user_rubric_write(call, uid, Some(id), false).await,
             Some("delete") => user_rubric_write(call, uid, Some(id), true).await,
-            _ => Err(Fallback("POST user rubrics/:id without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -1898,7 +1899,7 @@ async fn assoc_upsert(
     // (Rails runs `Rubric.find(rubric_id)` before `can_manage_rubrics_or_association_object?`).
     let rubric = if let Some(ref ex) = existing_assoc {
         let Some(r) = writes::find_rubric_full(pool, ex.rubric_id).await? else {
-            return Err(Fallback("rubric association missing rubric"));
+            return Err(Fallback::NOT_FOUND);
         };
         r
     } else {
@@ -2229,7 +2230,7 @@ async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id:
         return not_found(&call);
     };
     let Some(rubric) = writes::find_rubric_full(pool, assoc.rubric_id).await? else {
-        return Err(Fallback("rubric association without its rubric"));
+        return Err(Fallback::NOT_FOUND);
     };
     // `authorized_action(@association, :delete)`: the context's manage_rubrics
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;

@@ -64,7 +64,7 @@ async fn web_zip_json(call: &Call, export: &db::EpubExportRow) -> Result<Value, 
     let atts = db::epub_attachment_ids(pool, &[export.id]).await?;
     let zip = atts.get(&export.id).and_then(|p| p.1);
     let mut v = serialize_epub_export(call, export, progresses.get(&export.id), (None, zip), false, false).await?;
-    let obj = v.as_object_mut().ok_or(Fallback("web_zip_export json"))?;
+    let obj = v.as_object_mut().expect("serialize_epub_export builds an object");
     obj.remove("permissions");
     Ok(v)
 }

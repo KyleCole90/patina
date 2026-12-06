@@ -631,7 +631,7 @@ async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome 
     let model = PaceModel::from_row(&pace, db::pace_module_items(pool, pace.id).await?);
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let pace_json = course_pace_json(
         pool,
@@ -780,7 +780,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
 
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let pace_json = course_pace_json(
         pool,
         &pace_model,

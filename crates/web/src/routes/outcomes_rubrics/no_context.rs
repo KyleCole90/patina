@@ -29,12 +29,12 @@ pub(super) async fn context_required(State(app): State<AppState>, req: Request) 
     let html = accept.contains("text/html") || accept.contains("*/*");
     page::serve(app, req, move |r| async move {
         if xhr || !html {
-            return Err(Fallback("context required 404 as JSON"));
+            return Err(Fallback::NOT_FOUND);
         }
         // logged out, `index` and `show` (not `new`) redirect to the login first
         let segs: Vec<&str> = r.path.trim_matches('/').split('/').collect();
         if r.ctx.login.is_none() && (segs.len() == 1 || (segs.len() == 2 && segs[1] != "new")) {
-            return Err(Fallback("rubrics index/show logged out"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let shell = if r.ctx.login.is_some() { Shell::load(&r).await? } else { Shell::load_anonymous(&r).await? };
         let mut p = Page {

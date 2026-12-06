@@ -198,7 +198,7 @@ async fn show_settings(call: Call, raw_course_id: String) -> Outcome {
     {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let user_id = me.ok_or(Fallback("no user for lmgb settings"))?.0;
+    let user_id = me.expect("manage_grades needs a login").0;
     let pool = call.ctx.app.db.default_pool();
     let settings = load_lmgb_settings(pool, user_id, course.id).await?;
     Ok(call.json(json!({ "learning_mastery_gradebook_settings": Value::Object(settings) })))
@@ -349,7 +349,7 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
         )));
     }
 
-    let user_id = me.ok_or(Fallback("no user for lmgb settings update"))?.0;
+    let user_id = me.expect("manage_grades needs a login").0;
     let pool = call.ctx.app.db.default_pool();
     let mut current = load_lmgb_settings(pool, user_id, course.id).await?;
     for (k, v) in permitted {

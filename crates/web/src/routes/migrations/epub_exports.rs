@@ -447,7 +447,7 @@ async fn index_html_page(mut req: crate::page::Req) -> Result<Response, Fallback
     let allowed = fenv
         .feature_allowed(&root, "epub_export")
         .await
-        .map_err(|_| Fallback("epub_exports flag"))?;
+        .map_err(crate::api::raised::db_err)?;
     if !allowed || shell.root_settings.truthy("enable_offline_web_export") {
         return Err(Fallback("epub_exports feature off 404 page"));
     }

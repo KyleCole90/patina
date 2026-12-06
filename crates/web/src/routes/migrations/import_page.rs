@@ -73,7 +73,7 @@ async fn index_page(
         || ctx.can("manage_course_content_edit")
         || ctx.can("manage_course_content_delete"))
     {
-        return Err(Fallback("content_migrations#index unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     }
 
     let fenv = Env {

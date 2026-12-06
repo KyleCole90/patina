@@ -374,7 +374,7 @@ async fn create_results(
         .login
         .as_ref()
         .map(|l| l.user.id)
-        .ok_or(Fallback("live_assessments_results without login"))?;
+        .expect("manage_assignments_edit needs a login");
     let now = call.ctx.clock.now_naive();
 
     let mut saved = Vec::with_capacity(items.len());

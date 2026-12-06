@@ -308,7 +308,7 @@ impl<'a> Perm<'a> {
     ) -> Result<bool, Fallback> {
         let target = Target::load(&self.env, canvas_db::feature_flags::ContextRef::Course(course_id))
             .await?
-            .ok_or(Fallback("course target missing for feature flag"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         Ok(self.env.feature_enabled(&target, flag).await?)
     }
 
@@ -319,7 +319,7 @@ impl<'a> Perm<'a> {
     pub async fn user_feature_enabled(&self, user_id: i64, flag: &str) -> Result<bool, Fallback> {
         let target = Target::load(&self.env, canvas_db::feature_flags::ContextRef::User(user_id))
             .await?
-            .ok_or(Fallback("user target missing for feature flag"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         Ok(self.env.feature_enabled(&target, flag).await?)
     }
 }

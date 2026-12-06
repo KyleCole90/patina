@@ -99,7 +99,7 @@ async fn rubrics_by_import_id(
     }
 
     let import_id = parse_id(&raw_import_id)?;
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("global rubrics_by_import_id"))?;
+    let (ct, cid) = ctx.context_pair().expect("only called for a Course or an Account");
     let pool = call.ctx.app.db.default_pool();
     let rows = rdb::rubrics_by_import_id(pool, ct, cid, import_id).await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -230,7 +230,7 @@ async fn upload_dispatch(
         let pool = call.ctx.app.db.default_pool();
         let (ctx_type, ctx_id_num) = context
             .context_pair()
-            .ok_or(Fallback("global rubric_upload"))?;
+            .expect("only called for a Course or an Account");
         let root_account_id = context.root_account_id(call.ctx.domain_root_account.id);
         let now = call.ctx.clock.now_naive();
         let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -383,7 +383,7 @@ async fn question_bank_reorder(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("global question_bank_reorder"))?;
+    let (ct, cid) = ctx.context_pair().expect("only called for a Course or an Account");
     let bank_id = parse_id(&raw_bank_id)?;
     let pool = call.ctx.app.db.default_pool();
     if rdb::find_question_bank_in_context(pool, ct, cid, bank_id)

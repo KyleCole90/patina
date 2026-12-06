@@ -311,7 +311,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let flags = course_flags(&call, &course).await?;
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
-        .ok_or(Fallback("enrollment term"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();
 

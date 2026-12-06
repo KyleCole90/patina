@@ -110,7 +110,7 @@ async fn resolve_import(
     raw_import_id: &str,
 ) -> Result<Result<OutcomeImportRow, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("global outcome_import"))?;
+    let (ct, cid) = ctx.context_pair().expect("only called for a Course or an Account");
     let latest_id = match ctx {
         ContextObj::Account(a) => a.latest_outcome_import_id,
         ContextObj::Course(c) => c.latest_outcome_import_id,
@@ -390,7 +390,7 @@ async fn create_dispatch(
         let pool = call.ctx.app.db.default_pool();
         let (ctx_type, ctx_id_num) = context
             .context_pair()
-            .ok_or(Fallback("global outcome_import create"))?;
+            .expect("only called for a Course or an Account");
         let root_account_id = context.root_account_id(call.ctx.domain_root_account.id);
         let now = call.ctx.clock.now_naive();
         let user_id = call.ctx.login.as_ref().map(|l| l.user.id);
