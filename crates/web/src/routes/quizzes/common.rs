@@ -142,7 +142,7 @@ pub async fn feature_enabled(
     };
     env.feature_enabled(&target, flag)
         .await
-        .map_err(|_| Fallback("feature flag eval"))
+        .map_err(crate::api::raised::db_err)
 }
 
 pub async fn site_admin_feature_enabled(call: &Call, flag: &str) -> Result<bool, Fallback> {

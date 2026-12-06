@@ -146,7 +146,7 @@ async fn load(
     else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
-    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("no user"))?;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).expect("require_user returned without a login");
     let mut perm = load_course_perm(call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
@@ -171,7 +171,7 @@ pub async fn update_web(
     api::serve(app, req, move |call| async move {
         if !is_put && call.params.get("_method").map(str::to_ascii_lowercase).as_deref() != Some("put")
         {
-            return Err(Fallback("quiz_submissions update non-PUT"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         update_web_action(call, course_id, quiz_id, sub_id, lang).await
     })

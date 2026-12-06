@@ -172,7 +172,7 @@ async fn quizzes_statistics_page_inner(
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#statistics course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
         .await?
         .into_iter()
@@ -403,7 +403,7 @@ async fn quizzes_moderate_html_inner(
     let me = shell.user.id;
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#moderate course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let cp = course_perms_from_shell(
         pool,
         &ctx,

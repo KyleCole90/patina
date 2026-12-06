@@ -122,7 +122,7 @@ pub async fn questions_post_item(
         });
     api::serve_json(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("quiz_questions POST item without a form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         let method = call
             .params
@@ -143,7 +143,7 @@ pub async fn questions_post_item(
                 )
                 .await
             }
-            _ => Err(Fallback("quiz_questions POST item unknown _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -1019,7 +1019,7 @@ fn build_question_data(
             q.insert("points_possible".into(), Value::Number(0.into()));
             parsed_answers = raw_answers;
         }
-        _ => return Err(Fallback("quiz_questions unsupported question_type")),
+        _ => unreachable!("question_type was checked against these arms"),
     }
 
     q.insert(

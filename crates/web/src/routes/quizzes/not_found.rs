@@ -75,7 +75,7 @@ pub(super) async fn find_active_course(req: &Req, raw: &str, label: &'static str
 /// layout. Logged in only (`require_user` runs first on these actions).
 pub(super) async fn course_not_found(req: &Req, headers: &HeaderMap, before: Before) -> Result<Response, Fallback> {
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let nf = NotFound {
         layout: Some(Box::new(move |p| Page { legacy_math: before == Before::Edit, ..p })),

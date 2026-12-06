@@ -105,7 +105,7 @@ pub(super) async fn run(
     let pool = ctx.app.db.default_pool();
     let course = mdb::find_course(pool, course_id)
         .await?
-        .ok_or(Fallback("quiz module action course"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let module_ids: Vec<i64> = mdb::uniq_i64(tags.tags.iter().map(|t| t.1).collect::<Vec<i64>>());
     let tag_ids: Vec<i64> = tags.tags.iter().map(|t| t.0).collect();
     let mut perm = load_perm(ctx, course_id, user_id, &module_ids, &tag_ids).await?;
@@ -236,7 +236,7 @@ pub(super) async fn load_with_lock(
         return Ok((out, None));
     }
     let Some(cm) = modules.iter().find(|m| m.id == items[0].context_module_id) else {
-        return Err(Fallback("quiz module lock module row"));
+        return Err(Fallback::NOT_FOUND);
     };
     let lock = canvas_serializers::locked_for::LockInfo {
         asset_string: format!("quizzes:quiz_{quiz_id}"),

@@ -1250,7 +1250,7 @@ async fn managed_quiz_data_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() {
-        return Err(Fallback("managed_quiz_data logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {

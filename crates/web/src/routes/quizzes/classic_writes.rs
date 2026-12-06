@@ -1356,7 +1356,7 @@ pub async fn classic_quizzes_post_item(
     let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("classic quizzes POST item without form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         let method = call
             .params
@@ -1371,7 +1371,7 @@ pub async fn classic_quizzes_post_item(
             "put" | "patch" => {
                 classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr, headers).await
             }
-            _ => Err(Fallback("classic quizzes POST item unknown _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -2069,7 +2069,7 @@ async fn classic_extensions_create_action(
     // Rails looks up target with `@context.users_visible_to(@current_user, include_inactive: true)`
     // (404 when out of scope), then `authorized_action(@submission, :add_attempts)` (`manage_grades`).
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback("classic quiz extensions anonymous"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;

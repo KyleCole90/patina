@@ -537,7 +537,7 @@ async fn quizzes_take_post_action(
             }
             let (mut parts, ()) = axum::http::Request::post(uri)
                 .body(())
-                .map_err(|_| Fallback("quizzes#take POST request parts"))?
+                .expect("a parsed Uri builds a request")
                 .into_parts();
             parts.headers = headers.clone();
             let params = call.params;
@@ -573,7 +573,7 @@ async fn quizzes_take_post_action(
             }
             let (mut parts, ()) = axum::http::Request::post(uri)
                 .body(())
-                .map_err(|_| Fallback("quizzes#take POST request parts"))?
+                .expect("a parsed Uri builds a request")
                 .into_parts();
             parts.headers = headers.clone();
             let params = call.params;
@@ -814,7 +814,7 @@ async fn quizzes_take_get_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#take course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
         .await?
         .into_iter()

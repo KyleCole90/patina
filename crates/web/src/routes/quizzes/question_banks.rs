@@ -850,7 +850,7 @@ async fn banks_index_html_inner(
         let wrap: Box<dyn FnOnce(Page) -> Page + Send> = match (course_ctx, acct_ctx) {
             (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, js_env_from_view: true, ..p })),
             (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, js_env_from_view: true, ..p })),
-            (None, None) => return Err(Fallback("question_banks#index unauthorized html")),
+            (None, None) => unreachable!("kind is a Course or an Account, so one shell is set"),
         };
         let public = match kind {
             BankCtxKind::Course => {
@@ -987,7 +987,7 @@ async fn banks_index_html_inner(
     } else if let Some(ctx) = acct_ctx {
         ctx.page(raw_page)
     } else {
-        return Err(Fallback("question_banks#index missing shell"));
+        unreachable!("kind is a Course or an Account, so one shell is set");
     };
     page::render(&req, &shell, page).await
 }
@@ -1285,7 +1285,7 @@ async fn bank_show_html_inner(
                 .unwrap_or(ctx.account.id);
             (r, add, edit, del, mo, mf_add, mf_edit, raa, true, aname, aid, rid, None, Some(ctx))
         }
-        BankCtxKind::User => return Err(Fallback("question_banks#show user context")),
+        BankCtxKind::User => unreachable!("bank_context_id refuses a User context"),
     };
 
     let bank = match bank_id {
@@ -1443,7 +1443,7 @@ async fn bank_show_html_inner(
         let wrap: Box<dyn FnOnce(Page) -> Page + Send> = match (course_ctx, acct_ctx) {
             (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, env, ..p })),
             (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, env, ..p })),
-            (None, None) => return Err(Fallback("question_banks#show unauthorized html")),
+            (None, None) => unreachable!("kind is a Course or an Account, so one shell is set"),
         };
         let public = match kind {
             BankCtxKind::Course => {
@@ -1705,7 +1705,7 @@ async fn bank_show_html_inner(
     } else if let Some(ctx) = acct_ctx {
         ctx.page(raw_page)
     } else {
-        return Err(Fallback("question_banks#show missing shell"));
+        unreachable!("kind is a Course or an Account, so one shell is set");
     };
     page::render(&req, &shell, page).await
 }
@@ -2024,12 +2024,12 @@ pub async fn course_bank_post_item(
     let form = is_form_content_type(&req);
     api::serve_json(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("question_banks POST item without form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         match call.params.get("_method").unwrap_or("").to_ascii_lowercase().as_str() {
             "delete" => bank_destroy_action(call, BankCtxKind::Course, course_id, bank_id, lang).await,
             "put" | "patch" => bank_update_action(call, BankCtxKind::Course, course_id, bank_id, lang).await,
-            _ => Err(Fallback("question_banks POST item unknown _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -2044,12 +2044,12 @@ pub async fn account_bank_post_item(
     let form = is_form_content_type(&req);
     api::serve_json(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("question_banks POST item without form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         match call.params.get("_method").unwrap_or("").to_ascii_lowercase().as_str() {
             "delete" => bank_destroy_action(call, BankCtxKind::Account, account_id, bank_id, lang).await,
             "put" | "patch" => bank_update_action(call, BankCtxKind::Account, account_id, bank_id, lang).await,
-            _ => Err(Fallback("question_banks POST item unknown _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -2204,7 +2204,7 @@ async fn bank_json_with_alignments(pool: &canvas_db::PgPool, bank_id: i64) -> Re
         qdb::rows_as_json(pool, table, w, order, ids)
             .await?
             .iter()
-            .map(|r| serde_json::from_str(r).map_err(|_| Fallback("question_banks#update row json")))
+            .map(|r| Ok(serde_json::from_str(r).expect("row_to_json gives valid JSON")))
             .collect()
     }
     let mut bank = rows(pool, "assessment_question_banks", "t.id = ANY($1)", "", &[bank_id])
@@ -2615,12 +2615,12 @@ pub async fn course_aq_post_item(
     let form = is_form_content_type(&req);
     api::serve_json(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("assessment_questions POST item without form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         match call.params.get("_method").unwrap_or("").to_ascii_lowercase().as_str() {
             "delete" => aq_destroy_action(call, BankCtxKind::Course, course_id, bank_id, aq_id, lang).await,
             "put" | "patch" => aq_update_action(call, BankCtxKind::Course, course_id, bank_id, aq_id, lang).await,
-            _ => Err(Fallback("assessment_questions POST item unknown _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -2635,12 +2635,12 @@ pub async fn account_aq_post_item(
     let form = is_form_content_type(&req);
     api::serve_json(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("assessment_questions POST item without form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         match call.params.get("_method").unwrap_or("").to_ascii_lowercase().as_str() {
             "delete" => aq_destroy_action(call, BankCtxKind::Account, account_id, bank_id, aq_id, lang).await,
             "put" | "patch" => aq_update_action(call, BankCtxKind::Account, account_id, bank_id, aq_id, lang).await,
-            _ => Err(Fallback("assessment_questions POST item unknown _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await

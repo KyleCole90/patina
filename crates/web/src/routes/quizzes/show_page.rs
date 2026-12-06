@@ -2539,7 +2539,7 @@ async fn submission_versions_inner(
     let quiz_id = quiz.id;
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("submission_versions course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
         .await?
         .into_iter()
@@ -2773,7 +2773,7 @@ async fn submission_events_log_inner(
     };
     // `can :view_log` is granted by the course's `manage_grades`.
     if !ctx.can("manage_grades") {
-        let course_env = penv::course_env(pool, course_id).await?.ok_or(Fallback("quiz_submission_events#index course env"))?;
+        let course_env = penv::course_env(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let public = course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default());
         return Box::pin(super::not_found::quiz_unauthorized_on(&req, &shell, ctx, &headers, public, Map::new(), None)).await;
     }

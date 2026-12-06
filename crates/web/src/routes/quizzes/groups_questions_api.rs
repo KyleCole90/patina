@@ -111,13 +111,13 @@ pub async fn groups_post_item(
         });
     api::serve_json(app, req, move |call| async move {
         if !form {
-            return Err(Fallback("quiz_groups POST item without a form body"));
+            return Err(Fallback::NO_ROUTE);
         }
         let method = call.params.get("_method").unwrap_or("").to_ascii_lowercase();
         match method.as_str() {
             "put" | "patch" => groups_update_action(call, course_id, quiz_id, group_id, lang).await,
             "delete" => groups_destroy_action(call, course_id, quiz_id, group_id, lang).await,
-            _ => Err(Fallback("quiz_groups POST item without put/delete _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await

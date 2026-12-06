@@ -144,7 +144,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
     };
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#read_only course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
         .await?
         .into_iter()
@@ -359,7 +359,7 @@ async fn submission_html_inner(
     let sub = sub.unwrap();
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#submission_html course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
         .await?
         .into_iter()

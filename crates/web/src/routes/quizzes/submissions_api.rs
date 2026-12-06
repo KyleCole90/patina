@@ -2422,7 +2422,7 @@ async fn web_submission_show_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() {
-        return Err(Fallback("web quiz_submissions#show login redirect"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);

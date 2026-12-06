@@ -175,7 +175,7 @@ async fn quizzes_edit_inner(
 
     let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("quizzes#edit course env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
         .await?
         .into_iter()

@@ -125,7 +125,7 @@ async fn launch_page(
     crate::api::format::segment(&raw_asg)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     // `require_context`: `api_find(Course.active, ..)`; `launch`: `@context.assignments.find(..)`
     let cid = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -191,7 +191,7 @@ async fn course_banks_page(
     crate::api::format::segment(&raw_course)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let cid = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;
     let shell = Shell::load(&req).await?;
@@ -228,7 +228,7 @@ async fn account_banks_page(
     crate::api::format::segment(&raw_account)?;
     // `require_user` redirects to the login page before `require_context` looks the id up
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     // `require_context`: `api_find(Account.active, ..)`
     let aid = crate::api::find::account_id(&req.ctx, &raw_account).await?.ok_or(Fallback::NOT_FOUND)?;
