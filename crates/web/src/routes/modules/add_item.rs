@@ -21,7 +21,7 @@ use super::html_fragments::{
 use super::web_actions::content_tag_as_json;
 use super::{
     ModPerm, Outcome, check_english, encryption_key, find_course,
-    jwt_encryption_key, map_unported, parse_id, require_web_user, wants_json, web_json,
+    jwt_encryption_key, parse_id, require_web_user, wants_json, web_json,
     web_status_json, web_unauthorized, web_unauthorized_in,
 };
 use crate::api::{ApiError, Call, Fallback};
@@ -65,16 +65,20 @@ fn cast_bool(v: Option<&str>) -> Option<bool> {
 }
 
 /// `validates_as_url` (`CanvasHttp.validate_url`) for URLs it stores unchanged.
-fn plain_http_url(u: &str) -> bool {
-    let rest = u
-        .strip_prefix("http://")
-        .or_else(|| u.strip_prefix("https://"));
-    let Some(rest) = rest else { return false };
-    let host_end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    !host.is_empty()
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        && u.chars().all(|c| c.is_ascii_graphic() && !"<>\"{}|\\^`".contains(c))
+/// `validates_as_url :url` on a module item's url: the value the save
+/// writes back, or `None` for "is not a valid URL".
+pub(super) fn validated_url(raw: &str) -> Result<Option<String>, Fallback> {
+    match crate::ruby_uri::validate_url(raw) {
+        crate::ruby_uri::Checked::Valid(v) => Ok(Some(v)),
+        crate::ruby_uri::Checked::Invalid => Ok(None),
+        crate::ruby_uri::Checked::Unported(why) => Err(Fallback(why)),
+    }
+}
+
+/// `render json: @tag.errors, status: :bad_request` for the url's error.
+pub(super) fn invalid_url_errors() -> serde_json::Value {
+    let msg = "is not a valid URL";
+    json!({ "errors": { "url": [{ "attribute": "url", "type": msg, "message": msg }] } })
 }
 
 pub(crate) async fn add_item_action(
@@ -222,21 +226,11 @@ pub(crate) async fn add_item_action(
     let (url, new_tab) = if kind == "external_url" || is_tool {
         let url: Option<String> = match p("url") {
             None => None,
-            Some(u) => {
-                let t = u.trim();
-                let normalized = if t.starts_with("http://") || t.starts_with("https://") {
-                    t.to_string()
-                } else if !t.is_empty() && !t.contains("://") && !t.contains(':') {
-                    format!("http://{t}")
-                } else {
-                    return Err(Fallback("add_item url normalization or validation"));
-                };
-                if plain_http_url(&normalized) {
-                    Some(normalized)
-                } else {
-                    return Err(Fallback("add_item url normalization or validation"));
-                }
-            }
+            Some(u) => match validated_url(u)? {
+                Some(v) => Some(v),
+                // `@tag&.valid?` fails: nothing is saved
+                None => return Ok(web_status_json(&call, axum::http::StatusCode::BAD_REQUEST, invalid_url_errors())),
+            },
         };
         let new_tab = cast_bool(p("new_tab"));
         (url, new_tab)
@@ -513,7 +507,7 @@ async fn content_details_json(
                 only: None,
                 for_admin: false,
             })
-            .map_err(map_unported)
+            .map_err(Fallback::from)
         })
         .await?;
     Ok(obj?.remove("content_details").unwrap_or_else(|| json!({})))

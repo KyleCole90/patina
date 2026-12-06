@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ModPerm, Outcome, accept_language, bad_request_msg, check_english,
     course_conditional_release_enabled, da_filter_user_ids, encryption_key, find_course,
-    find_student, is_horizon_course, jwt_encryption_key, map_unported, module_items_visible_to,
+    find_student, is_horizon_course, jwt_encryption_key, module_items_visible_to,
     modules_visible_to, parse_id, redirect_302, require_user, ruby_array,
     unauthorized, unique_i64,
 };
@@ -449,7 +449,7 @@ pub(crate) async fn sequence_items_by_asset_id(
                         only: None,
                         for_admin: false,
                     })
-                    .map_err(map_unported)?;
+                    .map_err(Fallback::from)?;
                 let prev = if ix > 0 {
                     Value::Object(
                         mv.module_item_json(&ModuleItemArgs {
@@ -463,7 +463,7 @@ pub(crate) async fn sequence_items_by_asset_id(
                             only: None,
                             for_admin: false,
                         })
-                        .map_err(map_unported)?,
+                        .map_err(Fallback::from)?,
                     )
                 } else {
                     Value::Null
@@ -481,7 +481,7 @@ pub(crate) async fn sequence_items_by_asset_id(
                             only: None,
                             for_admin: false,
                         })
-                        .map_err(map_unported)?,
+                        .map_err(Fallback::from)?,
                     )
                 } else {
                     Value::Null
@@ -510,7 +510,7 @@ pub(crate) async fn sequence_items_by_asset_id(
                         frame_external_urls: frame_ext,
                         only: None,
                     })
-                    .map_err(map_unported)?
+                    .map_err(Fallback::from)?
                 {
                     mods_out.push(Value::Object(mjson));
                 }
@@ -748,7 +748,7 @@ async fn index_action(
                         only: has_only.then_some(only_params.as_slice()),
                         for_admin: false,
                     })
-                    .map_err(map_unported)?;
+                    .map_err(Fallback::from)?;
                 let mut obj = obj;
                 if mastery_null && !has_only {
                     let mp = mastery.get(&t.id).cloned().unwrap_or(Value::Null);
@@ -952,7 +952,7 @@ async fn show_action(
                 only: None,
                 for_admin: false,
             })
-            .map_err(map_unported)
+            .map_err(Fallback::from)
         })
         .await?;
 
@@ -1051,7 +1051,7 @@ async fn destroy_action(
                 only: None,
                 for_admin: false,
             })
-            .map_err(map_unported)
+            .map_err(Fallback::from)
         })
         .await
         .map_err(Fallback::after_write)?;

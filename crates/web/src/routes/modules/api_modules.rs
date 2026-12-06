@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use super::{
     ModPerm, Outcome, accept_language, bad_request_msg, check_english, da_filter_user_ids,
     encryption_key, find_course, find_student, is_horizon_course, is_token_request,
-    jwt_encryption_key, map_unported, modules_visible_to, not_found_msg, parse_id,
+    jwt_encryption_key, modules_visible_to, not_found_msg, parse_id,
     require_user, ruby_array, unauthorized,
 };
 use crate::AppState;
@@ -408,7 +408,7 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
                         frame_external_urls: frame_ext,
                         only: None,
                     })
-                    .map_err(map_unported)?;
+                    .map_err(Fallback::from)?;
                 if let Some(obj) = res {
                     list.push(Value::Object(obj));
                 }
@@ -572,7 +572,7 @@ async fn show_action(
                 frame_external_urls: frame_ext,
                 only: None,
             })
-            .map_err(map_unported)?
+            .map_err(Fallback::from)?
             .ok_or(Fallback("module_json returned nil"))
         })
         .await?;
@@ -1229,7 +1229,7 @@ pub(crate) async fn render_single_module_json(
                 frame_external_urls: false,
                 only: None,
             })
-            .map_err(map_unported)?
+            .map_err(Fallback::from)?
             .ok_or(Fallback("module_json returned nil"))
         })
         .await?;

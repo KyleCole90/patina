@@ -18,7 +18,7 @@ use super::update_item::{apply_asset_rename, encode_wiki_version_yaml, plan_asse
 use super::course_paces::SavedTag;
 use super::{
     ModPerm, Outcome, bad_request_msg, check_english, course_has_course_paces_setting, find_course,
-    map_unported, parse_id, require_user, unauthorized,
+    parse_id, require_user, unauthorized,
 };
 use crate::api::params::Param;
 use crate::api::{ApiError, Call, Fallback};
@@ -81,21 +81,6 @@ fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
     }
     head.parse()
         .map_err(|_| Fallback("module_items_api min_score format"))
-}
-
-fn plain_http_url(u: &str) -> bool {
-    let rest = u
-        .strip_prefix("http://")
-        .or_else(|| u.strip_prefix("https://"));
-    let Some(rest) = rest else { return false };
-    let host_end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        && u.chars()
-            .all(|c| c.is_ascii_graphic() && !"<>\"{}|\\^`".contains(c))
 }
 
 fn value_to_bool(v: &Param) -> bool {
@@ -209,6 +194,10 @@ enum CreatePlan {
     Err {
         index: usize,
         message: &'static str,
+    },
+    /// The tag fails `validates_as_url :url` and isn't saved.
+    InvalidUrl {
+        index: usize,
     },
     Insert {
         content_type: &'static str,
@@ -391,28 +380,16 @@ pub(super) async fn create_action(
             _ => return Err(Fallback("module_items_api unknown item type")),
         };
 
+        let mut invalid_url = false;
         let (url, new_tab) = if kind == "external_url" || is_tool {
             let u = match item.get("external_url") {
                 None | Some(Param::Null) => None,
                 Some(Param::Str(s)) => {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        return Err(Fallback("module_items_api external_url validation"));
-                    }
-                    let normalized = if t.starts_with("http://") || t.starts_with("https://") {
-                        t.to_string()
-                    } else if !t.contains("://") && !t.contains(':') {
-                        format!("http://{t}")
-                    } else {
-                        return Err(Fallback("module_items_api external_url validation"));
-                    };
-                    if plain_http_url(&normalized) {
-                        Some(normalized)
-                    } else {
-                        return Err(Fallback("module_items_api external_url validation"));
-                    }
+                    let v = super::add_item::validated_url(s)?;
+                    invalid_url = v.is_none();
+                    v
                 }
-                Some(_) => return Err(Fallback("module_items_api external_url validation")),
+                Some(_) => return Err(Fallback("module_items_api non-string external_url")),
             };
             let nt = match item.get("new_tab") {
                 None => None,
@@ -506,6 +483,14 @@ pub(super) async fn create_action(
             ),
             Some(_) => return Err(Fallback("module_items_api position shape")),
         };
+        if invalid_url {
+            // `add_item` resolves a position conflict before the save fails
+            if explicit_position.is_some_and(|p| p > 0) {
+                return Err(Fallback("module_items_api invalid url at a position"));
+            }
+            plans.push(CreatePlan::InvalidUrl { index });
+            continue;
+        }
 
         let comp_req = parse_comp_req(item.get("completion_requirement"))?;
         if let (Some(a), "discussion_topic") = (&resolved_asset, kind.as_str()) {
@@ -534,6 +519,7 @@ pub(super) async fn create_action(
     let mut errors: Vec<Value> = Vec::new();
     let mut need_reval = false;
     let mut invalid_req = false;
+    let mut invalid_url = false;
     let mut pace_saves = Vec::new();
 
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
@@ -541,6 +527,10 @@ pub(super) async fn create_action(
         match plan {
             CreatePlan::Err { index, message } => {
                 errors.push(json!({ "index": index, "message": message }));
+            }
+            CreatePlan::InvalidUrl { index } => {
+                invalid_url = true;
+                errors.push(json!({ "index": index, "message": "Url is not a valid URL" }));
             }
             CreatePlan::Insert {
                 content_type,
@@ -627,6 +617,9 @@ pub(super) async fn create_action(
     if invalid_req && !is_bulk {
         // `render json: @tag.errors, status: :bad_request`
         return Ok(invalid_requirement_response(&call));
+    }
+    if invalid_url && !is_bulk {
+        return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, super::add_item::invalid_url_errors()));
     }
 
     if need_reval {
@@ -743,17 +736,13 @@ pub(super) async fn update_action(
         match mi.get("external_url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
             Some(Param::Str(u)) => {
-                let t = u.trim();
-                let normalized = if t.starts_with("http://") || t.starts_with("https://") {
-                    t.to_string()
-                } else if !t.is_empty() && !t.contains("://") && !t.contains(':') {
-                    format!("http://{t}")
-                } else {
-                    return Err(Fallback("module_items_api update url validation"));
+                let Some(normalized) = super::add_item::validated_url(u)? else {
+                    // a move or a publish writes before the save fails
+                    if mi.contains_key("module_id") || mi.contains_key("published") {
+                        return Err(Fallback("module_items_api update invalid url with a move or publish"));
+                    }
+                    return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, super::add_item::invalid_url_errors()));
                 };
-                if !plain_http_url(&normalized) {
-                    return Err(Fallback("module_items_api update url validation"));
-                }
                 if ct == "ContextExternalTool" {
                     fn host_of(s: &str) -> Option<&str> {
                         let rest = s
@@ -1362,7 +1351,7 @@ async fn render_module_items_json(
                         only: None,
                         for_admin: false,
                     })
-                    .map_err(map_unported)?;
+                    .map_err(Fallback::from)?;
                 out.push(Value::Object(obj));
             }
             Ok(out)

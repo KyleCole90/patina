@@ -43,7 +43,6 @@ use canvas_policy::facts::{Facts, Settings};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::modules_facts;
 use canvas_policy::Policy;
-use canvas_serializers::Unported;
 use chrono::NaiveDateTime;
 
 use super::ported;
@@ -326,10 +325,6 @@ pub(crate) fn parse_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
     Ok(id.0)
 }
 
-pub(crate) fn map_unported(Unported(why): Unported) -> Fallback {
-    Fallback(why)
-}
-
 pub(crate) async fn find_course(
     call: &Call,
     raw: &str,
@@ -343,12 +338,8 @@ pub(crate) async fn find_course(
         return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" {
-        let token = call
-            .ctx
-            .login
-            .as_ref()
-            .is_some_and(|l| matches!(l.source, Source::Token(_)));
-        return Err(if token { Fallback("deleted course with a token") } else { Fallback::NOT_FOUND });
+        crate::api::find::deleted_course(&call.ctx)?;
+        return Err(Fallback::NOT_FOUND);
     }
     Ok(Ok(course))
 }

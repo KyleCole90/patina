@@ -25,6 +25,7 @@ pub mod redirect;
 pub mod request_context;
 pub mod remote_ip;
 mod rescue;
+pub mod ruby_uri;
 mod route_actions;
 mod routes;
 pub mod security_yml;

@@ -31,22 +31,7 @@ fn ruby_to_i(s: &str) -> i64 {
     digits.parse::<i64>().map(|n| n * sign).unwrap_or(0)
 }
 
-/// `validates_as_url` (`CanvasHttp.validate_url`) for URLs it stores unchanged.
-fn plain_http_url(u: &str) -> bool {
-    let rest = u
-        .strip_prefix("http://")
-        .or_else(|| u.strip_prefix("https://"));
-    let Some(rest) = rest else { return false };
-    let host_end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        && u.chars()
-            .all(|c| c.is_ascii_graphic() && !"<>\"{}|\\^`".contains(c))
-}
-
+/// An http(s) URL's host, to tell whether the tool must be reassociated.
 fn url_host(u: &str) -> Option<&str> {
     let rest = u
         .strip_prefix("http://")
@@ -180,10 +165,19 @@ pub(crate) async fn update_item_action(
     let new_url: Option<String> = if is_link_item_type(ct) {
         match p("url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
-            Some(Param::Str(u)) => {
-                if !plain_http_url(u) {
-                    return Err(Fallback("context_modules#update_item url validation"));
-                }
+            Some(Param::Str(raw)) => {
+                let Some(u) = super::add_item::validated_url(raw)? else {
+                    if is_horizon {
+                        // the estimated duration is written before the save fails
+                        return Err(Fallback("context_modules#update_item invalid url in a horizon course"));
+                    }
+                    return Ok(super::web_status_json(
+                        &call,
+                        axum::http::StatusCode::BAD_REQUEST,
+                        super::add_item::invalid_url_errors(),
+                    ));
+                };
+                let u = &u;
                 if ct == "ContextExternalTool" {
                     let old_host = tag.url.as_deref().and_then(url_host);
                     let new_host = url_host(u);
