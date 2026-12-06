@@ -244,7 +244,12 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
             if placements.is_empty() {
                 candidate_tools.clear();
             } else {
-                let participate = e.grants_context(&ctx, "participate_as_student").await?;
+                // No Account policy defines participate_as_student, so
+                // Rails' grants_any_right? is false there.
+                let participate = match &ctx {
+                    ContextKind::Course(c) => e.grants_course(c.id, "participate_as_student").await?,
+                    ContextKind::Account(_) => false,
+                };
                 let mut allowed = vec!["public"];
                 if participate {
                     allowed.push("members");
