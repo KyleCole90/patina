@@ -140,7 +140,7 @@ pub(crate) async fn update_item_action(
     if !can_update {
         return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
-    let me = me.ok_or(Fallback("update_item without user"))?;
+    let me = me.expect("require_web_user returned without a login");
 
     if !matches!(call.params.value("content_tag"), Some(Param::Hash(_))) {
         return Err(Fallback("context_modules#update_item missing content_tag"));

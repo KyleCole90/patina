@@ -339,7 +339,7 @@ async fn progressions_page(mut req: Req, raw_course: String) -> Result<Response,
     }
     let ctx = CourseShell::load(&req, &shell, cid, PROGRESSIONS_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("context_modules#progressions unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     }
 
     let me = shell.user.id;
@@ -791,7 +791,7 @@ async fn index_page(
         return Err(Fallback("context_modules#index global announcements"));
     }
     let Some(course_row) = mdb::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     if flag_enabled_on(
         &req,
@@ -808,7 +808,7 @@ async fn index_page(
             // `authorized_action(@context, @current_user, :read)`
             let opts = LoadOpts { horizon: true, any_root: true, ..LoadOpts::default() };
             let ctx = CourseShell::load_opts(&req, &shell, cid, INDEX_RIGHTS, opts).await?;
-            let env = pedb::course_env(pool, cid).await?.ok_or(Fallback("context_modules#index course_env"))?;
+            let env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
             let public = env.is_public.unwrap_or(false).then(|| env.name.clone().unwrap_or_default());
             return crate::routes::groups_collab::pages::render_unauthorized_page(
                 &req,
@@ -871,7 +871,7 @@ async fn course_home_classic_inner(
 ) -> Result<CourseHomeModules, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let Some(course_row) = mdb::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let name = course_row.name.clone().unwrap_or_default();
     let (mut page, _) = index_build(req, shell, cid, course_row, None, true, k5_subject_home).await?;
@@ -961,7 +961,7 @@ async fn index_build<'a>(
 
     let course_env = pedb::course_env(pool, cid)
         .await?
-        .ok_or(Fallback("context_modules#index course_env"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let account_chain = pedb::account_chain_settings(pool, course_row.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let term_id = mhdb::course_enrollment_term_id(pool, cid).await?;
@@ -1073,7 +1073,7 @@ async fn index_build<'a>(
     let post_to_sis = crate::page::sis_grade_export_enabled(&req, &shell, Some(cid), course_row.account_id).await?;
     let publish_final_grade = aedb::find_plugin_setting(pool, "grade_export")
         .await
-        .map_err(|_| Fallback("grade_export plugin lookup"))?
+        .map_err(crate::api::raised::db_err)?
         .is_some_and(|r| !r.disabled.unwrap_or(false));
     let discussion_checkpoints = flag_enabled_on(
         &req,
@@ -2181,7 +2181,7 @@ pub(super) async fn external_url_page(
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load(&req, &shell, cid, URL_SHOW_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("item_redirect url_show unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     }
     let me = shell.user.id;
     let Some(tag) = mdb::content_tags_by_ids(pool, &[tag_id]).await?.into_iter().find(|t| {
@@ -2191,14 +2191,14 @@ pub(super) async fn external_url_page(
             && !t.deleted()
             && t.content_type_str() == "ExternalUrl"
     }) else {
-        return Err(Fallback("item_redirect url_show missing tag"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     };
     let cm_id = tag.context_module_id.ok_or(Fallback("item_redirect url_show module"))?;
     let Some(cm) = mdb::context_modules_by_ids(pool, &[cm_id]).await?.into_iter().next() else {
         return Err(Fallback("item_redirect url_show module"));
     };
     let Some(course) = mdb::find_course(pool, cid).await? else {
-        return Err(Fallback("item_redirect url_show course"));
+        return Err(Fallback::NOT_FOUND);
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -2215,7 +2215,7 @@ pub(super) async fn external_url_page(
         })
         .await?;
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
-        return Err(Fallback("item_redirect url_show unpublished unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     }
     if req.params.get("follow_redirect").is_some() && tag.new_tab == Some(true) {
         return Err(Fallback("item_redirect url_show follow_redirect"));

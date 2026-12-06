@@ -53,12 +53,12 @@ async fn choose_mastery_path_page(
     };
     let ctx = CourseShell::load_any_root(&req, &shell, cid, &["participate_as_student"]).await?;
     if !ctx.can("participate_as_student") {
-        return Err(Fallback("choose_mastery_path unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     }
     let pool = req.ctx.app.db.default_pool();
     // `@context.context_module_tags.not_deleted.find(params[:id])`
     let Some(tid) = crate::api::find::find_id(&raw_item)? else {
-        return Err(Fallback("choose_mastery_path item not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     };
     let tags = mdb::content_tags_by_ids(pool, &[tid]).await?;
     let Some(item) = tags.into_iter().find(|t| {
@@ -256,7 +256,9 @@ async fn item_redirect_mastery_paths_action(
         })
         .await?;
     if !can_update {
-        return Err(Fallback("edit_mastery_paths unauthorized"));
+        // `ApplicationController`'s `require_user` ran first
+        super::require_web_user(&call)?;
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("modules"))));
     }
 
     let path_segment = match ctype {
@@ -344,7 +346,9 @@ async fn item_details_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return Err(Fallback("context_modules#item_details unauthorized"));
+        // `ApplicationController`'s `require_user` ran first
+        super::require_web_user(&call)?;
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("modules"))));
     }
 
     let cleaned = raw_id.strip_suffix(".json").unwrap_or(&raw_id);

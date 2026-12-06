@@ -50,7 +50,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
         return Err(Fallback("item_redirect external tool module"));
     };
     let Some(course) = mdb::find_course(pool, cid).await? else {
-        return Err(Fallback("item_redirect external tool course"));
+        return Err(Fallback::NOT_FOUND);
     };
     let scope = GroupScope {
         users: vec![UserId(me)],

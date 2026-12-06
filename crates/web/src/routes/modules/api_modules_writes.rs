@@ -315,7 +315,7 @@ pub(super) async fn update_action(
     if !can_update {
         return Ok(unauthorized(&call));
     }
-    let me_id = me.ok_or(Fallback("context_modules_api update no user"))?;
+    let me_id = me.expect("require_user returned without a login");
 
     let Some(raw_mod) = call.params.value("module") else {
         return Ok(bad_request_msg(&call, "missing module parameter"));

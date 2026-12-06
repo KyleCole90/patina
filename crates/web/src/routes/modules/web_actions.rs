@@ -2,7 +2,6 @@
 //! - `toggle_collapse` (350 reqs), `toggle_collapse_all` (41 reqs)
 //! - `progressions` (297 reqs)
 //! - `item_redirect` (30 reqs), `module_redirect` (3 reqs)
-//! - `index` (957 reqs, legacy ERB fallback), `items_html` (313), `bulk_items_html` (27), `module_html` (3)
 //! - `show`, `create`, `update`, `destroy`, `add_item`, `update_item`, `remove_item`, `reorder`, `reorder_items`
 
 use std::collections::HashMap;
@@ -25,50 +24,6 @@ use super::web_writes;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::error_pages::ErrorAt;
-
-pub(crate) async fn index(
-    State(app): State<AppState>,
-    Path(_course): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, |_call| async {
-        Err(Fallback("context_modules#index HTML view"))
-    })
-    .await
-}
-
-pub(crate) async fn items_html(
-    State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, |_call| async {
-        Err(Fallback("context_modules#items_html ERB fragment"))
-    })
-    .await
-}
-
-pub(crate) async fn bulk_items_html(
-    State(app): State<AppState>,
-    Path(_course): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, |_call| async {
-        Err(Fallback("context_modules#bulk_items_html ERB fragment"))
-    })
-    .await
-}
-
-pub(crate) async fn module_html(
-    State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, |_call| async {
-        Err(Fallback("context_modules#module_html ERB fragment"))
-    })
-    .await
-}
 
 pub(crate) async fn show_module(
     State(app): State<AppState>,
@@ -502,7 +457,7 @@ async fn toggle_collapse_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let uid = me.ok_or(Fallback("no user"))?;
+    let uid = me.expect("require_web_user returned without a login");
     let now = call.ctx.clock.now_naive();
 
     let updated = match super::progression::evaluate_for(pool, &mut perm, &course, cm, uid, now).await? {
@@ -625,7 +580,7 @@ async fn toggle_collapse_all_action(
         return Ok(no_content());
     }
 
-    let uid = me.ok_or(Fallback("no user"))?;
+    let uid = me.expect("require_web_user returned without a login");
     let now = call.ctx.clock.now_naive();
     let mut touched = false;
     for m in &vis_mods {
@@ -743,7 +698,7 @@ async fn progressions_action(
     }
 
     if is_student {
-        let uid = me.ok_or(Fallback("student without login"))?;
+        let uid = me.expect("participate_as_student needs an enrollment");
         active_mods.sort_by_key(|m| m.id);
         let mut out = Vec::with_capacity(active_mods.len());
         for m in &active_mods {

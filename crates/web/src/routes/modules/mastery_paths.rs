@@ -151,7 +151,7 @@ async fn rules_data(pool: &canvas_db::PgPool, course_id: i64, student: i64) -> R
         let mut relative = None;
         let mut selected = None;
         if let Some(Some(score)) = scores.get(&tid) {
-            let rel = cr_percent_from_points(Some(*score), pp).ok_or(Fallback("mastery_paths score"))?;
+            let rel = cr_percent_from_points(Some(*score), pp).expect("Some points give Some");
             relative = Some(rel);
             for rid in cr_matching_range_ids(&rule_ranges, rel) {
                 chosen.extend(sets.iter().filter(|s| s.scoring_range_id == rid));

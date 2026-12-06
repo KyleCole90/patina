@@ -121,7 +121,7 @@ pub(crate) async fn add_item_action(
     if !allowed {
         return web_unauthorized_in(&call, wants_json(accept.as_deref()), course.id);
     }
-    let me = me.ok_or(Fallback("add_item without user"))?;
+    let me = me.expect("allowed requires me");
     let p = |k: &str| call.params.get(&format!("item[{k}]"));
     let kind = p("type").map(underscore);
     let kind = match kind.as_deref() {
@@ -399,7 +399,7 @@ pub(super) async fn added_tag_json(
     };
     let quiz_lti = tag.content_type_str() == "Assignment" && asg.is_some_and(|a| a.quiz_lti);
     let mut body = content_tag_as_json(&tag, quiz_lti)?;
-    let inner = body["content_tag"].as_object_mut().ok_or(Fallback("tag json"))?;
+    let inner = body["content_tag"].as_object_mut().expect("content_tag_as_json nests an object");
     let extra = json!({
         "publishable": item_publishable(Some(&tag), &data),
         "published": tag.active(),

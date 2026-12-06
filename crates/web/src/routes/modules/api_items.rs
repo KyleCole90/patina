@@ -149,7 +149,7 @@ pub(crate) async fn done_method_override(
                 progression_item_action(call, course, module_id, id, lang, ProgAction::MarkNotDone)
                     .await
             }
-            _ => Err(Fallback("POST .../done without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -1081,7 +1081,7 @@ pub(crate) async fn destroy_tag_db(
     }
 
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
-    let cm = mods.into_iter().next().ok_or(Fallback("tag module missing"))?;
+    let cm = mods.into_iter().next().ok_or(Fallback::NOT_FOUND)?;
     let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref()).map_err(crate::api::raised::stored_yaml)?;
     let before = reqs.len();
     reqs.retain(|r| r.id != tag.id);
@@ -1583,7 +1583,7 @@ async fn duplicate_action(
         return Ok(super::bad_request_msg(&call, "Item cannot be duplicated"));
     }
 
-    let me = me.ok_or(Fallback("duplicate without user"))?;
+    let me = me.expect("require_user returned without a login");
     let src_id = tag.content_id.ok_or(Fallback("duplicate tag content"))?;
     let plan = super::duplicate_content::plan(&call, &course, &mut perm, tag.content_type_str(), src_id, me, lang.as_deref())
         .await
@@ -1599,7 +1599,7 @@ async fn duplicate_action(
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("duplicate module row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let now = call.ctx.clock.now_naive();
     let dup = plan.run(&call, &course, me, now).await?;

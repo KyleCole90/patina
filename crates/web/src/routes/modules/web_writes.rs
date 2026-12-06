@@ -31,7 +31,7 @@ pub(crate) async fn module_method_override_action(
     match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
         Some("delete") => destroy_module_action(call, raw_course, raw_module, lang, accept).await,
         Some("put" | "patch") => update_module_action(call, raw_course, raw_module, lang, accept).await,
-        _ => Err(Fallback("POST /modules/:id without _method override")),
+        _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
     }
 }
 
@@ -48,7 +48,7 @@ pub(crate) async fn item_method_override_action(
             super::update_item::update_item_action(call, raw_course, raw_id, lang, accept).await
         }
         // write-safety: the write is in the other arm
-        _ => Err(Fallback("POST /modules/items/:id without _method override")),
+        _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
     }
 }
 
@@ -620,7 +620,7 @@ fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
     if head.is_empty() || head == "-" || head == "+" {
         return Ok(0.0);
     }
-    head.parse().map_err(|_| Fallback("context_modules#update min_score format"))
+    Ok(head.parse().expect("an optional sign, digits and one inner dot parse as f64"))
 }
 
 /// `PUT /courses/:course_id/modules/:id` (`ContextModulesController#update`)

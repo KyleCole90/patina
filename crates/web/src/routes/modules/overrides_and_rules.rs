@@ -303,7 +303,7 @@ async fn overrides_index_action(
     let visible_users: HashSet<i64> = if all_student_ids.is_empty() {
         HashSet::new()
     } else {
-        let uid = me.ok_or(Fallback("no user"))?;
+        let uid = me.expect("require_user returned without a login");
         if mdb::user_has_section_limited_enrollment(pool, course.id, uid).await? {
             return Err(Fallback("module_assignment_overrides limited section visibility"));
         }
@@ -505,7 +505,7 @@ async fn overrides_bulk_update_action(
 
         if let Some(id_val) = ov.get("id").filter(|v| param_present(v)) {
             let oid = parse_id(
-                &param_as_str(id_val).ok_or(Fallback("non-scalar override id"))?,
+                &param_as_str(id_val).expect("the update_ids loop checked every id"),
                 "non-numeric override id",
             )?;
             let Some((_, cur_set_type, cur_set_id, cur_title)) =

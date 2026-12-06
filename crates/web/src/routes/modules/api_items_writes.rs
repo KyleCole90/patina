@@ -711,7 +711,7 @@ pub(super) async fn update_action(
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    let me_id = me.ok_or(Fallback("module_items_api update no user"))?;
+    let me_id = me.expect("require_user returned without a login");
 
     let Some(raw_mi) = call.params.value("module_item") else {
         return Ok(bad_request_msg(&call, "missing module item parameter"));

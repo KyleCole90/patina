@@ -800,7 +800,7 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
             now,
         )
         .await
-        .map_err(|_| Fallback("batch_update progress create"))?;
+        .map_err(crate::api::raised::db_err)?;
 
         let opts = canvas_jobs::ruby::RubyOptions {
             priority: canvas_jobs::queue::priority::HIGH,
