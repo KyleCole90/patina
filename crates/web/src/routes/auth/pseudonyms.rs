@@ -477,9 +477,6 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
 
     // `Pseudonym`'s before_validation callbacks abort on their first error;
     // its validations then collect every error (`render json: @pseudonym.errors`)
-    if !unique_id.is_ascii() {
-        return Err(Fallback("non-ASCII unique_id normalization"));
-    }
     let Some(unique_id_normalized) = normalize_unique_id_ascii(&unique_id) else {
         return Err(Fallback("non-ASCII unique_id normalization"));
     };
@@ -842,10 +839,8 @@ async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id:
     }
 
     // before_validation aborts, then every validation error (see create)
-    if !new_unique_id.is_ascii() {
-        return Err(Fallback("non-ASCII unique_id normalization"));
-    }
-    let Some(new_norm) = normalize_unique_id_ascii(&new_unique_id) else {
+    let Some(new_norm)
+ = normalize_unique_id_ascii(&new_unique_id) else {
         return Err(Fallback("non-ASCII unique_id normalization"));
     };
     let legacy_filter = cur_ap_type

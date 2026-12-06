@@ -558,7 +558,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
             Some("warning") => "warning",
             Some("info") => "info",
             Some("success") => "notice",
-            _ => return Err(Fallback("login notice type")),
+            _ => unreachable!("flash_notices only carry these four types"),
         };
         let (key, text) = match n.get("content") {
             Some(Value::String(t)) => (key, t.clone()),
@@ -568,9 +568,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
             },
             _ => return Err(Fallback("login notice content")),
         };
-        if flash_now.iter().any(|(k, _): &(&str, String)| *k == key) {
-            return Err(Fallback("login notice repeated"));
-        }
         flash_now.push((key, text));
     }
     let page = Page {
@@ -783,10 +780,7 @@ pub(crate) async fn render_login_error(
     now_ts: i64,
     message: &str,
 ) -> Outcome {
-    if !can_render_login_error(ctx, parts, root_row, canvas_ap).await? {
-        return Err(Fallback("HTML login error page"));
-    }
-    let Some(root_row) = root_row else {
+    let (true, Some(root_row)) = (can_render_login_error(ctx, parts, root_row, canvas_ap).await?, root_row) else {
         return Err(Fallback("HTML login error page"));
     };
     let pool = ctx.app.db.default_pool();

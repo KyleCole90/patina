@@ -107,7 +107,7 @@ pub async fn method_override(State(app): State<AppState>, Path((a, id)): Path<(S
         let action = match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put" | "patch") => Action::Start,
             Some("delete") => Action::Stop,
-            _ => return Err(Fallback("POST debugging without _method")),
+            _ => return Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         };
         run(call, a, id, action, json_format).await
     })
@@ -131,14 +131,14 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
     if account.parent_account_id.is_some() {
         return Err(Fallback("debugging on a sub-account"));
     }
-    let user_id = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("debugging without a login"))?;
+    let user_id = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback::LOGIN_REQUIRED)?;
     let granted = super::eval_policy(&call.ctx, &[user_id], &[account.id], |p| {
         p.grants(p.account(AccountId(account.id)), Some(UserId(user_id)), "manage_account_settings")
     })
     .await?;
     if !granted {
         if !json_format {
-            return Err(Fallback("debugging unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account.id, None)));
         }
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,

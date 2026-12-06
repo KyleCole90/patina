@@ -326,7 +326,10 @@ async fn index_page(
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account.id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
-        return Err(Fallback("auth_providers unauthorized"));
+        return Err(match req.ctx.login {
+            None => Fallback::LOGIN_REQUIRED,
+            Some(_) => Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Account", account.id, None) }),
+        });
     }
 
     let pool = req.ctx.app.db.default_pool();

@@ -99,7 +99,7 @@ pub async fn method_override(
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("delete") => destroy_action(call, user_id, id).await,
             Some("put") => update_action(call, user_id, id).await,
-            _ => Err(Fallback("tokens POST without a method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await

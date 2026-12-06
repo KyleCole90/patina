@@ -172,7 +172,7 @@ async fn resolve_entity_id_and_hosts(
     let root_id = ctx.domain_root_account.id;
     let acct = db::find_account(pool, root_id)
         .await
-        .map_err(|_| Fallback("saml find_account"))?;
+        .map_err(crate::api::raised::db_err)?;
     let default_host = header_str(headers, "x-canvas-test-host")
         .filter(|s| !s.is_empty())
         .unwrap_or("localhost")
@@ -231,7 +231,7 @@ pub async fn metadata(State(app): State<AppState>, req: Request) -> Response {
         let pool = ctx.app.db.default_pool();
         let aps = db::list_active_auth_providers(pool, ctx.domain_root_account.id)
             .await
-            .map_err(|_| Fallback("saml list providers"))?;
+            .map_err(crate::api::raised::db_err)?;
         let saml_aps: Vec<&AuthProviderRow> = aps.iter().filter(|a| a.auth_type.as_deref() == Some("saml")).collect();
         if saml_aps.iter().any(|a| ap_has_federated_attributes(&a.settings)) {
             return Err(Fallback("saml metadata federated_attributes"));
@@ -323,7 +323,7 @@ pub async fn new_inner(
     let pool = ctx.app.db.default_pool();
     let aps = db::list_active_auth_providers(pool, ctx.domain_root_account.id)
         .await
-        .map_err(|_| Fallback("saml list providers"))?;
+        .map_err(crate::api::raised::db_err)?;
     let saml_aps: Vec<&AuthProviderRow> = aps.iter().filter(|a| a.auth_type.as_deref() == Some("saml")).collect();
     let selector = path_id.or_else(|| params.get("entityID").map(str::to_string));
     let aac = match selector.as_deref() {

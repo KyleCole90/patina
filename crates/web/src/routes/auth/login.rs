@@ -248,7 +248,7 @@ pub async fn logout_post(State(app): State<AppState>, req: Request) -> Response 
         {
             logout_destroy_action(ctx, parts, params, origin).await
         } else {
-            Err(Fallback("POST /logout without _method=delete"))
+            Err(Fallback::method_override_or_no_route(params.get("_method")))
         }
     })
     .await

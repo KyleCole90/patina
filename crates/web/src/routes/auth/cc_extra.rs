@@ -100,11 +100,11 @@ async fn index_web_action(call: Call, json_fmt: bool, xhr: bool) -> Outcome {
         Err(res) => return res,
     };
     let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) else {
-        return Err(Fallback("communication_channels web index missing user_id 404"));
+        return Err(Fallback::NOT_FOUND);
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(target_user_id) = resolve_user_id(pool, raw_uid, actor_id).await? else {
-        return Err(Fallback("communication_channels web index user not found 404"));
+        return Err(Fallback::NOT_FOUND);
     };
     let allowed = eval_policy(&call.ctx, &[actor_id, target_user_id], &[], |p| {
         p.facts
@@ -267,10 +267,11 @@ async fn delete_push_token_action(call: Call) -> Outcome {
     else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(push_token) = call.params.get("push_token") else {
-        // Rails calls `nil.downcase` -> 500
-        return Err(Fallback("delete_push_token missing push_token"));
+    let push_token = match call.params.value("push_token") {
+        None | Some(api::Param::Null) => return Err(Fallback::nil_method("downcase")),
+        Some(_) => call.params.get("push_token").ok_or(Fallback("delete_push_token non-string push_token"))?,
     };
+
     if cdb::user_has_notification_endpoint(pool, actor_id, push_token)
         .await
         .map_err(crate::api::raised::db_err)?
@@ -476,7 +477,7 @@ async fn bulk_report_action(
         },
     )
     .await
-    .map_err(|_| Fallback("db bulk comm channels query"))?;
+    .map_err(crate::api::raised::db_err)?;
 
     let headers: Vec<&str> = match kind {
         BulkKind::Bounced => vec![

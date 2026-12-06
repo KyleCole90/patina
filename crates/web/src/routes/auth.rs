@@ -354,7 +354,7 @@ pub async fn resolve_user_id(
     };
     let user = db::find_active_user(pool, id)
         .await
-        .map_err(|_| Fallback("db error"))?;
+        .map_err(crate::api::raised::db_err)?;
     Ok(user.map(|u| u.id))
 }
 
@@ -376,7 +376,7 @@ pub async fn resolve_account(
     };
     let acct = db::find_account(pool, id)
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .filter(|a| a.workflow_state != "deleted");
     if acct.is_none() {
         return not_found(ctx);
@@ -408,10 +408,10 @@ pub async fn eval_policy<T>(
     };
     let facts = load(pool, &scope)
         .await
-        .map_err(|_| Fallback("policy load error"))?;
+        .map_err(crate::api::raised::db_err)?;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await
-        .map_err(|_| Fallback("db error"))?
+        .map_err(crate::api::raised::db_err)?
         .map(|a| a.id);
     let flag_env = FlagEnv {
         pool,
@@ -428,7 +428,7 @@ pub async fn eval_policy<T>(
             ask(&p)
         })
         .await
-        .map_err(|_| Fallback("policy flags error"))
+        .map_err(crate::api::raised::db_err)
 }
 
 /// Format NaiveDateTime (UTC) in Rails API ISO-8601 format (`%Y-%m-%dT%H:%M:%SZ`).

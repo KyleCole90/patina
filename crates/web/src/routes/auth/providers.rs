@@ -32,6 +32,7 @@ use super::{
 use crate::AppState;
 use crate::api::params::{Param, Params};
 use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 use crate::redirect;
 
 pub const VALID_AUTH_TYPES: &[&str] = &[
@@ -1500,7 +1501,7 @@ pub async fn web_post_member(
         match method.as_deref() {
             Some("delete") => destroy_action(call, account_id_raw, id_raw, false).await,
             Some("put") | Some("patch") => update_action(call, account_id_raw, id_raw, false).await,
-            _ => Err(Fallback("unsupported _method on auth_provider member")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -1518,7 +1519,7 @@ pub async fn web_post_sso_settings(
             .map(|m| m.to_ascii_lowercase());
         match method.as_deref() {
             Some("put") | Some("patch") => update_sso_settings_action(call, account_id_raw, false).await,
-            _ => Err(Fallback("unsupported _method on sso_settings")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -2132,6 +2133,12 @@ pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): P
         // `require_root_account_management`; its HTML refusals are pages
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {
+                if call.ctx.login.is_none() {
+                    return Err(Fallback::LOGIN_REQUIRED);
+                }
+                if account.parent_account_id.is_none() {
+                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
+                }
                 return Err(Fallback("test_ldap_connections refused HTML"));
             }
             return Ok(resp);
@@ -2235,7 +2242,7 @@ async fn restore_action(
     let pool = call.ctx.app.db.default_pool();
     let ap_opt = canvas_db::auth_admin_rows::find_auth_provider_any_state(pool, account.id, ap_id)
         .await
-        .map_err(|_| Fallback("auth_provider restore db"))?;
+        .map_err(crate::api::raised::db_err)?;
     let Some(ap) = ap_opt else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -2294,7 +2301,7 @@ async fn refresh_metadata_action(
     let pool = call.ctx.app.db.default_pool();
     let aps = db::list_active_auth_providers(pool, account.id)
         .await
-        .map_err(|_| Fallback("refresh_metadata db"))?;
+        .map_err(crate::api::raised::db_err)?;
     let Some(ap) = aps.into_iter().find(|a| a.id == ap_id) else {
         return Ok(call.enc.render(
             StatusCode::NOT_FOUND,
@@ -2347,6 +2354,12 @@ pub async fn test_ldap_binds(
         };
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {
+                if call.ctx.login.is_none() {
+                    return Err(Fallback::LOGIN_REQUIRED);
+                }
+                if account.parent_account_id.is_none() {
+                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
+                }
                 return Err(Fallback("test_ldap_binds refused HTML"));
             }
             return Ok(resp);
@@ -2406,6 +2419,12 @@ pub async fn test_ldap_searches(
         };
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {
+                if call.ctx.login.is_none() {
+                    return Err(Fallback::LOGIN_REQUIRED);
+                }
+                if account.parent_account_id.is_none() {
+                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
+                }
                 return Err(Fallback("test_ldap_searches refused HTML"));
             }
             return Ok(resp);
@@ -2471,6 +2490,12 @@ pub async fn test_ldap_logins(
         };
         if let Some(resp) = check_root_account_management(&call, &account, true).await? {
             if !wants_json {
+                if call.ctx.login.is_none() {
+                    return Err(Fallback::LOGIN_REQUIRED);
+                }
+                if account.parent_account_id.is_none() {
+                    return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
+                }
                 return Err(Fallback("test_ldap_logins refused HTML"));
             }
             return Ok(resp);
