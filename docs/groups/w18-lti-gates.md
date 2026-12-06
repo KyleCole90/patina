@@ -30,6 +30,9 @@ most through the `lti/gates.rs` macro table.
   - Removed `lti_apps::account_lti_registrations_list` and
     `lti_rows::lti_registrations_visible`, which `registrations::list`
     replaces.
+- `046483320a8` lti_apps: `launch_definitions` no longer asks an Account
+  for `participate_as_student` (no Account policy defines it, so the gate
+  build panicked); lti_app_api_spec now passes in both modes.
 - `c818a9f75e1` `rust/scripts/lti-gates/`: gate 1 (`run.sh
   rl,dep,ccw,reg`, 113 cases, both sides seeded by `setup.rb`).
 
