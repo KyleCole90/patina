@@ -645,14 +645,11 @@ async fn web_create_assignment_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let cmeta = store::course_write_meta(pool, course.id).await?;
     // `set_time_zone`: Time.zone is the user's zone, else the root account's default
     // (the course's own time zone does not enter a create); `time_zone_edited`,
     // the attribute casts, `infer_times` and `infer_all_day` read it
     let (zone, zone_name) = super::assignment_zone(&call).await?;
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("assignments#create web grading periods"));
-    }
+    // `assignments#create` runs no `SubmittablesGradingPeriodProtection` check
     // no broadcast: the web create saves unpublished, so `should_dispatch_assignment_created?`
     // is false, and new overrides notify only 3 hours after the assignment's creation
     let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;

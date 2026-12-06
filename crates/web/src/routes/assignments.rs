@@ -13,6 +13,7 @@ pub(crate) mod checkpoints;
 mod checkpoint_dates;
 mod date_details;
 mod duplicate;
+mod grading_periods;
 mod group_web;
 mod groups_api;
 mod index_page;

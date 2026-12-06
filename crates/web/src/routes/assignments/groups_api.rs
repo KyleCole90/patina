@@ -487,36 +487,11 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     };
     let weight_changed = existing.group_weight != Some(new_weight);
 
-    let cmeta = store::course_write_meta(pool, course.id).await?;
     // `can_update_assignment_group?`: account members may; others not when a
     // published assignment of the group is in a closed grading period
-    if (weight_changed || rules_changed) && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
-        let mut chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-        // `account_users_for`: the root chain includes Site Admin
-        if let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await? {
-            chain_ids.push(sa.id);
-        }
-        let Some(uid) = me else {
-            return Err(Fallback("assignment_group update closed grading period check"));
-        };
-        // `return true if @context.account_membership_allows(@current_user)`
-        let member = store::user_has_account_membership(pool, uid, &chain_ids).await?;
-        let published: Vec<i64> = adb::course_active_assignments(pool, course.id)
-            .await?
-            .into_iter()
-            .filter(|a| a.assignment_group_id == Some(group_id) && a.workflow_state == "published")
-            .map(|a| a.id)
-            .collect();
-        let closed = adb::assignment_group_in_closed_grading_period_ids(
-            pool,
-            course.id,
-            cmeta.enrollment_term_id.unwrap_or(0),
-            &published,
-            now,
-        )
-        .await?;
-        if !member && !closed.is_empty() {
+    if weight_changed || rules_changed {
+        let cmeta = store::course_write_meta(pool, course.id).await?;
+        if super::grading_periods::group_locked_for(pool, (course.id, course.account_id, cmeta.enrollment_term_id), group_id, me, now).await? {
             return Ok(unauthorized(&call));
         }
     }
@@ -669,8 +644,11 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
     let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
-    if active_count > 0 && !is_account_admin && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("assignment_group destroy closed grading period check"));
+    // the `:delete` grant's `account_membership_allows || !any_assignment_in_closed_grading_period?`
+    if !is_account_admin
+        && super::grading_periods::group_locked_for(pool, (course.id, course.account_id, cmeta.enrollment_term_id), group_id, me, now).await?
+    {
+        return Ok(unauthorized(&call));
     }
 
     let mut needs_recompute = false;
@@ -817,10 +795,14 @@ async fn reorder_assignments_action(
         .collect();
     let moving_across_groups = !moved_ids.is_empty();
 
-    if moving_across_groups {
-        if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-            return Err(Fallback("reorder_assignments across groups with grading periods"));
-        }
+    if moving_across_groups
+        && super::grading_periods::moves_locked_for(pool, (course.id, course.account_id, cmeta.enrollment_term_id), moved_ids.clone(), me, now)
+            .await?
+    {
+        return Ok(call.enc.render(
+            StatusCode::UNAUTHORIZED,
+            json!({ "message": "Cannot move assignments due to closed grading periods" }),
+        ));
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 

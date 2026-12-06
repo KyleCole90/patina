@@ -380,10 +380,7 @@ async fn web_update_action(
     }
 
     let now = call.ctx.clock.now_naive();
-    let cmeta = store::course_write_meta(pool, course.id).await?;
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("assignment_groups#update web grading periods"));
-    }
+    // `assignment_groups#update` has no `can_update_assignment_group?` check
 
     let name_owned: String = if let Some(v) = gp.get("name") {
         let raw = v.text().unwrap_or("").trim();
@@ -494,8 +491,11 @@ async fn web_destroy_action(
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
     let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
-    if active_count > 0 && !is_account_admin && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("assignment_group destroy web closed grading period check"));
+    // the `:delete` grant's `account_membership_allows || !any_assignment_in_closed_grading_period?`
+    if !is_account_admin
+        && super::grading_periods::group_locked_for(pool, (course.id, course.account_id, cmeta.enrollment_term_id), group_id, me, now).await?
+    {
+        return Ok(unauthorized(&call));
     }
 
     let mut needs_recompute = false;

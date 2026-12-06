@@ -1113,13 +1113,16 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (can_create, horizon_flag, can_set_scheme, can_manage_sis) = perm
+    let (can_create, horizon_flag, can_set_scheme, can_manage_sis, account_admin) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let can = p.grants(c, me.map(UserId), "manage_assignments_add");
             let hz = p.feature_enabled(AccountId(course.account_id), "horizon_course");
             let sis = p.grants(c, me.map(UserId), "manage_sis");
-            (can, hz, p.grants(c, me.map(UserId), "set_grading_scheme"), sis)
+            let admin = me.is_some_and(|u| {
+                crate::routes::speedgrader::common::course_account_membership_allows(p, c, UserId(u), None)
+            });
+            (can, hz, p.grants(c, me.map(UserId), "set_grading_scheme"), sis, admin)
         })
         .await?;
     if !can_create {
@@ -1181,8 +1184,12 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let new_sis_source_id = sis.as_ref().and_then(|s| s.sis_source_id.clone().flatten());
     let new_integration_id = sis.as_ref().and_then(|s| s.integration_id.clone().flatten());
 
-    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+    let grading_periods = store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?;
+    if grading_periods && !matches!(caller, CreateCaller::Rest) {
         return Err(Fallback("assignment create grading periods"));
+    }
+    if let Some(res) = super::grading_periods::allow_create(&call, course.id, ap, grading_periods, account_admin, &zone, now).await? {
+        return Ok(res);
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
@@ -1849,6 +1856,13 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             if let Some(url) = obj.get("html_url").and_then(Value::as_str).map(|u| format!("{u}/submissions?zip=1")) {
                 obj.insert("submissions_download_url".into(), json!(url));
             }
+        }
+    }
+    if grading_periods && !account_admin {
+        // `assignment_editable_fields_valid?` asked `in_closed_grading_period?`
+        // before the save made any submissions, and the answer is memoized
+        if let Some(obj) = body.as_object_mut().filter(|o| o.contains_key("in_closed_grading_period")) {
+            obj.insert("in_closed_grading_period".into(), json!(false));
         }
     }
     Ok(call.enc.render(StatusCode::CREATED, body))
