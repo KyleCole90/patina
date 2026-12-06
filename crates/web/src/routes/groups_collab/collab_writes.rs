@@ -8,7 +8,6 @@ use canvas_db::groups_collab_store::{self as gdb, CollaborationFullRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
 use serde_json::{Map, Value, json};
-use yaml_rust2::{Yaml, YamlLoader};
 
 use super::collab_conf::check_collaborations_configured;
 use super::{ContextObj, Outcome, api_prologue, find_course, find_group, local_id, proxy_with_reason, viewer_id};
@@ -235,12 +234,7 @@ async fn destroy_action(
 /// `serialize :data`: Rails stores a YAML scalar (Google Docs writes a JSON string).
 fn data_json(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(raw) = raw else { return Ok(Value::Null) };
-    let docs = YamlLoader::load_from_str(raw).map_err(|_| Fallback("collaboration data YAML"))?;
-    match docs.first() {
-        None | Some(Yaml::Null) => Ok(Value::Null),
-        Some(Yaml::String(s)) => Ok(json!(s)),
-        Some(_) => Err(Fallback("collaboration data YAML")),
-    }
+    crate::api::raised::yaml_as_json(&crate::api::raised::yaml(raw)?)
 }
 
 /// `Collaboration#as_json` (every column except `serialization_excludes` `uuid` and the STI `type`).

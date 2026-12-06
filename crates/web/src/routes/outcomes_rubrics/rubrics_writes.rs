@@ -719,6 +719,9 @@ enum Norm {
     Str(String),
     Arr(Vec<Norm>),
     Map(std::collections::BTreeMap<String, Norm>),
+    /// A symbol, date, time or object: the generated side has none, so it
+    /// only ever equals itself.
+    Other(Yaml),
 }
 
 fn is_blank(v: &Yaml) -> bool {
@@ -744,10 +747,7 @@ fn normalize_criteria(v: &Yaml) -> Result<Norm, Fallback> {
         Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => {
             let mut m = std::collections::BTreeMap::new();
             for (k, val) in h {
-                let key = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    _ => return Err(Fallback("rubric data non-string key")),
-                };
+                let key = crate::api::raised::yaml_key(k)?;
                 if is_blank(val) {
                     continue;
                 }
@@ -762,7 +762,8 @@ fn normalize_criteria(v: &Yaml) -> Result<Norm, Fallback> {
             }
             Norm::Map(m)
         }
-        _ => return Err(Fallback("rubric data YAML value")),
+        Yaml::BigDecimal(_) => v.as_f64().map_or_else(|| Norm::Other(v.clone()), Norm::Num),
+        other => Norm::Other(other.clone()),
     })
 }
 

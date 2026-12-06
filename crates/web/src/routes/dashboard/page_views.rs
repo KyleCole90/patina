@@ -932,38 +932,6 @@ async fn load_observed_users(
     })
 }
 
-fn yaml_to_json_any(val: &Yaml) -> Result<Value, Fallback> {
-    match val {
-        Yaml::Nil => Ok(Value::Null),
-        Yaml::Bool(b) => Ok(Value::Bool(*b)),
-        Yaml::Int(n) => Ok(Value::Number((*n).into())),
-        Yaml::Float(f) => Ok(serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null)),
-        Yaml::Str(s) | Yaml::Symbol(s) => Ok(Value::String(s.clone())),
-        Yaml::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(yaml_to_json_any(item)?);
-            }
-            Ok(Value::Array(out))
-        }
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut map = Map::new();
-            for (k, v) in entries {
-                let ks = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("non-string yaml map key")),
-                };
-                map.insert(ks, yaml_to_json_any(v)?);
-            }
-            Ok(Value::Object(map))
-        }
-        _ => Err(Fallback("unsupported yaml value in pref")),
-    }
-}
-
 /// `get_preference(key)`: the inline value, or the `user_preference_values` row when inline is `:external`.
 async fn read_pref_yaml(
     pool: &canvas_db::PgPool,
@@ -995,7 +963,7 @@ async fn read_pref_json_value(
     prefs: &[(Yaml, Yaml)],
     key: &str,
 ) -> Result<Option<Value>, Fallback> {
-    read_pref_yaml(pool, user_id, prefs, key).await?.map(|v| yaml_to_json_any(&v)).transpose()
+    read_pref_yaml(pool, user_id, prefs, key).await?.map(|v| crate::api::raised::yaml_json(&v)).transpose()
 }
 
 fn default_educator_layout() -> Value {
@@ -1347,7 +1315,7 @@ async fn fetch_courses_with_grades(
             let scheme = if settings.truthy("grading_standard_enabled") && row.grading_standard_id.is_some() {
                 if let Some(raw_gs) = row.grading_standard_data.as_deref() {
                     let parsed = crate::api::raised::yaml(raw_gs)?;
-                    yaml_to_json_any(&parsed)?
+                    crate::api::raised::yaml_json(&parsed)?
                 } else {
                     json!("percentage")
                 }

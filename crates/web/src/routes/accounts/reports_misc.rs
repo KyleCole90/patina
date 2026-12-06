@@ -1287,8 +1287,7 @@ fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Val
         None | Some("") => json!({}),
         Some(text) => match crate::api::raised::yaml(text)? {
             YVal::Nil => json!({}),
-            v @ (YVal::Hash(_) | YVal::HashWithIndifferentAccess(_)) => preference_json(&v)?,
-            _ => return Err(Fallback("remove_user user json preferences")),
+            v => crate::api::raised::yaml_as_json(&v)?,
         },
     };
     let avatar_state = match u.avatar_state.as_deref() {
@@ -1335,31 +1334,6 @@ fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Val
         "merged_into_user_id": u.merged_into_user_id,
         "instructure_identity_id": u.instructure_identity_id,
     }))
-}
-
-/// A preferences value's `as_json`: UTC times at second precision (Canvas's
-/// JSON time precision), anything else as the accounts YAML-to-JSON does.
-fn preference_json(v: &YVal) -> Result<Value, Fallback> {
-    Ok(match v {
-        YVal::Time(t) | YVal::DateTime(t) if t.utc || t.utc_offset == 0 => Value::String(format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year, t.month, t.day, t.hour, t.min, t.sec
-        )),
-        YVal::Array(items) => Value::Array(items.iter().map(preference_json).collect::<Result<_, _>>()?),
-        YVal::Hash(entries) | YVal::HashWithIndifferentAccess(entries) => {
-            let mut map = Map::new();
-            for (k, val) in entries {
-                let key = match k {
-                    YVal::Str(s) | YVal::Symbol(s) => s.clone(),
-                    YVal::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("remove_user user json preferences key")),
-                };
-                map.insert(key, preference_json(val)?);
-            }
-            Value::Object(map)
-        }
-        other => super::web_update::yaml_to_json(other)?,
-    })
 }
 
 /// `flash[key] = msg` written into the session cookie on an API answer.

@@ -3,7 +3,6 @@
 use axum::extract::{Request, State};
 use axum::response::Response;
 use canvas_db::eportfolios as store;
-use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, json};
 
 use super::{Env, EportfolioRow};
@@ -43,9 +42,6 @@ async fn load(call: &Call) -> Result<View, Fallback> {
     if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
         return Err(Fallback("eportfolio deprecation notice flag"));
     }
-    if !canvas_db::inbox_store::request_zone_is_utc(e.pool, me, call.ctx.domain_root_account.id).await? {
-        return Err(Fallback("eportfolios user_index non-UTC time zone"));
-    }
     let facts = e.load_facts(&[me]).await?;
     // `tab_enabled?(UserProfile::TAB_EPORTFOLIOS)`
     if !e.eportfolios_enabled(&facts, me) {
@@ -65,17 +61,12 @@ async fn load(call: &Call) -> Result<View, Fallback> {
     Ok(View { portfolios, can_create })
 }
 
-/// `datetime_string(t)` in UTC: `Nov 28 at 7:37am`, the year when it isn't this one.
-pub(super) fn datetime_string(t: NaiveDateTime, now: NaiveDateTime) -> String {
-    let date = if t.year() == now.year() { t.format("%b %-d").to_string() } else { t.format("%b %-d, %Y").to_string() };
-    let time = if t.minute() == 0 { t.format("%-l%P").to_string() } else { t.format("%-l:%M%P").to_string() };
-    format!("{date} at {}", time.trim())
-}
-
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     let shell = Shell::load(req).await?;
     let pool = req.ctx.app.db.default_pool();
-    let now = req.ctx.clock.now_naive();
+    // `datetime_string` prints in `Time.zone`
+    let zone = crate::time_parse::request_zone(&req.ctx).await?;
+    let now = zone.utc_to_local(req.ctx.clock.now_naive());
     let mut env = Map::new();
     insert_rce_js_env(
         &mut env,
@@ -132,7 +123,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
             );
             let updated_span = format!(
                 "<span class=\"updated_at\">{}</span>",
-                h(&crate::i18n::datetime_string_event(l, p.updated_at, now))
+                h(&crate::i18n::datetime_string_event(l, zone.utc_to_local(p.updated_at), now))
             );
             let updated_text = crate::i18n::t(
                 l,

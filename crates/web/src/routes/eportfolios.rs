@@ -20,7 +20,6 @@ use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{Map, Value, json};
-use yaml_rust2::{Yaml, YamlLoader};
 
 use super::ported;
 
@@ -2062,45 +2061,7 @@ fn decode_entry_content(raw: Option<&str>) -> Result<Value, Fallback> {
     if !s.starts_with("---") {
         return Ok(Value::String(s.to_string()));
     }
-    let docs = YamlLoader::load_from_str(s).map_err(|_| Fallback("unparseable content YAML"))?;
-    let Some(doc) = docs.into_iter().next() else {
-        return Ok(Value::Null);
-    };
-    yaml_to_json(doc)
-}
-
-fn yaml_to_json(y: Yaml) -> Result<Value, Fallback> {
-    match y {
-        Yaml::Null => Ok(Value::Null),
-        Yaml::Boolean(b) => Ok(Value::Bool(b)),
-        Yaml::Integer(n) => Ok(json!(n)),
-        Yaml::Real(s) => s
-            .parse::<f64>()
-            .ok()
-            .and_then(serde_json::Number::from_f64)
-            .map(Value::Number)
-            .ok_or(Fallback("YAML float")),
-        Yaml::String(s) => Ok(Value::String(s)),
-        Yaml::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json(item)?);
-            }
-            Ok(Value::Array(out))
-        }
-        Yaml::Hash(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                let key = match k {
-                    Yaml::String(s) => s.strip_prefix(':').unwrap_or(&s).to_string(),
-                    _ => return Err(Fallback("non-string YAML hash key")),
-                };
-                out.insert(key, yaml_to_json(v)?);
-            }
-            Ok(Value::Object(out))
-        }
-        _ => Err(Fallback("unsupported YAML node")),
-    }
+    crate::api::raised::yaml_as_json(&crate::api::raised::yaml(s)?)
 }
 
 /// `name.to_url.presence || CanvasSlug.generate` (`infer_unique_slug`).

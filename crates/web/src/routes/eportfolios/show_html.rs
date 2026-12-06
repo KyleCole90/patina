@@ -1265,40 +1265,39 @@ fn ruby_inspect_str(s: &str) -> Option<String> {
 
 /// `content_sections` and the textarea's `content.to_s` (Ruby 3.4 `inspect`).
 fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback> {
-    use yaml_rust2::{Yaml, YamlLoader};
+    use canvas_core::yaml::Value as Yaml;
     let Some(raw) = raw else { return Ok((vec![], String::new())) };
     if !raw.starts_with("---") {
         return Ok((vec![Section::Text(raw.to_string())], raw.to_string()));
     }
-    let docs = YamlLoader::load_from_str(raw).map_err(|_| Fallback("unparseable content YAML"))?;
-    match docs.into_iter().next() {
-        None | Some(Yaml::Null) => Ok((vec![], String::new())),
-        Some(Yaml::String(t)) => Ok((vec![Section::Text(t.clone())], t)),
-        Some(Yaml::Array(items)) => {
+    match crate::api::raised::yaml(raw)? {
+        Yaml::Nil => Ok((vec![], String::new())),
+        Yaml::Str(t) => Ok((vec![Section::Text(t.clone())], t)),
+        Yaml::Array(items) => {
             let mut sections = Vec::with_capacity(items.len());
             let mut inspected = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    Yaml::String(t) => {
+                    Yaml::Str(t) => {
                         inspected.push(ruby_inspect_str(&t).ok_or(Fallback("eportfolio page section HTML"))?);
                         sections.push(Section::Text(t));
                     }
-                    Yaml::Hash(map) => {
+                    Yaml::Hash(map) | Yaml::HashWithIndifferentAccess(map) => {
                         let mut fields: Vec<(String, Option<String>)> = Vec::new();
                         let mut parts = Vec::new();
                         for (k, v) in map {
-                            let Yaml::String(k) = k else { return Err(Fallback("eportfolio page section HTML")) };
-                            let (name, sym) = match k.strip_prefix(':') {
-                                Some(n) => (n.to_string(), true),
-                                None => (k.clone(), false),
+                            let (name, sym) = match k {
+                                Yaml::Symbol(n) => (n, true),
+                                Yaml::Str(k) => (k, false),
+                                _ => return Err(Fallback("eportfolio page section HTML")),
                             };
                             let (val, shown) = match &v {
-                                Yaml::String(t) => {
+                                Yaml::Str(t) => {
                                     (Some(t.clone()), ruby_inspect_str(t).ok_or(Fallback("eportfolio page section HTML"))?)
                                 }
                                 // `parse_content` stores `submission_id.to_i`
-                                Yaml::Integer(i) => (Some(i.to_string()), i.to_string()),
-                                Yaml::Null => (None, "nil".to_string()),
+                                Yaml::Int(i) => (Some(i.to_string()), i.to_string()),
+                                Yaml::Nil => (None, "nil".to_string()),
                                 _ => return Err(Fallback("eportfolio page section HTML")),
                             };
                             if sym {
