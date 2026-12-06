@@ -123,7 +123,7 @@ pub async fn method_override(
         match method.as_deref() {
             Some("put" | "patch") => update_action(call, course, asg, id, lang).await,
             Some("delete") => destroy_action(call, course, asg, id, lang).await,
-            _ => Err(Fallback("POST assignment_override without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -1534,20 +1534,10 @@ async fn update_action(
     };
     // with graded work the recompute changes scores: port it only where Rails'
     // `update_grades` (only_visible_to_overrides) holds and runs inline (test mode)
-    let inline_grades = if test_inline.is_none() && needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
-        if !(call.ctx.app.test_mode && asg.only_visible_to_overrides) {
-            return Err(Fallback("override update graded submissions score recomputation"));
-        }
-        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
-            return Err(Fallback("override update test_mode sync SLM edge case"));
-        }
-        Some(
-            perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
-                .await?,
-        )
-    } else {
-        None
-    };
+    // `test_inline` is None outside test mode, where that recompute is a delayed job
+    if test_inline.is_none() && needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("override update graded submissions score recomputation"));
+    }
 
     let (all_day, all_day_date) = if parsed.due_at_overridden {
         let (ad, add) = parsed.all_day(
@@ -1622,16 +1612,6 @@ async fn update_action(
             )
             .await?;
         }
-    } else if let Some(deprioritize) = inline_grades {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(
-            pool,
-            course.id,
-            course.root_account_id,
-            &[asg_id],
-            deprioritize,
-            now,
-        )
-        .await?;
     } else if needs_slm {
         super::enqueue_slm_recompute(
             pool,
@@ -2341,8 +2321,9 @@ async fn prepare_sync_object_overrides_inner(
     let mut seen_existing_ids: HashSet<i64> = HashSet::new();
 
     for item in &items {
+        // the loop above refused any item that isn't a hash
         let Param::Hash(h) = item else {
-            return Err(Fallback("sync_overrides non-hash item"));
+            continue;
         };
         let req_id = h
             .get("id")

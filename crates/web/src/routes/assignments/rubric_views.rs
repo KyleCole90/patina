@@ -446,7 +446,7 @@ pub(super) async fn render_active_rubric_html(
 
     env_tpl
         .get_template("rubric_full.html")
-        .map_err(|_| Fallback("rubric_full template"))?
+        .expect("registered in templates()")
         .render(context! {
             rubric_id => ar.rubric.id,
             rubric_title => rubric_title,
@@ -503,7 +503,7 @@ pub(super) fn render_rubric_dialog_response(
     let rubric_dialog_html = if p.can_update {
         env_tpl
             .get_template("rubric_dialog.html")
-            .map_err(|_| Fallback("rubric_dialog template"))?
+            .expect("registered in templates()")
             .render(context! {
                 course_id => p.course_id,
                 assignment_id => p.assignment_id,
@@ -514,12 +514,12 @@ pub(super) fn render_rubric_dialog_response(
     };
     let rubric_criterion_dialog_html = env_tpl
         .get_template("rubric_criterion_dialog.html")
-        .map_err(|_| Fallback("rubric_criterion_dialog template"))?
+        .expect("registered in templates()")
         .render(context! {})
         .map_err(|_| Fallback("rubric_criterion_dialog render"))?;
     let empty_rubric_html = env_tpl
         .get_template("rubric_empty.html")
-        .map_err(|_| Fallback("rubric_empty template"))?
+        .expect("registered in templates()")
         .render(context! {
             course_id => p.course_id,
             base_url => p.base_url,
@@ -536,7 +536,7 @@ pub(super) fn render_rubric_dialog_response(
         .unwrap_or_default();
     let html = env_tpl
         .get_template("assignment_rubric_dialog.html")
-        .map_err(|_| Fallback("assignment_rubric_dialog template"))?
+        .expect("registered in templates()")
         .render(context! {
             course_id => p.course_id,
             assignment_id => p.assignment_id,

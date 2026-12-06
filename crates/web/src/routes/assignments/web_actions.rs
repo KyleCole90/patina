@@ -274,7 +274,7 @@ async fn toggle_mute_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("assignments web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -396,7 +396,7 @@ async fn delete_peer_review_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("assignments web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -485,7 +485,7 @@ async fn assign_peer_reviews_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("assignments web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -519,7 +519,7 @@ async fn assign_peer_reviews_action(
     if !can_grade {
         // the HTML form gets Rails' unauthorized page
         if !wants_json {
-            return Err(Fallback("assignments#assign_peer_reviews unauthorized page"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"))));
         }
         return Ok(unauthorized(&call));
     }
@@ -552,7 +552,7 @@ async fn web_create_assignment_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("assignments web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -1073,7 +1073,7 @@ async fn web_destroy_assignment_action(
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("assignments web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -1131,7 +1131,7 @@ async fn web_create_assignment_group_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("assignments web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,

@@ -113,7 +113,7 @@ pub async fn method_override(
         match method.as_deref() {
             Some("put" | "patch") => update_action(call, course, assignment, lang).await,
             Some("delete") => destroy_action(call, course, assignment, lang).await,
-            _ => Err(Fallback("POST assignment without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -1520,7 +1520,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         if is_empty_collection_param(ov_param) {
             None
         } else {
-            let uid = me.ok_or(Fallback("assignment create overrides no user"))?;
+            let uid = me.expect("require_user");
             let synthetic = store::AssignmentWriteMeta {
                 id: 0,
                 context_id: course.id,
@@ -2318,7 +2318,7 @@ async fn update_action_as(
 
     // Validate & plan `assignment_overrides` BEFORE mutating anything.
     let ov_plan = if ap.contains_key("assignment_overrides") {
-        let uid = me.ok_or(Fallback("assignment update overrides no user"))?;
+        let uid = me.expect("require_user");
         Some(
             super::overrides::prepare_sync_assignment_overrides(
                 pool,

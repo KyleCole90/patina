@@ -1391,7 +1391,7 @@ async fn rubric_data_action(
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let pool = call.ctx.app.db.default_pool();
     if store::find_assignment_for_page(pool, course.id, asg_id).await?.is_none() {
-        return Err(Fallback("assignments#rubric_data html 404"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"))));
     }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -1511,7 +1511,7 @@ async fn assign_peer_review_action(
         if wants_json {
             return Ok(unauthorized(&call));
         }
-        return Err(Fallback("assignments#assign_peer_review unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -1562,7 +1562,7 @@ async fn assign_peer_review_action(
         .await?;
     if !can_grade {
         if !wants_json {
-            return Err(Fallback("assignments#assign_peer_review unauthorized html"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"))));
         }
         return Ok(unauthorized(&call));
     }
@@ -1769,7 +1769,7 @@ async fn publish_or_unpublish_quizzes_action(
     // `require_user` runs before `require_context`; its HTML login
     // redirect (warning flash, stored location) is Rails'
     if call.ctx.login.is_none() && !wants_json {
-        return Err(Fallback("assignments quiz publish logged out html"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = crate::routes::courses::require_user(&call)? {
         return Ok(res);

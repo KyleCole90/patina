@@ -6,7 +6,7 @@
 use axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use super::{Fallback, Page, Req, Shell, templates};
+use super::{Fallback, Page, Req, Shell};
 use crate::page::nav::esc;
 use crate::page::{self, CourseShell, Crumb};
 use crate::routes::lti::{AssignmentLaunchArgs, assignment_launch, assignment_launch_borderless};
@@ -171,9 +171,7 @@ pub(super) async fn render(
     let rubric_comment_png = assets
         .url_for("images/rubric_comment.png")
         .unwrap_or_else(|| "/images/rubric_comment.png".into());
-    let rubrics = templates()
-        .get_template("rubrics_component.html")
-        .map_err(|_| Fallback("rubrics_component template"))?
+    let rubrics = super::template("rubrics_component.html")
         .render(minijinja::context! {
             course_id => cid,
             assignment_id => p.assignment_id,

@@ -1511,7 +1511,7 @@ async fn update_assignment_inner(
 
     // Validate & plan `assignment_overrides` BEFORE mutating anything.
     let ov_plan = if call.params.has("assignment_overrides") {
-        let uid = me.ok_or(Fallback("date_details overrides no user"))?;
+        let uid = me.expect("require_user");
         Some(
             super::overrides::prepare_sync_assignment_overrides(
                 pool,
@@ -1806,7 +1806,7 @@ async fn update_page_action(
         .unwrap_or(page.only_visible_to_overrides);
 
     let ov_plan = if call.params.has("assignment_overrides") {
-        let uid = me.ok_or(Fallback("date_details overrides no user"))?;
+        let uid = me.expect("require_user");
         let sec_ids = store::active_course_section_ids(pool, course.id).await?;
         let scope = GroupScope {
             users: vec![UserId(uid)],
@@ -2007,7 +2007,7 @@ async fn update_discussion_action(
     };
 
     let ov_plan = if call.params.has("assignment_overrides") {
-        let uid = me.ok_or(Fallback("date_details overrides no user"))?;
+        let uid = me.expect("require_user");
         let module_ids = store::context_module_ids_for_content(pool, "DiscussionTopic", topic.id).await?;
         let existing = store::active_overrides_for_object_with_modules(
             pool,
@@ -2199,7 +2199,7 @@ async fn update_quiz_action(
         .unwrap_or(quiz.only_visible_to_overrides);
 
     let ov_plan = if call.params.has("assignment_overrides") {
-        let uid = me.ok_or(Fallback("date_details overrides no user"))?;
+        let uid = me.expect("require_user");
         let module_ids = store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz.id).await?;
         let existing =
             store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz.id, &module_ids).await?;

@@ -695,7 +695,7 @@ async fn updatable_override(
     parent_id: i64,
     o: &CheckpointOverride,
 ) -> Result<(cdb::OverrideDates, cdb::OverrideDates), Fallback> {
-    let id = o.id.ok_or(Fallback("checkpoint override id"))?;
+    let id = o.id.expect("callers pass an override with an id");
     let row = cdb::override_dates(pool, id).await?.ok_or(Fallback("checkpoint override not found"))?;
     if row.assignment_id != Some(checkpoint_id) || row.set_type.as_deref() != Some(o.set_type) || row.workflow_state != "active" {
         return Err(Fallback("checkpoint override not found"));

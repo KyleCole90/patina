@@ -754,12 +754,12 @@ pub(super) fn yaml_encode_json_map(
 ) -> Result<String, Fallback> {
     let mut out = String::from("---\n");
     for (k, v) in m {
-        let key_s = serde_json::to_string(k).map_err(|_| Fallback("yaml key encode"))?;
+        let key_s = serde_json::to_string(k).expect("a string encodes");
         let val_s = match v {
             Value::Null => "null".to_string(),
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => n.to_string(),
-            Value::String(s) => serde_json::to_string(s).map_err(|_| Fallback("yaml val encode"))?,
+            Value::String(s) => serde_json::to_string(s).expect("a string encodes"),
             _ => return Err(Fallback("nested YAML integration_data")),
         };
         out.push_str(&format!("{key_s}: {val_s}\n"));

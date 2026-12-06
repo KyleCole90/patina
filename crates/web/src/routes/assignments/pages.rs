@@ -218,6 +218,12 @@ fn templates() -> &'static Environment<'static> {
     })
 }
 
+/// A template [`templates`] registers: every name is added there with an
+/// `expect`, so the lookup can't fail.
+fn template(name: &str) -> minijinja::Template<'static, 'static> {
+    templates().get_template(name).expect("registered in templates()")
+}
+
 /// `rescue_action_in_public` for a `RecordNotFound` after `get_context`: `render_rescue_action`
 /// clears the crumbs, writes `session[:last_error_id]` (nil: no `ErrorReport` for a 404) and
 /// renders `shared/errors/404_message` in the course layout.
@@ -1113,11 +1119,8 @@ async fn peer_reviews_classic(
         "/courses/{course_id}/assignments/{}/peer_reviews?context_id={course_id}&amp;context_type=Course",
         asg.id
     );
-    let tpl = templates();
     let csrf_input = syllabus_csrf_input(req);
-    let content = tpl
-        .get_template("peer_reviews.html")
-        .map_err(|_| Fallback("peer_reviews template"))?
+    let content = template("peer_reviews.html")
         .render(context! {
             title => &title,
             course_id => course_id,
@@ -1129,9 +1132,7 @@ async fn peer_reviews_classic(
             pagination => will_paginate(&base, page_no, total_pages),
         })
         .map_err(|_| Fallback("peer_reviews template render"))?;
-    let right_side = tpl
-        .get_template("peer_reviews_sidebar.html")
-        .map_err(|_| Fallback("peer_reviews_sidebar template"))?
+    let right_side = template("peer_reviews_sidebar.html")
         .render(context! {
             course_id => course_id,
             assignment_id => asg.id,
@@ -3196,9 +3197,7 @@ async fn show_assignment_inner(
         } else {
             String::new()
         };
-        templates()
-            .get_template("rubrics_component.html")
-            .map_err(|_| Fallback("rubrics_component template"))?
+        template("rubrics_component.html")
             .render(context! {
                 course_id => course_id,
                 assignment_id => asg_id,
@@ -3219,9 +3218,7 @@ async fn show_assignment_inner(
         String::new()
     };
 
-    let content = templates()
-        .get_template("show_teacher.html")
-        .map_err(|_| Fallback("show_teacher template"))?
+    let content = template("show_teacher.html")
         .render(context! {
             annotated_document => annotated_document,
             first_annotation_submission => first_annotation_submission,
@@ -3277,9 +3274,7 @@ async fn show_assignment_inner(
     } else {
         String::new()
     };
-    let right_side = templates()
-        .get_template("show_sidebar.html")
-        .map_err(|_| Fallback("show_sidebar template"))?
+    let right_side = template("show_sidebar.html")
         .render(context! {
             course_id => course_id,
             assignment_id => asg_id,
@@ -4273,9 +4268,7 @@ async fn show_classic_student_view(
         String::new()
     };
 
-    let legacy_rubrics_html = templates()
-        .get_template("rubrics_component.html")
-        .map_err(|_| Fallback("rubrics_component template"))?
+    let legacy_rubrics_html = template("rubrics_component.html")
         .render(context! {
             course_id => course_id,
             assignment_id => asg_id,
@@ -4292,9 +4285,7 @@ async fn show_classic_student_view(
         })
         .map_err(|_| Fallback("rubrics_component render"))?;
 
-    let content = templates()
-        .get_template("show_student.html")
-        .map_err(|_| Fallback("show_student template"))?
+    let content = template("show_student.html")
         .render(context! {
             annotated_document => annotated_document,
             first_annotation_submission => first_annotation_submission,
@@ -4450,9 +4441,7 @@ async fn show_classic_student_view(
             }
         }
 
-        templates()
-            .get_template("submission_sidebar.html")
-            .map_err(|_| Fallback("submission_sidebar template"))?
+        template("submission_sidebar.html")
             .render(context! {
                 has_submission => true,
                 course_id => course_id,
@@ -4479,9 +4468,7 @@ async fn show_classic_student_view(
             })
             .map_err(|_| Fallback("submission_sidebar render"))?
     } else {
-        templates()
-            .get_template("submission_sidebar.html")
-            .map_err(|_| Fallback("submission_sidebar template"))?
+        template("submission_sidebar.html")
             .render(context! { has_submission => false })
             .map_err(|_| Fallback("submission_sidebar render"))?
     };
@@ -5632,8 +5619,9 @@ async fn render_classic_edit_or_new(
     )
     .await?;
     // `ConditionalRelease::Service.assignment_attributes` (the editor can update, so unlocked)
-    if let (Some(aid), Some(Value::Object(cyoe))) = (asg_id, env.get("CONDITIONAL_RELEASE_ENV")) {
-        let a = rows.assignments.get(&aid).ok_or(Fallback("assignments#edit cr assignment row"))?;
+    // the row is there: `rows.assignments.get(&aid)` was checked above
+    let cr_row = asg_id.and_then(|aid| rows.assignments.get(&aid).map(|a| (aid, a)));
+    if let (Some((aid, a)), Some(Value::Object(cyoe))) = (cr_row, env.get("CONDITIONAL_RELEASE_ENV")) {
         let mut m = Map::new();
         m.insert("assignment".into(), cr_assignment_attributes(aid, a));
         m.extend(cyoe.clone());
@@ -5692,9 +5680,7 @@ async fn render_classic_edit_or_new(
         "%{lower_number} to %{higher_number}",
         &[("lower_number", ""), ("higher_number", "")],
     );
-    let content = templates()
-        .get_template("edit.html")
-        .map_err(|_| Fallback("edit.html template"))?
+    let content = template("edit.html")
         .render(context! {
             omit_from_final_grade => omit_from_final,
             is_quiz_lti => quiz_tool.is_some(),

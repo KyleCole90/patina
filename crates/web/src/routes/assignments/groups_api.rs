@@ -722,7 +722,10 @@ async fn reorder_action(call: Call, raw_course: String, lang: Option<String>) ->
         return Ok(unauthorized(&call));
     }
 
-    let raw_order = call.params.get("order").ok_or(Fallback("assignment_groups reorder missing order"))?;
+    let raw_order = match call.params.value("order") {
+        None | Some(Param::Null) => return Err(Fallback::nil_method("split")),
+        Some(_) => call.params.get("order").ok_or(Fallback("assignment_groups reorder non-string order"))?,
+    };
     let mut ids = Vec::new();
     for part in raw_order.split(',') {
         let p = part.trim();
@@ -773,10 +776,11 @@ async fn reorder_assignments_action(
         return Ok(unauthorized(&call));
     }
 
-    let raw_order = call
-        .params
-        .get("order")
-        .ok_or(Fallback("reorder_assignments missing order"))?;
+    let raw_order = match call.params.value("order") {
+        None | Some(Param::Null) => return Err(Fallback::nil_method("split")),
+        Some(_) => call.params.get("order").ok_or(Fallback("reorder_assignments non-string order"))?,
+    };
+
     let mut ids = Vec::new();
     for part in raw_order.split(',') {
         let p = part.trim();
