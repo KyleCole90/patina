@@ -99,9 +99,12 @@ pub(crate) async fn group_topic_show_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
-    let raw_id = crate::api::format::html_id(&raw_id, "discussion_topics#show non-html format suffix")?.to_string();
+    let (raw_id, non_html) = super::pages::show_id(&raw_id)?;
     // `layout: (params[:embed] == "true") ? "mobile_embed" : true`
     let is_mobile_embed = req.params.get("embed") == Some("true");
+    if non_html && (req.ctx.login.is_none() || is_mobile_embed) {
+        return Err(Fallback("discussion_topics#show non-html logged out or embedded"));
+    }
     let group_id = parse_local_id(&raw_group, "group_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
     req.ctx.localized = true;
@@ -110,6 +113,13 @@ pub(crate) async fn group_topic_show_inner(
         return Err(Fallback("non-UTC user time zone"));
     }
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
+    if non_html {
+        if !ctx.can("read") {
+            return Err(Fallback("discussion_topics#show non-html unauthorized"));
+        }
+        // the 406 comes after the read-state writes: nothing it can't render may follow them
+        crate::page::error_pages::not_acceptable_unported(&req, &headers, Some(&shell))?;
+    }
     if !ctx.can("read") {
         if is_mobile_embed {
             return Err(Fallback("discussion_topics#show group mobile_embed unauthorized"));
@@ -133,6 +143,9 @@ pub(crate) async fn group_topic_show_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, "Group", group_id, topic_id, false).await? else {
+        if non_html {
+            return Err(Fallback("discussion_topics#show non-html not found"));
+        }
         return super::pages::group_topic_not_found(&req, &shell, ctx, &headers).await;
     };
     if topic.workflow_state == "deleted" {
@@ -239,6 +252,10 @@ pub(crate) async fn group_topic_show_inner(
         if is_mobile_embed {
             return Err(Fallback("discussion_topics#show group mobile_embed unauthorized"));
         }
+        if non_html {
+            // `flash[:error]` is set before `respond_to` raises
+            return Err(Fallback("discussion_topics#show non-html unreadable"));
+        }
         return unreadable_redirect(&req, &headers, &shell.base_url, group_id, topic.is_announcement());
     }
 
@@ -299,9 +316,9 @@ pub(crate) async fn group_topic_show_inner(
         ddb::topic_participants_for_user(pool, &[topic.id], me).await?.into_iter().next();
     let cur_state = existing_part.as_ref().map(|p| p.workflow_state.as_str()).unwrap_or("unread");
     if cur_state != "read" && !locked_no_view {
-        let asset_type = if topic.is_announcement() { "Announcement" } else { "DiscussionTopic" };
-        // write-safety: Rails' rerun finds it read
-        ddb::update_stream_item_read_state(pool, asset_type, topic.id, me, "read").await?;
+        // write-safety: Rails' rerun finds it read (a stream item's `asset_type`
+        // is the base class, for announcements too)
+        ddb::update_stream_item_read_state(pool, "DiscussionTopic", topic.id, me, "read").await?;
         let default_unread = ddb::subentry_counts_by_topic(pool, &[topic.id])
             .await?
             .into_iter()
@@ -326,6 +343,24 @@ pub(crate) async fn group_topic_show_inner(
             },
         )
         .await?;
+    }
+
+    if non_html {
+        // `respond_to { format.html }` raises before `log_page_view` records the access
+        let topic_title = topic.title.clone().unwrap_or_default();
+        let l = shell.locale.as_str();
+        let title = crate::i18n::join_title(l, &[&crate::i18n::t(l, "titles.topic", "Topic", &[]), &topic_title]);
+        let active_tab = if topic.is_announcement() { "announcements" } else { "discussions" };
+        let layout = move |p: Page| {
+            let mut p = ctx.page(Page { title: Some(title), instui_topnav: true, ..p });
+            p.js_bundles.insert(0, "discussion_topics_post");
+            p.css_bundles = vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"];
+            p
+        };
+        let nf = crate::page::error_pages::NotFound { layout: Some(Box::new(layout)), active_tab: Some(active_tab), ..Default::default() };
+        return crate::page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
+            .await
+            .map_err(|f| Fallback::after_write(f.0));
     }
 
     let asset_str = if topic.is_announcement() {

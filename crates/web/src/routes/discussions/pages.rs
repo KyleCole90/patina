@@ -1671,7 +1671,8 @@ pub(crate) async fn course_topic_show(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
+    // a `(.:format)` suffix is answered by `show` itself
+    if wants_non_html(&req) && !id.contains('.') {
         return page::serve(app, req, |_| async {
             Err(Fallback("discussion_topics#show non-html"))
         })
@@ -1705,7 +1706,8 @@ pub(crate) async fn group_topic_show(
     Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if wants_non_html(&req) {
+    // a `(.:format)` suffix is answered by `show` itself
+    if wants_non_html(&req) && !id.contains('.') {
         return page::serve(app, req, |_| async {
             Err(Fallback("discussion_topics#show non-html"))
         })
@@ -1742,6 +1744,19 @@ pub(crate) async fn group_topic_show_extras(
 
 /// `DiscussionTopicsController#show` for a logged-in user who can't read the
 /// topic: `flash[:error]` and a redirect to the topic list.
+/// `discussion_topics/:id(.:format)`: the id, and whether its suffix names a
+/// format `show`'s `respond_to { format.html }` has no block for (Rails' 406).
+/// A suffixed id that isn't numeric can name a sibling route.
+pub(super) fn show_id(raw: &str) -> Result<(String, bool), Fallback> {
+    use crate::api::format::{Format, numeric, split};
+    match split(raw)? {
+        (id, Format::None) => Ok((id.to_string(), false)),
+        (id, Format::Html) if numeric(id) => Ok((id.to_string(), false)),
+        (id, Format::Other(_)) if numeric(id) => Ok((id.to_string(), true)),
+        _ => Err(Fallback("discussion_topics#show non-html format suffix")),
+    }
+}
+
 fn unreadable_topic_redirect(
     req: &Req,
     headers: &header::HeaderMap,
@@ -1805,10 +1820,13 @@ async fn course_topic_show_inner(
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
-    let raw_id = crate::api::format::html_id(&raw_id, "discussion_topics#show non-html format suffix")?.to_string();
+    let (raw_id, non_html) = show_id(&raw_id)?;
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    if non_html && (req.ctx.login.is_none() || is_mobile_embed) {
+        return Err(Fallback("discussion_topics#show non-html logged out or embedded"));
+    }
     // `require_context_and_read_access` runs before the topic lookup
     if req.ctx.login.is_none() {
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
@@ -1822,6 +1840,13 @@ async fn course_topic_show_inner(
     };
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, EXTRA_RIGHTS, opts).await?;
+    if non_html {
+        if !ctx.can("read") {
+            return Err(Fallback("discussion_topics#show non-html unauthorized"));
+        }
+        // the 406 comes after the read-state writes: nothing it can't render may follow them
+        crate::page::error_pages::not_acceptable_unported(&req, &headers, Some(&shell))?;
+    }
     if !ctx.can("read") {
         return render_course_unauthorized(
             &req,
@@ -1841,6 +1866,9 @@ async fn course_topic_show_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
+        if non_html {
+            return Err(Fallback("discussion_topics#show non-html not found"));
+        }
         return course_topic_not_found(&req, &shell, ctx, &headers, true).await;
     };
     // `show`: a horizon course sends non-announcements to its modules
@@ -1980,6 +2008,10 @@ async fn course_topic_show_inner(
         && !ctx.can("read_as_admin")
         && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
     if !can_read || ann_hidden_by_date {
+        if non_html {
+            // `flash[:error]` is set before `respond_to` raises
+            return Err(Fallback("discussion_topics#show non-html unreadable"));
+        }
         return unreadable_topic_redirect(&req, &headers, &shell.base_url, course_id, topic.is_announcement());
     }
 
@@ -2070,12 +2102,8 @@ async fn course_topic_show_inner(
         .await?;
     }
     if cur_state != "read" && !locked_blocks_read_state {
-        let asset_type = if topic.is_announcement() {
-            "Announcement"
-        } else {
-            "DiscussionTopic"
-        };
-        ddb::update_stream_item_read_state(pool, asset_type, topic.id, me, "read").await?;
+        // a stream item's `asset_type` is the base class, for announcements too
+        ddb::update_stream_item_read_state(pool, "DiscussionTopic", topic.id, me, "read").await?;
         let default_unread = ddb::subentry_counts_by_topic(pool, &[topic.id])
             .await?
             .into_iter()
@@ -2100,6 +2128,25 @@ async fn course_topic_show_inner(
             },
         )
         .await?;
+    }
+
+    if non_html {
+        // `respond_to { format.html }` raises before `log_page_view` records the access
+        let topic_title = topic.title.clone().unwrap_or_default();
+        let title = crate::i18n::join_title(&shell.locale, &[&crate::i18n::t(&shell.locale, "titles.topic", "Topic", &[]), &topic_title]);
+        let active_tab = if topic.is_announcement() { "announcements" } else { "discussions" };
+        let student_view_button = student_view_button(&ctx, None);
+        let shell_ref = &shell;
+        let layout = move |p: Page| {
+            let mut p = ctx.page_k5_mode(shell_ref, Page { title: Some(title), student_view_button, instui_topnav: true, ..p });
+            p.js_bundles.insert(0, "discussion_topics_post");
+            p.css_bundles = vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"];
+            p
+        };
+        let nf = crate::page::error_pages::NotFound { layout: Some(Box::new(layout)), active_tab: Some(active_tab), ..Default::default() };
+        return crate::page::error_pages::render_not_acceptable(&mut req, Some(&shell), &headers, nf)
+            .await
+            .map_err(|f| Fallback::after_write(f.0));
     }
 
     // 2. `log_asset_access(@topic, "topics", "topics")`
