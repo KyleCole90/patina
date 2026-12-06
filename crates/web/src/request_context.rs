@@ -80,6 +80,12 @@ impl RequestContext {
         });
     }
 
+    /// A request whose new session is never written sends no
+    /// `log_session_id` (Rails has no session id to log).
+    pub(crate) fn forget_session_id(&self) {
+        self.with(|i| i.session_id = None);
+    }
+
     pub(crate) fn session_id(&self) -> Option<String> {
         self.with(|i| i.session_id.clone())
     }

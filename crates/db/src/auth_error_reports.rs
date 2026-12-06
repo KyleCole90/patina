@@ -39,3 +39,29 @@ pub async fn insert(pool: &PgPool, r: &ExceptionRow<'_>, now: chrono::NaiveDateT
     .fetch_one(pool)
     .await
 }
+
+/// `ErrorReport.log_exception` for `Canvas::Errors.capture(e, extra)` inside
+/// an action: no request columns; `account_id` from the extra hash.
+pub async fn insert_captured(
+    pool: &PgPool,
+    category: &str,
+    message: &str,
+    email: &str,
+    account_id: Option<i64>,
+    data: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.error_reports (backtrace, message, created_at, updated_at, email, account_id, data, category)
+         VALUES ('', $1, $2, $2, $3, $4, $5, $6)
+         RETURNING id",
+    )
+    .bind(message)
+    .bind(now)
+    .bind(email)
+    .bind(account_id)
+    .bind(data)
+    .bind(category)
+    .fetch_one(pool)
+    .await
+}

@@ -356,6 +356,39 @@ async fn log_for_team_fmt(
     Ok(canvas_db::auth_error_reports::insert(pool, &row, now).await?)
 }
 
+/// `Canvas::Errors.capture(e, { type:, account_id:, ... })` from inside an
+/// action: `data` is the request context (`RequestContext::Generator`'s id,
+/// the `log_session_id` cookie, the meta headers so far), then `extra` in
+/// order, then the exception facts. `account_id` goes to its column, and no
+/// request column is set. `inst.team` is `unknown` (a backtrace through gems).
+pub async fn capture(
+    ctx: &Ctx,
+    parts: &Parts,
+    class: &str,
+    message: &str,
+    extra: Vec<(Y, Y)>,
+    account_id: Option<i64>,
+) -> Result<i64, Fallback> {
+    let rc = parts.extensions.get::<crate::request_context::RequestContext>();
+    let s = |v: &str| Y::Str(v.into());
+    let mut data: Vec<(Y, Y)> = vec![
+        (s("inst.team"), s("unknown")),
+        (s("request_id"), rc.map_or(Y::Nil, |rc| Y::Str(rc.id()))),
+        (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
+        (s("meta_headers"), rc.map_or(Y::Nil, |rc| Y::Str(rc.meta()))),
+    ];
+    data.extend(extra);
+    let message = truncate(message);
+    data.push((s("exception_message"), s(&message)));
+    data.push((s("hostname"), Y::Str(hostname())));
+    data.push((s("pid"), Y::Int(std::process::id().into())));
+    let data = yaml::encode(&Y::Hash(data));
+    let pool = ctx.app.db.default_pool();
+    canvas_db::auth_error_reports::insert_captured(pool, class, &message, &unknown_email(), account_id, &data, ctx.clock.now_naive())
+        .await
+        .map_err(crate::api::raised::db_err)
+}
+
 /// `message.truncate(1024, omission: "...<truncated>")`.
 fn truncate(s: &str) -> String {
     if s.chars().count() <= 1024 {
