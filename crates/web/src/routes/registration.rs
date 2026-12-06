@@ -78,7 +78,7 @@ async fn load_pending(
     if params.has("enrollment") || params.has("confirm") || params.has("transfer_enrollment") {
         return Err(Fallback("confirm enrollment or merge params"));
     }
-    let user = canvas_db::auth_rows::find_user(pool, cc.user_id).await?.ok_or(Fallback("confirm user"))?;
+    let user = canvas_db::auth_rows::find_user(pool, cc.user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if user.workflow_state != "creation_pending" || cc.workflow_state != "unconfirmed" {
         return Err(Fallback("confirm user or channel state"));
     }
@@ -86,7 +86,7 @@ async fn load_pending(
         return Err(Fallback("confirm root account from enrollment or admin"));
     }
     let root_id = ctx.domain_root_account.id;
-    let root = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback("confirm root"))?;
+    let root = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
     if settings.truthy("allow_additional_email_at_registration") {
         return Err(Fallback("confirm additional email"));
@@ -151,14 +151,14 @@ async fn confirm_get_page(req: Req, nonce: String, headers: HeaderMap) -> Result
 async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Result<Response, Fallback> {
     use super::auth::session_cookie::{SessionVal, marshal_hash};
     let pool = req.ctx.app.db.default_pool();
-    let login = req.ctx.login.as_ref().ok_or(Fallback("confirm while logged in"))?;
+    let login = req.ctx.login.as_ref().expect("called only with a login");
     let Some(cc) = db::channel_by_code(pool, nonce).await? else {
         return Err(Fallback("confirm no channel"));
     };
     if cc.path_type != "email" || !plain_email(&cc.path) {
         return Err(Fallback("confirm channel type or address"));
     }
-    let user = canvas_db::auth_rows::find_user(pool, cc.user_id).await?.ok_or(Fallback("confirm user"))?;
+    let user = canvas_db::auth_rows::find_user(pool, cc.user_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if user.id != login.user.id || user.workflow_state != "registered" || cc.workflow_state != "unconfirmed" {
         return Err(Fallback("confirm while logged in"));
     }

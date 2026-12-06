@@ -91,7 +91,7 @@ pub async fn post_api_update(
     let headers = req.headers().clone();
     api::serve_json(app, req, move |call| async move {
         if !super::post_is_put(&call, header.as_deref()) {
-            return Err(Fallback("POST /api/v1/users/:id without _method=put"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         api_update_action(call, id, headers).await
     })
@@ -163,7 +163,7 @@ pub async fn post_avatar_image(
     api::serve_json(app, req, move |call| async move {
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put") => update_avatar_image_action(call, user_id).await,
-            _ => Err(Fallback("POST /images/users/:id without _method=put")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -1183,7 +1183,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     let record_terms = accept_terms
         && (session_terms || {
             let root_row = canvas_db::auth_rows::find_account(pool, root_id).await?;
-            let auth_user = canvas_db::auth_rows::find_user(pool, target_id).await?.ok_or(Fallback("users#update auth user"))?;
+            let auth_user = canvas_db::auth_rows::find_user(pool, target_id).await?.ok_or(Fallback::NOT_FOUND)?;
             crate::routes::auth::check_require_acceptance_of_terms(pool, root_id, root_row.as_ref(), &auth_user).await?
         });
     let preferences = if record_terms {
@@ -2090,7 +2090,7 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
         let Some(login) = &call.ctx.login else {
-            return Err(Fallback("profile#profile_pics unauthenticated"));
+            return Err(Fallback::LOGIN_REQUIRED);
         };
         let me = login.user.id;
         let pool = call.ctx.app.db.default_pool();
@@ -2719,7 +2719,7 @@ async fn grades_for_student_action(call: Call) -> Outcome {
     // Grading standard: if course has a custom one, parse its YAML; otherwise default standard
     let (scheme, points_based, scaling_factor) = if let Some(gs_id) = enr.course_grading_standard_id {
         let Some(gs) = db::find_grading_standard(pool, gs_id).await? else {
-            return Err(Fallback("missing grading standard"));
+            return Err(Fallback::NOT_FOUND);
         };
         let parsed = parse_grading_scheme_yaml(gs.data.as_deref())?;
         (parsed, gs.points_based, gs.scaling_factor)
@@ -2921,7 +2921,7 @@ fn user_token(id: i64, uuid: &str) -> String {
 /// registration (`:open` or `:preferred` by context) stays in Rails.
 pub(crate) async fn user_list_v1_preferred(call: &Call, root_id: i64, me: i64) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback("user_list missing root account"))?;
+    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("open_registration") {
         return Err(Fallback("user_list v1 open registration"));
     }

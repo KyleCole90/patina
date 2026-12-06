@@ -125,7 +125,7 @@ pub async fn oauth(State(app): State<AppState>, req: Request) -> Response {
         if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "google_drive").await? {
             return Err(Fallback("users#oauth google_drive plugin enabled"));
         }
-        let me = r.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("users#oauth login"))?;
+        let me = r.ctx.login.as_ref().map(|l| l.user.id).expect("serve_user requires a login");
         let res = crate::redirect::found(&format!("{}/about/{me}", r.base_url()));
         let res = crate::routes::auth::session_cookie::with_flash(&r.ctx, res, "error", "That service has not been enabled");
         Ok(crate::routes::auth::login_redirect::no_cache(res))

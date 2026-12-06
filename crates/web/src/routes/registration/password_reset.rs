@@ -94,7 +94,7 @@ async fn change(call: Call, raw_id: String, nonce: String, headers: HeaderMap) -
     }
     let account = canvas_db::auth_rows::find_account(pool, account_id)
         .await?
-        .ok_or(Fallback("change_password pseudonym account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     if let Some(codes) = crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await? {
         errors.insert("password".into(), Value::Array(codes.iter().map(|c| super::err("password", c, c)).collect()));
     }

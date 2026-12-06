@@ -106,7 +106,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     if root_id != call.ctx.domain_root_account.id && Some(root_id) != site_admin_id {
         return Err(Fallback("users#create on another root account"));
     }
-    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback("users#create root"))?;
+    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let root_settings = Settings::parse(root.settings.as_deref());
     let params = &call.params;
     let user_p = map(params.value("user"));
@@ -424,7 +424,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
                     json!([err("password_confirmation", "confirmation", "doesn't match Password")]),
                 );
             }
-            let account = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback("users#create root"))?;
+            let account = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
             if let Some(codes) = crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await? {
                 let list: Vec<Value> = codes.iter().map(|c| err("password", c, c)).collect();
                 ps_errors.insert("password".into(), Value::Array(list));
@@ -837,7 +837,7 @@ async fn sis_reactivation(
         return fb("users#create sis reactivation login validation");
     }
     if let Some(pw) = text(ps_p, "password") {
-        let account = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback("users#create root"))?;
+        let account = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback::NOT_FOUND)?;
         if crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await?.is_some() {
             return fb("users#create sis reactivation password policy");
         }

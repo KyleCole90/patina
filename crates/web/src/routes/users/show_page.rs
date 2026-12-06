@@ -217,7 +217,7 @@ async fn show_page(
     )
     .await?;
     if !facts.users.contains_key(&UserId(target_id)) {
-        return Err(Fallback("users#show target user facts"));
+        return Err(Fallback::NOT_FOUND);
     }
     let fenv = canvas_flags::Env {
         pool,
@@ -368,7 +368,7 @@ async fn show_page(
     let mut views = Vec::new();
     for e in enrollments {
         let Some(&(_, cr)) = rights.courses.iter().find(|(c, _)| c.0 == e.course_id) else {
-            return Err(Fallback("users#show course facts"));
+            unreachable!("rights.courses has every enrollment course");
         };
         if me != target_id && !cr[0] {
             return Err(Fallback("users#show enrollment visibility"));

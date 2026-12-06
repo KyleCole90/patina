@@ -364,7 +364,7 @@ async fn masquerade_action(
     headers: &HeaderMap,
 ) -> Result<MasqueradeOutcome, Fallback> {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("non-api route unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     if login.pseudonym.is_none()
         && login
@@ -373,7 +373,7 @@ async fn masquerade_action(
             .and_then(|r| r.pseudonym.as_ref())
             .is_none()
     {
-        return Err(Fallback("require_user without a pseudonym"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let pool = call.ctx.app.db.default_pool();
 
@@ -518,7 +518,7 @@ async fn merge_into_action(
     let dest_root = canvas_db::accounts_rows::find_account(pool, dest_account)
         .await?
         .map(|a| a.resolved_root_account_id())
-        .ok_or(Fallback("users#merge_into destination account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let Some(dst_id) = merge_user_param(pool, &dest_user_raw, me, dest_root).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -626,7 +626,7 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
     }
     let (_, settings_raw) = db::account_root_and_settings(pool, root_id)
         .await?
-        .ok_or(Fallback("root account missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let open_reg = settings_raw
         .as_deref()
         .and_then(|s| yaml::decode(s).ok())

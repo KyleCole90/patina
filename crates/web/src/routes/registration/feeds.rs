@@ -59,7 +59,7 @@ async fn announcements_feed_action(
     let me = UserId(e.user_id);
     let facts = load_groups(pool, &GroupScope { users: vec![me], courses: vec![CourseId(e.course_id)], ..Default::default() })
         .await
-        .map_err(|_| Fallback("announcements feed policy load"))?;
+        .map_err(crate::api::raised::db_err)?;
     let env = crate::routes::graphql::flag_env(&call).await?;
     let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
     let now = call.ctx.clock.now_naive();
@@ -73,7 +73,7 @@ async fn announcements_feed_action(
             (p.grants(c, Some(me), "read_announcements"), admin)
         })
         .await
-        .map_err(|_| Fallback("announcements feed policy flags"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let stamp = |t: chrono::NaiveDateTime| crate::page::env_helpers::iso8601_in(&zone, t);

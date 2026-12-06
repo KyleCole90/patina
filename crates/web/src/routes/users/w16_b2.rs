@@ -56,7 +56,7 @@ pub async fn close_notification(
             return Err(Fallback::not_found_at(ErrorAt::default()));
         }
         let Some(user) = db::find_user(pool, me).await? else {
-            return Err(Fallback("users#close_notification missing user"));
+            return Err(Fallback::NOT_FOUND);
         };
         let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
         let zone = crate::time_parse::request_zone(&call.ctx).await?;
@@ -215,7 +215,7 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
         }
         if let Some(Param::Hash(user_prefs)) = call.params.value("user") {
             let Some(user) = db::find_user(pool, me).await? else {
-                return Err(Fallback("profile#communication_update missing user"));
+                return Err(Fallback::NOT_FOUND);
             };
             let allow_scores = perm
                 .ask(|p| p.account(AccountId(root_id)).settings.not_false("allow_sending_scores_in_emails"))
@@ -315,7 +315,7 @@ async fn admin_split_page(req: Req, user_id_raw: String, headers: axum::http::He
             p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "merge")
         })
         .await
-        .map_err(|_| Fallback("admin_split policy"))?;
+        .map_err(crate::api::raised::db_err)?;
     if !can_merge {
         // no `@context`
         return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;

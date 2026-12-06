@@ -142,7 +142,7 @@ async fn feed_ctx_perms(
     }
     let facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("public_feed policy load"))?;
+        .map_err(crate::api::raised::db_err)?;
     let env = crate::routes::graphql::flag_env(call).await?;
     let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
     let now = call.ctx.clock.now_naive();
@@ -164,7 +164,7 @@ async fn feed_ctx_perms(
             }
         })
         .await
-        .map_err(|_| Fallback("public_feed policy flags"))
+        .map_err(crate::api::raised::db_err)
 }
 
 /// `GET /feeds/forums/{feed_code}` (`discussion_topics#public_feed`).

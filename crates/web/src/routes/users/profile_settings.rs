@@ -71,7 +71,7 @@ async fn about_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) ->
     };
     let shell = Shell::load(&req).await?;
     let Some(target) = db::find_user_for_profile_settings(pool, id).await? else {
-        return Err(Fallback("profile#show missing user"));
+        return Err(Fallback::NOT_FOUND);
     };
     if shell.fake_student() {
         return super::reject_student_view_page(&req, &shell, &headers).await;
@@ -343,7 +343,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
     let root_id = shell.root.id;
     let now = req.ctx.clock.now_naive();
     let Some(user) = db::find_user_for_profile_settings(pool, me).await? else {
-        return Err(Fallback("profile#show user missing"));
+        return Err(Fallback::NOT_FOUND);
     };
     let pseudonyms = db::list_active_pseudonyms_for_settings(pool, me).await?;
     // `user.user_services` (all of them, for the owner)
@@ -858,7 +858,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     let now = req.ctx.clock.now_naive();
 
     let Some(user) = db::find_user_for_profile_settings(pool, me).await? else {
-        return Err(Fallback("profile#settings user missing"));
+        return Err(Fallback::NOT_FOUND);
     };
     let has_otp = user.otp_secret_key_enc.is_some();
 

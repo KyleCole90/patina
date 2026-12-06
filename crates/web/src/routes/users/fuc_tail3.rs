@@ -20,7 +20,7 @@ pub async fn update_profile(State(app): State<AppState>, req: Request) -> Respon
     let xhr = req.headers().get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"XMLHttpRequest"));
     api::serve_json(app, req, move |call| async move {
         if post && !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("put")) {
-            return Err(Fallback("POST /profile/update_profile without _method=put"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         update(call, json_format, xhr).await
     })
@@ -41,7 +41,7 @@ async fn update(call: Call, json_format: bool, xhr: bool) -> Outcome {
     }
     let me = super::require_session_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    let user = db::find_user(pool, me).await?.ok_or(Fallback("profile#update_profile user"))?;
+    let user = db::find_user(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
     // `require_registered_user`
     if user.workflow_state != "registered" {
         return Ok(call.error(api::ApiError::Json(

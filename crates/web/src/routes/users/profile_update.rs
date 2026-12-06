@@ -56,7 +56,7 @@ async fn profile_update_with(app: AppState, req: Request, overridden: bool) -> R
         if overridden
             && !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("put") || m.eq_ignore_ascii_case("patch"))
         {
-            return Err(Fallback("POST /profile without _method=put"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         update(call, headers, json_format, xhr).await
     })
@@ -71,7 +71,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     let me = super::require_session_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, me).await? else {
-        return Err(Fallback("profile#update user missing"));
+        return Err(Fallback::NOT_FOUND);
     };
     // `require_registered_user`
     if user.workflow_state != "registered" {
@@ -353,10 +353,10 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String], eff_locale: &
     let user = db::find_user(pool, me).await?.ok_or(Fallback("profile#update user vanished"))?;
     let stuck: Vec<&str> = stuck_json.iter().map(String::as_str).collect();
     let Value::Object(mut wrapped) = model_json::user(pool, &crate::routes::calendar::tz::CalTz::utc(), me, &stuck, false).await? else {
-        return Err(Fallback("profile#update user json"));
+        unreachable!("model_json::user wraps an object");
     };
     let Some(Value::Object(mut m)) = wrapped.remove("user") else {
-        return Err(Fallback("profile#update user json"));
+        unreachable!("model_json::user wraps an object");
     };
     // `avatar_url` with no request: a set image, else the fallback on HostUrl
     let avatar = match (user.avatar_image_url.as_deref(), user.avatar_image_source.as_deref()) {
@@ -519,7 +519,7 @@ async fn password_change(call: &Call, me: i64) -> Result<Result<Option<PwChange>
         }
         let account = canvas_db::auth_rows::find_account(pool, ps.account_id)
             .await?
-            .ok_or(Fallback("profile#update pseudonym account"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         if let Some(codes) = crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await? {
             errors.insert("password".into(), Value::Array(codes.iter().map(|c| err("password", c, c)).collect()));
         }

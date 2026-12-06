@@ -110,7 +110,7 @@ pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Requ
         };
         let pool = call.ctx.app.db.default_pool();
         let Some(user) = db::find_user(pool, me).await? else {
-            return Err(Fallback("profile#toggle_disable_inbox missing user"));
+            return Err(Fallback::NOT_FOUND);
         };
         if user.workflow_state != "registered" {
             return super::registration_incomplete(&call, wants_json, xhr);
@@ -156,7 +156,7 @@ pub async fn toggle_hide_dashcard_color_overlays(
         };
         let pool = call.ctx.app.db.default_pool();
         let Some(user) = db::find_user(pool, me).await? else {
-            return Err(Fallback("toggle_hide_dashcard_color_overlays missing user"));
+            return Err(Fallback::NOT_FOUND);
         };
         let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
         let cur = yaml_truthy(pref_hash_get(&prefs, "hide_dashcard_color_overlays"));
@@ -246,7 +246,7 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
                 };
                 let pool = call.ctx.app.db.default_pool();
                 let Some(acct) = canvas_db::accounts::find(pool, aid).await? else {
-                    return Err(Fallback("users#new account not found"));
+                    return Err(Fallback::NOT_FOUND);
                 };
                 match acct.root_account_id {
                     Some(r) if r % 10_000_000_000_000 != 0 => r,
@@ -301,7 +301,7 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
             canvas_db::feature_flags::ContextRef::Account(root_id),
         )
         .await?
-        .ok_or(Fallback("users#new account target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
         if perm
             .env
             .feature_enabled(&target, "login_registration_ui_identity")

@@ -109,7 +109,7 @@ pub async fn post_settings(
     let header = super::method_override_header(&req);
     api::serve_json(app, req, move |call| async move {
         if !super::post_is_put(&call, header.as_deref()) {
-            return Err(Fallback("POST /api/v1/users/:id/settings without _method=put"));
+            return Err(Fallback::method_override_or_no_route(call.params.get("_method")));
         }
         put_settings_action(call, id).await
     })

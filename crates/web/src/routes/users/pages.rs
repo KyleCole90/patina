@@ -48,7 +48,7 @@ pub async fn user_grades(
 ) -> Response {
     let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
-        let me = r.ctx.login.as_ref().ok_or(Fallback("users#grades unauthenticated"))?.user.id;
+        let me = r.ctx.login.as_ref().expect("serve_user requires a login").user.id;
         let is_self = user_id == "self" || user_id.parse::<i64>().ok() == Some(me);
         if !is_self {
             return Err(Fallback("users#grades other user"));
@@ -329,7 +329,7 @@ async fn account_manages(
             p.grants(&p.facts.accounts[&AccountId(account_id)], Some(UserId(user_id)), "manage")
         })
         .await
-        .map_err(|_| Fallback("account manage policy eval"))
+        .map_err(crate::api::raised::db_err)
 }
 
 fn format_grade_percent_in(locale: &str, score: f64) -> String {
@@ -950,7 +950,7 @@ async fn registration_form(mut req: Req, root_id: i64) -> Result<Response, Fallb
     let pool = req.ctx.app.db.default_pool();
     let root = canvas_db::accounts_rows::find_account(pool, root_id)
         .await?
-        .ok_or(Fallback("users#new missing root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let settings = Settings::parse(root.settings.as_deref());
     // `recaptcha_enabled?`, `password_policy`, `fft_registration_url`
     if settings.truthy("self_registration_captcha") {
@@ -1581,7 +1581,7 @@ async fn teacher_activity_student_page(
     let instructor = |k: &(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment");
     for ((enrollment_id, course_id), ok) in enrollments.iter().zip(course_ok) {
         let Some(ok) = ok else {
-            return Err(Fallback("teacher_activity course facts missing"));
+            return Err(Fallback::NOT_FOUND);
         };
         let kinds = db::user_course_enrollment_kinds(pool, *course_id, teacher_id).await?;
         if !kinds.iter().any(instructor) || !ok {
@@ -1595,7 +1595,7 @@ async fn teacher_activity_student_page(
             }
         }
         let Some((course_name, st)) = db::teacher_activity_enrollment(pool, *enrollment_id).await? else {
-            return Err(Fallback("teacher_activity enrollment vanished"));
+            return Err(Fallback::NOT_FOUND);
         };
         let me_instructor =
             me == teacher_id || db::user_course_enrollment_kinds(pool, *course_id, me).await?.iter().any(instructor);

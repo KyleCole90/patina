@@ -1075,7 +1075,7 @@ async fn observer_alert_json(
                         .await?;
                     !can_read
                 }
-                _ => return Err(Fallback("observer alert non-course context read policy")),
+                _ => unreachable!("the context_type match above returned for any other type"),
             };
             (Value::String(url), locked)
         }

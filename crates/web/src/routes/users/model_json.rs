@@ -22,9 +22,9 @@ fn is_pg_timestamp(s: &str) -> bool {
 }
 
 async fn row(pool: &canvas_db::PgPool, table: &str, id: i64, excludes: &[&str], zone: &CalTz) -> Result<Map<String, Value>, Fallback> {
-    let raw = db::row_json(pool, table, id).await?.ok_or(Fallback("model_json missing row"))?;
-    let Value::Object(mut m) = serde_json::from_str::<Value>(&raw).map_err(|_| Fallback("model_json row"))? else {
-        return Err(Fallback("model_json row"));
+    let raw = db::row_json(pool, table, id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let Value::Object(mut m) = serde_json::from_str::<Value>(&raw).expect("row_to_json gives valid JSON") else {
+        unreachable!("row_to_json gives an object");
     };
     for k in excludes {
         m.shift_remove(*k);
