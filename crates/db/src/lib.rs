@@ -133,6 +133,7 @@ pub mod lti13_launch;
 pub mod lti_ags;
 pub mod lti13_resource_links;
 pub mod lti13_sourcedid;
+pub mod lti_grade_passback;
 pub mod lti_rows;
 pub mod migrations_rows;
 pub mod quizzes_store;

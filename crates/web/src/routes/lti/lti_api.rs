@@ -51,7 +51,7 @@ pub async fn turnitin_outcomes_placement(
     serve_lti_service(app, req, move |call| turnitin_action(call, tool_id)).await
 }
 
-fn verify_tool_oauth(
+pub(super) fn verify_tool_oauth(
     call: &ServiceCall,
     tool: &db::ExternalToolRow,
     consume_nonce: bool,
@@ -90,7 +90,7 @@ fn verify_tool_oauth(
     Ok(Ok(()))
 }
 
-fn lti_unauthorized(call: &ServiceCall, msg: &str) -> Response {
+pub(super) fn lti_unauthorized(call: &ServiceCall, msg: &str) -> Response {
     // Matches `ApplicationController#rescue_expected_error_type` for `BasicLTI::BasicOutcomes::Unauthorized`
     call.json(
         StatusCode::UNAUTHORIZED,

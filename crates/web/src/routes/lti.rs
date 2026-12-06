@@ -29,6 +29,7 @@ mod tools_ctx;
 mod external_tools;
 mod feature_flags;
 mod finished;
+mod grade_passback;
 pub mod ims_services;
 mod launches;
 mod lti_api;
@@ -380,6 +381,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/lti/v1/turnitin/outcomes_placement/{tool_id}",
             ported(post(lti_api::turnitin_outcomes_placement)),
+        )
+        .route(
+            "/api/lti/v1/tools/{tool_id}/grade_passback",
+            ported(post(grade_passback::grade_passback)),
+        )
+        .route(
+            "/api/lti/v1/tools/{tool_id}/ext_grade_passback",
+            ported(post(grade_passback::legacy_grade_passback)),
         )
         // LTI 2 Tool Settings (`lti/ims/tool_setting`)
         .route(
