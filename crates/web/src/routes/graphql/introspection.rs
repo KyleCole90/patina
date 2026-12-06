@@ -19,12 +19,16 @@ const RESPONSE: &str = include_str!("introspection/response.json");
 
 pub(super) fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     static HASH: OnceLock<String> = OnceLock::new();
-    static BODY: OnceLock<Value> = OnceLock::new();
     if req.op_name != "IntrospectionQuery" || req.doc_hash != *HASH.get_or_init(|| doc::doc_hash(QUERY)) {
         return None;
     }
-    let body = BODY.get_or_init(|| serde_json::from_str(RESPONSE).expect("introspection/response.json"));
-    Some(Ok(req.call.json(body.clone())))
+    Some(Ok(req.call.json(schema().clone())))
+}
+
+/// The whole schema, as the introspection answer.
+pub(super) fn schema() -> &'static Value {
+    static BODY: OnceLock<Value> = OnceLock::new();
+    BODY.get_or_init(|| serde_json::from_str(RESPONSE).expect("introspection/response.json"))
 }
 
 #[cfg(test)]

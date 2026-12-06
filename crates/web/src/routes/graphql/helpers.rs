@@ -62,16 +62,46 @@ pub fn relay_id_unsupported_type(relay_id: &str) -> bool {
 
 /// Position of the root field `name` in `doc` (1-based line and column).
 pub fn root_field_pos(doc: &str, name: &str) -> Option<(usize, usize)> {
+    field_path_pos(doc, &[name])
+}
+
+/// Position of the field at `path` (field names from the root) in `doc`.
+pub fn field_path_pos(doc: &str, path: &[&str]) -> Option<(usize, usize)> {
     use async_graphql_parser::types::{DocumentOperations, Selection};
     let d = async_graphql_parser::parse_query(doc).ok()?;
     let op = match &d.operations {
         DocumentOperations::Single(op) => op,
         DocumentOperations::Multiple(ops) => ops.values().next()?,
     };
-    op.node.selection_set.node.items.iter().find_map(|i| match &i.node {
-        Selection::Field(f) if f.node.name.node.as_str() == name => Some((i.pos.line, i.pos.column)),
-        _ => None,
-    })
+    let mut items = &op.node.selection_set.node.items;
+    let mut pos = None;
+    for name in path {
+        let f = items.iter().find_map(|i| match &i.node {
+            Selection::Field(f) if f.node.name.node.as_str() == *name => Some((i.pos, f)),
+            _ => None,
+        })?;
+        pos = Some((f.0.line, f.0.column));
+        items = &f.1.node.selection_set.node.items;
+    }
+    pos
+}
+
+/// `Invalid input` raised by an id argument's prepare on the field at
+/// `path`: that field is null, its parents are objects.
+pub fn path_invalid_input(req: &super::GqlRequest, path: &[&str], raw: &str) -> super::Outcome {
+    let body = (|| {
+        let (line, column) = field_path_pos(&req.raw_query, path)?;
+        let (leaf, parents) = path.split_last()?;
+        let mut data = Map::new();
+        data.insert((*leaf).into(), Value::Null);
+        for p in parents.iter().rev() {
+            let mut outer = Map::new();
+            outer.insert((*p).into(), Value::Object(data));
+            data = outer;
+        }
+        Some(execution_error_response(&invalid_input_message(raw)?, line, column, path, data))
+    })();
+    body.map(|b| req.call.json(b)).ok_or(crate::api::Fallback("graphql: id argument position"))
 }
 
 /// `raise GraphQL::ExecutionError, message` in root field `field`, which is
@@ -105,8 +135,120 @@ pub fn field_invalid_input(doc: &str, field: &str, relay_id: &str) -> Option<Val
     let (line, column) = root_field_pos(doc, field)?;
     let mut data = Map::new();
     data.insert(field.into(), Value::Null);
-    let msg = format!("Invalid input: {}", serde_json::to_string(relay_id).ok()?);
-    Some(execution_error_response(&msg, line, column, &[field], data))
+    Some(execution_error_response(&invalid_input_message(relay_id)?, line, column, &[field], data))
+}
+
+/// `Base64Encoder.decode`'s `"Invalid input: #{encoded_text.inspect}"`.
+pub fn invalid_input_message(relay_id: &str) -> Option<String> {
+    Some(format!("Invalid input: {}", ruby_inspect(relay_id)?))
+}
+
+/// `String#inspect` for printable ASCII; `None` for anything else.
+pub fn ruby_inspect(s: &str) -> Option<String> {
+    let mut out = String::from("\"");
+    let b = s.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'#' if matches!(b.get(i + 1), Some(b'{' | b'$' | b'@')) => out.push_str("\\#"),
+            0x20..=0x7e => out.push(c as char),
+            _ => return None,
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// What `GraphQLHelpers.relay_or_legacy_id_prepare_func(expected)` gives a
+/// resolver for one id. graphql-ruby doesn't stop on a returned error: the
+/// resolver gets it as the argument's value, and what happens next is the
+/// resolver's own (`Record not found`, null, a 500).
+#[derive(Debug, PartialEq)]
+pub enum Prepared {
+    /// The id text: a legacy id as given (`/\A\d+\Z/`, so `012` and `12\n`
+    /// too), or a relay id's decoded id (`""` for `"Course-"`).
+    Id(String),
+    /// `InvalidIDError`: a relay id of another type, or of no id. The value
+    /// is a `GraphQL::ExecutionError` "expected an id for <type>".
+    WrongType,
+    /// Not base64: `Base64Encoder.decode` raises `Invalid input` on the field.
+    InvalidInput,
+}
+
+/// A resolver's Integer#/ by zero: Rails' 500.
+pub fn ruby_zero_division() -> crate::api::Fallback {
+    crate::api::Fallback::after_write(crate::after_write::RubyError {
+        class: "ZeroDivisionError",
+        message: "divided by 0".into(),
+    })
+}
+
+/// A list argument whose prepare gave [`Prepared::WrongType`]: graphql-ruby's
+/// argument authorization (`Argument#authorized_as_type?`) calls `each` on
+/// the error before any resolver runs, a Rails 500.
+pub fn prepared_list_error() -> crate::api::Fallback {
+    crate::api::Fallback::after_write(crate::after_write::RubyError {
+        class: "NoMethodError",
+        message: "undefined method 'each' for an instance of GraphQL::ExecutionError".into(),
+    })
+}
+
+/// [`prepare_relay_or_legacy_id`] for an argument of root field `field`: the
+/// id text, `None` for the prepare's error value (which `find` raises
+/// `RecordNotFound` on and `find_by` finds nothing for), or Rails' answer
+/// for an id that isn't base64.
+pub fn prepared_root_id(
+    req: &super::GqlRequest,
+    raw: &str,
+    expected: &str,
+    field: &str,
+) -> Result<Option<String>, super::Outcome> {
+    match prepare_relay_or_legacy_id(raw, expected) {
+        Prepared::Id(s) => Ok(Some(s)),
+        Prepared::WrongType => Ok(None),
+        Prepared::InvalidInput => Err(field_invalid_input(&req.raw_query, field, raw)
+            .map(|b| req.call.json(b))
+            .ok_or(crate::api::Fallback("graphql: id argument position"))),
+    }
+}
+
+/// [`prepared_root_id`] for a resolver that loads the row with `find`
+/// (`RecordNotFound` on the error value too); [`NO_ROW`] finds nothing.
+///
+/// [`NO_ROW`]: crate::api::find::NO_ROW
+pub fn prepared_find_id(
+    req: &super::GqlRequest,
+    raw: &str,
+    expected: &str,
+    field: &str,
+) -> Result<i64, super::Outcome> {
+    use crate::api::find::{NO_ROW, find_id};
+    match prepared_root_id(req, raw, expected, field)? {
+        Some(t) => Ok(find_id(&t).map_err(Err)?.unwrap_or(NO_ROW)),
+        None => Ok(NO_ROW),
+    }
+}
+
+/// [`Prepared`] for `raw`.
+pub fn prepare_relay_or_legacy_id(raw: &str, expected: &str) -> Prepared {
+    let legacy = raw.strip_suffix('\n').unwrap_or(raw);
+    if !legacy.is_empty() && legacy.bytes().all(|b| b.is_ascii_digit()) {
+        return Prepared::Id(raw.to_string());
+    }
+    if relay_id_invalid_input(raw) {
+        return Prepared::InvalidInput;
+    }
+    let mut s: String = raw.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
+    while !s.ends_with('=') && s.len() % 4 != 0 {
+        s.push('=');
+    }
+    let Ok(bytes) = STANDARD.decode(&s) else { return Prepared::InvalidInput };
+    let mut parts = bytes.splitn(2, |b| *b == b'-');
+    match (parts.next(), parts.next()) {
+        (Some(ty), Some(id)) if ty == expected.as_bytes() => Prepared::Id(String::from_utf8_lossy(id).into_owned()),
+        _ => Prepared::WrongType,
+    }
 }
 
 /// What `GraphQLHelpers.parse_relay_or_legacy_id(id, type)` gives a
@@ -370,6 +512,24 @@ pub fn var_id(vars: &Map<String, Value>, key: &str) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+/// A list variable's items. graphql-ruby's `ensure_array` takes one value
+/// as a list of one; null is no list.
+pub fn list_items(v: Option<&Value>) -> &[Value] {
+    match v {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(items)) => items,
+        Some(v) => std::slice::from_ref(v),
+    }
+}
+
+/// `ID.coerce_input` on a coerced item: a string, or an integer's digits.
+pub fn id_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
     }
 }
 

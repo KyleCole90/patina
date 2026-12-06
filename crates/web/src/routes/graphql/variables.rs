@@ -1,141 +1,471 @@
-//! graphql-ruby's answer when a required variable is absent or null.
+//! graphql-ruby's variable coercion (`GraphQL::Query::Variables`).
 //!
-//! Variables are coerced before anything runs, so for a document the port
-//! recognizes Rails answers 200 with one error per invalid variable, in the
-//! order they are declared:
+//! Before anything runs, graphql-ruby validates every declared variable
+//! against its type, in declaration order, and answers 200 with one error per
+//! invalid variable and no `data`:
 //!
 //! ```json
 //! {"errors":[{"message":"Variable $courseId of type ID! was provided invalid value",
 //!   "locations":[{"line":2,"column":23}],
 //!   "extensions":{"value":null,"problems":[{"path":[],"explanation":"Expected value to not be null"}]}}]}
 //! ```
+//!
+//! Types come from the stored introspection answer, which is the whole
+//! schema (`CanvasSchema` hides nothing). Rails' `params` already dropped
+//! the `null`s inside arrays (deep_munge), as `api::params` does.
+//! Probed on Rails 12-05 (slot 4): scalar, list, enum and input object
+//! problems, nesting paths, string escaping, and Canvas' `DateTime`.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use async_graphql_parser::types::{BaseType, DocumentOperations, Type};
 use serde_json::{Map, Value, json};
 
 use super::{GqlRequest, Outcome};
 use crate::api::Fallback;
 
-/// For a handler that found `name` absent or unusable: Rails' variable errors
-/// when every declared variable is either fine or a required one left out.
-/// A present value of the wrong type gets a coercion message the port
-/// doesn't write, so that request still goes to Rails.
-pub fn required_variable(req: &GqlRequest, name: &str) -> Outcome {
-    match variable_errors(&req.raw_query, &req.variables) {
-        Some(errors) if errors.iter().any(|e| e["message"].as_str().is_some_and(|m| m.starts_with(&format!("Variable ${name} ")))) => {
-            Ok(req.call.json(json!({ "errors": errors })))
-        }
-        _ => Err(Fallback("graphql: variable of the wrong type")),
+/// What graphql-ruby makes of a request's variables.
+#[derive(Debug, PartialEq)]
+pub enum Coerced {
+    Valid,
+    /// Rails answers `{"errors": [...]}` with these.
+    Errors(Vec<Value>),
+    /// A value whose answer Rust can't tell (a Rails 500, a float Ruby
+    /// prints in exponent form, a date form outside the port's parser).
+    Unknown,
+}
+
+/// Rails' variable errors, for a handler that found a variable it can't
+/// use. Every resolver runs after coercion, so a request that gets here
+/// with an invalid variable was answered already, unless Rust can't tell
+/// the answer; then it goes to Rails.
+pub fn required_variable(req: &GqlRequest, _name: &str) -> Outcome {
+    invalid(req)
+}
+
+/// [`required_variable`] for any variable.
+pub fn invalid(req: &GqlRequest) -> Outcome {
+    match coerce(&req.raw_query, &req.variables) {
+        Coerced::Errors(errors) => Ok(req.call.json(json!({ "errors": errors }))),
+        _ => Err(Fallback("graphql: variable Rust can't coerce")),
     }
 }
 
-struct Declared {
+/// graphql-ruby's coercion of `vars` for the single operation of `doc`.
+pub fn coerce(doc: &str, vars: &Map<String, Value>) -> Coerced {
+    let Some(defs) = definitions(doc) else { return Coerced::Unknown };
+    let Some(schema) = schema() else { return Coerced::Unknown };
+    let mut errors = Vec::new();
+    let mut problems_seen = 0;
+    for d in defs {
+        let provided = vars.get(&d.name);
+        let problems = match validate(schema, &d.ty, provided) {
+            Ok(p) => p,
+            Err(Unknown) => return Coerced::Unknown,
+        };
+        problems_seen += problems.len();
+        // `validate_max_errors` (100) cuts lists and variables short
+        if problems_seen > 50 {
+            return Coerced::Unknown;
+        }
+        if problems.is_empty() {
+            continue;
+        }
+        let fields: Vec<String> = problems
+            .iter()
+            .filter(|p| !p.path.is_empty())
+            .map(|p| format!("{} ({})", p.path.iter().map(Seg::to_string).collect::<Vec<_>>().join("."), p.explanation))
+            .collect();
+        let mut message = format!("Variable ${} of type {} was provided invalid value", d.name, d.ty);
+        if !fields.is_empty() {
+            message.push_str(" for ");
+            message.push_str(&fields.join(", "));
+        }
+        let problems: Vec<Value> = problems.into_iter().map(Problem::to_json).collect();
+        errors.push(json!({
+            "message": message,
+            "locations": [{ "line": d.line, "column": d.column }],
+            "extensions": { "value": provided.cloned().unwrap_or(Value::Null), "problems": problems },
+        }));
+    }
+    if errors.is_empty() { Coerced::Valid } else { Coerced::Errors(errors) }
+}
+
+struct Def {
     name: String,
-    ty: String,
-    has_default: bool,
+    ty: Type,
     line: usize,
     column: usize,
 }
 
-/// `None` when some present value isn't a plain value of its scalar type.
-fn variable_errors(doc: &str, vars: &Map<String, Value>) -> Option<Vec<Value>> {
-    let mut errors = Vec::new();
-    for d in declared(doc)? {
-        let value = vars.get(&d.name).unwrap_or(&Value::Null);
-        let required = d.ty.ends_with('!') && !d.has_default;
-        if value.is_null() {
-            if required {
-                errors.push(json!({
-                    "message": format!("Variable ${} of type {} was provided invalid value", d.name, d.ty),
-                    "locations": [{ "line": d.line, "column": d.column }],
-                    "extensions": {
-                        "value": null,
-                        "problems": [{ "path": [], "explanation": "Expected value to not be null" }],
-                    },
-                }));
-            }
-            continue;
-        }
-        let fits = match d.ty.trim_end_matches('!') {
-            "ID" => value.is_string() || value.is_i64() || value.is_u64(),
-            "String" => value.is_string(),
-            "Int" => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
-            "Float" => value.is_number(),
-            "Boolean" => value.is_boolean(),
-            _ => false,
-        };
-        if !fits {
-            return None;
-        }
-    }
-    Some(errors)
+/// The operation's variable definitions, with the position of each `$`.
+fn definitions(doc: &str) -> Option<Vec<Def>> {
+    let d = async_graphql_parser::parse_query(doc).ok()?;
+    let op = match &d.operations {
+        DocumentOperations::Single(op) => op,
+        DocumentOperations::Multiple(ops) if ops.len() == 1 => ops.values().next()?,
+        DocumentOperations::Multiple(_) => return None,
+    };
+    Some(
+        op.node
+            .variable_definitions
+            .iter()
+            .map(|v| Def {
+                name: v.node.name.node.to_string(),
+                ty: v.node.var_type.node.clone(),
+                line: v.pos.line,
+                column: v.pos.column,
+            })
+            .collect(),
+    )
 }
 
-/// The operation's variable definitions, with the 1-based position of each `$`.
-fn declared(doc: &str) -> Option<Vec<Declared>> {
-    let chars: Vec<char> = doc.chars().collect();
-    let (mut i, mut line, mut col) = (0, 1, 1);
-    let advance = |i: &mut usize, line: &mut usize, col: &mut usize| {
-        if chars[*i] == '\n' {
-            *line += 1;
-            *col = 1;
-        } else {
-            *col += 1;
+enum Kind {
+    Scalar,
+    Enum(Vec<String>),
+    /// Fields in schema order: name, type, has a default.
+    Input(Vec<(String, Type, bool)>),
+}
+
+fn schema() -> Option<&'static HashMap<String, Kind>> {
+    static SCHEMA: OnceLock<Option<HashMap<String, Kind>>> = OnceLock::new();
+    SCHEMA.get_or_init(|| load(super::introspection::schema())).as_ref()
+}
+
+fn load(intro: &Value) -> Option<HashMap<String, Kind>> {
+    fn ty(t: &Value) -> Option<Type> {
+        match t["kind"].as_str()? {
+            "NON_NULL" => Some(Type { nullable: false, ..ty(&t["ofType"])? }),
+            "LIST" => Some(Type { base: BaseType::List(Box::new(ty(&t["ofType"])?)), nullable: true }),
+            _ => Some(Type { base: BaseType::Named(async_graphql_value::Name::new(t["name"].as_str()?)), nullable: true }),
         }
-        *i += 1;
-    };
-    // the first `(` before the operation's selection set opens its definitions
-    while i < chars.len() && chars[i] != '(' {
-        if chars[i] == '{' || chars[i] == '#' {
-            return Some(Vec::new());
-        }
-        advance(&mut i, &mut line, &mut col);
     }
-    let mut out = Vec::new();
-    while i < chars.len() && chars[i] != ')' {
-        if chars[i] == '#' {
-            return None;
-        }
-        if chars[i] != '$' {
-            advance(&mut i, &mut line, &mut col);
-            continue;
-        }
-        let (l, c) = (line, col);
-        advance(&mut i, &mut line, &mut col);
-        let mut name = String::new();
-        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-            name.push(chars[i]);
-            advance(&mut i, &mut line, &mut col);
-        }
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ':') {
-            advance(&mut i, &mut line, &mut col);
-        }
-        let mut ty = String::new();
-        while i < chars.len() && !matches!(chars[i], '$' | ')' | '=' | ',' | '@') && !chars[i].is_whitespace() {
-            ty.push(chars[i]);
-            advance(&mut i, &mut line, &mut col);
-        }
-        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',') {
-            advance(&mut i, &mut line, &mut col);
-        }
-        let has_default = i < chars.len() && chars[i] == '=';
-        if i < chars.len() && chars[i] == '@' {
-            return None;
-        }
-        if has_default {
-            // skip the default literal up to the next definition
-            while i < chars.len() && !matches!(chars[i], '$' | ')') {
-                if chars[i] == '"' || chars[i] == '{' || chars[i] == '[' {
-                    return None;
-                }
-                advance(&mut i, &mut line, &mut col);
-            }
-        }
-        if name.is_empty() || ty.is_empty() {
-            return None;
-        }
-        out.push(Declared { name, ty, has_default, line: l, column: c });
+    let mut out = HashMap::new();
+    for t in intro["data"]["__schema"]["types"].as_array()? {
+        let name = t["name"].as_str()?.to_string();
+        let kind = match t["kind"].as_str()? {
+            "SCALAR" => Kind::Scalar,
+            "ENUM" => Kind::Enum(
+                t["enumValues"].as_array()?.iter().filter_map(|v| v["name"].as_str().map(String::from)).collect(),
+            ),
+            "INPUT_OBJECT" => Kind::Input(
+                t["inputFields"]
+                    .as_array()?
+                    .iter()
+                    .map(|f| Some((f["name"].as_str()?.to_string(), ty(&f["type"])?, !f["defaultValue"].is_null())))
+                    .collect::<Option<_>>()?,
+            ),
+            _ => continue,
+        };
+        out.insert(name, kind);
     }
     Some(out)
+}
+
+#[derive(Debug)]
+struct Unknown;
+
+#[derive(Debug, Clone)]
+enum Seg {
+    Key(String),
+    Index(usize),
+}
+
+impl std::fmt::Display for Seg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Seg::Key(k) => f.write_str(k),
+            Seg::Index(i) => write!(f, "{i}"),
+        }
+    }
+}
+
+/// `InputValidationResult`'s problem: `message` is set for a `CoercionError`.
+#[derive(Debug)]
+struct Problem {
+    path: Vec<Seg>,
+    explanation: String,
+    message: Option<String>,
+}
+
+impl Problem {
+    fn new(explanation: String) -> Problem {
+        Problem { path: Vec::new(), explanation, message: None }
+    }
+
+    fn under(mut self, seg: Seg) -> Problem {
+        self.path.insert(0, seg);
+        self
+    }
+
+    fn to_json(self) -> Value {
+        let path: Vec<Value> = self
+            .path
+            .into_iter()
+            .map(|s| match s {
+                Seg::Key(k) => Value::String(k),
+                Seg::Index(i) => json!(i),
+            })
+            .collect();
+        let mut p = Map::new();
+        p.insert("path".into(), Value::Array(path));
+        p.insert("explanation".into(), Value::String(self.explanation));
+        if let Some(m) = self.message {
+            p.insert("message".into(), Value::String(m));
+        }
+        Value::Object(p)
+    }
+}
+
+/// `type.validate_input(value, ctx)`. `None` is an absent value (nil).
+fn validate(schema: &HashMap<String, Kind>, ty: &Type, value: Option<&Value>) -> Result<Vec<Problem>, Unknown> {
+    let value = value.filter(|v| !v.is_null());
+    let Some(value) = value else {
+        return Ok(if ty.nullable { vec![] } else { vec![Problem::new("Expected value to not be null".into())] });
+    };
+    match &ty.base {
+        BaseType::List(of) => {
+            // `ensure_array`: a single value is a list of one
+            let items: Vec<&Value> = match value {
+                Value::Array(items) => {
+                    // deep_munge compacts only the outer array; Rust's params dropped inner nulls too
+                    if items.iter().any(Value::is_array) {
+                        return Err(Unknown);
+                    }
+                    items.iter().collect()
+                }
+                v => vec![v],
+            };
+            let mut out = Vec::new();
+            for (i, item) in items.into_iter().enumerate() {
+                out.extend(validate(schema, of, Some(item))?.into_iter().map(|p| p.under(Seg::Index(i))));
+            }
+            Ok(out)
+        }
+        BaseType::Named(name) => match schema.get(name.as_str()).ok_or(Unknown)? {
+            Kind::Scalar => scalar(name, value).map(|p| p.into_iter().collect()),
+            Kind::Enum(values) => {
+                if value.as_str().is_some_and(|s| values.iter().any(|v| v == s)) {
+                    return Ok(vec![]);
+                }
+                Ok(vec![Problem::new(format!("Expected {} to be one of: {}", ruby_json(value)?, values.join(", ")))])
+            }
+            Kind::Input(fields) => {
+                let Value::Object(input) = value else {
+                    return Ok(vec![Problem::new(format!("Expected {} to be a key-value object.", ruby_json(value)?))]);
+                };
+                let mut out = Vec::new();
+                for (k, v) in input {
+                    match fields.iter().find(|(n, _, _)| n == k) {
+                        None => out.push(Problem::new(format!("Field is not defined on {name}")).under(Seg::Key(k.clone()))),
+                        Some((_, fty, _)) => out.extend(
+                            validate(schema, fty, Some(v))?.into_iter().map(|p| p.under(Seg::Key(k.clone()))),
+                        ),
+                    }
+                }
+                for (n, fty, has_default) in fields {
+                    if !input.contains_key(n) && !fty.nullable && !has_default {
+                        out.extend(validate(schema, fty, None)?.into_iter().map(|p| p.under(Seg::Key(n.clone()))));
+                    }
+                }
+                Ok(out)
+            }
+        },
+    }
+}
+
+/// A scalar's `validate_non_null_input`.
+fn scalar(name: &str, value: &Value) -> Result<Option<Problem>, Unknown> {
+    let fits = match name {
+        "Int" => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+        "Float" => value.is_number(),
+        "String" => value.is_string(),
+        "Boolean" => value.is_boolean(),
+        "ID" => value.is_string() || value.is_i64() || value.is_u64(),
+        // `coerce_input` hands these back as given
+        "URL" | "JSON" => true,
+        "ISO8601DateTime" => match value.as_str() {
+            Some(s) => iso8601_date_time(s).ok_or(Unknown)?,
+            None => false,
+        },
+        "DateTime" => {
+            // a non-string raises TypeError, a Rails 500
+            let s = value.as_str().ok_or(Unknown)?;
+            if zone_iso8601(s).ok_or(Unknown)? {
+                return Ok(None);
+            }
+            let m = format!("{} is not an iso8601 formatted date", super::helpers::ruby_inspect(s).ok_or(Unknown)?);
+            return Ok(Some(Problem { path: Vec::new(), explanation: m.clone(), message: Some(m) }));
+        }
+        _ => return Err(Unknown),
+    };
+    if fits {
+        return Ok(None);
+    }
+    Ok(Some(Problem::new(format!("Could not coerce value {} to {name}", ruby_json(value)?))))
+}
+
+/// A JSON float as Ruby writes it, where Ruby and Rust agree: shortest
+/// round-trip digits, no exponent.
+fn ruby_float(f: f64) -> Result<String, Unknown> {
+    if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) {
+        return Err(Unknown);
+    }
+    let s = format!("{f}");
+    Ok(if s.contains('.') { s } else { format!("{s}.0") })
+}
+
+/// `GraphQL::Language.serialize(value)` on a params value, as Canvas'
+/// generator writes it: `/` and non-ASCII escaped, and `<`, `>`, `&`.
+fn ruby_json(value: &Value) -> Result<String, Unknown> {
+    Ok(match value {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) if n.is_f64() => ruby_float(n.as_f64().ok_or(Unknown)?)?,
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let mut out = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '/' => out.push_str("\\/"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    '<' | '>' | '&' => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                        let mut buf = [0u16; 2];
+                        for u in c.encode_utf16(&mut buf) {
+                            out.push_str(&format!("\\u{:04x}", u));
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        Value::Array(items) => {
+            format!("[{}]", items.iter().map(ruby_json).collect::<Result<Vec<_>, _>>()?.join(","))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| Ok(format!("{}:{}", ruby_json(&Value::String(k.clone()))?, ruby_json(v)?)))
+                .collect::<Result<_, Unknown>>()?;
+            format!("{{{}}}", parts.join(","))
+        }
+    })
+}
+
+struct Stamp {
+    year: i32,
+    mon: u32,
+    day: u32,
+    time: Option<(u32, u32, Option<u32>)>,
+    offset: Option<(u32, u32)>,
+}
+
+/// `YYYY-MM-DD` with an optional `Thh:mm[:ss[.f]]` and `Z` or `±hh[:]mm`.
+/// `require_seconds` is `Time.xmlschema`'s form.
+fn stamp(s: &str, require_seconds: bool) -> Option<Stamp> {
+    let num = |t: &str| -> Option<u32> { t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok())? };
+    let (date, rest) = (s.get(..10)?, &s[10..]);
+    let d: Vec<&str> = date.split('-').collect();
+    if d.len() != 3 || d[0].len() != 4 || d[1].len() != 2 || d[2].len() != 2 {
+        return None;
+    }
+    let (year, mon, day) = (num(d[0])? as i32, num(d[1])?, num(d[2])?);
+    if rest.is_empty() {
+        return Some(Stamp { year, mon, day, time: None, offset: None });
+    }
+    let rest = rest.strip_prefix('T')?;
+    let (clock, zone) = match rest.find(['Z', '+', '-']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let (clock, frac) = match clock.split_once('.') {
+        Some((c, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (c, Some(f)),
+        Some(_) => return None,
+        None => (clock, None),
+    };
+    let t: Vec<&str> = clock.split(':').collect();
+    if t.iter().any(|p| p.len() != 2) || t.len() < 2 || t.len() > 3 || (frac.is_some() && t.len() != 3) {
+        return None;
+    }
+    if require_seconds && t.len() != 3 {
+        return None;
+    }
+    let time = Some((num(t[0])?, num(t[1])?, match t.get(2) { Some(x) => Some(num(x)?), None => None }));
+    let offset = match zone {
+        "" => None,
+        "Z" => Some((0, 0)),
+        z => {
+            let z = &z[1..];
+            let (h, m) = match z.split_once(':') {
+                Some((h, m)) => (h, m),
+                None if z.len() == 4 => z.split_at(2),
+                None => return None,
+            };
+            if h.len() != 2 || m.len() != 2 {
+                return None;
+            }
+            Some((num(h)?, num(m)?))
+        }
+    };
+    Some(Stamp { year, mon, day, time, offset })
+}
+
+fn days_in(year: i32, mon: u32) -> u32 {
+    chrono::NaiveDate::from_ymd_opt(year, mon, 1)
+        .and_then(|d| d.checked_add_months(chrono::Months::new(1)))
+        .and_then(|d| d.pred_opt())
+        .map_or(31, |d| chrono::Datelike::day(&d))
+}
+
+/// Whether `Time.new` takes these fields without rolling over:
+/// `Some(true)` valid, `Some(false)` out of range, `None` a roll-over.
+fn in_range(st: &Stamp) -> Option<bool> {
+    let (h, mi, sec) = st.time.unwrap_or((0, 0, Some(0)));
+    let sec = sec.unwrap_or(0);
+    if !(1..=12).contains(&st.mon) || st.day == 0 || st.day > 31 || h > 24 || mi > 59 || sec > 60 {
+        return Some(false);
+    }
+    if let Some((oh, om)) = st.offset
+        && (oh > 23 || om > 59)
+    {
+        return Some(false);
+    }
+    if st.day > days_in(st.year, st.mon) || h == 24 || sec == 60 {
+        return None;
+    }
+    Some(true)
+}
+
+/// Canvas `DateTime`: whether `Time.zone.iso8601(s)` parses; `None` for a
+/// form the port can't tell.
+fn zone_iso8601(s: &str) -> Option<bool> {
+    if !s.bytes().any(|b| b.is_ascii_digit()) {
+        return Some(false);
+    }
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let st = stamp(&format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..]), false)?;
+        return in_range(&st);
+    }
+    in_range(&stamp(s, false)?)
+}
+
+/// graphql-ruby `ISO8601DateTime`: `Time.iso8601`, then a bare date.
+fn iso8601_date_time(s: &str) -> Option<bool> {
+    if !s.bytes().any(|b| b.is_ascii_digit()) {
+        return Some(false);
+    }
+    let st = stamp(s, true).or_else(|| stamp(s, false).filter(|st| st.time.is_none()))?;
+    in_range(&st)
 }
 
 #[cfg(test)]
@@ -144,29 +474,88 @@ mod tests {
 
     const DOC: &str = "\n  query GetCourseName($courseId: ID!) {\n    legacyNode(_id: $courseId, type: Course) {\n      ... on Course {\n        _id\n        name\n      }\n    }\n  }\n";
 
+    fn errs(doc: &str, vars: &str) -> Value {
+        let v: Map<String, Value> = serde_json::from_str(vars).unwrap();
+        match coerce(doc, &v) {
+            Coerced::Errors(e) => Value::Array(e),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Captured from `CanvasSchema.execute(DOC, variables: {})` (graphql-ruby 2.5).
     #[test]
     fn absent_and_null_match_rails() {
         let rails = r#"[{"message":"Variable $courseId of type ID! was provided invalid value","locations":[{"line":2,"column":23}],"extensions":{"value":null,"problems":[{"path":[],"explanation":"Expected value to not be null"}]}}]"#;
         let want: Value = serde_json::from_str(rails).unwrap();
-        assert_eq!(Value::Array(variable_errors(DOC, &Map::new()).unwrap()), want);
-        let mut null = Map::new();
-        null.insert("courseId".into(), Value::Null);
-        assert_eq!(Value::Array(variable_errors(DOC, &null).unwrap()), want);
+        assert_eq!(errs(DOC, "{}"), want);
+        assert_eq!(errs(DOC, r#"{"courseId":null}"#), want);
     }
 
     #[test]
-    fn wrong_type_is_not_answered() {
-        let mut v = Map::new();
-        v.insert("courseId".into(), json!({"a": 1}));
-        assert!(variable_errors(DOC, &v).is_none());
+    fn valid_and_unknown() {
+        assert_eq!(coerce(DOC, &serde_json::from_str(r#"{"courseId":"1"}"#).unwrap()), Coerced::Valid);
+        assert_eq!(coerce(DOC, &serde_json::from_str(r#"{"courseId":12}"#).unwrap()), Coerced::Valid);
+        // Ruby prints this float in exponent form
+        assert_eq!(coerce(DOC, &serde_json::from_str(r#"{"courseId":1e20}"#).unwrap()), Coerced::Unknown);
+    }
+
+    /// Rails' answers on slot 4, 12-05 (`rust/scripts/graphql/w18-args`).
+    #[test]
+    fn scalars_lists_enums_match_rails() {
+        let doc = "query X($a: Int, $b: ID!, $c: [ID!], $d: Boolean!, $t: NodeType!) { legacyNode(_id: $b, type: $t) @include(if: $d) { id } courses(ids: $c) { id } courseInstructorsConnection(courseIds: [\"1\"], first: $a) { nodes { __typename } } }";
+        let got = errs(doc, r#"{"b":"1","a":"5","c":[1,{"x":1}],"d":"true","t":"Coursex"}"#);
+        let want = r#"[{"message":"Variable $a of type Int was provided invalid value","locations":[{"line":1,"column":9}],"extensions":{"value":"5","problems":[{"path":[],"explanation":"Could not coerce value \"5\" to Int"}]}},{"message":"Variable $c of type [ID!] was provided invalid value for 1 (Could not coerce value {\"x\":1} to ID)","locations":[{"line":1,"column":27}],"extensions":{"value":[1,{"x":1}],"problems":[{"path":[1],"explanation":"Could not coerce value {\"x\":1} to ID"}]}},{"message":"Variable $d of type Boolean! was provided invalid value","locations":[{"line":1,"column":38}],"extensions":{"value":"true","problems":[{"path":[],"explanation":"Could not coerce value \"true\" to Boolean"}]}},{"message":"Variable $t of type NodeType! was provided invalid value","locations":[{"line":1,"column":52}],"extensions":{"value":"Coursex","problems":[{"path":[],"explanation":"Expected \"Coursex\" to be one of: Account, AllocationRule, Assignment, AssignmentGroup, Conversation, Course, Discussion, DiscussionEntry, Enrollment, File, Folder, GradingPeriod, GradingPeriodGroup, Group, GroupSet, InstitutionalTag, InstitutionalTagAssociation, InstitutionalTagCategory, InternalSetting, LearningOutcomeGroup, MediaObject, Module, ModuleItem, ModuleProgression, OutcomeCalculationMethod, OutcomeProficiency, Page, PeerReviewSubAssignment, PostPolicy, Progress, Rubric, Section, SubAssignment, Submission, Term, UsageRights, User"}]}}]"#;
+        assert_eq!(got, serde_json::from_str::<Value>(want).unwrap());
+        let got = errs(doc, r#"{"b":1.5,"a":5.0,"c":[true],"t":["Course"]}"#);
+        assert_eq!(got[0]["extensions"]["problems"][0]["explanation"], "Could not coerce value 5.0 to Int");
+        assert_eq!(got[1]["extensions"]["problems"][0]["explanation"], "Could not coerce value 1.5 to ID");
+        assert_eq!(got[2]["message"], "Variable $c of type [ID!] was provided invalid value for 0 (Could not coerce value true to ID)");
+        assert_eq!(got[3]["extensions"]["problems"][0]["explanation"], "Expected value to not be null");
+        assert!(got[4]["extensions"]["problems"][0]["explanation"].as_str().unwrap().starts_with("Expected [\"Course\"] to be one of"));
     }
 
     #[test]
-    fn defaults_and_nullable_are_fine() {
-        let doc = "query X($a: ID, $b: Int = 3, $c: String!) { x }";
-        let errs = variable_errors(doc, &Map::new()).unwrap();
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0]["locations"], json!([{ "line": 1, "column": 30 }]));
+    // captured from Rails on slot 4
+    fn escaping_matches_rails() {
+        let v = Value::Array(vec![Value::String("<a&b>\u{1f}\u{1}\t/\u{2028}é😀\"\\".into())]);
+        assert_eq!(
+            ruby_json(&v).unwrap(),
+            r#"["\u003ca\u0026b\u003e\u001f\u0001\t\/\u2028\u00e9\ud83d\ude00\"\\"]"#
+        );
+    }
+
+    #[test]
+    fn input_objects_match_rails() {
+        let doc = "mutation M($i: CreateLearningOutcomeInput!) { createLearningOutcome(input: $i) { errors { message } } }";
+        let got = errs(doc, r#"{"i":{"title":5,"zz":1,"masteryPoints":"x","ratings":[{"points":"a"},5],"calculationInt":1.5}}"#);
+        let want = r#"[{"message":"Variable $i of type CreateLearningOutcomeInput! was provided invalid value for title (Could not coerce value 5 to String), zz (Field is not defined on CreateLearningOutcomeInput), masteryPoints (Could not coerce value \"x\" to Float), ratings.0.points (Could not coerce value \"a\" to Float), ratings.0.description (Expected value to not be null), ratings.1 (Expected 5 to be a key-value object.), calculationInt (Could not coerce value 1.5 to Int), groupId (Expected value to not be null)","locations":[{"line":1,"column":12}],"extensions":{"value":{"title":5,"zz":1,"masteryPoints":"x","ratings":[{"points":"a"},5],"calculationInt":1.5},"problems":[{"path":["title"],"explanation":"Could not coerce value 5 to String"},{"path":["zz"],"explanation":"Field is not defined on CreateLearningOutcomeInput"},{"path":["masteryPoints"],"explanation":"Could not coerce value \"x\" to Float"},{"path":["ratings",0,"points"],"explanation":"Could not coerce value \"a\" to Float"},{"path":["ratings",0,"description"],"explanation":"Expected value to not be null"},{"path":["ratings",1],"explanation":"Expected 5 to be a key-value object."},{"path":["calculationInt"],"explanation":"Could not coerce value 1.5 to Int"},{"path":["groupId"],"explanation":"Expected value to not be null"}]}}]"#;
+        assert_eq!(got, serde_json::from_str::<Value>(want).unwrap());
+        let got = errs(doc, r#"{"i":"str"}"#);
+        assert_eq!(got[0]["extensions"]["problems"][0]["explanation"], "Expected \"str\" to be a key-value object.");
+        // a single value is a list of one
+        let ok = r#"{"i":{"groupId":"1","title":"t","ratings":{"description":"d","points":1}}}"#;
+        assert_eq!(coerce(doc, &serde_json::from_str(ok).unwrap()), Coerced::Valid);
+    }
+
+    #[test]
+    fn canvas_date_time_matches_rails() {
+        let doc = "mutation M($i: CreateDiscussionTopicInput!) { createDiscussionTopic(input: $i) { errors { message } } }";
+        let got = errs(doc, r#"{"i":{"contextId":"1","contextType":"Course","delayedPostAt":"","lockAt":"2020-13-01T00:00:00Z","todoDate":"20200101"}}"#);
+        let want = r#"[{"message":"Variable $i of type CreateDiscussionTopicInput! was provided invalid value for delayedPostAt (\"\" is not an iso8601 formatted date), lockAt (\"2020-13-01T00:00:00Z\" is not an iso8601 formatted date)","locations":[{"line":1,"column":12}],"extensions":{"value":{"contextId":"1","contextType":"Course","delayedPostAt":"","lockAt":"2020-13-01T00:00:00Z","todoDate":"20200101"},"problems":[{"path":["delayedPostAt"],"explanation":"\"\" is not an iso8601 formatted date","message":"\"\" is not an iso8601 formatted date"},{"path":["lockAt"],"explanation":"\"2020-13-01T00:00:00Z\" is not an iso8601 formatted date","message":"\"2020-13-01T00:00:00Z\" is not an iso8601 formatted date"}]}}]"#;
+        assert_eq!(got, serde_json::from_str::<Value>(want).unwrap());
+        // a non-string date is a TypeError in Rails (500)
+        let v = r#"{"i":{"contextId":"1","contextType":"Course","lockAt":5}}"#;
+        assert_eq!(coerce(doc, &serde_json::from_str(v).unwrap()), Coerced::Unknown);
+    }
+
+    #[test]
+    fn date_forms() {
+        assert_eq!(zone_iso8601("2020-01-01T10:00:00Z"), Some(true));
+        assert_eq!(zone_iso8601("2020-02-30"), None);
+        assert_eq!(zone_iso8601("garbage"), Some(false));
+        assert_eq!(iso8601_date_time("2020-01-01T10:00:00+05:30"), Some(true));
+        assert_eq!(iso8601_date_time("2020-01-01"), Some(true));
+        assert_eq!(iso8601_date_time("2020-01-01T10:00Z"), None);
+        assert_eq!(iso8601_date_time("x"), Some(false));
     }
 }

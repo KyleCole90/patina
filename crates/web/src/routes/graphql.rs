@@ -240,6 +240,12 @@ async fn execute_action(
     let variables = extract_variables(&call)?;
     subject_context(&call, &variables, activity).await?;
     let hash = doc::request_hash(&query);
+    warm();
+    if doc::is_known(&hash)
+        && let Some(res) = variable_errors(&call, &query, &variables).await?
+    {
+        return Ok(res);
+    }
 
     let gql = GqlRequest {
         call,
@@ -275,6 +281,10 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         tracing::info!(op = %gql.op_name, why = %exec::why(), "graphql document outside the ported fields");
         return Err(Fallback("graphql: document outside the ported fields"));
     };
+    // a projection of a known document is as valid as that document
+    if let Some(res) = variable_errors(&gql.call, &gql.raw_query, &gql.variables).await? {
+        return Ok(res);
+    }
     let known = GqlRequest {
         call: gql.call,
         op_name: plan.known_op.clone(),
@@ -302,6 +312,32 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
     let out = plan.reshape(&value).map_err(|m| miss(m.0))?;
     parts.headers.remove(header::CONTENT_LENGTH);
     Ok(Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&out).unwrap_or_default())))
+}
+
+/// graphql-ruby coerces variables before any resolver runs: answer its
+/// errors for a document Rails validates as valid. Every resolver can then
+/// trust each variable to fit its declared type (`variables` module).
+async fn variable_errors(call: &Call, doc: &str, vars: &Map<String, Value>) -> Result<Option<Response>, Fallback> {
+    let errors = match variables::coerce(doc, vars) {
+        variables::Coerced::Valid => return Ok(None),
+        variables::Coerced::Errors(errors) => errors,
+        variables::Coerced::Unknown => return Err(Fallback("graphql: variables Rust can't coerce")),
+    };
+    let unanswered = Err(Fallback("graphql: invalid variables Rails answers otherwise"));
+    // a JSON string of variables isn't the hash graphql-ruby coerces
+    if matches!(call.params.value("variables"), Some(Param::Str(_))) {
+        return unanswered;
+    }
+    // these find their row by a variable after executing (a 404 when missing)
+    if matches!(call.params.get("operationName"), Some("CreateSubmission" | "CreateDiscussionEntry")) {
+        return unanswered;
+    }
+    // `validate_max_errors` comes from the graphql_tuning plugin
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::graphql_tuning::graphql_tuning_overridden(pool).await.map_err(raised::db_err)? {
+        return unanswered;
+    }
+    Ok(Some(call.json(serde_json::json!({ "errors": errors }))))
 }
 
 /// Registers every module's known documents with `doc::doc_hash`.

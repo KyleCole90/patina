@@ -140,6 +140,11 @@ pub fn known_docs() -> Vec<(String, String)> {
     KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Whether a resolver registered the document with this hash.
+pub fn is_known(hash: &str) -> bool {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, _)| k == hash)
+}
+
 /// SHA-256 hex digest of the normalized GraphQL document.
 pub fn request_hash(doc: &str) -> String {
     let norm = normalize_document(doc);
