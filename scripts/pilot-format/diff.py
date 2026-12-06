@@ -52,6 +52,8 @@ def snapshot_db():
     raw = subprocess.check_output([
         "docker", "exec", "canvas-lms-postgres-1", "pg_dump",
         "-U", "postgres", "-d", DB,
+        # only `public` is parsed; slot DBs also hold large snapshot schemas
+        "--schema=public",
         "--data-only",
         "--exclude-table=public.schema_migrations",
         "--exclude-table=public.ar_internal_metadata",
