@@ -160,6 +160,28 @@ pub fn known_zone(name: &str) -> Option<CalTz> {
     CalTz::resolve(Some(name)).ok()
 }
 
+/// A `TimeWithZone` (in `zone`) through Oj's `to_json` (`render json:`, a
+/// hash's `to_json`): to the second, `Z` only when the zone is UTC itself.
+pub fn oj_time(zone: &CalTz, t: NaiveDateTime) -> String {
+    if zone.is_utc() {
+        return t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    }
+    let local = zone.utc_to_local(t);
+    let off = (local - t).num_minutes();
+    let sign = if off < 0 { '-' } else { '+' };
+    format!("{}{sign}{:02}:{:02}", local.format("%Y-%m-%dT%H:%M:%S"), off.abs() / 60, off.abs() % 60)
+}
+
+/// `ActiveSupport::TimeZone[name].tzinfo.name` (a zone's `as_json`): the
+/// IANA name for a Rails or IANA zone name.
+pub fn tzinfo_name(name: &str) -> Result<String, crate::api::Fallback> {
+    // `CalTz` folds these into UTC; TZInfo keeps their own names
+    if matches!(name.trim(), "GMT" | "Etc/GMT") {
+        return Err(crate::api::Fallback("GMT tzinfo name"));
+    }
+    Ok(CalTz::resolve(Some(name))?.iana)
+}
+
 /// `Time.zone.parse(str)` with `Time.zone.now` at `now_utc`.
 pub fn zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
     let parts = date_parse(s)?;
@@ -169,12 +191,87 @@ pub fn zone_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Optio
     parts_to_time(zone, &parts, now_utc).map(Some)
 }
 
+/// `CanvasTime.try_parse(s)`: `Time.zone.parse` with any error as nil.
+pub fn try_parse(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Result<Option<NaiveDateTime>, Invalid> {
+    match zone_parse(zone, s, now_utc) {
+        Err(Invalid::Raised(_)) => Ok(None),
+        r => r,
+    }
+}
+
+/// `CanvasTime.try_parse(params[name])` in the request's `Time.zone`; a
+/// missing param is nil.
+pub async fn param_try_parse(ctx: &crate::ctx::Ctx, raw: Option<&str>) -> Result<Option<NaiveDateTime>, crate::api::Fallback> {
+    let Some(s) = raw else { return Ok(None) };
+    Ok(try_parse(&request_zone(ctx).await?, s, ctx.clock.now_naive())?)
+}
+
 /// A time-zone-aware datetime attribute assigned a string: `Time.zone.parse`,
 /// nil on ArgumentError, truncated to the column's microseconds.
 pub fn ar_cast(zone: &CalTz, s: &str, now_utc: NaiveDateTime) -> Option<NaiveDateTime> {
     let t = zone_parse(zone, s, now_utc).ok()??;
     let micros = t.nanosecond() / 1000 * 1000;
     t.with_nanosecond(micros)
+}
+
+/// `ActiveRecord::Type::DateTime` casting a string outside an attribute (a
+/// `where` value): `Date._parse`'s fields read as UTC, no `Time.zone` and no
+/// defaults from now; nil without a year or when `Time.utc` raises.
+pub fn db_cast(s: &str) -> Result<Option<NaiveDateTime>, Invalid> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let p = date_parse(s)?;
+    let Some(year) = p.year else { return Ok(None) };
+    if year == 0 && p.mon == Some(0) && p.mday == Some(0) {
+        return Ok(None);
+    }
+    // `sec_fraction * 1_000_000` truncated to microseconds
+    let micros = p.sec_fraction.as_deref().map(fraction_nanos).unwrap_or(0) / 1000;
+    let wall = match time_new(
+        year,
+        p.mon.unwrap_or(1),
+        p.mday.unwrap_or(1),
+        p.hour.unwrap_or(0),
+        p.min.unwrap_or(0),
+        p.sec.unwrap_or(0),
+        micros * 1000,
+    ) {
+        Ok(t) => t,
+        Err(Invalid::Raised(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(match p.offset {
+        None => wall,
+        Some(off) => {
+            let whole = off.num.div_euclid(off.den);
+            let rem_nanos = (off.num.rem_euclid(off.den) as i128 * 1_000_000_000 / off.den as i128) as i64;
+            wall - Duration::seconds(whole) - Duration::nanoseconds(rem_nanos)
+        }
+    }))
+}
+
+/// `ActiveModel::Type::Date` casting a string: `YYYY-MM-DD`, else
+/// `Date._parse`'s year, month and day; nil when one is missing or isn't a
+/// real date. Years before the Gregorian reform go to Rails (Ruby's `Date`
+/// is Julian there).
+pub fn date_cast(s: &str) -> Result<Option<NaiveDate>, Invalid> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let p = match date_parse(s) {
+        Ok(p) => p,
+        Err(Invalid::Raised(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let (Some(y), Some(m), Some(d)) = (p.year, p.mon, p.mday) else { return Ok(None) };
+    if y == 0 && m == 0 && d == 0 {
+        return Ok(None);
+    }
+    if y < 1583 || y > 9999 {
+        return Err(Invalid::Unmodeled);
+    }
+    Ok(u32::try_from(m).ok().zip(u32::try_from(d).ok()).and_then(|(m, d)| NaiveDate::from_ymd_opt(y as i32, m, d)))
 }
 
 /// `ActiveSupport::TimeZone#parts_to_time` (without `:seconds`, which only

@@ -65,7 +65,19 @@ pub fn yaml_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fall
     if has_time_with_zone(v) {
         return Err(Fallback("stored yaml TimeWithZone as json"));
     }
+    yaml_as_json(v)
+}
+
+/// `value.as_json` where the action renders the loaded value itself
+/// (`to_json` of the column or of the record): a `TimeWithZone` prints in
+/// the zone it was stored with, as Psych's `init_with` rebuilds it.
+pub fn yaml_as_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
     v.as_json().map_err(|_| Fallback(YAML_FALLBACK))
+}
+
+/// `key.to_s` for a loaded hash key (`stringify_keys`, `Hash#as_json`).
+pub fn yaml_key(k: &canvas_core::yaml::Value) -> Result<String, Fallback> {
+    k.key_to_s().map_err(|_| Fallback(YAML_FALLBACK))
 }
 
 fn has_time_with_zone(v: &canvas_core::yaml::Value) -> bool {
