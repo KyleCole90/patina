@@ -2482,6 +2482,28 @@ pub async fn teacher_activity_enrollment(
     Ok(st.map(|st| (name, st)))
 }
 
+/// The sections of a user's enrollments that `section_visibilities_for`
+/// keeps (not deleted, rejected or inactive).
+pub async fn visibility_section_ids(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT course_section_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND course_section_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `(enrollment id, course_section_id)` for the given enrollments.
+pub async fn enrollment_section_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, course_section_id FROM public.enrollments WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
 /// `(type, workflow_state, limit_privileges_to_course_section)` of a user's enrollments.
 pub async fn user_course_enrollment_kinds(
     pool: &PgPool,

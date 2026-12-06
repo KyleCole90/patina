@@ -1156,6 +1156,28 @@ pub async fn teacher_activity_course(
     page::serve(app, req, move |req| teacher_activity_page(req, user_id, course_id, headers)).await
 }
 
+/// `course.apply_enrollment_visibility(scope, teacher)` for a teacher whose
+/// visible enrollments (`section_visibilities_for`) are all instructor
+/// types: `None` at `:full` (the scope as is), else the teacher's sections
+/// when every one is limited to its section (`:sections`). Student view
+/// rows stay either way, since an instructor visibility is an admin one.
+async fn teacher_visible_sections(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    teacher_id: i64,
+    kinds: &[(String, String, bool)],
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let visible: Vec<&(String, String, bool)> = kinds.iter().filter(|k| !matches!(k.1.as_str(), "rejected" | "inactive")).collect();
+    let instructor = |k: &&(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
+    if visible.is_empty() || !visible.iter().all(instructor) {
+        return Err(Fallback("teacher_activity visibility beyond instructors"));
+    }
+    if !visible.iter().all(|k| k.2) {
+        return Ok(None);
+    }
+    Ok(Some(db::visibility_section_ids(pool, course_id, teacher_id).await?))
+}
+
 /// `users#teacher_activity` for `course_id` (`users/teacher_activity.html.erb`).
 async fn teacher_activity_page(
     mut req: Req,
@@ -1213,15 +1235,16 @@ async fn teacher_activity_page(
     if !course_ok {
         return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
-    // `apply_enrollment_visibility(.., teacher)` leaves the scope alone at
-    // `:full`: every enrollment unrestricted and an instructor type
-    if !kinds.iter().all(|k| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment") && !k.2) {
-        return Err(Fallback("teacher_activity section-limited visibility"));
-    }
+    let sections = teacher_visible_sections(pool, course_id, teacher_id, &kinds).await?;
     let me_instructor = me == teacher_id
         || db::user_course_enrollment_kinds(pool, course_id, me).await?.iter().any(|k| instructor(&k));
 
     let mut students = db::teacher_activity_students(pool, course_id).await?;
+    if let Some(sections) = sections {
+        let ids: Vec<i64> = students.iter().map(|s| s.enrollment_id).collect();
+        let by_id: HashMap<i64, i64> = db::enrollment_section_ids(pool, &ids).await?.into_iter().collect();
+        students.retain(|s| by_id.get(&s.enrollment_id).is_some_and(|sec| sections.contains(sec)));
+    }
     let order: HashMap<i64, usize> = db::all_student_enrollment_ids_rails_order(pool, course_id)
         .await?
         .into_iter()
@@ -1548,8 +1571,12 @@ async fn teacher_activity_student_page(
         if !kinds.iter().any(instructor) || !ok {
             continue;
         }
-        if !kinds.iter().all(|k| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment") && !k.2) {
-            return Err(Fallback("teacher_activity section-limited visibility"));
+        // `apply_enrollment_visibility(...).where(id: enrollment).first`
+        if let Some(sections) = teacher_visible_sections(pool, *course_id, teacher_id, &kinds).await? {
+            let sec = db::enrollment_section_ids(pool, &[*enrollment_id]).await?.first().map(|r| r.1);
+            if !sec.is_some_and(|s| sections.contains(&s)) {
+                continue;
+            }
         }
         let Some((course_name, st)) = db::teacher_activity_enrollment(pool, *enrollment_id).await? else {
             return Err(Fallback("teacher_activity enrollment vanished"));
