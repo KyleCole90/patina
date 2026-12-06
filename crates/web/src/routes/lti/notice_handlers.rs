@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 
 use super::advantage::{self, AuthedKey, all_of, render_error};
 use super::ags_line_items::cache_headers;
+use super::crypto::hmac_sha1_hex;
+use canvas_core::id::IDS_PER_SHARD;
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::{Fallback, Param};
@@ -32,7 +34,8 @@ pub async fn update(State(app): State<AppState>, Path(tool_id): Path<String>, re
 struct Checked {
     key: AuthedKey,
     tool: db::ExternalToolRow,
-    context_opaque: String,
+    /// the tool context's `lti_context_id`, if saved
+    context_opaque: Option<String>,
     account_id: i64,
     root_account_id: i64,
 }
@@ -55,10 +58,7 @@ async fn check(call: &ServiceCall, raw_tool_id: &str) -> Result<Result<Checked, 
     if t.tool.developer_key_id != Some(key.key.id) {
         return Ok(Err(render_error(StatusCode::FORBIDDEN, "forbidden", "permission denied")));
     }
-    let Some(context_opaque) = t.lti_context_id else {
-        return Err(Fallback("PNS tool context without lti_context_id (saved on read)"));
-    };
-    Ok(Ok(Checked { key, tool: t.tool, context_opaque, account_id: t.account_id, root_account_id: t.root_account_id }))
+    Ok(Ok(Checked { key, tool: t.tool, context_opaque: t.lti_context_id, account_id: t.account_id, root_account_id: t.root_account_id }))
 }
 
 fn handler_json(notice_type: &str, url: &str, max_batch_size: Option<i32>) -> Value {
@@ -85,9 +85,28 @@ async fn index_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response,
     for t in ALL.iter().filter(|t| !found.iter().any(|(f, _, _)| f == *t)) {
         list.push(empty_json(t));
     }
+    // `tool.deployment_id`: `opaque_identifier_for(context)` saves a missing id
+    let context_opaque = match c.context_opaque {
+        Some(id) => id,
+        None => {
+            let (Some(kind), Some(id)) = (c.tool.context_type.as_deref(), c.tool.context_id) else {
+                return Err(Fallback("PNS tool without a context"));
+            };
+            let shard = canvas_db::default_shard_id(&call.pool).await?;
+            let key = call.app.encryption_keys.current();
+            let opaque = hmac_sha1_hex(&format!("{}_{}", kind.to_ascii_lowercase(), shard * IDS_PER_SHARD + id), key);
+            let now = call.clock.now_naive();
+            match kind {
+                "Course" => db::set_course_lti_context_id(&call.pool, id, &opaque, now).await?,
+                "Account" => db::set_account_lti_context_id(&call.pool, id, &opaque, now).await?,
+                _ => return Err(Fallback("PNS tool context type")),
+            }
+            opaque
+        }
+    };
     let body = json!({
         "client_id": c.key.dk_global,
-        "deployment_id": format!("{}:{}", c.tool.id, c.context_opaque),
+        "deployment_id": super::settings::deployment_id(c.tool.id, &context_opaque),
         "notice_handlers": list,
     });
     Ok(call.json(StatusCode::OK, body))

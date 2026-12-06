@@ -11,6 +11,8 @@ use canvas_db::{lti13_launch, lti_ags as rows};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of};
+use super::crypto::hmac_sha1_hex;
+use canvas_core::id::IDS_PER_SHARD;
 use super::ags_line_items::{cache_headers, default_host, json_with};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
@@ -57,9 +59,6 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     }
     let pool = &call.pool;
     let course = &adv.course;
-    let Some(course_opaque) = course.lti_context_id.clone() else {
-        return Err(Fallback("NRPS course without lti_context_id (saved on read)"));
-    };
     // `pagination_args`: `limit` overrides `per_page`, both capped at 50;
     // `limit` (and `per_page` when it applies) leave the Link params
     let mut link_params = call.params.clone();
@@ -84,6 +83,7 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     let include_name = public || adv.tool.workflow_state == "name_only";
     let include_email = public || adv.tool.workflow_state == "email_only";
     let mut members = Vec::new();
+    let mut unsaved: Vec<(usize, i64)> = Vec::new();
     // `group_by(&:user_id)` in enrollment order
     let mut order: Vec<i64> = Vec::new();
     for (uid, _) in &enrollments {
@@ -99,9 +99,6 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
         if include_name && lti13_launch::has_sis_pseudonym(pool, uid).await? {
             return Err(Fallback("NRPS member SIS sourcedid"));
         }
-        let Some(legacy) = u.lti_context_id.clone() else {
-            return Err(Fallback("NRPS user without lti_context_id (saved on read)"));
-        };
         let mut role_list: Vec<&str> = Vec::new();
         for (_, kind) in enrollments.iter().filter(|(id, _)| *id == uid) {
             for r in roles(kind)? {
@@ -132,13 +129,40 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
         if let Some(id) = past.or_else(|| u.lti_id.clone()) {
             m.insert("user_id".into(), json!(id));
         }
-        m.insert("lti11_legacy_user_id".into(), json!(legacy));
+        // `opaque_identifier_for(user)` saves a missing id; filled in below,
+        // once nothing left can fall back
+        m.insert("lti11_legacy_user_id".into(), json!(u.lti_context_id));
         m.insert("roles".into(), json!(role_list));
+        if u.lti_context_id.is_none() {
+            unsaved.push((members.len(), uid));
+        }
         members.push(Value::Object(m));
     }
 
     // `request.url` with the root account's domain (the default host) as host
     let url = format!("{}://{}{}", call.scheme, host, call.full_url.split_once(&call.host_with_port).map_or("", |(_, rest)| rest));
+    let base = format!("{}/api/lti/courses/{}/names_and_roles", call.origin, course.id);
+    let link = HeaderValue::from_str(&page.link_header(&base, &link_params)).map_err(|_| Fallback("link header"))?;
+
+    // `Lti::V1p1::Asset.opaque_identifier_for`: the context id first, then
+    // each member's, saved when unset
+    let key = call.app.encryption_keys.current();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let now = call.clock.now_naive();
+    let course_opaque = match &course.lti_context_id {
+        Some(id) => id.clone(),
+        None => {
+            let id = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+            canvas_db::lti_rows::set_course_lti_context_id(pool, course.id, &id, now).await?;
+            id
+        }
+    };
+    for (i, uid) in unsaved {
+        let id = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + uid), key);
+        canvas_db::lti_rows::set_user_lti_context_id(pool, uid, &id, now).await?;
+        members[i]["lti11_legacy_user_id"] = json!(id);
+    }
+
     let mut context = Map::new();
     context.insert("id".into(), json!(course_opaque));
     if let Some(l) = &course.course_code {
@@ -147,8 +171,6 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     context.insert("title".into(), json!(course.name));
     let body = json!({ "id": url, "context": context, "members": members });
     let mut res = json_with(StatusCode::OK, &body, MIME_TYPE);
-    let base = format!("{}/api/lti/courses/{}/names_and_roles", call.origin, course.id);
-    let link = page.link_header(&base, &link_params);
-    res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
+    res.headers_mut().insert(header::LINK, link);
     Ok(res)
 }

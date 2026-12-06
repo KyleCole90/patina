@@ -133,6 +133,9 @@ pub(super) async fn gradebook_user(call: &ServiceCall, course_id: i64) -> Result
     let raw_user = match user_param {
         None | Some(Param::Null) => None,
         Some(Param::Str(s)) => Some(s.clone()),
+        // a JSON integer: `where(lti_id:)` casts it to its string, and
+        // `user_id`'s `[id.to_i, id.to_i.to_s].include?(id)` keeps it
+        Some(Param::Num(n)) if n.strip_prefix('-').unwrap_or(n).bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() => Some(n.clone()),
         Some(_) => return Err(Fallback("AGS non-string userId")),
     };
     let numeric_id = raw_user.as_deref().and_then(|s| s.parse::<i64>().ok().filter(|i| i.to_string() == s));
