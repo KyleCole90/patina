@@ -1,0 +1,11 @@
+--- a/rust/crates/web/src/routes/accounts/notifications.rs
++++ b/rust/crates/web/src/routes/accounts/notifications.rs
+@@ -307,7 +307,7 @@
+         if is_json {
+             return Ok(r);
+         }
+-        return Err(Fallback::LOGIN_REQUIRED);
++        return Err(Fallback::NOT_FOUND);
+     }
+     let me = call.ctx.login.as_ref().unwrap().user.id;
+     let scope = GroupScope {
