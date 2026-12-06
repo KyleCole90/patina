@@ -601,6 +601,64 @@ pub async fn course_paces_not_deleted(pool: &PgPool, course_id: i64) -> Result<V
     .await
 }
 
+/// `section.course_paces.not_deleted` or the student's `user.course_paces.not_deleted`
+/// (every course), in `ctid` order: the order Rails' unordered `take` reads.
+pub async fn context_paces_not_deleted(
+    pool: &PgPool,
+    section_id: Option<i64>,
+    user_id: Option<i64>,
+) -> Result<Vec<CoursePaceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                time_to_complete_calendar_days
+         FROM public.course_paces
+         WHERE (course_section_id = $1 OR user_id = $2) AND workflow_state <> 'deleted'
+         ORDER BY ctid",
+    )
+    .bind(section_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A pace's `course_pace_module_items` in `ctid` order (Rails' unordered `each`).
+pub async fn pace_module_items_stored_order(pool: &PgPool, pace_id: i64) -> Result<Vec<CoursePaceModuleItemRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at
+         FROM public.course_pace_module_items
+         WHERE course_pace_id = $1
+         ORDER BY ctid",
+    )
+    .bind(pace_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The ids of `user.enrollments.where(course_id:)` (every state and type).
+pub async fn user_enrollment_ids_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.enrollments WHERE user_id = $1 AND course_id = $2 ORDER BY id")
+        .bind(user_id)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// `section.student_enrollments` counted by type: (`StudentEnrollment`, `StudentViewEnrollment`).
+pub async fn section_student_counts_by_type(pool: &PgPool, section_id: i64) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE type = 'StudentEnrollment'),
+                COUNT(*) FILTER (WHERE type = 'StudentViewEnrollment')
+         FROM public.enrollments
+         WHERE course_section_id = $1
+           AND workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')",
+    )
+    .bind(section_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn find_course_pace(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<CoursePaceRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
@@ -1121,8 +1179,11 @@ pub async fn update_course_pace(
         for item in items {
             if let Some(id) = item.id {
                 let res = sqlx::query(
+                    // nested attributes save only a changed item
                     "UPDATE public.course_pace_module_items
-                     SET duration = $3, module_item_id = $4, root_account_id = $5, updated_at = $6
+                     SET duration = $3, module_item_id = $4, root_account_id = $5,
+                         updated_at = CASE WHEN (duration, module_item_id, root_account_id) IS DISTINCT FROM ($3, $4, $5)
+                                           THEN $6 ELSE updated_at END
                      WHERE id = $1 AND course_pace_id = $2",
                 )
                 .bind(id)

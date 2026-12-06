@@ -118,31 +118,35 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
     Ok(call.json(Value::Array(json_rows)))
 }
 
-struct ParsedPaceParams {
-    course_section_id: Option<i64>,
-    user_id: Option<i64>,
-    end_date: Option<NaiveDate>,
-    exclude_weekends: bool,
-    hard_end_dates: bool,
-    workflow_state: Option<String>,
-    time_to_complete_calendar_days: Option<i32>,
-    selected_days_to_skip: Option<Vec<String>>,
-    assignments_weighting: Option<String>,
-    items: Option<Vec<ParsedItemParam>>,
-    start_date_override: Option<NaiveDate>,
+pub(super) struct ParsedPaceParams {
+    pub(super) course_section_id: Option<i64>,
+    pub(super) user_id: Option<i64>,
+    pub(super) end_date: Option<NaiveDate>,
+    pub(super) exclude_weekends: bool,
+    pub(super) hard_end_dates: bool,
+    pub(super) workflow_state: Option<String>,
+    pub(super) time_to_complete_calendar_days: Option<i32>,
+    pub(super) selected_days_to_skip: Option<Vec<String>>,
+    pub(super) assignments_weighting: Option<String>,
+    pub(super) items: Option<Vec<ParsedItemParam>>,
+    pub(super) start_date_override: Option<NaiveDate>,
 }
 
-struct ParsedItemParam {
-    id: Option<i64>,
-    module_item_id: i64,
-    duration: i32,
-    root_account_id: Option<i64>,
+pub(super) struct ParsedItemParam {
+    pub(super) id: Option<i64>,
+    /// 0 when `keeps_module_item`.
+    pub(super) module_item_id: i64,
+    /// An existing item (`id`) given without `module_item_id`: nested
+    /// attributes keep its module item.
+    pub(super) keeps_module_item: bool,
+    pub(super) duration: i32,
+    pub(super) root_account_id: Option<i64>,
 }
 
-/// `params.require(:course_pace).permit(...)`: `Ok(Err(_))` is its
+/// `params.require(key).permit(...)`: `Ok(Err(_))` is its
 /// `ParameterMissing`.
-fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<Result<ParsedPaceParams, ApiError>, Fallback> {
-    let cp = match call.params.require("course_pace") {
+pub(super) fn parse_pace_params(call: &Call, key: &str, allow_item_id: bool) -> Result<Result<ParsedPaceParams, ApiError>, Fallback> {
+    let cp = match call.params.require(key) {
         Ok(cp @ Param::Hash(_)) => cp,
         Ok(_) => return Err(Fallback("non-object course_pace param")),
         Err(e) => return Ok(Err(e)),
@@ -222,14 +226,17 @@ fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<Result<ParsedPa
                     return Err(Fallback("non-object module item"));
                 };
                 let id = if allow_item_id { parse_i64_param(item.get("id"))? } else { None };
-                let module_item_id = parse_i64_param(item.get("module_item_id"))?
-                    .ok_or(Fallback("missing module_item_id"))?;
+                let (module_item_id, keeps_module_item) = match parse_i64_param(item.get("module_item_id"))? {
+                    Some(m) => (m, false),
+                    None if id.is_some() => (0, true),
+                    None => return Err(Fallback("missing module_item_id")),
+                };
                 let duration = match parse_i64_param(item.get("duration"))? {
                     Some(d) => i32::try_from(d).map_err(|_| Fallback("duration overflow"))?,
                     None => 0,
                 };
                 let root_account_id = parse_i64_param(item.get("root_account_id"))?;
-                out.push(ParsedItemParam { id, module_item_id, duration, root_account_id });
+                out.push(ParsedItemParam { id, module_item_id, keeps_module_item, duration, root_account_id });
             }
             Some(out)
         }
@@ -270,7 +277,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let chain = db::account_chain(pool, course.account_id).await?;
     ensure_utc_course(&call, &course, &chain).await?;
 
-    let parsed = match parse_pace_params(&call, false)? {
+    let parsed = match parse_pace_params(&call, "course_pace", false)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -433,7 +440,7 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     ensure_utc_course(&call, &course, &chain).await?;
 
     let flags = course_flags(&call, &course).await?;
-    let parsed = match parse_pace_params(&call, false)? {
+    let parsed = match parse_pace_params(&call, "course_pace", false)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -550,10 +557,13 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     ensure_utc_course(&call, &course, &chain).await?;
 
     let flags = course_flags(&call, &course).await?;
-    let parsed = match parse_pace_params(&call, true)? {
+    let parsed = match parse_pace_params(&call, "course_pace", true)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
+    if parsed.items.as_ref().is_some_and(|items| items.iter().any(|i| i.keeps_module_item)) {
+        return Err(Fallback("missing module_item_id"));
+    }
     let should_publish_flag = flags.draft_state
         && (existing.workflow_state == "active" || parsed.workflow_state.as_deref() == Some("active"));
     let next_state = if should_publish_flag {

@@ -7,9 +7,12 @@
 //! - `POST /api/v1/courses/:course_id/course_pacing` (`course_paces#create`)
 //! - `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`)
 //! - `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`)
+//! - section and student enrollment paces (`course_pacing/section_paces_api`,
+//!   `course_pacing/student_enrollment_paces_api`; see `context_paces`)
 
 mod blackout_dates;
 mod compress;
+mod context_paces;
 mod index_page;
 mod presenter;
 mod writes;
@@ -72,6 +75,16 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/blackout_dates/{id}",
             ported(get(course_bd_show).put(course_bd_update).delete(course_bd_destroy)),
         )
+        .route(
+            "/api/v1/courses/{course_id}/sections/{id}/pace",
+            ported(get(section_pace_show).patch(section_pace_update).delete(section_pace_delete)),
+        )
+        .route("/api/v1/courses/{course_id}/sections/{id}/paces", ported(post(section_pace_create)))
+        .route(
+            "/api/v1/courses/{course_id}/student_enrollments/{id}/pace",
+            ported(get(enrollment_pace_show).patch(enrollment_pace_update).delete(enrollment_pace_delete)),
+        )
+        .route("/api/v1/courses/{course_id}/student_enrollments/{id}/paces", ported(post(enrollment_pace_create)))
         .route("/api/v1/accounts/{account_id}/blackout_dates", ported(get(account_bd_index).post(account_bd_create)))
         .route("/api/v1/accounts/{account_id}/blackout_dates/new", ported(get(account_bd_new)))
         .route(
@@ -125,6 +138,41 @@ blackout_handlers! {
     account_bd_show: Account Show id;
     account_bd_update: Account Update id;
     account_bd_destroy: Account Destroy id;
+}
+
+async fn context_pace(
+    app: AppState,
+    req: Request,
+    kind: context_paces::Kind,
+    course: String,
+    context: String,
+    action: context_paces::Action,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        english(&call, lang.as_deref()).await?;
+        context_paces::run(call, kind, course, context, action).await
+    })
+    .await
+}
+
+macro_rules! context_pace_handlers {
+    ($($name:ident: $kind:ident $action:ident;)*) => {$(
+        async fn $name(State(app): State<AppState>, Path((course, ctx)): Path<(String, String)>, req: Request) -> Response {
+            context_pace(app, req, context_paces::Kind::$kind, course, ctx, context_paces::Action::$action).await
+        }
+    )*};
+}
+
+context_pace_handlers! {
+    section_pace_show: Section Show;
+    section_pace_create: Section Create;
+    section_pace_update: Section Update;
+    section_pace_delete: Section Delete;
+    enrollment_pace_show: StudentEnrollment Show;
+    enrollment_pace_create: StudentEnrollment Create;
+    enrollment_pace_update: StudentEnrollment Update;
+    enrollment_pace_delete: StudentEnrollment Delete;
 }
 
 async fn html_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
