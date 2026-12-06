@@ -461,7 +461,7 @@ pub async fn api_create(call: &Call, ctx: &Context) -> Outcome {
 /// The standard `params[:grading_standard_id]` names in `@context.grading_standards`.
 async fn context_standard(call: &Call, ctx: &Context, raw: &str) -> Result<Option<Std>, Fallback> {
     let all = rows::context_standards(call.ctx.app.db.default_pool(), ctx.type_name(), ctx.id()).await?;
-    super::standards::find_by_param(all, raw)?.map(Std::read).transpose()
+    super::standards::find_by_param(all, crate::api::format::api_id(raw)?)?.map(Std::read).transpose()
 }
 
 /// `GradingStandardsApiController#update`

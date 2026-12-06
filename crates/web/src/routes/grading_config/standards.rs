@@ -381,7 +381,7 @@ pub async fn api_read(call: &Call, ctx: &Context, id: Option<&str>) -> Outcome {
             Ok(call.json(Value::Array(list)))
         }
         Some(raw) => {
-            let Some(s) = find_by_param(all, raw)? else {
+            let Some(s) = find_by_param(all, crate::api::format::api_id(raw)?)? else {
                 return not_found(call);
             };
             Ok(call.json(r.api_json(&Std::read(s)?)))

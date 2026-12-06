@@ -12,6 +12,7 @@ use serde_json::json;
 
 use super::context::{Context, Kind, On, Outcome, Perms, render_json_unauthorized, unauthorized};
 use super::periods::{group_rights, period_json, set_json};
+use crate::api::find::find_id;
 use crate::api::{ApiError, Call, Fallback, Param};
 
 fn global_id(shard: i64, local_id: i64) -> i64 {
@@ -146,14 +147,6 @@ fn parse_utc(v: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     Err(Fallback("non-ISO8601 grading period date"))
 }
 
-/// `find(raw)`'s id ([`crate::api::find::find_id`]); a `.format` suffix still goes to Rails.
-fn find_param(raw: &str) -> Result<Option<i64>, Fallback> {
-    if raw.contains('.') {
-        return Err(Fallback("id with a format suffix"));
-    }
-    crate::api::find::find_id(raw)
-}
-
 fn parse_term_ids(call: &Call) -> Result<Vec<i64>, Fallback> {
     let Some(v) = call.params.value("enrollment_term_ids") else {
         return Ok(vec![]);
@@ -180,7 +173,7 @@ fn parse_term_ids(call: &Call) -> Result<Vec<i64>, Fallback> {
         // `@context.enrollment_terms.active.find(ids)`: an id on another shard
         // matches no term ("enrollment term not found"); how `find` on an array
         // casts the rest ("12abc") wasn't probed
-        let id = find_param(raw)?.ok_or(Fallback("enrollment term id find can't cast"))?;
+        let id = find_id(raw)?.ok_or(Fallback("enrollment term id find can't cast"))?;
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -247,7 +240,7 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         return Ok(render_json_unauthorized(call));
     }
     // `GradingPeriodGroup.for(@context).find(params[:id])`
-    let id = find_param(raw_id)?;
+    let id = find_id(crate::api::format::api_id(raw_id)?)?;
     let pool = call.ctx.app.db.default_pool();
     let found = match id {
         Some(id) => rows::group_active(pool, id).await?,
@@ -323,7 +316,7 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         return Ok(render_json_unauthorized(call));
     }
     // `GradingPeriodGroup.for(@context).find(params[:id])`
-    let id = find_param(raw_id)?;
+    let id = find_id(crate::api::format::api_id(raw_id)?)?;
     let pool = call.ctx.app.db.default_pool();
     let found = match id {
         Some(id) => rows::group_active(pool, id).await?,
@@ -394,7 +387,7 @@ fn period_errors(
 /// Find an active period belonging directly to `ctx` (`inherit: false`).
 async fn find_own_period(pool: &canvas_db::PgPool, ctx: &Context, raw_id: &str) -> Result<Option<(Period, Group)>, Fallback> {
     // `GradingPeriod.for(@context, inherit: false).find_by(id: params[:id])`
-    let Some(id) = find_param(raw_id)? else {
+    let Some(id) = crate::api::find::where_id(crate::api::format::api_id(raw_id)?) else {
         return Ok(None);
     };
     let of = match &ctx.kind {
@@ -542,7 +535,12 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
 /// `PATCH /api/v1/grading_period_sets/:set_id/grading_periods/batch_update`
 pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
     // `GradingPeriodGroup.active.find(params.fetch(:set_id))`
-    let set_id = find_param(raw_set_id)?;
+    let raw_set_id = crate::api::format::api_segment(raw_set_id)?;
+    if raw_set_id.contains('.') {
+        // `find` here takes `2.xml` as set 2 (measured), where `find_id` doesn't
+        return Err(Fallback("grading period set id with a dot"));
+    }
+    let set_id = find_id(raw_set_id)?;
     let pool = call.ctx.app.db.default_pool();
     let found = match set_id {
         Some(id) => rows::group_active(pool, id).await?,
@@ -588,7 +586,7 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             Some(Param::Str(s)) if s.trim().is_empty() => None,
             // `grading_periods.active.find(period_params[:id])`: an id `find` can't
             // cast is its `RecordNotFound`, as 0 (no period's id) is below
-            Some(Param::Str(s)) => Some(find_param(s)?.unwrap_or(0)),
+            Some(Param::Str(s)) => Some(find_id(s)?.unwrap_or(0)),
             Some(Param::Num(n)) => Some(n.parse::<i64>().map_err(|_| Fallback("non-integer period id"))?),
             _ => return Err(Fallback("invalid period id")),
         };

@@ -288,6 +288,15 @@ async fn period_batch_update(
 }
 
 async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(String, String)>) -> Outcome {
+    // `ApiRouteSet::V1`'s id regex decides the route before any filter runs
+    if call.ctx.api {
+        if let Some((_, first)) = params.first() {
+            api::format::api_segment(first)?;
+        }
+        if let Some((_, last)) = params.get(1) {
+            api::format::api_id(last)?;
+        }
+    }
     // the HTML-route actions answer JSON only through `respond_to format.json`
     if !call.ctx.api && !meta.wants_json {
         return Err(Fallback("grading page as HTML"));

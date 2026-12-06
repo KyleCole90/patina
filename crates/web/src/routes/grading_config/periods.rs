@@ -129,11 +129,8 @@ pub async fn course_index(call: &Call, ctx: &Context) -> Outcome {
 pub async fn course_show(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let Kind::Course(course) = &ctx.kind else { unreachable!("course route") };
     let pool = call.ctx.app.db.default_pool();
-    if raw_id.contains('.') {
-        return Err(Fallback("grading period id with a format"));
-    }
     // `GradingPeriod.for(@context).find_by(id:)`, else a routing 404
-    let id = api::find::find_id(raw_id)?;
+    let id = api::find::where_id(api::format::api_id(raw_id)?);
     let Some(p) = for_course(pool, course).await?.into_iter().find(|p| Some(p.id) == id) else {
         return super::context::routing_not_found(call);
     };
