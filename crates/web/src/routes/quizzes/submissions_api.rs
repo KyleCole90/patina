@@ -563,7 +563,7 @@ pub(super) async fn render_quiz_submissions_payload(
                     Ok::<_, canvas_serializers::Unported>(list)
                 })
                 .await?
-                .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
+                .map_err(Fallback::from)?;
         }
         root.insert("submissions".into(), Value::Array(out_subs));
     }
@@ -652,7 +652,7 @@ pub(super) async fn render_quiz_submissions_payload(
                     Ok::<_, canvas_serializers::Unported>(out)
                 })
                 .await?
-                .map_err(|canvas_serializers::Unported(why)| Fallback(why))?
+                .map_err(Fallback::from)?
         };
         root.insert("users".into(), Value::Array(users_out));
     }

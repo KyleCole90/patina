@@ -20,7 +20,7 @@ use canvas_db::groups_collab_store as gdb;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupJsonOpts, GroupNeed, GroupRows, group_json};
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -1253,7 +1253,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
                         excludes: &[],
                     })
                     .map(Value::Object)
-                    .map_err(|Unported(why)| Fallback(why))
+                    .map_err(Fallback::from)
                 })
                 .collect::<Result<Vec<_>, Fallback>>()
         })
@@ -1389,7 +1389,7 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                         },
                     )
                     .map(Value::Object)
-                    .map_err(|Unported(why)| Fallback(why))
+                    .map_err(Fallback::from)
                 })
                 .collect::<Result<Vec<_>, Fallback>>()
         })

@@ -46,7 +46,7 @@ use super::ported;
 use crate::api::paginate::MAX_PER_PAGE;
 use crate::api::{self, ApiError, Call, Fallback, Page, Params};
 use crate::policy_flags::PolicyFlags;
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -1709,16 +1709,8 @@ pub(crate) async fn resolve_context(
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             if course.workflow_state == "deleted" {
-                let token = call
-                    .ctx
-                    .login
-                    .as_ref()
-                    .is_some_and(|l| matches!(l.source, Source::Token(_)));
-                return if token {
-                    Err(Fallback("deleted course with a token"))
-                } else {
-                    Ok(Err(call.error(ApiError::NotFound)))
-                };
+                crate::api::find::deleted_course(&call.ctx)?;
+                return Ok(Err(call.error(ApiError::NotFound)));
             }
             english_context(call, &course).await?;
             Ok(Ok(ResolvedContext::Course(course)))

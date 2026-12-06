@@ -96,7 +96,7 @@ pub(super) async fn page_assignments_json(
                 .collect::<Result<Vec<_>, Unported>>()
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
     out.extend(list);
     Ok(out)
 }
@@ -194,7 +194,7 @@ pub(super) async fn page_assignments_json_for_req(
                 .collect::<Result<Vec<_>, Unported>>()
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
     out.extend(list);
     Ok(out)
 }

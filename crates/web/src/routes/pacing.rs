@@ -42,7 +42,7 @@ use super::ported;
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::page;
 use crate::policy_flags::PolicyFlags;
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub(crate) const GRANULAR_MANAGE_COURSE_CONTENT: &[&str] = &[
     "manage_course_content_add",
@@ -231,12 +231,8 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseR
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     if course.workflow_state == "deleted" {
-        let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
-        return if token {
-            Err(Fallback("deleted course with a token"))
-        } else {
-            Ok(Err(call.error(ApiError::NotFound)))
-        };
+        crate::api::find::deleted_course(&call.ctx)?;
+        return Ok(Err(call.error(ApiError::NotFound)));
     }
     crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
     Ok(Ok(course))

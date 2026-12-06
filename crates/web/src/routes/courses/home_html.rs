@@ -26,7 +26,7 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use minijinja::{Environment as JinjaEnv, context as jinja_ctx};
 use serde_json::{Map, Value, json};
@@ -928,7 +928,7 @@ async fn course_show_page(
                                 }
                                 h.insert("last_edited_by".into(), Value::Object(ud));
                             }
-                            Err(Unported(why)) => return (wr, pr, Err(Fallback(why))),
+                            Err(e) => return (wr, pr, Err(e.into())),
                         }
                     }
                 }

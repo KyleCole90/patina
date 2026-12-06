@@ -194,14 +194,6 @@ impl<'a> Env<'a> {
             .await
             .map_err(eval_fallback)
     }
-
-    pub fn is_token_auth(&self) -> bool {
-        self.call
-            .ctx
-            .login
-            .as_ref()
-            .is_some_and(|l| matches!(l.source, crate::Source::Token(_)))
-    }
 }
 
 pub(super) fn eval_fallback(e: EvalError) -> Fallback {

@@ -29,7 +29,7 @@ use super::courses::{accept_language, english};
 use super::ported;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::policy_flags::PolicyFlags;
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -484,11 +484,6 @@ pub(crate) async fn load_context(
             Some(false) => Ok(Err(call.error(ApiError::Unauthenticated))),
         };
     }
-    let token = call
-        .ctx
-        .login
-        .as_ref()
-        .is_some_and(|l| matches!(l.source, Source::Token(_)));
     let Some(id) = id else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
@@ -502,11 +497,8 @@ pub(crate) async fn load_context(
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             if c.workflow_state == "deleted" {
-                return if token {
-                    Err(Fallback("deleted course with a token"))
-                } else {
-                    Ok(Err(call.error(ApiError::NotFound)))
-                };
+                crate::api::find::deleted_course(&call.ctx)?;
+                return Ok(Err(call.error(ApiError::NotFound)));
             }
             crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(c.locale.as_deref(), c.account_id)).await?;
             if c.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
@@ -519,11 +511,7 @@ pub(crate) async fn load_context(
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
             if g.workflow_state == "deleted" {
-                return if token {
-                    Err(Fallback("deleted group with a token"))
-                } else {
-                    Ok(Err(call.error(ApiError::NotFound)))
-                };
+                return Ok(Err(call.error(ApiError::NotFound)));
             }
             Ok(Ok(PageContext::Group(g)))
         }

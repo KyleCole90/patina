@@ -149,10 +149,8 @@ async fn load_context<'a>(
             .is_none_or(|u| u.workflow_state == "deleted"),
     };
     if deleted {
-        if matches!(target.kind, Kind::Course { .. })
-            && matches!(login.source, crate::Source::Token(_))
-        {
-            return Err(Fallback("deleted course with a token"));
+        if matches!(target.kind, Kind::Course { .. }) {
+            crate::api::find::deleted_course(&call.ctx)?;
         }
         return Ok(Err(ApiError::NotFound));
     }

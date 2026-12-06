@@ -103,9 +103,7 @@ async fn handle_search(e: &Env<'_>, course_id_raw: &str) -> Outcome {
         return Ok(e.call.error(ApiError::NotFound));
     };
     if course.workflow_state == "deleted" {
-        if e.is_token_auth() {
-            return Err(Fallback("deleted course with a token"));
-        }
+        crate::api::find::deleted_course(&e.call.ctx)?;
         return Ok(e.call.error(ApiError::NotFound));
     }
     if !e.course_grants(course.id, &["read"]).await?[0] {

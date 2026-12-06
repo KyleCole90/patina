@@ -13,7 +13,7 @@ use canvas_db::calendar_rows::{
 use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupJsonOpts, GroupRows, group_json};
-use canvas_serializers::{Rows, Unported, View};
+use canvas_serializers::{Rows, View};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
@@ -347,7 +347,7 @@ pub(crate) fn calendar_event_json(
                             enrollments: None,
                             excludes: &[],
                         })
-                        .map_err(|Unported(why)| Fallback(why))?,
+                        .map_err(Fallback::from)?,
                     Some(ContextRef::User(ctx_uid)) => {
                         let base = v
                             .user_json(&canvas_serializers::user::UserArgs {
@@ -357,7 +357,7 @@ pub(crate) fn calendar_event_json(
                                 enrollments: None,
                                 excludes: &[],
                             })
-                            .map_err(|Unported(why)| Fallback(why))?;
+                            .map_err(Fallback::from)?;
                         augment_user_json_for_user_context(
                             base,
                             event.context_id,
@@ -376,7 +376,7 @@ pub(crate) fn calendar_event_json(
                             enrollments: None,
                             excludes: &[],
                         })
-                        .map_err(|Unported(why)| Fallback(why))?,
+                        .map_err(Fallback::from)?,
                 };
                 h.insert("user".into(), Value::Object(uj));
             }
@@ -412,7 +412,7 @@ pub(crate) fn calendar_event_json(
                         context_course: ctx_course,
                     },
                 )
-                .map_err(|Unported(why)| Fallback(why))?;
+                .map_err(Fallback::from)?;
                 h.insert("group".into(), Value::Object(gj));
             }
             _ => {}

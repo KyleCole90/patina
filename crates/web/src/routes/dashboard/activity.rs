@@ -13,7 +13,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::course::CourseArgs;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::{Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
@@ -993,7 +993,7 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
                         override_dates: true,
                         ..AssignmentArgs::default()
                     })
-                    .map_err(|Unported(why)| Fallback(why))?;
+                    .map_err(Fallback::from)?;
                 if include_po {
                     let po_val = overrides_map
                         .get(&aid)
@@ -1010,7 +1010,7 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
                                 enrollments: None,
                                 prefer_friendly_name: false,
                             })
-                            .map_err(|Unported(why)| Fallback(why))?;
+                            .map_err(Fallback::from)?;
                         aj.insert("course".into(), Value::Object(cj));
                     }
                 }
@@ -1432,7 +1432,7 @@ async fn render_todo_items_with(
                         override_dates: true,
                         ..AssignmentArgs::default()
                     })
-                    .map_err(|Unported(why)| Fallback(why))?;
+                    .map_err(Fallback::from)?;
 
                 let mut m = Map::new();
                 m.insert("context_type".into(), json!("Course"));

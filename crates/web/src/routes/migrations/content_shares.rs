@@ -13,7 +13,7 @@ use axum::response::Response;
 use canvas_db::migrations_rows::{self as db, ContentShareRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use serde_json::{Map, Value, json};
 
 use super::content_exports::serialize_content_exports;
@@ -240,7 +240,7 @@ async fn shares_json(call: &Call, shares: &[ContentShareRow]) -> Result<Vec<Valu
     let people: Vec<(Option<Value>, Vec<Value>)> = perm
         .ask(|p| {
             let v = View { p, rows: &rows, viewer: me, domain_root, origin };
-            let show = |u: i64| v.user_display_json(u, None, &[]).map(Value::Object).map_err(|Unported(w)| Fallback(w));
+            let show = |u: i64| v.user_display_json(u, None, &[]).map(Value::Object).map_err(Fallback::from);
             shares
                 .iter()
                 .zip(&receivers)

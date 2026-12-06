@@ -1433,7 +1433,7 @@ async fn recent_submissions_json(
                     .collect::<Result<Vec<_>, _>>()
             })
             .await?
-            .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
+            .map_err(Fallback::from)?;
         for (id, j) in out {
             by_id.insert(id, Value::Object(j));
         }

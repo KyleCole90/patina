@@ -160,7 +160,8 @@ async fn redirect_inner(
                 return Err(Fallback::NOT_FOUND);
             };
             if course.workflow_state == "deleted" {
-                return Err(Fallback("deleted course"));
+                // not an API request, so `get_context` has no `@token`
+                return Err(Fallback::NOT_FOUND);
             }
             let wiki_id = match course.wiki_id {
                 Some(w) => w,

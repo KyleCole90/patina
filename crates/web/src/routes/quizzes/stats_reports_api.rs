@@ -311,7 +311,7 @@ async fn serialize_quiz_report(
                     )
                 })
                 .await?
-                .map_err(|Unported(why)| Fallback(why))?;
+                .map_err(Fallback::from)?;
             Some(Value::Object(obj))
         } else {
             None
@@ -869,7 +869,7 @@ async fn outstanding_index_action(
                 Ok::<_, Unported>(out)
             })
             .await?
-            .map_err(|Unported(why)| Fallback(why))?
+            .map_err(Fallback::from)?
     };
 
     let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
@@ -1166,7 +1166,7 @@ async fn submission_users_index_action(
                 Ok::<_, Unported>(out)
             })
             .await?
-            .map_err(|Unported(why)| Fallback(why))?
+            .map_err(Fallback::from)?
     };
 
     let base_url = format!(
@@ -1326,7 +1326,7 @@ async fn managed_quiz_data_action(
                     Ok::<_, Unported>(out)
                 })
                 .await?
-                .map_err(|Unported(why)| Fallback(why))?
+                .map_err(Fallback::from)?
         };
         let pick = |ids: &[i64]| Value::Array(ids.iter().map(|u| names_json[u].clone()).collect());
         (pick(&submitted), pick(&unsubmitted))

@@ -1455,7 +1455,7 @@ async fn bulk_user_progress_action(
                 .map(|&uid| {
                     let mut obj = v
                         .user_display_json(uid, Some(course.id), &[])
-                        .map_err(|Unported(w)| Fallback(w))?;
+                        .map_err(Fallback::from)?;
                     let user_progs: Vec<cdb::ModuleProgressRow> = all_progs
                         .iter()
                         .filter(|pr| pr.user_id == uid)

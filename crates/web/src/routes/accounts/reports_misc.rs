@@ -784,7 +784,7 @@ async fn load_report_attachments<'a>(
             Ok(m)
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))
+        .map_err(Fallback::from)
 }
 
 fn param_map_to_yval(map: &indexmap::IndexMap<String, Param>) -> YVal {

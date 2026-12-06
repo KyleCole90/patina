@@ -12,7 +12,6 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::load::{Scope, load};
 use serde_json::json;
 
-use crate::Source;
 use crate::api::{ApiError, Call, Fallback};
 use crate::policy_flags::PolicyFlags;
 
@@ -143,15 +142,14 @@ pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option
         return Ok(None);
     };
     let pool = call.ctx.app.db.default_pool();
-    let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
     match which {
         Which::Course => {
             let Some(course) = rows::course(pool, id).await? else {
                 return Ok(None);
             };
             if course.workflow_state == "deleted" {
-                // `@token ? Course : Course.active`
-                return if token { Err(Fallback("deleted course with a token")) } else { Ok(None) };
+                crate::api::find::deleted_course(&call.ctx)?;
+                return Ok(None);
             }
             let chain = rows::account_chain(pool, course.account_id).await?;
             Ok(Some(Context { kind: Kind::Course(course), chain }))

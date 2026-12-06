@@ -113,6 +113,19 @@ pub async fn course_id_in(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64
     Ok(first(course_id_by(pool, column, &value, ctx.domain_root_account.id).await.map_err(db_err)?))
 }
 
+/// A deleted course in `get_context`'s `api_find(@token ? Course :
+/// Course.active, ...)`. `@token` is set only by
+/// `load_pseudonym_from_inst_access_token`, so for a session or an API
+/// access token the deleted course is `RecordNotFound` (`Ok(())`: the
+/// caller answers its 404). With an InstAccess token Rails carries on with
+/// the deleted course, which isn't ported.
+pub fn deleted_course(ctx: &crate::ctx::Ctx) -> Result<(), Fallback> {
+    match ctx.login.as_ref().map(|l| &l.source) {
+        Some(crate::Source::InstAccess) => Err(Fallback("deleted course with an InstAccess token")),
+        _ => Ok(()),
+    }
+}
+
 /// `api_find(User, raw)` to a user id, `Ok(None)` being the `RecordNotFound`.
 /// `self` is `current_user` (none when logged out). Takes a pool and root
 /// account rather than a `Call` so authentication can use it.

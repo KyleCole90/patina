@@ -914,7 +914,7 @@ async fn serialize_batches_with_preflight(
                 Ok::<_, Unported>(m)
             })
             .await?
-            .map_err(|Unported(why)| Fallback(why))?;
+            .map_err(Fallback::from)?;
         (Some(arows), map)
     } else {
         (None, HashMap::new())
@@ -949,7 +949,7 @@ async fn serialize_batches_with_preflight(
             Ok::<_, Unported>(map)
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))?
+        .map_err(Fallback::from)?
     } else {
         HashMap::new()
     };

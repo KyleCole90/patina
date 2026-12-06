@@ -636,11 +636,8 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseC
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     if c.workflow_state == "deleted" {
-        return if is_token_request(call) {
-            Err(Fallback("deleted course with a token"))
-        } else {
-            Ok(Err(call.error(ApiError::NotFound)))
-        };
+        crate::api::find::deleted_course(&call.ctx)?;
+        return Ok(Err(call.error(ApiError::NotFound)));
     }
     Ok(Ok(c))
 }

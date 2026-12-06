@@ -15,7 +15,7 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupNeed, GroupRows};
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
@@ -3859,7 +3859,7 @@ async fn participants_action(call: Call, raw_id: String, lang: Option<String>) -
                 .map(|&uid| {
                     v.user_display_json(uid, None, &[])
                         .map(Value::Object)
-                        .map_err(|Unported(why)| Fallback(why))
+                        .map_err(Fallback::from)
                 })
                 .collect::<Result<Vec<_>, Fallback>>()
         })

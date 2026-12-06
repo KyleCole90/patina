@@ -3294,7 +3294,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
                             .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
                         // `due_at(assignment, @current_user)`
                         let due = if has_ovs {
-                            match av.due_at_label_date(a).map_err(|canvas_serializers::Unported(why)| Fallback(why))? {
+                            match av.due_at_label_date(a).map_err(Fallback::from)? {
                                 canvas_serializers::assignment::DueAtLabel::Multiple => {
                                     dlbl.insert(aid, "Multiple Due Dates".to_string());
                                     continue;
@@ -3341,7 +3341,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
                     }) {
                         let dates = av
                             .visible_due_dates(a)
-                            .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
+                            .map_err(Fallback::from)?;
                         if !dates.iter().flatten().any(|d| *d >= now && *d <= end_at) {
                             continue;
                         }

@@ -1286,7 +1286,7 @@ async fn build_linked_users_json(
                 .collect::<Result<Vec<_>, Unported>>()
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
     Ok(serialized)
 }
 

@@ -396,16 +396,8 @@ pub(crate) async fn find_course_full(
         return Err(Fallback::NOT_FOUND);
     };
     if course.workflow_state == "deleted" && !include_deleted {
-        let token = call
-            .ctx
-            .login
-            .as_ref()
-            .is_some_and(|l| matches!(l.source, Source::Token(_)));
-        return if token {
-            Err(Fallback("deleted course with a token"))
-        } else {
-            Err(Fallback::NOT_FOUND)
-        };
+        crate::api::find::deleted_course(&call.ctx)?;
+        return Err(Fallback::NOT_FOUND);
     }
     Ok(Ok(course))
 }
@@ -621,9 +613,8 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<db::Cou
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     if course.workflow_state == "deleted" {
-        // `@token ? Course : Course.active`
-        let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
-        return if token { Err(Fallback("deleted course with a token")) } else { Ok(Err(call.error(ApiError::NotFound))) };
+        crate::api::find::deleted_course(&call.ctx)?;
+        return Ok(Err(call.error(ApiError::NotFound)));
     }
     Ok(Ok(course))
 }

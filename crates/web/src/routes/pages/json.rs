@@ -10,7 +10,7 @@ use canvas_policy::ids::UserId;
 use canvas_policy::wiki_page::WikiPageLockInfo;
 use canvas_policy::Policy;
 use canvas_serializers::locked_for::{ContextModuleLock, LockInfo, locked_json};
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
@@ -818,7 +818,7 @@ pub(crate) fn build_wiki_page_json_raw(
         if rows.users.contains_key(&uid) {
             let mut ud = view
                 .user_display_json(uid, ctx.course().map(|c| c.id), &[])
-                .map_err(|Unported(why)| Fallback(why))?;
+                .map_err(Fallback::from)?;
             if let Some(cdn) = cdn_origin {
                 let default_local = format!("{origin}/images/messages/avatar-50.png");
                 if ud.get("avatar_image_url").and_then(Value::as_str) == Some(default_local.as_str())
@@ -888,7 +888,7 @@ pub(crate) fn build_wiki_page_json_raw(
         origin,
         policy.now(),
     )
-    .map_err(|Unported(why)| Fallback(why))?;
+    .map_err(Fallback::from)?;
 
     if opts.include_body && lock_info.is_none() {
         if opts.block_content_editor_enabled && block_editor.is_some() {
@@ -1139,7 +1139,7 @@ pub(crate) fn build_revision_json(
             };
             let mut ud = view
                 .user_display_json(uid, ctx.course().map(|c| c.id), &[])
-                .map_err(|Unported(why)| Fallback(why))?;
+                .map_err(Fallback::from)?;
             if let PageContext::Group(g) = ctx {
                 ud.insert(
                     "html_url".into(),

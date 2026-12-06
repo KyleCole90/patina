@@ -18,11 +18,10 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::outcomes_rubrics_facts::{OutcomesRubricsScope, load as load_or};
 use canvas_policy::Policy;
 use canvas_serializers::user::UserArgs;
-use canvas_serializers::{Need, Rows, Unported, View};
+use canvas_serializers::{Need, Rows, View};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
-use crate::Source;
 use crate::api::{ApiError, Call, Fallback, Page, Params};
 use crate::policy_flags::PolicyFlags;
 
@@ -200,16 +199,8 @@ pub async fn load_context(
                 return Err(Fallback::NOT_FOUND);
             };
             if course.workflow_state == "deleted" {
-                let token = call
-                    .ctx
-                    .login
-                    .as_ref()
-                    .is_some_and(|l| matches!(l.source, Source::Token(_)));
-                return if token {
-                    Err(Fallback("deleted course with a token"))
-                } else {
-                    Err(Fallback::NOT_FOUND)
-                };
+                crate::api::find::deleted_course(&call.ctx)?;
+                return Err(Fallback::NOT_FOUND);
             }
             Ok(Ok(ContextObj::Course(course)))
         }
@@ -433,7 +424,7 @@ pub async fn serialize_user_json(
             })
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
     Ok(Value::Object(obj))
 }
 
@@ -469,7 +460,7 @@ pub async fn serialize_user_json_in_account(
             v.user_json_in_account(user_id, account_id, includes, excludes)
         })
         .await?
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
     Ok(Value::Object(obj))
 }
 

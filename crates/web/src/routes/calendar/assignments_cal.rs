@@ -17,7 +17,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{
     AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentSubmission, AssignmentView,
 };
-use canvas_serializers::{Unported, View};
+use canvas_serializers::View;
 use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
@@ -1263,7 +1263,7 @@ pub(crate) fn build_assignment_event_json(
                 submission: submission_id.map(AssignmentSubmission::One),
                 ..AssignmentArgs::default()
             })
-            .map_err(|Unported(why)| Fallback(why))?;
+            .map_err(Fallback::from)?;
         if let Some(us) = user_submitted {
             aj = insert_user_submitted(aj, us);
         }
@@ -1307,7 +1307,7 @@ pub(crate) fn build_assignment_event_json(
         for o in applied_overrides {
             ov_objs.push(
                 av.assignment_override_json(o)
-                    .map_err(|Unported(why)| Fallback(why))?,
+                    .map_err(Fallback::from)?,
             );
         }
         let filtered: Vec<Value> = if ov_objs.len() > 1 {
@@ -1374,7 +1374,7 @@ fn build_sub_assignment_event_json(
             submission: submission_id.map(AssignmentSubmission::One),
             ..AssignmentArgs::default()
         })
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
 
     let mut sub_hash = av
         .assignment_json(&AssignmentArgs {
@@ -1384,7 +1384,7 @@ fn build_sub_assignment_event_json(
             submission: submission_id.map(AssignmentSubmission::One),
             ..AssignmentArgs::default()
         })
-        .map_err(|Unported(why)| Fallback(why))?;
+        .map_err(Fallback::from)?;
     if let Some(us) = user_submitted {
         sub_hash = insert_user_submitted(sub_hash, us);
     }
@@ -1464,7 +1464,7 @@ fn build_sub_assignment_event_json(
         for o in applied_overrides {
             ovs.push(Value::Object(
                 av.assignment_override_json(o)
-                    .map_err(|Unported(why)| Fallback(why))?,
+                    .map_err(Fallback::from)?,
             ));
         }
         h.insert("sub_assignment_overrides".into(), Value::Array(ovs));
@@ -1631,7 +1631,7 @@ pub(crate) async fn feed_assignments(
                 av.assignment_lock_info(&item.effective)
             })
             .await?
-            .map_err(|Unported(why)| Fallback(why))?;
+            .map_err(Fallback::from)?;
         if let Some(orig) = orig {
             rows.assignments.insert(item.base_id, orig);
         }

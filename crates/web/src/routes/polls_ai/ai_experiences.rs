@@ -320,9 +320,7 @@ async fn load_course_ctx(
         return Ok(Err(e.call.error(ApiError::NotFound)));
     };
     if course.workflow_state == "deleted" {
-        if e.is_token_auth() {
-            return Err(Fallback("deleted course with a token"));
-        }
+        crate::api::find::deleted_course(&e.call.ctx)?;
         return Ok(Err(e.call.error(ApiError::NotFound)));
     }
     if !e.course_feature_enabled(course.id, "ai_experiences").await? {
