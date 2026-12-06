@@ -43,7 +43,7 @@ pub async fn update_settings_method_override(
     api::serve_json(app, req, move |call| async move {
         match super::effective_post_override(&call, hdr).as_deref() {
             Some("put") | Some("patch") => handle_update_settings(call, course_id).await,
-            _ => Err(Fallback("POST gradebook_settings without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -414,7 +414,7 @@ async fn handle_filters_create(call: Call, raw_course_id: String) -> Outcome {
     }
 
     let payload_str = serde_json::to_string(&payload_val.unwrap())
-        .map_err(|_| Fallback("gradebook_filter payload serialize"))?;
+        .expect("a Value encodes");
     let pool = call.ctx.app.db.default_pool();
     let created = db::create_gradebook_filter(
         pool,
@@ -496,7 +496,7 @@ async fn handle_filters_update(call: Call, raw_course_id: String, raw_id: String
     }
 
     let payload_str = serde_json::to_string(&payload_val)
-        .map_err(|_| Fallback("gradebook_filter payload serialize"))?;
+        .expect("a Value encodes");
     let updated = db::update_gradebook_filter(
         pool,
         existing.id,
@@ -529,7 +529,7 @@ pub async fn filters_method_override(
         match super::effective_post_override(&call, hdr).as_deref() {
             Some("put") | Some("patch") => handle_filters_update(call, course_id, id).await,
             Some("delete") => handle_filters_destroy(call, course_id, id).await,
-            _ => Err(Fallback("POST gradebook_filters without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -839,7 +839,7 @@ async fn handle_change_gradebook_version(call: Call, raw_course_id: String) -> O
         Err(res) => return Ok(res),
     };
     let Some(ref login) = call.ctx.login else {
-        return Err(Fallback("unauthenticated change_gradebook_version"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
 
     let pool = call.ctx.app.db.default_pool();
@@ -910,9 +910,12 @@ async fn handle_save_gradebook_column_order(call: Call, raw_course_id: String) -
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(order_map)) = call.params.value("column_order") else {
-        return Err(Fallback("missing column_order param"));
+    let order_map = match call.params.value("column_order") {
+        Some(Param::Hash(m)) => m,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("to_unsafe_h")),
+        Some(_) => return Err(Fallback("non-hash column_order param")),
     };
+
     let order_json = param_to_json(&Param::Hash(order_map.clone()));
     let order_yaml = json_to_yaml(&order_json);
 

@@ -203,7 +203,7 @@ pub async fn column_method_override(
         match super::effective_post_override(&call, hdr).as_deref() {
             Some("put") | Some("patch") => handle_update(call, course_id, id).await,
             Some("delete") => handle_destroy(call, course_id, id).await,
-            _ => Err(Fallback("POST custom_gradebook_columns without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -462,7 +462,7 @@ pub async fn data_update_method_override(
     api::serve_json(app, req, move |call| async move {
         match super::effective_post_override(&call, hdr).as_deref() {
             Some("put") | Some("patch") => handle_data_update(call, course_id, id, user_id).await,
-            _ => Err(Fallback("POST custom_gradebook_column_data without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -572,7 +572,7 @@ pub async fn data_bulk_update_method_override(
     api::serve_json(app, req, move |call| async move {
         match super::effective_post_override(&call, hdr).as_deref() {
             Some("put") | Some("patch") => handle_data_bulk_update(call, course_id, raw).await,
-            _ => Err(Fallback("POST custom_gradebook_column_data bulk without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
