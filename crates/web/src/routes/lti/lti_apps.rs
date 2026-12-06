@@ -94,52 +94,6 @@ pub async fn course_lti_apps_index(
     .await
 }
 
-/// `Lti::RegistrationsController#list` for an account with no registrations
-/// to list: `{ total: 0, data: [] }` and the ordinal `Link` header.
-pub async fn account_lti_registrations_list(
-    State(app): State<AppState>,
-    Path(account_id): Path<String>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
-            return Ok(err);
-        }
-        let e = Env::new(&call).await?;
-        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
-            return Err(Fallback("lti_registrations account not found"));
-        };
-        if acc.parent_account_id.is_some() {
-            return Err(Fallback("lti_registrations sub-account"));
-        }
-        let ctx = ContextKind::Account(acc);
-        if !e.grants_context(&ctx, "manage_lti_registrations").await? {
-            return Err(Fallback("lti_registrations unauthorized"));
-        }
-        let page_ok = e.call.params.get("page").is_none_or(|p| api::paginate::ruby_to_i(p) > 0);
-        let dir_ok = matches!(e.call.params.get("dir"), None | Some("asc" | "desc"));
-        if !page_ok || !dir_ok {
-            return Err(Fallback("lti_registrations invalid list params"));
-        }
-        if db::lti_registrations_visible(e.pool, ctx.id(), e.site_admin).await? {
-            return Err(Fallback("lti_registrations list with registrations"));
-        }
-        // `Api.per_page_for(self, default: 15)` over an empty Array
-        let per_page = e
-            .call
-            .params
-            .get("per_page")
-            .map_or(15, api::paginate::ruby_to_i)
-            .clamp(1, api::paginate::MAX_PER_PAGE);
-        let current = e.call.params.get("page").map_or(1, |p| i128::from(api::paginate::ruby_to_i(p)));
-        let page = api::paginate::Page { current, per_page, total: 0 };
-        let base = format!("{}/api/v1/accounts/{account_id}/lti_registrations", e.call.origin);
-        let link = page.link_header(&base, &e.call.params);
-        Ok(api::with_link(e.call.json(json!({ "total": 0, "data": [] })), &link))
-    })
-    .await
-}
-
 pub async fn account_lti_apps_index(
     State(app): State<AppState>,
     Path(account_id): Path<String>,

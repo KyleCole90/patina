@@ -5,7 +5,7 @@
 
 pub(crate) mod input;
 pub(crate) mod json;
-mod lti_config;
+pub(crate) mod lti_config;
 mod scopes;
 
 use axum::Router;

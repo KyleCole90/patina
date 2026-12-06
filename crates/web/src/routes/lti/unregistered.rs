@@ -5,7 +5,12 @@ use axum::Router;
 use axum::routing::{get, post, put};
 
 use super::external_content as ec;
+use super::context_controls as cc;
+use super::context_search as cs;
+use super::deployments as dp;
+use super::registrations as rg;
 use super::gates as g;
+use super::resource_links as rl;
 use super::service_gates as sg;
 use super::tools_ctx as tc;
 use crate::AppState;
@@ -25,16 +30,16 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/external_content/success/{service}/{id}", ported(get(ec::account_success_id).post(ec::account_success_id)))
         .route("/users/{user_id}/external_content/success/{service}", ported(get(ec::user_success).post(ec::user_success)))
         .route("/users/{user_id}/external_content/success/{service}/{id}", ported(get(ec::user_success_id).post(ec::user_success_id)))
-        // `Lti::RegistrationsController` (`GET .../lti_registrations` is `lti_apps`')
+        // `Lti::RegistrationsController` (`GET .../lti_registrations` is `registrations::list`)
         .route("/api/v1/accounts/{account_id}/lti_registrations", post(g::registrations_plain))
         .route("/api/v1/accounts/{account_id}/lti_registrations/check_domain_duplicates", ported(get(g::registrations_plain)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/configuration/validate", ported(post(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/install_status/{client_id}", ported(get(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/by_utid/{utid}", ported(get(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registration_by_client_id/{client_id}", ported(get(g::registrations_plain)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/install_status/{client_id}", ported(get(rg::install_status)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/by_utid/{utid}", ported(get(rg::show_by_utid)))
+        .route("/api/v1/accounts/{account_id}/lti_registration_by_client_id/{client_id}", ported(get(rg::show_by_client_id)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations/{id}",
-            ported(get(g::registrations_plain).put(g::registrations_plain).delete(g::registrations_plain)),
+            ported(get(rg::show).put(g::registrations_plain).delete(g::registrations_plain)),
         )
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/bind", ported(post(g::registrations_plain).delete(g::registrations_unbind)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/history", ported(get(g::registrations_history)))
@@ -44,24 +49,21 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/latest_update_request", ported(get(g::registrations_plain)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}", ported(get(g::registrations_plain)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}/apply", ported(put(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/context_search", ported(get(g::registrations_next)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/context_search", ported(get(cs::context_search).post(cs::context_search)))
         // `Lti::ContextControlsController` and `Lti::DeploymentsController`
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls", ported(get(g::controls).post(g::controls)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls", ported(get(cc::index).post(g::controls)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls/bulk", ported(post(g::controls)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls/{control_id}", ported(get(g::controls).put(g::controls).delete(g::controls)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments", ported(get(g::controls).post(g::controls)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}", ported(get(g::controls).delete(g::controls)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/controls", ported(get(g::controls)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls/{control_id}", ported(get(cc::show).put(cc::update).delete(cc::delete)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments", ported(get(dp::list).post(g::controls)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}", ported(get(dp::show).delete(g::controls)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/controls", ported(get(dp::list_controls)))
         // `Lti::AssetProcessorTiiMigrationsApiController`
         .route("/api/v1/accounts/{account_id}/asset_processors/tii_migrations", ported(get(g::tii_migrations_root).post(g::tii_migrations_any)))
         .route("/api/v1/accounts/{account_id}/asset_processors/tii_migrations/migrate_all", ported(post(g::tii_migrations_root)))
         // `Lti::ResourceLinksController`
-        .route("/api/v1/courses/{course_id}/lti_resource_links", ported(get(g::resource_links_read).post(g::resource_links_write)))
-        .route("/api/v1/courses/{course_id}/lti_resource_links/bulk", ported(post(g::resource_links_write)))
-        .route(
-            "/api/v1/courses/{course_id}/lti_resource_links/{id}",
-            ported(get(g::resource_links_read).put(g::resource_links_write).delete(g::resource_links_write)),
-        )
+        .route("/api/v1/courses/{course_id}/lti_resource_links", ported(get(rl::index).post(rl::create)))
+        .route("/api/v1/courses/{course_id}/lti_resource_links/bulk", ported(post(rl::bulk_create)))
+        .route("/api/v1/courses/{course_id}/lti_resource_links/{id}", ported(get(rl::show).put(rl::update).delete(rl::destroy)))
         // `ExternalToolsController` outside the contexts its ported handlers take
         .route("/groups/{group_id}/external_tools", post(tc::group_create))
         .route(

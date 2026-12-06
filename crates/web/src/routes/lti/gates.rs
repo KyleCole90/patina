@@ -69,93 +69,129 @@ pub(super) enum Family {
 pub(super) async fn account_action(app: AppState, req: Request, raw_account: String, family: Family, reason: &'static str) -> Response {
     let json = api_json(&req);
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_login(&call) {
-            return Ok(err);
+        match account_checks(&call, json, &raw_account, family).await? {
+            Gate::Done(res) => Ok(res),
+            Gate::Pass(..) => Err(Fallback(reason)),
         }
-        let e = Env::new(&call).await?;
-        let acc = match account(&e, &raw_account).await? {
-            Ok(a) => a,
-            Err(res) => return Ok(res),
-        };
-        let root = acc.is_root();
-        let root_id = if root { acc.id } else { acc.root_account_id.unwrap_or(acc.id) };
-        match family {
-            Family::Registrations(flag) => {
-                if !root {
-                    return Err(Fallback("lti registrations in a sub-account"));
-                }
-                if let Some(flag) = flag {
-                    if !e.account_flag(root_id, flag).await? {
-                        return Ok(e.call.enc.render(
-                            StatusCode::NOT_FOUND,
-                            json!({"errors": [{"code": "not_found", "message": "The specified resource does not exist."}]}),
-                        ));
-                    }
-                }
-                if !e.grants_context(&ContextKind::Account(acc), "manage_lti_registrations").await? {
-                    return refuse(&e, json);
-                }
-            }
-            Family::Controls => {
-                if !root {
-                    return e.render(ApiError::NotFound);
-                }
-                if !e.account_flag(acc.id, "lti_registrations_next").await? {
-                    return Ok(e.call.enc.render(StatusCode::NOT_FOUND, json!({"error": "The specified resource does not exist."})));
-                }
-                if !e.grants_context(&ContextKind::Account(acc), "manage_lti_registrations").await? {
-                    return refuse(&e, json);
-                }
-            }
-            Family::TiiMigrations { root: need_root } => {
-                if need_root && !root {
-                    return e.render(ApiError::NotFound);
-                }
-                if !e.grants_context(&ContextKind::Account(acc), "manage_lti_registrations").await? {
-                    return refuse(&e, json);
-                }
-                if !e.account_flag(root_id, "lti_asset_processor_tii_migration").await? {
-                    return Err(Fallback("tii migrations feature off (not_found)"));
-                }
-            }
-            Family::DevKeys => {
-                if acc.id != call.ctx.domain_root_account.id {
-                    return Err(Fallback("dynamic registration outside the domain root"));
-                }
-                if !e.grants_context(&ContextKind::Account(acc), "manage_developer_keys").await? {
-                    return refuse(&e, json);
-                }
-            }
-        }
-        Err(Fallback(reason))
     })
     .await
 }
 
+/// The account `before_action`s of `family`'s controllers.
+pub(super) async fn account_checks<'a>(
+    call: &'a api::Call,
+    json: bool,
+    raw_account: &str,
+    family: Family,
+) -> Result<Gate<'a, canvas_db::lti_rows::AccountRow>, Fallback> {
+    if let Some(err) = require_login(call) {
+        return Ok(Gate::Done(err));
+    }
+    let e = Env::new(call).await?;
+    let acc = match account(&e, raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(Gate::Done(res)),
+    };
+    let root = acc.is_root();
+    let root_id = if root { acc.id } else { acc.root_account_id.unwrap_or(acc.id) };
+    let done = |r: Outcome| -> Result<Gate<'a, canvas_db::lti_rows::AccountRow>, Fallback> { Ok(Gate::Done(r?)) };
+    match family {
+        Family::Registrations(flag) => {
+            if !root {
+                return Err(Fallback("lti registrations in a sub-account"));
+            }
+            if let Some(flag) = flag {
+                if !e.account_flag(root_id, flag).await? {
+                    return done(Ok(e.call.enc.render(
+                        StatusCode::NOT_FOUND,
+                        json!({"errors": [{"code": "not_found", "message": "The specified resource does not exist."}]}),
+                    )));
+                }
+            }
+            let acc = ContextKind::Account(acc);
+            if !e.grants_context(&acc, "manage_lti_registrations").await? {
+                return done(refuse(&e, json));
+            }
+            let ContextKind::Account(acc) = acc else { unreachable!() };
+            Ok(Gate::Pass(e, acc))
+        }
+        Family::Controls => {
+            if !root {
+                return done(e.render(ApiError::NotFound));
+            }
+            if !e.account_flag(acc.id, "lti_registrations_next").await? {
+                return done(Ok(e.call.enc.render(StatusCode::NOT_FOUND, json!({"error": "The specified resource does not exist."}))));
+            }
+            let acc = ContextKind::Account(acc);
+            if !e.grants_context(&acc, "manage_lti_registrations").await? {
+                return done(refuse(&e, json));
+            }
+            let ContextKind::Account(acc) = acc else { unreachable!() };
+            Ok(Gate::Pass(e, acc))
+        }
+        Family::TiiMigrations { root: need_root } => {
+            if need_root && !root {
+                return done(e.render(ApiError::NotFound));
+            }
+            if !e.grants_context(&ContextKind::Account(acc.clone()), "manage_lti_registrations").await? {
+                return done(refuse(&e, json));
+            }
+            if !e.account_flag(root_id, "lti_asset_processor_tii_migration").await? {
+                return Err(Fallback("tii migrations feature off (not_found)"));
+            }
+            Ok(Gate::Pass(e, acc))
+        }
+        Family::DevKeys => {
+            if acc.id != call.ctx.domain_root_account.id {
+                return Err(Fallback("dynamic registration outside the domain root"));
+            }
+            if !e.grants_context(&ContextKind::Account(acc.clone()), "manage_developer_keys").await? {
+                return done(refuse(&e, json));
+            }
+            Ok(Gate::Pass(e, acc))
+        }
+    }
+}
+
+/// A before_action chain's outcome: the rows the action runs on, or the
+/// response a filter already rendered.
+pub(super) enum Gate<'a, T> {
+    Pass(Env<'a>, T),
+    Done(Response),
+}
+
+/// `let (e, row) = pass!(checks)`: returns a rendered [`Gate::Done`].
+macro_rules! pass {
+    ($gate:expr) => {
+        match $gate {
+            $crate::routes::lti::gates::Gate::Pass(e, row) => (e, row),
+            $crate::routes::lti::gates::Gate::Done(res) => return Ok(res),
+        }
+    };
+}
+pub(super) use pass;
+
 /// `Lti::ResourceLinksController`: the course, `manage_assignments_add`,
 /// and for writes `manage_lti_add`.
-pub(super) async fn resource_links(app: AppState, req: Request, raw_course: String, write: bool, reason: &'static str) -> Response {
-    let json = api_json(&req);
-    api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_login(&call) {
-            return Ok(err);
-        }
-        let e = Env::new(&call).await?;
-        let cid = e.local_id(path_id(&raw_course)?)?;
-        // `require_course_context`: `api_find(Course.active, ...)`
-        let Some(c) = canvas_db::lti_rows::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted") else {
-            return e.render(ApiError::NotFound);
-        };
-        let ctx = ContextKind::Course(c);
-        if !e.grants_context(&ctx, "manage_assignments_add").await? {
-            return refuse(&e, json);
-        }
-        if write && !e.grants_context(&ctx, "manage_lti_add").await? {
-            return refuse(&e, json);
-        }
-        Err(Fallback(reason))
-    })
-    .await
+pub(super) async fn course_checks<'a>(call: &'a api::Call, json: bool, raw_course: &str, write: bool) -> Result<Gate<'a, canvas_db::lti_rows::CourseRow>, Fallback> {
+    if let Some(err) = require_login(call) {
+        return Ok(Gate::Done(err));
+    }
+    let e = Env::new(call).await?;
+    let cid = e.local_id(path_id(raw_course)?)?;
+    // `require_course_context`: `api_find(Course.active, ...)`
+    let Some(c) = canvas_db::lti_rows::find_course(e.pool, cid).await?.filter(|c| c.workflow_state != "deleted") else {
+        return Ok(Gate::Done(e.render(ApiError::NotFound)?));
+    };
+    let ctx = ContextKind::Course(c);
+    if !e.grants_context(&ctx, "manage_assignments_add").await? {
+        return Ok(Gate::Done(refuse(&e, json)?));
+    }
+    if write && !e.grants_context(&ctx, "manage_lti_add").await? {
+        return Ok(Gate::Done(refuse(&e, json)?));
+    }
+    let ContextKind::Course(c) = ctx else { unreachable!() };
+    Ok(Gate::Pass(e, c))
 }
 
 macro_rules! account_routes {
@@ -176,14 +212,4 @@ account_routes! {
     tii_migrations_root, Family::TiiMigrations { root: true }, "tii migrations action";
     tii_migrations_any, Family::TiiMigrations { root: false }, "tii migrations create";
     dynamic_registration, Family::DevKeys, "lti dynamic registration action";
-}
-
-pub async fn resource_links_read(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
-    let raw = p.into_iter().find(|(k, _)| k == "course_id").map(|(_, v)| v).unwrap_or_default();
-    resource_links(app, req, raw, false, "lti resource links read").await
-}
-
-pub async fn resource_links_write(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
-    let raw = p.into_iter().find(|(k, _)| k == "course_id").map(|(_, v)| v).unwrap_or_default();
-    resource_links(app, req, raw, true, "lti resource links write").await
 }

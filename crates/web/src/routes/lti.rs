@@ -23,7 +23,14 @@ mod authorize;
 mod data_services;
 pub mod crypto;
 mod external_content;
+mod bookmark;
+mod context_controls;
+mod context_search;
+mod controls_json;
+mod deployments;
 mod gates;
+mod registrations;
+mod resource_links;
 mod service_gates;
 mod tools_ctx;
 mod external_tools;
@@ -225,7 +232,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/lti/courses/{course_id}/jwt_token", ported(get(launches::course_jwt_token)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",
-            ported(get(lti_apps::account_lti_registrations_list)),
+            ported(get(registrations::list)),
         )
         .route(
             "/api/lti/authorize_redirect",

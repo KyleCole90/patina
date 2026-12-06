@@ -13,7 +13,7 @@ pub(crate) mod chrome;
 mod courses;
 mod dashboard;
 mod context_pages;
-mod dev_keys;
+pub(crate) mod dev_keys;
 pub(crate) mod discussions;
 mod enrollments;
 mod eportfolios;

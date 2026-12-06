@@ -38,6 +38,7 @@ pub mod locks_rows;
 pub mod password_reset_rows;
 pub mod fuc_tail3_rows;
 pub mod csp_tools;
+pub mod lti_gates_rows;
 pub mod courses_self_enroll;
 pub mod courses_settings_rows;
 pub mod dashboard_rows;

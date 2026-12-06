@@ -2158,21 +2158,6 @@ pub async fn adhoc_overridden_due_at(
     Ok(Ok(Some(dues.into_iter().flatten().max())))
 }
 
-/// Whether `Lti::ListRegistrationService` could list anything for `account_id`:
-/// any active registration in the account or site admin, or a binding for it.
-pub async fn lti_registrations_visible(pool: &PgPool, account_id: i64, site_admin_id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.lti_registrations
-                        WHERE account_id IN ($1, $2) AND workflow_state <> 'deleted')
-             OR EXISTS(SELECT 1 FROM public.lti_registration_account_bindings
-                        WHERE account_id = $1 AND workflow_state <> 'deleted')",
-    )
-    .bind(account_id)
-    .bind(site_admin_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// `users.lti_id` and `users.lti_context_id`.
 pub async fn user_lti_ids(pool: &PgPool, user_id: i64) -> Result<(Option<String>, Option<String>), sqlx::Error> {
     let row: Option<(Option<String>, Option<String>)> =
