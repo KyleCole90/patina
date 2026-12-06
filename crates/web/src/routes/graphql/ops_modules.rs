@@ -2176,15 +2176,11 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
     let Some(Value::Object(input)) = req.variables.get("input") else {
         return Err(Fallback("graphql: ReorderModuleItems missing input"));
     };
-    let Some(raw_course_id) = var_id(input, "courseId") else {
-        return Err(Fallback("graphql: ReorderModuleItems missing courseId"));
+    // `courseId: ID!`, `moduleId: ID!`, `itemIds: [ID!]!`, already coerced
+    let (Some(raw_course_id), Some(raw_module_id)) = (var_id(input, "courseId"), var_id(input, "moduleId")) else {
+        return required_variable(req, "input");
     };
-    let Some(raw_module_id) = var_id(input, "moduleId") else {
-        return Err(Fallback("graphql: ReorderModuleItems missing moduleId"));
-    };
-    let Some(Value::Array(raw_item_ids)) = input.get("itemIds") else {
-        return Err(Fallback("graphql: ReorderModuleItems missing itemIds"));
-    };
+    let raw_item_ids = super::helpers::list_items(input.get("itemIds"));
     let raw_old_module_id = var_id(input, "oldModuleId");
     let target_position = var_i64(input, "targetPosition").map(|n| n as i32);
 
@@ -2205,11 +2201,7 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
     };
     let mut item_ids = Vec::with_capacity(raw_item_ids.len());
     for v in raw_item_ids {
-        let s = match v {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => return Err(Fallback("graphql: ReorderModuleItems bad itemId")),
-        };
+        let s = super::helpers::id_text(v);
         match parse_relay_or_legacy_id(&s, "ContentTag") {
             Ok(id) => item_ids.push(id),
             Err(msg) => return Ok(reorder_exec_error(req, &msg)),

@@ -215,14 +215,11 @@ fn sym_key(k: &Yaml, name: &str) -> bool {
 /// `current_user.preferences[:inbox_labels] = labels; current_user.save!`
 async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
-    let names: Vec<String> = match req.variables.get("names") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| v.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or(Fallback("graphql: inbox label names"))?,
-        _ => return Err(Fallback("graphql: inbox label names")),
-    };
+    // `[String!]!`, already coerced
+    let names: Vec<String> = super::helpers::list_items(req.variables.get("names"))
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
     let raw = ordb::user_preferences(pool, req.user_id).await.map_err(db_err)?;
     let mut prefs: Vec<(Yaml, Yaml)> = match raw.as_deref().filter(|s| !s.trim().is_empty()) {
         None => Vec::new(),
@@ -277,12 +274,8 @@ async fn inbox_label(req: &GqlRequest, create: bool) -> Outcome {
 
 
 fn parse_id(raw: Option<&Value>, ty: &str) -> Result<Option<i64>, Fallback> {
-    let s = match raw {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(_) => return Err(Fallback("graphql: SetOverrideScore bad id")),
-    };
+    // an `ID`, already coerced
+    let Some(s) = raw.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
     parse_relay_or_legacy_id(&s, ty)
         .map(Some)
         .map_err(|_| Fallback("graphql: SetOverrideScore bad id"))
@@ -293,12 +286,8 @@ fn parse_id(raw: Option<&Value>, ty: &str) -> Result<Option<i64>, Fallback> {
 /// `Ok(Some(IdArg::Null))` for an id of another type (the prepare's
 /// `ExecutionError` is what the resolver then looks up).
 fn prepared_id(req: &GqlRequest, raw: Option<&Value>, ty: &str) -> Result<Option<IdArg>, Outcome> {
-    let s = match raw {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(_) => return Err(Err(Fallback("graphql: SetOverrideScore id type"))),
-    };
+    // an `ID`, already coerced
+    let Some(s) = raw.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
     match id_arg(&s, ty) {
         Some(IdArg::InvalidInput) => Err(field_invalid_input(&req.raw_query, "setOverrideScore", &s)
             .map(|b| req.call.json(b))
@@ -334,13 +323,11 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
     let enrollment_id = match enrollment {
         Some(IdArg::Id(id)) => id,
         Some(_) => return not_found(),
-        None => return Err(Fallback("graphql: SetOverrideScore without enrollmentId")),
+        // `enrollmentId: ID!`
+        None => return super::variables::required_variable(req, "input"),
     };
-    let override_score = match input.get("overrideScore") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_f64().ok_or(Fallback("graphql: SetOverrideScore score"))?),
-        Some(_) => return Err(Fallback("graphql: SetOverrideScore score")),
-    };
+    // a `Float`, already coerced
+    let override_score = input.get("overrideScore").and_then(Value::as_f64);
 
     // `RecordNotFound` and `verify_authorized_action!` raise "not found"
     let Some(requested) = wdb::active_enrollment(pool, enrollment_id).await.map_err(db_err)? else {
@@ -539,7 +526,13 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let fb = |r: &'static str| Fallback(r);
-    let sid = parse_id(v.get("submissionId"), "Submission")?.ok_or(fb("graphql: UpdateSubmissionScore bad id"))?;
+    // `submission_id` has no prepare: `Submission.find(raw)`, whose
+    // `RecordNotFound` Rails answers with a 404
+    let raw_sid = v.get("submissionId").filter(|x| !x.is_null()).map(super::helpers::id_text);
+    let sid = match raw_sid {
+        Some(s) => crate::api::find::find_id(&s)?.ok_or(fb("graphql: UpdateSubmissionScore not found"))?,
+        None => return Err(fb("graphql: UpdateSubmissionScore bad id")),
+    };
     let score = match v.get("score") {
         Some(Value::Number(n)) if n.is_i64() => n.as_i64().unwrap_or(0) as f64,
         _ => return Err(fb("graphql: UpdateSubmissionScore score")),
@@ -637,22 +630,17 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
         .ok_or(Fallback("graphql: CreateAllocationRule missing input"))?;
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let flag = |k: &str, d: bool| match input.get(k) {
-        None | Some(Value::Null) => Ok(d),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(Fallback("graphql: CreateAllocationRule bool arg")),
-    };
+    // `Boolean`s, already coerced
+    let flag = |k: &str, d: bool| -> Result<bool, Fallback> { Ok(input.get(k).and_then(Value::as_bool).unwrap_or(d)) };
     let must_review = flag("mustReview", true)?;
     let review_permitted = flag("reviewPermitted", true)?;
     let applies_to_assessor = flag("appliesToAssessor", true)?;
     if flag("reciprocal", false)? || !review_permitted {
         return Err(Fallback("graphql: CreateAllocationRule reciprocal or prohibited"));
     }
+    // `[ID!]`, already coerced
     let ids = |k: &str| -> Result<Vec<i64>, Fallback> {
-        match input.get(k) {
-            Some(Value::Array(items)) => items.iter().map(|i| parse_id(Some(i), "User")?.ok_or(Fallback("graphql: CreateAllocationRule ids"))).collect(),
-            _ => Err(Fallback("graphql: CreateAllocationRule ids")),
-        }
+        super::helpers::list_items(input.get(k)).iter().filter_map(|i| parse_id(Some(i), "User").transpose()).collect()
     };
     let assessors = ids("assessorIds")?;
     let assessees = ids("assesseeIds")?;
@@ -660,8 +648,10 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
     if target.len() != 1 || subjects.is_empty() || subjects.len() > 50 {
         return Err(Fallback("graphql: CreateAllocationRule id validation"));
     }
-    let aid = parse_id(input.get("assignmentId"), "Assignment")?
-        .ok_or(Fallback("graphql: CreateAllocationRule bad id"))?;
+    // `assignmentId: ID!`
+    let Some(aid) = parse_id(input.get("assignmentId"), "Assignment")? else {
+        return super::variables::required_variable(req, "input");
+    };
     let asg = wdb::assignment_brief(pool, aid)
         .await
         .map_err(db_err)?
@@ -731,13 +721,12 @@ async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
 async fn submissions_read_state(req: &GqlRequest) -> Outcome {
     let v = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
-    let read = match v.get("read") {
-        Some(Value::Bool(b)) => *b,
-        _ => return Err(Fallback("graphql: UpdateSubmissionsReadState read arg")),
+    // `Boolean!` and `[ID!]!`, already coerced
+    let Some(read) = super::helpers::var_bool(v, "read") else {
+        return super::variables::required_variable(req, "read");
     };
-    let ids = match v.get("submissionIds") {
-        Some(Value::Array(items)) if items.len() == 1 => parse_id(items.first(), "Submission")?
-            .ok_or(Fallback("graphql: UpdateSubmissionsReadState bad id"))?,
+    let ids = match super::helpers::list_items(v.get("submissionIds")) {
+        [one] => parse_id(Some(one), "Submission")?.unwrap_or(crate::api::find::NO_ROW),
         _ => return Err(Fallback("graphql: UpdateSubmissionsReadState not one submission")),
     };
     let sub = sgrading::load_submission_by_id(pool, ids)
@@ -817,10 +806,10 @@ pub(super) struct GradedTopicPlan {
 fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+        // a `DateTime`, already coerced: only forms other than RFC 3339 go to Rails
+        Some(v) => chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap_or_default())
             .map(|d| Some(d.naive_utc()))
-            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment date")),
-        Some(_) => Err(Fallback("graphql: UpdateDiscussionTopic assignment date")),
+            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment date form")),
     }
 }
 

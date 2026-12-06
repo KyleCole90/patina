@@ -19,7 +19,7 @@ use crate::policy_flags::PolicyFlags;
 use super::doc::doc_hash;
 use super::helpers::{data_response, opt_iso8601_utc, parse_relay_or_legacy_id};
 use super::{GqlRequest, Outcome, flag_env};
-use super::variables::required_variable;
+use super::variables::{invalid, required_variable};
 
 const DOC_COURSE_PEOPLE_PLAIN: &str = r#"
   query getCoursePeopleQuery(
@@ -228,13 +228,13 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         {
             s.as_str()
         }
-        _ => return Err(Fallback("graphql: getCoursePeopleQuery unsupported sortField")),
+        _ => return invalid(req),
     };
     let sort_desc = match vars.get("sortDirection") {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) if s == "asc" => false,
         Some(Value::String(s)) if s == "desc" => true,
-        _ => return Err(Fallback("graphql: getCoursePeopleQuery invalid sortDirection")),
+        _ => return invalid(req),
     };
 
     let enr_sort_field = match vars.get("enrollmentsSortField") {
@@ -243,21 +243,13 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         {
             s.as_str()
         }
-        _ => {
-            return Err(Fallback(
-                "graphql: getCoursePeopleQuery unsupported enrollmentsSortField",
-            ));
-        }
+        _ => return invalid(req),
     };
     let enr_sort_desc = match vars.get("enrollmentsSortDirection") {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) if s == "asc" => false,
         Some(Value::String(s)) if s == "desc" => true,
-        _ => {
-            return Err(Fallback(
-                "graphql: getCoursePeopleQuery invalid enrollmentsSortDirection",
-            ));
-        }
+        _ => return invalid(req),
     };
 
     let search_term: Option<&str> = match vars.get("searchTerm") {
@@ -273,7 +265,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
                 Some(s.as_str())
             }
         }
-        _ => return Err(Fallback("graphql: getCoursePeopleQuery invalid searchTerm")),
+        _ => return invalid(req),
     };
     let search_id: Option<i64> = search_term.and_then(|s| {
         if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
@@ -288,25 +280,25 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     let role_ids: Option<Vec<i64>> = match vars.get("enrollmentRoleIds") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) if arr.is_empty() => None,
-        Some(Value::Array(arr)) => {
+        // graphql-ruby takes a single value as a list of one
+        Some(v) => {
+            let arr = match v {
+                Value::Array(arr) => arr.as_slice(),
+                v => std::slice::from_ref(v),
+            };
             let mut ids = Vec::with_capacity(arr.len());
             for item in arr {
                 let id = match item {
-                    Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
-                        s.parse::<i64>()
-                            .map_err(|_| Fallback("graphql: getCoursePeopleQuery bad roleId"))?
-                    }
-                    Value::Number(n) => n
-                        .as_i64()
-                        .ok_or(Fallback("graphql: getCoursePeopleQuery bad roleId"))?,
-                    _ => return Err(Fallback("graphql: getCoursePeopleQuery bad roleId")),
+                    Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<i64>().ok(),
+                    Value::String(_) => None,
+                    Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64(),
+                    _ => return invalid(req),
                 };
-                ids.push(id);
+                ids.push(id.ok_or(Fallback("graphql: getCoursePeopleQuery bad roleId"))?);
             }
             let valid = gp::existing_role_ids(pool, &ids).await.map_err(db_err)?;
             Some(valid)
         }
-        _ => return Err(Fallback("graphql: getCoursePeopleQuery invalid enrollmentRoleIds")),
     };
 
     let Some(course) = gdisc::find_course_meta(pool, course_id)

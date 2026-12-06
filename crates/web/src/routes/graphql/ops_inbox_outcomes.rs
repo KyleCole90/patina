@@ -2848,21 +2848,13 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
         _ => ConversationScope::Inbox,
     };
 
-    let filters: Vec<String> = match req.variables.get("filter") {
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::new();
-            for v in arr {
-                if let Some(s) = v.as_str() {
-                    if !s.trim().is_empty() {
-                        out.push(s.to_string());
-                    }
-                }
-            }
-            out
-        }
-        Some(Value::Null) | None => vec![],
-        _ => return Err(Fallback("graphql: GetConversationsQuery invalid filter")),
-    };
+    // `[String!]`, already coerced
+    let filters: Vec<String> = super::helpers::list_items(req.variables.get("filter"))
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .collect();
 
     let after = var_str(&req.variables, "afterConversation");
     let show_horizon = var_bool(&req.variables, "showHorizonConversations").unwrap_or(false);
@@ -3332,32 +3324,30 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
         return null_field(req, "legacyNode");
     };
 
+    // `[ID!]`, already coerced
     let filter_participants: Option<Vec<i64>> = match req.variables.get("participants") {
-        Some(Value::Array(arr)) => {
+        Some(v) if !v.is_null() => {
+            let arr = super::helpers::list_items(Some(v));
             let mut ids = Vec::with_capacity(arr.len());
             for v in arr {
-                let raw = match v {
-                    Value::String(s) => s.as_str(),
-                    _ => return Err(Fallback("graphql: ReplyConversationQuery non-string participant")),
-                };
+                let raw = &super::helpers::id_text(v);
                 let uid = parse_relay_or_legacy_id(raw, "User")
                     .map_err(|_| Fallback("graphql: ReplyConversationQuery invalid participant id"))?;
                 ids.push(uid);
             }
             Some(ids)
         }
-        Some(Value::Null) | None => None,
-        _ => return Err(Fallback("graphql: ReplyConversationQuery invalid participants")),
+        _ => None,
     };
 
-    let created_before: Option<NaiveDateTime> = match req.variables.get("createdBefore") {
-        Some(Value::String(s)) => {
-            let dt = chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|_| Fallback("graphql: ReplyConversationQuery createdBefore parse"))?;
-            Some(dt.naive_utc())
-        }
-        Some(Value::Null) | None => None,
-        _ => return Err(Fallback("graphql: ReplyConversationQuery invalid createdBefore")),
+    // an `ISO8601DateTime` already: only forms other than RFC 3339 go to Rails
+    let created_before: Option<NaiveDateTime> = match var_str(&req.variables, "createdBefore") {
+        Some(s) => Some(
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map_err(|_| Fallback("graphql: ReplyConversationQuery createdBefore form"))?
+                .naive_utc(),
+        ),
+        None => None,
     };
 
     let first = var_i64(&req.variables, "first");
@@ -3444,42 +3434,20 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
 // ============================================================================
 
 async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(Value::Array(raw_ids)) = req.variables.get("conversationIds") else {
-        return Err(Fallback(
-            "graphql: UpdateConversationParticipants missing conversationIds",
-        ));
-    };
+    // `[ID!]!`, already coerced
+    let raw_ids = super::helpers::list_items(req.variables.get("conversationIds"));
     let mut conv_ids: Vec<i64> = Vec::with_capacity(raw_ids.len());
     for v in raw_ids {
-        let raw = match v {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => {
-                return Err(Fallback(
-                    "graphql: UpdateConversationParticipants non-string id",
-                ));
-            }
-        };
+        let raw = super::helpers::id_text(v);
         let id = parse_relay_or_legacy_id(&raw, "Conversation").map_err(|_| {
             Fallback("graphql: UpdateConversationParticipants invalid conversation id")
         })?;
         conv_ids.push(id);
     }
 
-    let starred = match req.variables.get("starred") {
-        Some(Value::Bool(b)) => Some(*b),
-        Some(Value::Null) | None => None,
-        _ => return Err(Fallback("graphql: UpdateConversationParticipants invalid starred")),
-    };
-    let subscribed = match req.variables.get("subscribed") {
-        Some(Value::Bool(b)) => Some(*b),
-        Some(Value::Null) | None => None,
-        _ => {
-            return Err(Fallback(
-                "graphql: UpdateConversationParticipants invalid subscribed",
-            ));
-        }
-    };
+    // `Boolean`s, already coerced
+    let starred = var_bool(&req.variables, "starred");
+    let subscribed = var_bool(&req.variables, "subscribed");
     let workflow_state = match req.variables.get("workflowState") {
         Some(Value::String(s)) => {
             if !matches!(s.as_str(), "read" | "unread" | "archived") {
@@ -3489,12 +3457,8 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
             }
             Some(s.as_str())
         }
-        Some(Value::Null) | None => None,
-        _ => {
-            return Err(Fallback(
-                "graphql: UpdateConversationParticipants non-string workflowState",
-            ));
-        }
+        // a `String`, already coerced
+        _ => None,
     };
 
     let pool = req.call.ctx.app.db.default_pool();

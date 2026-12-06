@@ -16,7 +16,7 @@ use canvas_db::graphql_notif_prefs as db;
 use serde_json::{Map, Value, json};
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, parse_relay_or_legacy_id, root_field_error, var_id, var_str};
+use super::helpers::{data_response, parse_relay_or_legacy_id, prepared_find_id, root_field_error, var_id, var_str};
 use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 use crate::api::Fallback;
@@ -354,29 +354,33 @@ async fn update(req: &GqlRequest) -> Outcome {
             return Err(Fallback("graphql: notification preferences variable"));
         }
     }
-    let bool_var = |k: &str| -> Result<Option<bool>, Fallback> {
-        match vars.get(k) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Bool(b)) => Ok(Some(*b)),
-            _ => Err(Fallback("graphql: notification preferences boolean")),
-        }
-    };
+    // `Boolean`s, already coerced
+    let bool_var = |k: &str| -> Result<Option<bool>, Fallback> { Ok(vars.get(k).and_then(Value::as_bool)) };
     let send_scores = bool_var("sendScoresInEmails")?;
     let observed = bool_var("sendObservedNamesInNotifications")?;
     let privacy = bool_var("hasReadPrivacyNotice")?;
-    let channel_id = user_id_var(req, "channelId", "CommunicationChannel")?;
+    // `find`s on the prepared ids, so a wrong-type id finds nothing
+    let prepared = |k: &str, ty: &str| match var_id(vars, k) {
+        None => Ok(None),
+        Some(raw) => prepared_find_id(req, &raw, ty, "updateNotificationPreferences").map(Some),
+    };
+    let channel_id = match prepared("channelId", "CommunicationChannel") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
     let category = match vars.get("category") {
         None | Some(Value::Null) => None,
         Some(Value::String(c)) if CONFIGURABLE.contains(&c.as_str()) => Some(c.replace('_', " ")),
         _ => return Err(Fallback("graphql: notification preferences category")),
     };
-    let frequency = match var_str(vars, "frequency") {
-        None if matches!(vars.get("frequency"), None | Some(Value::Null)) => None,
-        Some(f @ ("immediately" | "daily" | "weekly" | "never")) => Some(f.to_string()),
-        _ => return Err(Fallback("graphql: notification preferences frequency")),
-    };
+    // a `NotificationFrequencyType`, already coerced
+    let frequency = var_str(vars, "frequency").map(str::to_string);
     // `validate_input`: an account id, and all or none of the policy trio
-    let Some(account_id) = user_id_var(req, "accountId", "Account")? else {
+    let account_id = match prepared("accountId", "Account") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let Some(account_id) = account_id else {
         return validation_error(req, "Account level notification preferences require an account_id to update");
     };
     let trio = [channel_id.is_some(), category.is_some(), frequency.is_some()];

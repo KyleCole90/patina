@@ -553,7 +553,10 @@ pub async fn upsert_assignment_post_policy(
             (course_id, assignment_id, root_account_id, post_manually, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $5)
          ON CONFLICT (course_id, assignment_id)
-         DO UPDATE SET post_manually = EXCLUDED.post_manually, updated_at = EXCLUDED.updated_at
+         DO UPDATE SET post_manually = EXCLUDED.post_manually,
+            -- `update(post_manually:)` doesn't save an unchanged record
+            updated_at = CASE WHEN post_policies.post_manually IS DISTINCT FROM EXCLUDED.post_manually
+                              THEN EXCLUDED.updated_at ELSE post_policies.updated_at END
          RETURNING id, post_manually",
     )
     .bind(course_id)
@@ -1036,21 +1039,6 @@ pub async fn find_discussion_topic_for_read_state(
     )
     .bind(topic_id)
     .fetch_optional(pool)
-    .await
-}
-
-pub async fn count_active_discussion_entries(
-    pool: &PgPool,
-    topic_id: i64,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM public.discussion_entries
-         WHERE discussion_topic_id = $1
-           AND workflow_state <> 'deleted'",
-    )
-    .bind(topic_id)
-    .fetch_one(pool)
     .await
 }
 

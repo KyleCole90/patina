@@ -812,9 +812,6 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
     let Some(page_amount) = var_i64(&req.variables, "discussionPageAmount") else {
         return super::variables::required_variable(req, "discussionPageAmount");
     };
-    if per_page <= 0 || page_amount <= 0 {
-        return Err(Fallback("graphql: non-positive pagination size"));
-    }
     let user_search_id = match var_str(&req.variables, "userSearchId") {
         Some(s) if !s.is_empty() => match s.parse::<i64>() {
             Ok(id) => Some(id),
@@ -926,14 +923,17 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
         None,
         DEFAULT_MAX_PAGE_SIZE,
     );
-    let pa = page_amount as usize;
+    // `(root_entry_index / per_page).floor`: Ruby's Integer#/ floors
+    if page_amount == 0 && !page.edges.is_empty() {
+        return Err(super::helpers::ruby_zero_division());
+    }
     let nodes: Vec<Value> = page
         .edges
         .into_iter()
         .map(|(_, entry)| {
             let root_id = entry.root_entry_id.unwrap_or(entry.id);
-            let idx = root_positions.get(&root_id).copied().unwrap_or(0);
-            let page_num = (idx / pa) as i64;
+            let idx = root_positions.get(&root_id).copied().unwrap_or(0) as i64;
+            let page_num = idx.div_euclid(page_amount) - i64::from(page_amount < 0 && idx % page_amount != 0);
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(entry.id.to_string()));
             m.insert(

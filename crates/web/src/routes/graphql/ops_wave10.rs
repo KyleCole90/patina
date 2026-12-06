@@ -26,7 +26,8 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601_utc};
+use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601_utc, var_id};
+use super::variables::required_variable;
 use super::ops_discussions::{resolve_topic_context, view_entries};
 use super::ops_wave7::{build_topic_stream_item_yaml_ext, parse_id_var, safe_entry_html};
 use super::{GqlRequest, Outcome, flag_env};
@@ -759,37 +760,25 @@ fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
 }
 
 fn opt_bool_map(vars: &Map<String, Value>, key: &str) -> Result<Option<bool>, Fallback> {
-    match vars.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(Fallback("graphql: CreateDiscussionTopic non-boolean var")),
-    }
+    // a `Boolean`, already coerced
+    Ok(vars.get(key).and_then(Value::as_bool))
 }
 
 fn opt_str_map<'a>(vars: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, Fallback> {
-    match vars.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(Fallback("graphql: CreateDiscussionTopic non-string var")),
-    }
+    // a `String` or an enum, already coerced
+    Ok(vars.get(key).and_then(Value::as_str))
 }
 
 fn opt_dt_map(
     vars: &Map<String, Value>,
     key: &str,
 ) -> Result<Option<NaiveDateTime>, Fallback> {
-    match vars.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            chrono::DateTime::parse_from_rfc3339(trimmed)
-                .map(|dt| Some(dt.naive_utc()))
-                .map_err(|_| Fallback("graphql: CreateDiscussionTopic non-rfc3339 date"))
-        }
-        Some(_) => Err(Fallback("graphql: CreateDiscussionTopic invalid date var")),
+    // a `DateTime`, already coerced: only forms other than RFC 3339 go to Rails
+    match vars.get(key).and_then(Value::as_str).map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|dt| Some(dt.naive_utc()))
+            .map_err(|_| Fallback("graphql: CreateDiscussionTopic non-rfc3339 date")),
     }
 }
 
@@ -905,43 +894,41 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     let graded_input = match vars.get("assignment") {
         None | Some(Value::Null) => None,
         Some(Value::Object(m)) if !m.is_empty() => Some(m),
-        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic assignment")),
+        // `{}`: an `AssignmentCreate` with no fields
+        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic empty assignment")),
     };
     // checkpoints: two "everyone"-dated checkpoints on a new graded topic
-    let create_checkpoints = match vars.get("checkpoints") {
-        Some(Value::Array(a)) if !a.is_empty() => {
-            if graded_input.is_none_or(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
-                return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
-            }
-            Some(super::ops_w12_writes::parse_checkpoints(vars.get("checkpoints").unwrap_or(&Value::Null))?)
+    let checkpoints = super::helpers::list_items(vars.get("checkpoints"));
+    let create_checkpoints = if checkpoints.is_empty() {
+        None
+    } else {
+        if graded_input.is_none_or(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+            return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
         }
-        Some(Value::Array(_)) | None | Some(Value::Null) => None,
-        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic checkpoints")),
+        Some(super::ops_w12_writes::parse_checkpoints(&Value::Array(checkpoints.to_vec()))?)
     };
     if create_checkpoints.is_none() && graded_input.is_some_and(|g| g.get("forCheckpoints") == Some(&Value::Bool(true))) {
         return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
     }
     // a group discussion: `refresh_subtopics` makes one child topic per group
-    let group_category_id: Option<i64> = match vars.get("groupCategoryId") {
-        Some(Value::String(s)) if !s.trim().is_empty() => {
+    let group_category_id: Option<i64> = match var_id(vars, "groupCategoryId") {
+        Some(s) if !s.trim().is_empty() => {
             // `validate_and_remove_group_category_id`'s mismatch error
             if graded_input.is_some_and(|g| g.get("groupCategoryId").is_some_and(|v| !v.is_null())) {
                 return Err(Fallback("graphql: CreateDiscussionTopic assignment groupCategoryId"));
             }
             Some(s.trim().parse().map_err(|_| Fallback("graphql: CreateDiscussionTopic groupCategoryId"))?)
         }
-        Some(Value::String(_)) | None | Some(Value::Null) => None,
-        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic groupCategoryId")),
+        _ => None,
     };
-    let create_overrides: Option<Vec<Value>> = match vars.get("ungradedDiscussionOverrides") {
-        Some(Value::Array(a)) if !a.is_empty() => {
-            if graded_input.is_some() {
-                return Err(Fallback("graphql: CreateDiscussionTopic overrides"));
-            }
-            Some(a.clone())
+    let overrides = super::helpers::list_items(vars.get("ungradedDiscussionOverrides"));
+    let create_overrides: Option<Vec<Value>> = if overrides.is_empty() {
+        None
+    } else {
+        if graded_input.is_some() {
+            return Err(Fallback("graphql: CreateDiscussionTopic overrides"));
         }
-        Some(Value::Array(_)) | None | Some(Value::Null) => None,
-        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic overrides")),
+        Some(overrides.to_vec())
     };
 
     let Some(context_id) = parse_id_var(
@@ -949,14 +936,12 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         "Context",
         "graphql: CreateDiscussionTopic invalid contextId",
     )? else {
-        return Err(Fallback("graphql: CreateDiscussionTopic missing contextId"));
+        return required_variable(req, "contextId");
     };
+    // `DiscussionTopicContextType!`: Course or Group
     let Some(context_type) = opt_str_map(vars, "contextType")? else {
-        return Err(Fallback("graphql: CreateDiscussionTopic missing contextType"));
+        return required_variable(req, "contextType");
     };
-    if !matches!(context_type, "Course" | "Group") {
-        return Err(Fallback("graphql: CreateDiscussionTopic invalid contextType"));
-    }
 
     let is_announcement = opt_bool_map(vars, "isAnnouncement")?.unwrap_or(false);
     let published = opt_bool_map(vars, "published")?.unwrap_or(false);
@@ -982,8 +967,8 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
 
     let discussion_type = match opt_str_map(vars, "discussionType")? {
         None => "threaded",
-        Some(s @ ("not_threaded" | "threaded" | "flat" | "side_comment")) => s,
-        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic discussionType")),
+        // `DiscussionTopicDiscussionType`: not_threaded, threaded, flat, side_comment
+        Some(s) => s,
     };
     let sort_order = match opt_str_map(vars, "sortOrder")? {
         Some(s @ ("asc" | "desc" | "inherit")) => s,
@@ -2174,7 +2159,8 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
                 new_pin_type = Some(pt.clone());
                 new_pinned_by_id = Some(req.user_id);
             }
-            _ => return Err(Fallback("graphql: UpdateDiscussionEntry invalid pinType")),
+            // `DiscussionEntryPinningType`: thread, reply, none
+            _ => {}
         }
     }
 
@@ -2200,8 +2186,8 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
             let changed = entry.message.as_deref() != Some(cleaned.as_str());
             (Some(cleaned), changed)
         }
-        None | Some(Value::Null) => (entry.message.clone(), false),
-        Some(_) => return Err(Fallback("graphql: UpdateDiscussionEntry non-string message")),
+        // a `String`, already coerced
+        _ => (entry.message.clone(), false),
     };
 
     let remove_attachment = opt_bool_map(&req.variables, "removeAttachment")?.unwrap_or(false);
@@ -2667,26 +2653,25 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // `groupCategoryId`: the topic's group category (a key with null clears it)
     let input_group_category: Option<Option<i64>> = match vars.get("groupCategoryId") {
         None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
-        Some(Value::String(s)) => Some(Some(s.trim().parse().map_err(|_| Fallback("graphql: UpdateDiscussionTopic groupCategoryId"))?)),
-        Some(_) => return fb("graphql: UpdateDiscussionTopic groupCategoryId"),
+        Some(v) if v.is_null() || super::helpers::id_text(v).trim().is_empty() => Some(None),
+        Some(v) => Some(Some(
+            super::helpers::id_text(v).trim().parse().map_err(|_| Fallback("graphql: UpdateDiscussionTopic groupCategoryId"))?,
+        )),
     };
     let ungraded_overrides = match vars.get("ungradedDiscussionOverrides") {
         None | Some(Value::Null) => None,
-        Some(Value::Array(a)) => Some(a.clone()),
-        Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
+        // a list already; one value is a list of one
+        v => Some(super::helpers::list_items(v).to_vec()),
     };
     let notify_users = matches!(vars.get("notifyUsers"), Some(Value::Bool(true)));
     if !matches!(vars.get("anonymousState"), None | Some(Value::Null)) {
         return fb("graphql: UpdateDiscussionTopic anonymousState");
     }
     // `fileId`: a file of the user's own, attached to a topic without one
-    let file_id = match vars.get("fileId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.trim().is_empty() => None,
-        Some(Value::String(s)) => Some(s.trim().parse::<i64>().map_err(|_| Fallback("graphql: UpdateDiscussionTopic fileId"))?),
-        Some(_) => return fb("graphql: UpdateDiscussionTopic fileId"),
+    let file_id = match var_id(vars, "fileId") {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s.trim().parse::<i64>().map_err(|_| Fallback("graphql: UpdateDiscussionTopic fileId"))?),
     };
     if !matches!(vars.get("specificSections"), None | Some(Value::Null))
         && vars.get("specificSections").and_then(Value::as_str) != Some("all")
@@ -2921,7 +2906,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         match vars.get(k) {
             None => Ok(cur),
             Some(Value::Bool(b)) => Ok(*b),
-            Some(_) => Err(Fallback("graphql: UpdateDiscussionTopic non-boolean var")),
+            // a `Boolean` already, so an explicit null
+            Some(_) => Err(Fallback("graphql: UpdateDiscussionTopic null boolean")),
         }
     };
     let expanded = bool_in("expanded", topic.expanded)?;

@@ -252,25 +252,22 @@ fn input(req: &GqlRequest) -> Result<&Map<String, Value>, Fallback> {
 fn opt_string(input: &Map<String, Value>, key: &str) -> Result<Option<Option<String>>, Fallback> {
     match input.get(key) {
         None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
-        Some(_) => Err(Fallback("graphql: outcome mutation non-string arg")),
+        // a `String` or null, already coerced
+        Some(v) => Ok(Some(v.as_str().map(str::to_string))),
     }
 }
 
 fn parse_id(raw: Option<&Value>, ty: &str) -> Result<i64, Fallback> {
-    let s = match raw {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => return Err(Fallback("graphql: outcome mutation bad id")),
+    // an `ID`, already coerced
+    let Some(s) = raw.filter(|v| !v.is_null()).map(super::helpers::id_text) else {
+        return Err(Fallback("graphql: outcome mutation without id"));
     };
     parse_relay_or_legacy_id(&s, ty).map_err(|_| Fallback("graphql: outcome mutation bad id"))
 }
 
 fn parse_ids(raw: Option<&Value>, ty: &str) -> Result<Vec<i64>, Fallback> {
-    let Some(Value::Array(items)) = raw else {
-        return Err(Fallback("graphql: outcome mutation bad id list"));
-    };
+    // `[ID!]`, already coerced
+    let items = super::helpers::list_items(raw);
     let mut out: Vec<i64> = Vec::with_capacity(items.len());
     for item in items {
         let id = parse_id(Some(item), ty)?;
@@ -385,47 +382,29 @@ fn ratings_input(input: &Map<String, Value>) -> Result<RatingsInput, Fallback> {
     let any_key = ["calculationMethod", "calculationInt", "masteryPoints", "ratings"]
         .iter()
         .any(|k| input.contains_key(*k));
-    let calculation_method = match input.get("calculationMethod") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(Fallback("graphql: outcome calculationMethod type")),
-    };
-    let calculation_int = match input.get("calculationInt") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(
-            n.as_i64()
-                .and_then(|v| i16::try_from(v).ok())
-                .ok_or(Fallback("graphql: outcome calculationInt type"))?,
-        ),
-        Some(_) => return Err(Fallback("graphql: outcome calculationInt type")),
-    };
-    let mastery_points = match input.get("masteryPoints") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(_) => return Err(Fallback("graphql: outcome masteryPoints type")),
-    };
+    // a `String`, an `Int`, a `Float` and `[ProficiencyRatingInput!]`
+    // (description and points required), already coerced
+    let calculation_method = input.get("calculationMethod").and_then(Value::as_str).map(str::to_string);
+    let calculation_int = input
+        .get("calculationInt")
+        .and_then(Value::as_i64)
+        .map(|v| i16::try_from(v).map_err(|_| Fallback("graphql: outcome calculationInt past a smallint")))
+        .transpose()?;
+    let mastery_points = input.get("masteryPoints").and_then(Value::as_f64);
     let ratings = match input.get("ratings") {
         None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for it in items {
-                let Some(obj) = it.as_object() else {
-                    return Err(Fallback("graphql: outcome rating type"));
-                };
-                let description = match obj.get("description") {
-                    None | Some(Value::Null) => "No Comment".to_string(),
-                    Some(Value::String(s)) => s.clone(),
-                    Some(_) => return Err(Fallback("graphql: outcome rating type")),
-                };
-                let points = match obj.get("points") {
-                    Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-                    _ => return Err(Fallback("graphql: outcome rating points")),
-                };
-                out.push(OutcomeRating { description, points, mastery: None, color: None });
-            }
-            Some(out)
-        }
-        Some(_) => return Err(Fallback("graphql: outcome ratings type")),
+        items => Some(
+            super::helpers::list_items(items)
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|obj| OutcomeRating {
+                    description: obj.get("description").and_then(Value::as_str).unwrap_or("No Comment").to_string(),
+                    points: obj.get("points").and_then(Value::as_f64).unwrap_or(0.0),
+                    mastery: None,
+                    color: None,
+                })
+                .collect(),
+        ),
     };
     Ok(RatingsInput { any_key, calculation_method, calculation_int, mastery_points, ratings })
 }
@@ -538,9 +517,9 @@ async fn update_outcome(req: &GqlRequest) -> Outcome {
         .account_feature_enabled(root, "outcomes_new_decaying_average_calculation")
         .await?;
 
-    let title = match input.get("title") {
-        Some(Value::String(s)) => s.clone(),
-        _ => return Err(Fallback("graphql: UpdateLearningOutcome title")),
+    // `title: String!`
+    let Some(title) = input.get("title").and_then(Value::as_str).map(str::to_string) else {
+        return super::variables::required_variable(req, "input");
     };
     let display_name = match opt_string(input, "displayName")? {
         Some(v) => v,
@@ -687,9 +666,9 @@ async fn create_outcome(req: &GqlRequest) -> Outcome {
         .account_feature_enabled(root, "outcomes_new_decaying_average_calculation")
         .await?;
 
-    let title = match input.get("title") {
-        Some(Value::String(s)) => s.clone(),
-        _ => return Err(Fallback("graphql: CreateLearningOutcome title")),
+    // `title: String!`
+    let Some(title) = input.get("title").and_then(Value::as_str).map(str::to_string) else {
+        return super::variables::required_variable(req, "input");
     };
     let display_name = opt_string(input, "displayName")?.flatten();
     let vendor_guid = opt_string(input, "vendorGuid")?.flatten();
@@ -772,9 +751,9 @@ async fn create_group(req: &GqlRequest) -> Outcome {
     let parent = active_group(req, parse_id(input.get("id"), "LearningOutcomeGroup")?).await?;
     let ctx = load_ctx(req, parent.context_type.as_deref(), parent.context_id).await?;
     require_manage(req, &ctx).await?;
-    let title = match input.get("title") {
-        Some(Value::String(s)) => s.clone(),
-        _ => return Err(Fallback("graphql: CreateLearningOutcomeGroup title")),
+    // `title: String!`
+    let Some(title) = input.get("title").and_then(Value::as_str).map(str::to_string) else {
+        return super::variables::required_variable(req, "input");
     };
     let vendor_guid = opt_string(input, "vendorGuid")?.flatten();
     let description = match opt_string(input, "description")?.flatten() {
@@ -1088,15 +1067,15 @@ fn context_arg(input: &Map<String, Value>, ty: &str, id: &str) -> Result<Option<
     let t = match input.get(ty) {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(Fallback("graphql: ImportOutcomes context type")),
+        // a `String`, already coerced
+        v => v.and_then(Value::as_str).map(str::to_string),
     };
     let i = match input.get(id) {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(s.parse::<i64>().map_err(|_| Fallback("graphql: ImportOutcomes context id"))?),
-        Some(Value::Number(n)) => n.as_i64(),
-        Some(_) => return Err(Fallback("graphql: ImportOutcomes context id")),
+        // an `ID`, already coerced: an integer
+        Some(v) => v.as_i64(),
     };
     match (t, i) {
         (None, None) => Ok(None),

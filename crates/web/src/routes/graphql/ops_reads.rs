@@ -160,13 +160,9 @@ fn legacy_id(raw: &str) -> Option<i64> {
         .flatten()
 }
 
+/// An `ID` variable, already coerced (a string or an integer).
 fn var_id_str(req: &GqlRequest, key: &str) -> Result<Option<String>, Fallback> {
-    match req.variables.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(Value::Number(n)) => Ok(Some(n.to_string())),
-        _ => Err(Fallback("graphql: non-scalar id variable")),
-    }
+    Ok(var_id(&req.variables, key))
 }
 
 /// Course rights of the current user: (read, any admin-ish right).
@@ -859,10 +855,7 @@ fn submission_json(
 async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
-    let ids = match req.variables.get("courseIds") {
-        Some(Value::Array(a)) => a,
-        _ => return Err(Fallback("graphql: GetProgressOverview non-list courseIds")),
-    };
+    let ids = super::helpers::list_items(req.variables.get("courseIds"));
     if ids.len() > 100 {
         return Err(Fallback("graphql: GetProgressOverview more than 100 ids"));
     }
@@ -873,9 +866,7 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     // (one of another type is a `NoMethodError` 500).
     let mut course_ids = Vec::new();
     for v in ids {
-        let Value::String(raw) = v else {
-            return Err(Fallback("graphql: GetProgressOverview non-string course id"));
-        };
+        let raw = &super::helpers::id_text(v);
         let legacy = raw.strip_suffix('\n').unwrap_or(raw);
         if legacy.is_empty() || !legacy.bytes().all(|b| b.is_ascii_digit()) {
             if super::helpers::relay_id_invalid_input(raw) {
@@ -2445,13 +2436,11 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
     let Some(context_code) = var_str(&req.variables, "contextCode") else {
         return required_variable(req, "contextCode");
     };
-    let recipients: Vec<String> = match req.variables.get("recipientIds") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("graphql: GetRecipientsObservers recipient id")))
-            .collect::<Result<_, _>>()?,
-        _ => return Err(Fallback("graphql: GetRecipientsObservers recipientIds")),
-    };
+    // `[String!]!`, already coerced
+    let recipients: Vec<String> = super::helpers::list_items(req.variables.get("recipientIds"))
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
     let after = var_str(&req.variables, "after");
     let site_admin = crate::site_admin::id(&req.call.ctx).await?;
 
@@ -2552,9 +2541,10 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: ViewableSubmissions after cursor"));
     }
     let (mut course_filter, mut user_filter) = (None, None);
-    if let Some(Value::Array(fs)) = req.variables.get("filter") {
-        for f in fs {
-            let f = f.as_str().ok_or(Fallback("graphql: ViewableSubmissions filter"))?;
+    {
+        // `[String!]`, already coerced
+        for f in super::helpers::list_items(req.variables.get("filter")) {
+            let f = f.as_str().unwrap_or_default();
             // `f.match(/.*(course|user)_(\d+)/)`: the last `course_N` / `user_N`.
             let (kind, id) = match (f.rfind("course_"), f.rfind("user_")) {
                 (Some(c), Some(u)) if c > u => ("course", &f[c + 7..]),
@@ -2573,8 +2563,6 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
                 user_filter = Some(n);
             }
         }
-    } else if req.variables.get("filter").is_some_and(|v| !v.is_null()) {
-        return Err(Fallback("graphql: ViewableSubmissions filter"));
     }
     require_utc(req, "graphql: ViewableSubmissions non-UTC time zone").await?;
     if rdb::user_has_course_nicknames(pool, me).await.map_err(db_err)? {

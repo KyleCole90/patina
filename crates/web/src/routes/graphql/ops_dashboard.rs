@@ -7,6 +7,7 @@
 //! 6. `GetUserCourseStatistics` (115 reqs)
 //! 7. `UpdateWidgetDashboardConfig` (63 reqs)
 
+use super::helpers::Prepared;
 use super::variables::required_variable;
 use super::raised::db_err;
 use std::collections::{HashMap, HashSet};
@@ -33,7 +34,7 @@ use crate::routes::dashboard;
 use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, data_response, decode_cursor, encode_cursor,
-    encode_relay_id, iso8601_utc, opt_iso8601_utc, paginate_connection, parse_relay_or_legacy_id,
+    encode_relay_id, iso8601_utc, opt_iso8601_utc, paginate_connection,
     var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -707,6 +708,14 @@ async fn check_utc_request_tz(req: &GqlRequest, reason: &'static str) -> Result<
         }
     }
     Ok(())
+}
+
+/// `observed_user_id.present?`, then `User.find_by(id: observed_user_id)`:
+/// an id no row has when the cast finds none.
+fn observed_user_find_by(vars: &Map<String, Value>) -> Option<i64> {
+    var_id(vars, "observedUserId")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| crate::api::find::where_id(&s).unwrap_or(crate::api::find::NO_ROW))
 }
 
 fn parse_legacy_id(raw: &str) -> Option<i64> {
@@ -1613,35 +1622,18 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
     let include_no_due_date = var_bool(&req.variables, "includeNoDueDate").unwrap_or(false);
     let only_submitted = var_bool(&req.variables, "onlySubmitted").unwrap_or(false);
 
-    let start_date = match req.variables.get("startDate") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match parse_iso8601_utc(s) {
-            Some(dt) => Some(dt),
-            None => return Err(Fallback("graphql: GetUserCourseWork invalid startDate")),
-        },
-        _ => return Err(Fallback("graphql: GetUserCourseWork invalid startDate")),
+    // an `ISO8601DateTime` already: only forms other than RFC 3339 go to Rails
+    let start_date = match var_str(&req.variables, "startDate") {
+        None => None,
+        Some(s) => Some(parse_iso8601_utc(s).ok_or(Fallback("graphql: GetUserCourseWork startDate form"))?),
     };
-    let end_date = match req.variables.get("endDate") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match parse_iso8601_utc(s) {
-            Some(dt) => Some(dt),
-            None => return Err(Fallback("graphql: GetUserCourseWork invalid endDate")),
-        },
-        _ => return Err(Fallback("graphql: GetUserCourseWork invalid endDate")),
+    // an `ISO8601DateTime` already: only forms other than RFC 3339 go to Rails
+    let end_date = match var_str(&req.variables, "endDate") {
+        None => None,
+        Some(s) => Some(parse_iso8601_utc(s).ok_or(Fallback("graphql: GetUserCourseWork endDate form"))?),
     };
 
-    let observed_uid = match var_id(&req.variables, "observedUserId") {
-        None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => match parse_legacy_id(&s) {
-            Some(id) => Some(id),
-            None => {
-                return Err(Fallback(
-                    "graphql: GetUserCourseWork non-numeric observedUserId",
-                ));
-            }
-        },
-    };
+    let observed_uid = observed_user_find_by(&req.variables);
 
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
@@ -2098,11 +2090,7 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
         return Err(Fallback("graphql: GetUserCourses non-self user"));
     }
 
-    let horizon_courses = match req.variables.get("horizonCourses") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(b)) => Some(*b),
-        _ => return Err(Fallback("graphql: GetUserCourses invalid horizonCourses")),
-    };
+    let horizon_courses = var_bool(&req.variables, "horizonCourses");
 
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
@@ -2527,18 +2515,7 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     };
     let after = var_str(&req.variables, "after");
     let read_state = var_str(&req.variables, "readState");
-    let observed_uid = match var_id(&req.variables, "observedUserId") {
-        None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => match parse_legacy_id(&s) {
-            Some(id) => Some(id),
-            None => {
-                return Err(Fallback(
-                    "graphql: GetUserAnnouncements non-numeric observedUserId",
-                ));
-            }
-        },
-    };
+    let observed_uid = observed_user_find_by(&req.variables);
 
     check_utc_request_tz(req, "graphql: GetUserAnnouncements non-UTC timezone").await?;
 
@@ -2775,44 +2752,27 @@ fn ok_empty_announcements(req: &GqlRequest, user_id: i64, include_typename: bool
 // ============================================================================
 
 async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool) -> Outcome {
-    let Some(raw_cids) = req.variables.get("courseIds").and_then(Value::as_array) else {
-        return Err(Fallback(
-            "graphql: GetCourseInstructorsPaginated missing courseIds",
-        ));
-    };
+    // `[ID!]!` through `relay_or_legacy_ids_prepare_func("Course")`, then
+    // `course_ids & user_course_ids.map(&:to_s)`: only canonical digits match.
+    let raw_cids = super::helpers::list_items(req.variables.get("courseIds"));
     let mut req_course_ids = Vec::with_capacity(raw_cids.len());
     for item in raw_cids {
-        let s = match item {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => {
-                return Err(Fallback(
-                    "graphql: GetCourseInstructorsPaginated invalid courseId",
-                ));
+        let raw = super::helpers::id_text(item);
+        match super::helpers::prepare_relay_or_legacy_id(&raw, "Course") {
+            Prepared::Id(s) => req_course_ids.extend(s.parse::<i64>().ok().filter(|id| id.to_string() == s)),
+            Prepared::InvalidInput => {
+                return super::helpers::field_invalid_input(&req.raw_query, "courseInstructorsConnection", &raw)
+                    .map(|b| req.call.json(b))
+                    .ok_or(Fallback("graphql: GetCourseInstructorsPaginated id argument position"));
             }
-        };
-        let Ok(id) = parse_relay_or_legacy_id(&s, "Course") else {
-            return Err(Fallback(
-                "graphql: GetCourseInstructorsPaginated invalid courseId",
-            ));
-        };
-        req_course_ids.push(id);
+            Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
+        }
     }
+    let requested = !raw_cids.is_empty();
 
     let first = var_i64(&req.variables, "first");
     let after = var_str(&req.variables, "after");
-    let observed_uid = match var_id(&req.variables, "observedUserId") {
-        None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => match parse_legacy_id(&s) {
-            Some(id) => Some(id),
-            None => {
-                return Err(Fallback(
-                    "graphql: GetCourseInstructorsPaginated invalid observedUserId",
-                ));
-            }
-        },
-    };
+    let observed_uid = observed_user_find_by(&req.variables);
 
     let mut types_to_filter: Vec<&str> = Vec::new();
     if let Some(arr) = req
@@ -2852,7 +2812,7 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
             .map_err(db_err)?
     };
 
-    let course_ids: Vec<i64> = if req_course_ids.is_empty() {
+    let course_ids: Vec<i64> = if !requested {
         user_course_ids
     } else {
         let allowed: HashSet<i64> = user_course_ids.into_iter().collect();
@@ -3108,27 +3068,19 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     let Some(end_str) = var_str(&req.variables, "endDate") else {
         return required_variable(req, "endDate");
     };
-    let Some(start_date) = parse_iso8601_utc(start_str) else {
-        return Err(Fallback(
-            "graphql: GetUserCourseStatistics invalid startDate",
-        ));
-    };
-    let Some(end_date) = parse_iso8601_utc(end_str) else {
-        return Err(Fallback("graphql: GetUserCourseStatistics invalid endDate"));
+    // `ISO8601DateTime`s already: only forms other than RFC 3339 go to Rails
+    let (Some(start_date), Some(end_date)) = (parse_iso8601_utc(start_str), parse_iso8601_utc(end_str)) else {
+        return Err(Fallback("graphql: GetUserCourseStatistics date form"));
     };
 
-    let observed_uid = match var_id(&req.variables, "observedUserId") {
-        None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => match parse_legacy_id(&s) {
-            Some(id) => Some(id),
-            None => {
-                return Err(Fallback(
-                    "graphql: GetUserCourseStatistics invalid observedUserId",
-                ));
-            }
-        },
-    };
+    // `observed_user_id.present?`, then `student.id.to_s == observed_user_id.to_s`:
+    // only the canonical digits match (an id no row has otherwise). A blank
+    // id filters nothing, but isn't nil.
+    let observed_raw = var_id(&req.variables, "observedUserId");
+    let observed_given = observed_raw.is_some();
+    let observed_uid = observed_raw.filter(|s| !s.trim().is_empty()).map(|s| {
+        s.parse::<i64>().ok().filter(|id| id.to_string() == s).unwrap_or(crate::api::find::NO_ROW)
+    });
 
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
@@ -3209,6 +3161,9 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
             observed_students.retain(|&s| s == obs_id);
         }
         if !observed_students.is_empty() {
+            if observed_given && observed_uid.is_none() {
+                return Err(Fallback("graphql: GetUserCourseStatistics blank observedUserId"));
+            }
             let selected = if let Some(obs_id) = observed_uid {
                 observed_students.into_iter().find(|&s| s == obs_id)
             } else if observed_students.len() == 1 {
@@ -3223,7 +3178,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
             if let Some(uid) = selected {
                 courses_by_target_user.entry(uid).or_default().push(cid);
             }
-        } else if observed_uid.is_none() {
+        } else if !observed_given {
             target_user_by_course.insert(cid, Some(req.user_id));
             courses_by_target_user
                 .entry(req.user_id)

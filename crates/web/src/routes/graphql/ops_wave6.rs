@@ -49,7 +49,7 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{
+use super::helpers::{prepared_find_id, prepared_root_id, 
     DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, root_field_error, iso8601_utc, opt_iso8601_utc,
     paginate_connection, parse_relay_or_legacy_id, var_bool, var_i64, var_id, var_str,
 };
@@ -2513,6 +2513,31 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     };
 
+    let student_ids: Vec<i64> = match req.variables.get("studentIds") {
+        // `[ID!]`, already coerced
+        Some(v) if !v.is_null() => {
+            let arr = super::helpers::list_items(Some(v));
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = super::helpers::id_text(v);
+                match super::helpers::prepare_relay_or_legacy_id(&s, "User") {
+                    // `where(associated_user_id:)` casts each id
+                    super::helpers::Prepared::Id(t) => ids.push(crate::api::find::where_id(&t).unwrap_or(crate::api::find::NO_ROW)),
+                    super::helpers::Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
+                    super::helpers::Prepared::InvalidInput => {
+                        // the prepare runs before the connection's own checks
+                        if include_typename {
+                            return Err(Fallback("graphql: ObserversForStudents invalid studentId with __typename"));
+                        }
+                        return super::helpers::path_invalid_input(req, &["course", "enrollmentsConnection"], &s);
+                    }
+                }
+            }
+            ids
+        }
+        _ => return Err(Fallback("graphql: ObserversForStudents missing studentIds")),
+    };
+
     let can_list = course_has_any_right(
         req,
         &facts,
@@ -2539,26 +2564,6 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
         return Err(Fallback("graphql: ObserversForStudents section-limited"));
     }
 
-    let student_ids: Vec<i64> = match req.variables.get("studentIds") {
-        Some(Value::Array(arr)) => {
-            let mut ids = Vec::with_capacity(arr.len());
-            for v in arr {
-                let s = match v {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    _ => return Err(Fallback("graphql: ObserversForStudents invalid studentId")),
-                };
-                let id = parse_relay_or_legacy_id(&s, "User")
-                    .map_err(|_| Fallback("graphql: ObserversForStudents invalid studentId"))?;
-                ids.push(id);
-            }
-            ids
-        }
-        None | Some(Value::Null) => {
-            return Err(Fallback("graphql: ObserversForStudents missing studentIds"));
-        }
-        _ => return Err(Fallback("graphql: ObserversForStudents invalid studentIds")),
-    };
 
     let rows = gw6::active_observers_for_students(pool, course.id, &student_ids)
         .await
@@ -2626,13 +2631,11 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
     let Some(name) = req.variables.get("name").and_then(Value::as_str) else {
         return Err(Fallback("graphql: UpsertCustomGradingStatus missing name"));
     };
+    // `input[:id] ? custom_grade_statuses.active.find(input[:id]) : new` (no
+    // prepare): any given id, `""` too, is a `find`
     let existing_id: Option<i64> = match var_id(&req.variables, "id") {
         None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => Some(
-            parse_legacy_id(&s)
-                .ok_or(Fallback("graphql: UpsertCustomGradingStatus invalid id"))?,
-        ),
+        Some(s) => Some(crate::api::find::find_id(&s)?.unwrap_or(crate::api::find::NO_ROW)),
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -2656,6 +2659,16 @@ async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename:
     }
 
     let root_account_id = req.call.ctx.domain_root_account.id;
+    // the `find` raises before the permission check
+    if let Some(id) = existing_id
+        && !gw6::active_custom_grade_statuses_for_root(pool, root_account_id)
+            .await
+            .map_err(db_err)?
+            .iter()
+            .any(|s| s.id == id)
+    {
+        return graphql_exec_error(req, "upsertCustomGradeStatus", "custom grade status not found");
+    }
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
         accounts: vec![AccountId(root_account_id)],
@@ -2744,8 +2757,8 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
     let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
     };
-    let id = parse_legacy_id(&raw_id)
-        .ok_or(Fallback("graphql: DeleteCustomGradingStatus invalid id"))?;
+    // `CustomGradeStatus.active.find(input[:id])` (no prepare)
+    let id = crate::api::find::find_id(&raw_id)?.unwrap_or(crate::api::find::NO_ROW);
 
     let pool = req.call.ctx.app.db.default_pool();
     let env = flag_env(&req.call).await?;
@@ -2826,8 +2839,11 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
     if comment.trim().is_empty() || comment.len() > 65535 {
         return Err(Fallback("graphql: CreateCommentBankItem validation error"));
     }
-    let course_id = parse_relay_or_legacy_id(&raw_cid, "Course")
-        .map_err(|_| Fallback("graphql: CreateCommentBankItem invalid courseId"))?;
+    // `Course.active.find_by(id: <prepared>)`
+    let course_id = match prepared_root_id(req, &raw_cid, "Course", "createCommentBankItem") {
+        Err(out) => return out,
+        Ok(t) => t.and_then(|t| crate::api::find::where_id(&t)).unwrap_or(crate::api::find::NO_ROW),
+    };
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
@@ -2889,8 +2905,12 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
     if comment.trim().is_empty() || comment.len() > 65535 {
         return Err(Fallback("graphql: UpdateCommentBankItem validation error"));
     }
-    let id = parse_relay_or_legacy_id(&raw_id, "CommentBankItem")
-        .map_err(|_| Fallback("graphql: UpdateCommentBankItem invalid id"))?;
+    // `CommentBankItem.active.find(<prepared>)`
+    let id = match prepared_root_id(req, &raw_id, "CommentBankItem", "updateCommentBankItem") {
+        Err(out) => return out,
+        Ok(Some(t)) => crate::api::find::find_id(&t)?.unwrap_or(crate::api::find::NO_ROW),
+        Ok(None) => crate::api::find::NO_ROW,
+    };
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(existing) = gw6::find_active_comment_bank_item(pool, id)
@@ -2927,8 +2947,11 @@ async fn handle_delete_comment_bank_item(req: &GqlRequest, include_typename: boo
     let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
     };
-    let id = parse_relay_or_legacy_id(&raw_id, "CommentBankItem")
-        .map_err(|_| Fallback("graphql: DeleteCommentBankItem invalid id"))?;
+    // `CommentBankItem.active.find_by(id: <prepared>)`
+    let id = match prepared_root_id(req, &raw_id, "CommentBankItem", "deleteCommentBankItem") {
+        Err(out) => return out,
+        Ok(t) => t.and_then(|t| crate::api::find::where_id(&t)).unwrap_or(crate::api::find::NO_ROW),
+    };
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(existing) = gw6::find_active_comment_bank_item(pool, id)
@@ -2972,8 +2995,10 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     let post_grades_at = var_str(&req.variables, "postGradesAt").filter(|s| !s.trim().is_empty());
     let post_params_blank = post_comments_at.is_none() && post_grades_at.is_none();
 
-    let assignment_id = parse_relay_or_legacy_id(&raw_aid, "Assignment")
-        .map_err(|_| Fallback("graphql: SetAssignmentPostPolicy invalid assignmentId"))?;
+    let assignment_id = match prepared_find_id(req, &raw_aid, "Assignment", "setAssignmentPostPolicy") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = gw6::find_assignment_for_post_policy(pool, assignment_id)
@@ -3129,15 +3154,15 @@ async fn handle_update_rubric_archived_state(req: &GqlRequest, include_typename:
     let Some(archived) = var_bool(&req.variables, "archived") else {
         return required_variable(req, "archived");
     };
-    let rubric_id = parse_legacy_id(&raw_id)
-        .ok_or(Fallback("graphql: UpdateRubricArchivedState invalid id"))?;
+    // `Rubric.find(input[:id])` (no prepare)
+    let rubric_id = crate::api::find::find_id(&raw_id)?.unwrap_or(crate::api::find::NO_ROW);
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(rubric) = gw6::find_rubric_for_archive(pool, rubric_id)
         .await
         .map_err(db_err)?
     else {
-        return graphql_exec_error(req, "updateRubricArchivedState", "Rubric not found");
+        return graphql_exec_error(req, "updateRubricArchivedState", &format!("Rubric not found: {raw_id}"));
     };
 
     let env = flag_env(&req.call).await?;
@@ -3253,9 +3278,7 @@ async fn handle_update_learner_dashboard_tab_selection(
     let Some(tab) = req.variables.get("tab").and_then(Value::as_str) else {
         return Err(Fallback("graphql: UpdateLearnerDashboardTabSelection missing tab"));
     };
-    if !matches!(tab, "dashboard" | "courses") {
-        return Err(Fallback("graphql: UpdateLearnerDashboardTabSelection invalid tab"));
-    }
+    // a `LearnerDashboardTabType` (dashboard or courses), already coerced
 
     let pool = req.call.ctx.app.db.default_pool();
     let user_row = ddb::user_prefs(pool, req.user_id)
@@ -3476,8 +3499,10 @@ async fn handle_update_announcement_read_state(
     let Some(read) = var_bool(&req.variables, "read") else {
         return required_variable(req, "read");
     };
-    let topic_id = parse_relay_or_legacy_id(&raw_tid, "DiscussionTopic")
-        .map_err(|_| Fallback("graphql: UpdateAnnouncementReadState invalid discussionTopicId"))?;
+    let topic_id = match prepared_find_id(req, &raw_tid, "DiscussionTopic", "updateDiscussionReadState") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gw6::find_discussion_topic_for_read_state(pool, topic_id)
@@ -3568,13 +3593,9 @@ async fn handle_update_announcement_read_state(
     )
     .await
     .map_err(crate::api::Fallback::after_write)?;
-    let unread_count = if read {
-        0
-    } else {
-        gw6::count_active_discussion_entries(pool, topic.id)
-            .await
-            .map_err(crate::api::Fallback::after_write)? as i32
-    };
+    // The mutation passes `:unread`, a Symbol, so `update_participants_read_state`'s
+    // `new_state == "unread"` is false and the count is 0 either way.
+    let unread_count = 0;
     let upsert = TopicParticipantUpsert {
         topic_id: topic.id,
         user_id: req.user_id,
@@ -3741,24 +3762,21 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
     let Some(raw_eid) = var_id(&req.variables, "enrollmentId") else {
         return required_variable(req, "enrollmentId");
     };
-    let enrollment_id = parse_legacy_id(&raw_eid)
-        .ok_or(Fallback("graphql: SetOverrideStatus invalid enrollmentId"))?;
-
+    // no prepares: `Score.find_by!(enrollment_id:, grading_period_id:,
+    // course_score: grading_period_id.blank?)` casts each id as `where`
+    // does (an id no row has when the cast finds none), and
+    // `custom_grade_statuses.active.find(id)` unless the id is blank
+    use crate::api::find::{NO_ROW, find_id, where_id};
+    let enrollment_id = where_id(&raw_eid).unwrap_or(NO_ROW);
     let grading_period_id: Option<i64> = match var_id(&req.variables, "gradingPeriodId") {
         None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => Some(
-            parse_legacy_id(&s)
-                .ok_or(Fallback("graphql: SetOverrideStatus invalid gradingPeriodId"))?,
-        ),
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(where_id(&s).unwrap_or(NO_ROW)),
     };
     let custom_status_id: Option<i64> = match var_id(&req.variables, "customGradeStatusId") {
         None => None,
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => Some(
-            parse_legacy_id(&s)
-                .ok_or(Fallback("graphql: SetOverrideStatus invalid customGradeStatusId"))?,
-        ),
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(find_id(&s)?.unwrap_or(NO_ROW)),
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -3847,8 +3865,10 @@ async fn handle_create_student_submission_comment(
     let Some(raw_sid) = var_id(&req.variables, if inbox { "submissionId" } else { "id" }) else {
         return Err(Fallback("graphql: CreateStudentSubmissionComment missing id"));
     };
-    let sub_id = parse_relay_or_legacy_id(&raw_sid, "Submission")
-        .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment invalid id"))?;
+    let sub_id = match prepared_find_id(req, &raw_sid, "Submission", "createSubmissionComment") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
     let Some(raw_comment) = req.variables.get(if inbox { "body" } else { "comment" }).and_then(Value::as_str) else {
         return Err(Fallback("graphql: CreateStudentSubmissionComment missing comment"));
     };
@@ -3867,10 +3887,10 @@ async fn handle_create_student_submission_comment(
         return Err(Fallback("graphql: CreateStudentSubmissionComment with media"));
     }
     let reviewer_sub_id = match var_id(&req.variables, "reviewerSubmissionId").filter(|s| !s.is_empty()) {
-        Some(raw_rev) => Some(
-            parse_relay_or_legacy_id(&raw_rev, "Submission")
-                .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment invalid reviewerSubmissionId"))?,
-        ),
+        Some(raw_rev) => match prepared_find_id(req, &raw_rev, "Submission", "createSubmissionComment") {
+            Ok(id) => Some(id),
+            Err(out) => return out,
+        },
         None => None,
     };
 

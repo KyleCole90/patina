@@ -1147,37 +1147,35 @@ async fn update_splitscreen(req: &GqlRequest, apollo: bool) -> Outcome {
 /// topic, then `update_or_create_participant` with the given input keys.
 async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     let vars = &req.variables;
-    let topic_id = match vars.get("discussionTopicId") {
-        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
-            s.parse::<i64>().map_err(|_| Fallback("graphql: topic participant id"))?
-        }
-        _ => return Err(Fallback("graphql: topic participant non-legacy id")),
+    let Some(raw_tid) = super::helpers::var_id(vars, "discussionTopicId") else {
+        return super::variables::required_variable(req, "discussionTopicId");
+    };
+    // Rails prepares the topic id as a `DiscussionEntry` id
+    let topic_id = match super::helpers::prepared_find_id(req, &raw_tid, "DiscussionEntry", "updateDiscussionTopicParticipant") {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     let sort_order = match vars.get("sortOrder") {
         None => None,
-        Some(Value::String(s)) if s == "asc" || s == "desc" => Some(s.as_str()),
-        Some(_) => return Err(Fallback("graphql: topic participant sortOrder")),
+        Some(Value::String(s)) => Some(s.as_str()),
+        // `DiscussionSortOrderType` already, so an explicit null
+        Some(_) => return Err(Fallback("graphql: topic participant null sortOrder")),
     };
     let expanded = match vars.get("expanded") {
         None => None,
-        Some(Value::Bool(b)) => Some(Some(*b)),
-        Some(Value::Null) => Some(None),
-        Some(_) => return Err(Fallback("graphql: topic participant expanded")),
+        // a `Boolean`, already coerced
+        Some(v) => Some(v.as_bool()),
     };
     let summary_enabled = match vars.get("summaryEnabled") {
         None => None,
         Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(Fallback("graphql: topic participant summaryEnabled")),
+        // a `Boolean` already, so an explicit null
+        Some(_) => return Err(Fallback("graphql: topic participant null summaryEnabled")),
     };
-    let preferred_language = match vars.get("preferredLanguage") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::String(g)) => match PREFERRED_LANGUAGES.iter().find(|(_, e)| e == g) {
-            Some((code, _)) => Some(Some(*code)),
-            None => return Err(Fallback("graphql: topic participant preferredLanguage")),
-        },
-        Some(_) => return Err(Fallback("graphql: topic participant preferredLanguage")),
-    };
+    // a `PreferredLanguageType` (every value is in the table) or null
+    let preferred_language = vars
+        .get("preferredLanguage")
+        .map(|v| v.as_str().and_then(|g| PREFERRED_LANGUAGES.iter().find(|(_, e)| *e == g).map(|(code, _)| *code)));
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
@@ -1315,24 +1313,11 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-/// `relay_or_legacy_id_prepare_func("DiscussionEntry")` for the ids we serve:
-/// a legacy integer id. Anything else goes to Rails.
-fn legacy_entry_id(v: &Value) -> Option<i64> {
-    match v {
-        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
-        Value::Number(n) => n.as_i64(),
-        _ => None,
-    }
-}
-
 /// Optional Boolean variable: absent or null is `None`; any other type is a
 /// coercion error Rails reports, so it falls back.
 fn opt_bool(req: &GqlRequest, key: &str) -> Result<Option<bool>, Fallback> {
-    match req.variables.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(Fallback("graphql: entry participant non-boolean variable")),
-    }
+    // a `Boolean`, already coerced
+    Ok(req.variables.get(key).and_then(Value::as_bool))
 }
 
 /// `DiscussionTopic#update_or_create_participant(current_user:, offset:)`
@@ -1414,14 +1399,12 @@ async fn load_entry_and_topic(
 /// `Mutations::UpdateDiscussionEntriesReadState` for one or more active entries
 /// in the same topic.
 async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(Value::Array(raw_ids)) = req.variables.get("discussionEntryIds") else {
-        return Err(Fallback("graphql: entries read state ids not a list"));
+    // `[ID!]!` and `Boolean!`, already coerced
+    let raw_ids = super::helpers::list_items(req.variables.get("discussionEntryIds"));
+    let Some(read) = super::helpers::var_bool(&req.variables, "read") else {
+        return super::variables::required_variable(req, "read");
     };
     if raw_ids.is_empty() {
-        // a bad `read` is graphql-ruby's variable error, before the resolver
-        if !matches!(req.variables.get("read"), Some(Value::Bool(_))) {
-            return Err(Fallback("graphql: entries read state non-boolean read"));
-        }
         // `validation_error`; the known documents select no `errors`
         let mut payload = Map::new();
         payload.insert("discussionEntries".into(), Value::Null);
@@ -1432,16 +1415,23 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
     }
     let mut entry_ids = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
-        let Some(eid) = legacy_entry_id(raw) else {
-            return Err(Fallback("graphql: entries read state non-legacy id"));
+        let raw = super::helpers::id_text(raw);
+        // `where(id:)` on the prepared ids
+        let eid = match super::helpers::prepare_relay_or_legacy_id(&raw, "DiscussionEntry") {
+            super::helpers::Prepared::Id(t) => crate::api::find::where_id(&t).unwrap_or(crate::api::find::NO_ROW),
+            // the list's value is the error, which `where(id:)` finds nothing for
+            super::helpers::Prepared::WrongType => {
+                entry_ids = vec![crate::api::find::NO_ROW];
+                break;
+            }
+            super::helpers::Prepared::InvalidInput => {
+                return super::helpers::path_invalid_input(req, &["updateDiscussionEntriesReadState"], &raw);
+            }
         };
         if !entry_ids.contains(&eid) {
             entry_ids.push(eid);
         }
     }
-    let Some(Value::Bool(read)) = req.variables.get("read") else {
-        return Err(Fallback("graphql: entries read state non-boolean read"));
-    };
     let pool = req.call.ctx.app.db.default_pool();
     let active_ids = gw7::active_entry_ids(pool, &entry_ids)
         .await
@@ -1480,7 +1470,7 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
     }
     let exists = topic_participant_plan(pool, &topic, req.user_id).await?;
 
-    let state = if *read { "read" } else { "unread" };
+    let state = if read { "read" } else { "unread" };
     let now = req.call.ctx.clock.now_naive();
     let mut changed_count: i32 = 0;
     for entry in &entries {
@@ -1501,7 +1491,7 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
         req,
         &topic,
         exists,
-        if *read { -changed_count } else { changed_count },
+        if read { -changed_count } else { changed_count },
     )
     .await?;
 
@@ -1522,21 +1512,21 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
 /// `Mutations::UpdateDiscussionEntryParticipant`: `read` / `forcedReadState`.
 /// `reportType` writes the participant and enqueues the report notification.
 async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
-    let Some(entry_id) = req.variables.get("discussionEntryId").and_then(legacy_entry_id) else {
-        return Err(Fallback("graphql: entry participant non-legacy id"));
+    let Some(raw_eid) = super::helpers::var_id(&req.variables, "discussionEntryId") else {
+        return super::variables::required_variable(req, "discussionEntryId");
+    };
+    let entry_id = match super::helpers::prepared_find_id(req, &raw_eid, "DiscussionEntry", "updateDiscussionEntryParticipant") {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     let read = opt_bool(req, "read")?;
     let forced = opt_bool(req, "forcedReadState")?;
-    let report_type = match req.variables.get("reportType") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if matches!(s.as_str(), "inappropriate" | "offensive" | "other") => Some(s.clone()),
-        Some(_) => return Err(Fallback("graphql: entry participant report")),
-    };
-    let rating = match req.variables.get("rating") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s == "liked" => Some(1),
-        Some(Value::String(s)) if s == "not_liked" => Some(0),
-        Some(_) => return Err(Fallback("graphql: entry participant bad rating")),
+    // `ReportType` and `RatingInputType`, already coerced
+    let report_type = super::helpers::var_str(&req.variables, "reportType").map(str::to_string);
+    let rating = match super::helpers::var_str(&req.variables, "rating") {
+        Some("liked") => Some(1),
+        Some("not_liked") => Some(0),
+        _ => None,
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some((entry, topic)) = load_entry_and_topic(req, entry_id).await? else {
@@ -1658,19 +1648,12 @@ pub(super) fn parse_id_var(
     expected_type: &str,
     err_reason: &'static str,
 ) -> Result<Option<i64>, Fallback> {
-    match val {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => parse_relay_or_legacy_id(s, expected_type)
-            .map(Some)
-            .map_err(|_| Fallback(err_reason)),
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .filter(|&id| id > 0)
-            .map(Some)
-            .ok_or(Fallback(err_reason)),
-        Some(_) => Err(Fallback(err_reason)),
+    // an `ID`, already coerced: a string or an integer's digits
+    let Some(raw) = val.filter(|v| !v.is_null()).map(super::helpers::id_text) else { return Ok(None) };
+    if raw.trim().is_empty() {
+        return Ok(None);
     }
+    parse_relay_or_legacy_id(&raw, expected_type).map(Some).map_err(|_| Fallback(err_reason))
 }
 
 /// Returns true if any HTML tag in `s` appears to contain an `id=` attribute

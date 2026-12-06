@@ -2718,18 +2718,14 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
     let Some(student_id) = parse_legacy_id(&raw_student_id) else {
         return Err(Fallback("graphql: invalid studentId"));
     };
-    let grading_period_id = match req.variables.get("gradingPeriodID") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.is_empty() => None,
-        Some(Value::String(s)) => match parse_legacy_id(s) {
+    // an `ID`, already coerced
+    let grading_period_id = match var_id(&req.variables, "gradingPeriodID") {
+        None => None,
+        Some(s) if s.is_empty() => None,
+        Some(s) => match parse_legacy_id(&s) {
             Some(id) => Some(id),
             None => return Err(Fallback("graphql: invalid gradingPeriodID")),
         },
-        Some(Value::Number(n)) => match n.as_i64() {
-            Some(id) => Some(id),
-            None => return Err(Fallback("graphql: invalid gradingPeriodID")),
-        },
-        _ => return Err(Fallback("graphql: invalid gradingPeriodID")),
     };
     let after = var_str(&req.variables, "after");
 
@@ -3088,8 +3084,9 @@ async fn lti_asset_reports_for_student(req: &GqlRequest, with_typename: bool) ->
     let Some(raw_sub_id) = var_id(&req.variables, "submissionId") else {
         return super::variables::required_variable(req, "submissionId");
     };
-    let Ok(sub_id) = parse_relay_or_legacy_id(&raw_sub_id, "Submission") else {
-        return Err(Fallback("graphql: invalid submissionId"));
+    let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -4127,6 +4124,8 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         Ok(id) => id,
         Err(answer) => return answer,
     };
+    // `submissionsConnection(studentIds:)` and `usersConnection(userIds:)`
+    // both prepare the id, each its own way
     let Ok(student_id) = parse_relay_or_legacy_id(&raw_user_id, "User") else {
         return Err(Fallback("graphql: invalid userId"));
     };
@@ -4669,8 +4668,9 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let Ok(course_id_var) = parse_relay_or_legacy_id(&raw_course_id, "Course") else {
         return Err(Fallback("graphql: invalid courseId"));
     };
-    let Ok(sub_id) = parse_relay_or_legacy_id(&raw_sub_id, "Submission") else {
-        return Err(Fallback("graphql: invalid submissionId"));
+    let sub_id = match super::helpers::root_id_arg(req, &raw_sub_id, "Submission", "submission") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -5598,9 +5598,9 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         Ok(id) => id,
         Err(answer) => return answer,
     };
-    let Ok(target_uid) = parse_relay_or_legacy_id(&raw_uid, "User") else {
-        return Err(Fallback("graphql: invalid userId"));
-    };
+    // `SubmissionSearchFilterInput.userId` has no prepare: `SubmissionSearch`
+    // does `where(user_id: raw)`, so a relay id finds nothing
+    let target_uid = crate::api::find::where_id(&raw_uid).unwrap_or(crate::api::find::NO_ROW);
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(asgn) = ggdb::find_peer_review_assignment_detail(pool, asgn_id)
@@ -8135,8 +8135,9 @@ async fn account_grading_status(req: &GqlRequest, with_typename: bool) -> Outcom
     let Some(raw_aid) = var_id(&req.variables, "accountId") else {
         return super::variables::required_variable(req, "accountId");
     };
-    let Ok(acct_id) = parse_relay_or_legacy_id(&raw_aid, "Account") else {
-        return Err(Fallback("graphql: invalid accountId"));
+    let acct_id = match super::helpers::root_id_arg(req, &raw_aid, "Account", "account") {
+        Ok(id) => id,
+        Err(answer) => return answer,
     };
 
     let pool = req.call.ctx.app.db.default_pool();

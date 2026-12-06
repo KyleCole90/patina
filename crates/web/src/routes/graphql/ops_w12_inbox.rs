@@ -249,28 +249,14 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 }
 
 
+/// An `[ID!]` or `[String!]` variable, already coerced.
 fn str_list(v: Option<&Value>) -> Result<Vec<String>, Fallback> {
-    match v {
-        None | Some(Value::Null) => Ok(vec![]),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|i| match i {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect::<Option<_>>()
-            .ok_or(Fallback("graphql: inbox mutation bad list")),
-        Some(_) => Err(Fallback("graphql: inbox mutation bad list")),
-    }
+    Ok(super::helpers::list_items(v).iter().map(super::helpers::id_text).collect())
 }
 
+/// A `String` variable, already coerced.
 fn opt_string(v: Option<&Value>) -> Result<Option<String>, Fallback> {
-    match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(Fallback("graphql: inbox mutation bad string")),
-    }
+    Ok(v.and_then(Value::as_str).map(str::to_string))
 }
 
 fn truthy(v: Option<&Value>) -> bool {
@@ -513,14 +499,14 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     }
     let group = truthy(v.get("groupConversation"));
     let bulk = truthy(v.get("bulkMessage"));
-    let conversation_id = match v.get("conversationId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(
-            parse_relay_or_legacy_id(s, "Conversation")
+    // an `ID`, already coerced
+    let conversation_id = match v.get("conversationId").filter(|c| !c.is_null()) {
+        None => None,
+        Some(c) => Some(
+            parse_relay_or_legacy_id(&super::helpers::id_text(c), "Conversation")
                 .map_err(|_| Fallback("graphql: CreateConversation conversation id"))?
                 .to_string(),
         ),
-        Some(_) => return Err(Fallback("graphql: CreateConversation conversation id")),
     };
     let mut user_ids: Vec<i64> = Vec::new();
     for r in &recipients {
