@@ -199,7 +199,7 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
-    let me = e.me().ok_or(Fallback("export without a user"))?;
+    let me = e.me().expect("update needs the owner logged in");
     let now = e.now();
     let mut atts = store::eportfolio_zip_attachments(e.pool, ep.id, me).await?;
     let attachment = atts.pop();
@@ -1002,7 +1002,7 @@ impl<'a> Env<'a> {
                 }
                 self.can_moderate_owner(facts, ep.user_id).await
             }
-            _ => Err(Fallback("unknown eportfolio right")),
+            _ => unreachable!("ep_grants callers pass a known right"),
         }
     }
 

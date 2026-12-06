@@ -38,10 +38,11 @@ pub(super) async fn reorder_categories(
         if !e.ep_grants(&facts, &ep, "update").await? {
             return Ok(e.unauthorized());
         }
-        let raw_order = call
-            .params
-            .get("order")
-            .ok_or(Fallback("eportfolios#reorder_categories missing order"))?;
+        let raw_order = match call.params.value("order") {
+            None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),
+            Some(_) => call.params.get("order").ok_or(Fallback("eportfolios#reorder_categories non-string order"))?,
+        };
+
         let mut ids = Vec::new();
         for part in raw_order.split(',') {
             let p = part.trim();
@@ -86,10 +87,11 @@ pub(super) async fn reorder_entries(
         if store::find_category(e.pool, ep.id, cat_id).await?.is_none() {
             return Err(Fallback::NOT_FOUND);
         }
-        let raw_order = call
-            .params
-            .get("order")
-            .ok_or(Fallback("eportfolios#reorder_entries missing order"))?;
+        let raw_order = match call.params.value("order") {
+            None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),
+            Some(_) => call.params.get("order").ok_or(Fallback("eportfolios#reorder_entries non-string order"))?,
+        };
+
         let mut ids = Vec::new();
         for part in raw_order.split(',') {
             let p = part.trim();

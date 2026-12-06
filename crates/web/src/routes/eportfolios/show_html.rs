@@ -129,7 +129,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
     }
     // only `eportfolios#show` skips `require_user`
     if !matches!(pick, Pick::First) && e.me().is_none() {
-        return Err(Fallback("eportfolio category or entry require_user"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let id = e.local_id(raw)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
@@ -440,9 +440,6 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     if v.manage && !v.owner_view {
-        if req.ctx.login.is_none() {
-            return Err(Fallback("manage without a user"));
-        }
         v.templates = editing_templates(pool, shell.user.id, &now, v.ep.id, l, rtl).await?;
     }
     let assets = page::assets::get().map_err(Fallback)?;
