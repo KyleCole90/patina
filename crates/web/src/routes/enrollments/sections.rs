@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use super::{
     api_find_course, api_find_course_in_root, api_find_course_section, api_find_section,
     check_english, check_english_course, format_iso8601_opt, local_id,
-    parse_iso8601, strip_json_suffix, unauthorized_with_no_cache,
+    strip_json_suffix, unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::page::env_helpers::insert_student_context_cards_js_env;
@@ -309,13 +309,17 @@ fn no_store(mut res: Response) -> Response {
     res
 }
 
-fn parse_section_datetime(param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+/// `start_at=`/`end_at=` with a param: the time-zone-aware attribute cast
+/// in `Time.zone`.
+async fn parse_section_datetime(call: &Call, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
         Some(p) => match p.text() {
             None => Err(Fallback("non-scalar section datetime")),
-            Some(s) if s.trim().is_empty() => Ok(None),
-            Some(s) => parse_iso8601(s).map(Some).ok_or(Fallback("non-ISO8601 section datetime")),
+            Some(s) => {
+                let zone = crate::time_parse::request_zone(&call.ctx).await?;
+                Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
+            }
         },
     }
 }
@@ -384,12 +388,12 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
     let start_at = if override_sis_stickiness_false {
         None
     } else {
-        parse_section_datetime(params.value("course_section[start_at]"))?
+        parse_section_datetime(&call, params.value("course_section[start_at]")).await?
     };
     let end_at = if override_sis_stickiness_false {
         None
     } else {
-        parse_section_datetime(params.value("course_section[end_at]"))?
+        parse_section_datetime(&call, params.value("course_section[end_at]")).await?
     };
     let restrict = parse_opt_bool(params, "course_section[restrict_enrollments_to_section_dates]").flatten();
 
@@ -642,12 +646,12 @@ async fn update_in(
     };
 
     let new_start = if !override_sis_stickiness_false && params.has("course_section[start_at]") {
-        parse_section_datetime(params.value("course_section[start_at]"))?
+        parse_section_datetime(&call, params.value("course_section[start_at]")).await?
     } else {
         section.start_at
     };
     let new_end = if !override_sis_stickiness_false && params.has("course_section[end_at]") {
-        parse_section_datetime(params.value("course_section[end_at]"))?
+        parse_section_datetime(&call, params.value("course_section[end_at]")).await?
     } else {
         section.end_at
     };

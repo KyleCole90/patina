@@ -11,12 +11,13 @@ use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::{
-    api_find_account, api_find_term, check_english, format_iso8601_opt, is_root_account, parse_iso8601,
+    api_find_account, api_find_term, check_english, format_iso8601_opt, is_root_account,
     strip_json_suffix, unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::page::{self, AccountShell, Crumb, Page as HtmlPage, Req, Shell};
 use crate::redirect::html_escape;
+use crate::routes::calendar::tz::CalTz;
 use crate::routes::courses::{Outcome, Perm, require_user, ruby_array};
 
 const OVERRIDE_TYPES: &[(&str, &str)] = &[
@@ -364,49 +365,16 @@ async fn load_account_for_terms_write(
     Ok(Ok((account, read_sis, manage_sis)))
 }
 
-fn parse_optional_datetime(param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+/// `start_at=`/`end_at=` with a param: the time-zone-aware attribute cast
+/// in `Time.zone`.
+fn parse_optional_datetime(zone: &CalTz, now: NaiveDateTime, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
         Some(p) => match p.text() {
             None => Err(Fallback("non-scalar datetime")),
-            Some(s) if s.trim().is_empty() => Ok(None),
-            Some(s) => parse_iso8601(s).or_else(|| parse_zoneless(s)).map(Some).ok_or(Fallback("non-ISO8601 datetime")),
+            Some(s) => Ok(crate::time_parse::ar_cast(zone, s, now)),
         },
     }
-}
-
-/// A date or datetime with no zone (`2011-07-01`, the terms page's date
-/// fields). `Time.zone.parse` reads it in the request's zone, so callers run
-/// `check_zoneless_dates` first and this reads it as UTC.
-fn parse_zoneless(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim();
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return d.and_hms_opt(0, 0, 0);
-    }
-    ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
-        .iter()
-        .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())
-}
-
-/// Falls back unless every zoneless date param would parse in UTC (root
-/// account and user both UTC), since Rails reads them in `Time.zone`.
-async fn check_zoneless_dates(call: &Call) -> Result<(), Fallback> {
-    fn any_zoneless(p: &Param) -> bool {
-        match p {
-            Param::Hash(h) => h.iter().any(|(k, v)| {
-                if k == "start_at" || k == "end_at" {
-                    v.text().is_some_and(|s| !s.trim().is_empty() && parse_iso8601(s).is_none())
-                } else {
-                    any_zoneless(v)
-                }
-            }),
-            _ => false,
-        }
-    }
-    if call.params.value("enrollment_term").is_some_and(any_zoneless) {
-        crate::routes::discussions::check_utc_user_and_root_with(call, false).await?;
-    }
-    Ok(())
 }
 
 struct ParsedOverride {
@@ -415,7 +383,7 @@ struct ParsedOverride {
     end_at: Option<NaiveDateTime>,
 }
 
-fn parse_overrides(call: &Call) -> Result<Result<Vec<ParsedOverride>, Response>, Fallback> {
+fn parse_overrides(call: &Call, zone: &CalTz, now: NaiveDateTime) -> Result<Result<Vec<ParsedOverride>, Response>, Fallback> {
     let Some(ov_param) = call.params.value("enrollment_term[overrides]") else {
         return Ok(Ok(vec![]));
     };
@@ -436,8 +404,8 @@ fn parse_overrides(call: &Call) -> Result<Result<Vec<ParsedOverride>, Response>,
         let Param::Hash(inner) = v else {
             return Err(Fallback("non-hash override entry"));
         };
-        let start_at = parse_optional_datetime(inner.get("start_at"))?;
-        let end_at = parse_optional_datetime(inner.get("end_at"))?;
+        let start_at = parse_optional_datetime(zone, now, inner.get("start_at"))?;
+        let end_at = parse_optional_datetime(zone, now, inner.get("end_at"))?;
         out.push(ParsedOverride { enrollment_type: et, start_at, end_at });
     }
     Ok(Ok(out))
@@ -466,7 +434,8 @@ fn check_sis_id_param(call: &Call) -> Result<Result<Option<Option<String>>, Resp
 }
 
 pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<String>) -> Outcome {
-    check_zoneless_dates(&call).await?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
     let (account, read_sis, manage_sis) =
         match load_account_for_terms_write(&call, &raw_account, is_api, lang.as_deref()).await? {
             Ok(v) => v,
@@ -478,7 +447,7 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
         Err(e) if is_api => return Ok(call.error(e)),
         Err(_) => return Err(Fallback("web params.require(:enrollment_term)")),
     }
-    let overrides = match parse_overrides(&call)? {
+    let overrides = match parse_overrides(&call, &zone, now)? {
         Ok(o) => o,
         Err(res) => return Ok(res),
     };
@@ -486,8 +455,8 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
-    let start_at = parse_optional_datetime(call.params.value("enrollment_term[start_at]"))?;
-    let end_at = parse_optional_datetime(call.params.value("enrollment_term[end_at]"))?;
+    let start_at = parse_optional_datetime(&zone, now, call.params.value("enrollment_term[start_at]"))?;
+    let end_at = parse_optional_datetime(&zone, now, call.params.value("enrollment_term[end_at]"))?;
     let name = call.params.get("enrollment_term[name]").map(str::to_string);
 
     let invalid_dates = (start_at.is_some() && end_at.is_some() && end_at < start_at)
@@ -561,7 +530,8 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
 }
 
 pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: bool, lang: Option<String>) -> Outcome {
-    check_zoneless_dates(&call).await?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
     let (account, read_sis, manage_sis) =
         match load_account_for_terms_write(&call, &raw_account, is_api, lang.as_deref()).await? {
             Ok(v) => v,
@@ -583,7 +553,7 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
             return Err(Fallback("override_sis_stickiness on stuck term"));
         }
     }
-    let overrides = match parse_overrides(&call)? {
+    let overrides = match parse_overrides(&call, &zone, now)? {
         Ok(o) => o,
         Err(res) => return Ok(res),
     };
@@ -598,19 +568,19 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         term.name.clone()
     };
     let new_start = if call.params.has("enrollment_term[start_at]") {
-        parse_optional_datetime(call.params.value("enrollment_term[start_at]"))?
+        parse_optional_datetime(&zone, now, call.params.value("enrollment_term[start_at]"))?
     } else {
         term.start_at
     };
     let new_end = if call.params.has("enrollment_term[end_at]") {
-        parse_optional_datetime(call.params.value("enrollment_term[end_at]"))?
+        parse_optional_datetime(&zone, now, call.params.value("enrollment_term[end_at]"))?
     } else {
         term.end_at
     };
 
     // `validate_dates`: checks submitted params + submitted overrides.
-    let submitted_start = parse_optional_datetime(call.params.value("enrollment_term[start_at]"))?;
-    let submitted_end = parse_optional_datetime(call.params.value("enrollment_term[end_at]"))?;
+    let submitted_start = parse_optional_datetime(&zone, now, call.params.value("enrollment_term[start_at]"))?;
+    let submitted_end = parse_optional_datetime(&zone, now, call.params.value("enrollment_term[end_at]"))?;
     let invalid_dates = (submitted_start.is_some() && submitted_end.is_some() && submitted_end < submitted_start)
         || overrides
             .iter()

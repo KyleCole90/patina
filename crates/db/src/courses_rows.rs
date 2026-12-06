@@ -900,6 +900,8 @@ pub struct CourseUpdateFields {
     pub updated_at: NaiveDateTime,
 }
 
+/// The API/web course update, with `StickySisFields#set_sis_stickiness`:
+/// every `are_sis_sticky` column the save changes joins the sorted stuck set.
 pub async fn update_course_full(
     conn: &mut PgConnection,
     course_id: i64,
@@ -924,7 +926,23 @@ pub async fn update_course_full(
              default_wiki_editing_roles = $38, show_public_context_messages = $39,
              settings = NULLIF($40, ''), updated_at = $41,
              self_enrollment_code = $42,
-             career_learning_library_only = $43
+             career_learning_library_only = $43,
+             stuck_sis_fields = COALESCE((
+                 SELECT string_agg(f, ',' ORDER BY f COLLATE \"C\")
+                 FROM (SELECT DISTINCT f FROM unnest(
+                     string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY[
+                         CASE WHEN name IS DISTINCT FROM $2 THEN 'name' END,
+                         CASE WHEN course_code IS DISTINCT FROM $3 THEN 'course_code' END,
+                         CASE WHEN account_id IS DISTINCT FROM $4 THEN 'account_id' END,
+                         CASE WHEN enrollment_term_id IS DISTINCT FROM $6 THEN 'enrollment_term_id' END,
+                         CASE WHEN workflow_state IS DISTINCT FROM $7 THEN 'workflow_state' END,
+                         CASE WHEN grade_passback_setting IS DISTINCT FROM $9 THEN 'grade_passback_setting' END,
+                         CASE WHEN restrict_enrollments_to_course_dates IS DISTINCT FROM $24
+                             THEN 'restrict_enrollments_to_course_dates' END,
+                         CASE WHEN start_at IS DISTINCT FROM $25 THEN 'start_at' END,
+                         CASE WHEN conclude_at IS DISTINCT FROM $26 THEN 'conclude_at' END
+                     ]) f WHERE f <> '') s
+             ), stuck_sis_fields)
          WHERE id = $1",
     )
     .bind(course_id)

@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     api_find_account, api_find_course, api_find_course_section, api_find_section, api_find_term,
-    api_find_user, check_english, check_english_course, local_id, parse_iso8601, random_uuid,
+    api_find_user, check_english, check_english_course, local_id, random_uuid,
     strip_json_suffix, unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -1624,13 +1624,17 @@ pub async fn bulk_temp_status(call: Call, lang: Option<String>) -> Outcome {
 // `#create` (`POST /api/v1/courses/:course_id/enrollments`, `POST /api/v1/sections/:id/enrollments`)
 // ---------------------------------------------------------------------------
 
-fn parse_opt_dt(p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
-    match p {
+/// `start_at=`/`end_at=` with a param: the time-zone-aware attribute cast
+/// in `Time.zone`.
+async fn parse_opt_dt(call: &Call, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+    match param {
         None | Some(Param::Null) => Ok(None),
-        Some(v) => match v.text() {
+        Some(p) => match p.text() {
             None => Err(Fallback("non-scalar enrollment datetime")),
-            Some(s) if s.trim().is_empty() => Ok(None),
-            Some(s) => parse_iso8601(s).map(Some).ok_or(Fallback("non-ISO8601 enrollment datetime")),
+            Some(s) => {
+                let zone = crate::time_parse::request_zone(&call.ctx).await?;
+                Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
+            }
         },
     }
 }
@@ -1893,8 +1897,8 @@ pub async fn create(
         },
     };
 
-    let start_at = parse_opt_dt(params.value("enrollment[start_at]"))?;
-    let end_at = parse_opt_dt(params.value("enrollment[end_at]"))?;
+    let start_at = parse_opt_dt(&call, params.value("enrollment[start_at]")).await?;
+    let end_at = parse_opt_dt(&call, params.value("enrollment[end_at]")).await?;
     let limit_priv = params.boolean("enrollment[limit_privileges_to_course_section]");
     let self_enrolled = if params.has("enrollment[self_enrolled]") {
         Some(params.boolean("enrollment[self_enrolled]"))

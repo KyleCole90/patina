@@ -21,7 +21,7 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows};
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -908,7 +908,7 @@ async fn run_course_update(
 
     // `default_due_time`
     if let Some(raw_dt) = get_str("default_due_time").filter(|s| !s.is_empty()) {
-        let norm = normalize_due_time(&raw_dt)?;
+        let norm = normalize_due_time(&call, &raw_dt).await?;
         set_yaml("default_due_time", norm.map(YamlVal::Str));
     }
 
@@ -961,12 +961,12 @@ async fn run_course_update(
         fields.restrict_enrollments_to_course_dates.unwrap_or(false)
     };
     if cm.contains_key("start_at") {
-        fields.start_at = parse_course_timestamp(cm.get("start_at"))?;
+        fields.start_at = parse_course_timestamp(&call, cm.get("start_at")).await?;
     }
     if api_req && cm.contains_key("end_at") {
-        fields.conclude_at = parse_course_timestamp(cm.get("end_at"))?;
+        fields.conclude_at = parse_course_timestamp(&call, cm.get("end_at")).await?;
     } else if cm.contains_key("conclude_at") {
-        fields.conclude_at = parse_course_timestamp(cm.get("conclude_at"))?;
+        fields.conclude_at = parse_course_timestamp(&call, cm.get("conclude_at")).await?;
     }
     if !effective_restrict {
         if matches!(fields.workflow_state.as_str(), "created" | "claimed") {
@@ -1010,7 +1010,9 @@ async fn run_course_update(
             return Ok(unauthorized(&call));
         }
     }
-    let fmt_dt = |d: Option<chrono::NaiveDateTime>| d.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    // the audit data is `changes.to_json`: the times in `Time.zone`
+    let audit_zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let fmt_dt = |d: Option<chrono::NaiveDateTime>| d.map(|t| crate::time_parse::oj_time(&audit_zone, t));
     if start_changed {
         audit_changes.insert("start_at".into(), json!([fmt_dt(course.start_at), fmt_dt(fields.start_at)]));
     }
@@ -2937,11 +2939,11 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             None
         };
         let (start_at, conclude_at) = if restrict_dates == Some(true) {
-            let s = parse_course_timestamp(cm.get("start_at"))?;
+            let s = parse_course_timestamp(&call, cm.get("start_at")).await?;
             let e = if has_end_at {
-                parse_course_timestamp(cm.get("end_at"))?
+                parse_course_timestamp(&call, cm.get("end_at")).await?
             } else {
-                parse_course_timestamp(cm.get("conclude_at"))?
+                parse_course_timestamp(&call, cm.get("conclude_at")).await?
             };
             if let (Some(sv), Some(ev)) = (s, e) {
                 if ev < sv {
@@ -3000,7 +3002,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
 
         // `default_due_time`
         if let Some(raw_dt) = get_str("default_due_time").filter(|s| !s.is_empty()) {
-            let norm = normalize_due_time(&raw_dt)?;
+            let norm = normalize_due_time(&call, &raw_dt).await?;
             set_yaml("default_due_time", norm.map(YamlVal::Str));
         }
 
@@ -4806,38 +4808,14 @@ fn parse_strict_bool(p: Option<&Param>) -> Option<bool> {
     }
 }
 
-fn parse_course_timestamp(p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+/// `start_at=`/`conclude_at=` with a param: the time-zone-aware attribute
+/// cast in `Time.zone`.
+async fn parse_course_timestamp(call: &Call, p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     match p {
         None | Some(Param::Null) => Ok(None),
         Some(Param::Str(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-                return Ok(Some(dt.naive_utc()));
-            }
-            for fmt in [
-                "%Y-%m-%dT%H:%M:%S%z",
-                "%Y-%m-%dT%H:%M:%S%.f%z",
-                "%Y-%m-%d %H:%M:%S %z",
-                "%Y-%m-%d %H:%M:%S%.f %z",
-            ] {
-                if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
-                    return Ok(Some(dt.naive_utc()));
-                }
-            }
-            if let Some(utc_s) = trimmed.strip_suffix(" UTC") {
-                for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"] {
-                    if let Ok(ndt) = NaiveDateTime::parse_from_str(utc_s, fmt) {
-                        return Ok(Some(ndt));
-                    }
-                }
-            }
-            if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-                return Ok(d.and_hms_opt(0, 0, 0));
-            }
-            Err(Fallback("course update non-rfc3339 timestamp"))
+            let zone = crate::time_parse::request_zone(&call.ctx).await?;
+            Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
         }
         _ => Err(Fallback("course update non-string timestamp")),
     }

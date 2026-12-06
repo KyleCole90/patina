@@ -13,7 +13,6 @@ use canvas_jobs::ruby::{self as ruby_jobs, PerformableMethod, RubyJob, RubyOptio
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use chrono::NaiveTime;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -184,7 +183,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     // 1. default_due_time
     if let Some(raw_dt) = params.get("default_due_time") {
         if !raw_dt.is_empty() {
-            let norm = normalize_due_time(raw_dt)?;
+            let norm = normalize_due_time(&call, raw_dt).await?;
             set_yaml("default_due_time", norm.map(YamlVal::Str));
         }
     }
@@ -883,17 +882,15 @@ pub(crate) fn param_to_bool(v: Option<&Param>) -> Result<bool, Fallback> {
     }
 }
 
-pub(crate) fn normalize_due_time(raw: &str) -> Result<Option<String>, Fallback> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "inherit" {
+/// `DefaultDueTimeHelper#normalize_due_time`: `Time.zone.parse(due_time)&.strftime("%H:%M:%S")`,
+/// nil on ArgumentError.
+pub(crate) async fn normalize_due_time(call: &Call, raw: &str) -> Result<Option<String>, Fallback> {
+    if raw.trim().is_empty() || raw == "inherit" {
         return Ok(None);
     }
-    for fmt in ["%H:%M:%S", "%H:%M"] {
-        if let Ok(t) = NaiveTime::parse_from_str(trimmed, fmt) {
-            return Ok(Some(t.format("%H:%M:%S").to_string()));
-        }
-    }
-    Err(Fallback("complex default_due_time string"))
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let t = crate::time_parse::try_parse(&zone, raw, call.ctx.clock.now_naive())?;
+    Ok(t.map(|t| zone.utc_to_local(t).format("%H:%M:%S").to_string()))
 }
 
 pub(crate) fn get_yaml_val<'a>(entries: &'a [(YamlVal, YamlVal)], key: &str) -> Option<&'a YamlVal> {

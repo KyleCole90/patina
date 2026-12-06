@@ -945,20 +945,15 @@ async fn course_copy_post_action(
         return Err(Fallback("courses#copy_course account unauthorized html"));
     }
 
-    let start_at = match call.params.get("course[start_at]").filter(|s| !s.trim().is_empty()) {
-        None => None,
-        Some(raw) => match parse_iso_timestamp(raw) {
-            Some(dt) => Some(dt),
-            None => return Err(Fallback("copy_course fuzzy start_at")),
-        },
+    // `@course[field] = Time.zone.parse(timestamp)`, an ArgumentError ignored
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
+    let parse = |name: &str| match call.params.get(name) {
+        Some(raw) => crate::time_parse::try_parse(&zone, raw, now),
+        None => Ok(None),
     };
-    let conclude_at = match call.params.get("course[conclude_at]").filter(|s| !s.trim().is_empty()) {
-        None => None,
-        Some(raw) => match parse_iso_timestamp(raw) {
-            Some(dt) => Some(dt),
-            None => return Err(Fallback("copy_course fuzzy conclude_at")),
-        },
-    };
+    let start_at = parse("course[start_at]")?;
+    let conclude_at = parse("course[conclude_at]")?;
     // `set_date_shift_options(params[:date_shift_options])`, after `adjust_dates`
     // sets its operation to "1": `opts.slice(...)` (argument order) when it
     // shifts or removes dates
@@ -2321,15 +2316,6 @@ fn param_truthy(s: &str) -> bool {
         s.trim().to_ascii_lowercase().as_str(),
         "true" | "1" | "t" | "yes" | "y" | "on"
     )
-}
-
-fn parse_iso_timestamp(s: &str) -> Option<NaiveDateTime> {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
-        return Some(dt.naive_utc());
-    }
-    NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%dT%H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S"))
-        .ok()
 }
 
 fn fmt_iso(dt: Option<NaiveDateTime>) -> Value {

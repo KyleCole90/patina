@@ -954,6 +954,8 @@ pub async fn insert_term(
     .await
 }
 
+/// `term.update`, with `StickySisFields` (`are_sis_sticky :name, :start_at,
+/// :end_at`): a changed sticky column joins the sorted stuck set.
 pub async fn update_term(
     conn: &mut PgConnection,
     id: i64,
@@ -965,7 +967,16 @@ pub async fn update_term(
 ) -> Result<TermRow, sqlx::Error> {
     sqlx::query_as(&format!(
         "UPDATE public.enrollment_terms
-         SET name = $2, sis_source_id = $3, start_at = $4, end_at = $5, updated_at = $6
+         SET name = $2, sis_source_id = $3, start_at = $4, end_at = $5, updated_at = $6,
+             stuck_sis_fields = COALESCE((
+                 SELECT string_agg(f, ',' ORDER BY f COLLATE \"C\")
+                 FROM (SELECT DISTINCT f FROM unnest(
+                     string_to_array(COALESCE(stuck_sis_fields, ''), ',') || ARRAY[
+                         CASE WHEN name IS DISTINCT FROM $2 THEN 'name' END,
+                         CASE WHEN start_at IS DISTINCT FROM $4 THEN 'start_at' END,
+                         CASE WHEN end_at IS DISTINCT FROM $5 THEN 'end_at' END
+                     ]) f WHERE f <> '') s
+             ), stuck_sis_fields)
          WHERE id = $1
          RETURNING {TERM_COLS}"
     ))
@@ -1672,6 +1683,8 @@ pub struct NewEnrollment<'a> {
     pub temporary_enrollment_pairing_id: Option<i64>,
 }
 
+/// A new enrollment; `StickySisFields` sticks the `are_sis_sticky :start_at,
+/// :end_at` columns the insert sets (sorted).
 pub async fn insert_enrollment(
     conn: &mut PgConnection,
     e: &NewEnrollment<'_>,
@@ -1682,8 +1695,10 @@ pub async fn insert_enrollment(
            (user_id, course_id, type, uuid, workflow_state, course_section_id, root_account_id,
             role_id, associated_user_id, self_enrolled, limit_privileges_to_course_section,
             start_at, end_at, temporary_enrollment_source_user_id, temporary_enrollment_pairing_id,
-            created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
+            created_at, updated_at, stuck_sis_fields)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16,
+                 NULLIF(concat_ws(',', CASE WHEN $13::timestamp IS NOT NULL THEN 'end_at' END,
+                                       CASE WHEN $12::timestamp IS NOT NULL THEN 'start_at' END), ''))
          RETURNING id",
     )
     .bind(e.user_id)
