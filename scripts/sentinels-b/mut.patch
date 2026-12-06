@@ -1,0 +1,13 @@
+diff --git i/rust/crates/web/src/routes/migrations/exports_page.rs w/rust/crates/web/src/routes/migrations/exports_page.rs
+index c3001fb37dd..8a5cf00c6e6 100644
+--- i/rust/crates/web/src/routes/migrations/exports_page.rs
++++ w/rust/crates/web/src/routes/migrations/exports_page.rs
+@@ -34,7 +34,7 @@ async fn index_page(mut req: Req, raw_cid: String, headers: axum::http::HeaderMa
+     // `authorized_action(@context, @current_user, [:read, :read_as_admin], all_rights: true)`
+     if !(ctx.can("read") && ctx.can("read_as_admin")) {
+         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+-            page_no_cache: true,
++            page_no_cache: false,
+             ..crate::page::error_pages::ErrorAt::new("Course", cid, None)
+         }));
+     }
