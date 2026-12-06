@@ -233,7 +233,10 @@ pub async fn account_users_new(
 
 async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let wants_json = crate::routes::inbox::wants_json(&req);
+    // `BROWSER_LIKE_ACCEPTS` without XHR reads as HTML
+    let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let wants_json = crate::routes::inbox::wants_json(&req)
+        && (xhr || req.uri().path().ends_with(".json") || !crate::routes::files::browser_like_accept(accept));
     api::serve(app, req, move |call| async move {
         let root_id = match &account_raw {
             Some(raw) => {
@@ -273,14 +276,20 @@ async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Reques
             })
             .await?;
         if !can_manage && !self_reg {
+            // `flash[:error]` first, in the root account's locale
+            let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::Account(root_id)).await?;
+            let msg = crate::i18n::t(&locale, "users.no_self_registration", "Self registration has not been enabled for this account", &[]);
+            use crate::routes::auth::session_cookie::{flash_redirect, with_flash};
             if wants_json {
                 let mut res = call.enc.render(StatusCode::FORBIDDEN, json!({}));
                 res.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                // `require_self_registration` halts the chain
+                let mut res = with_flash(&call.ctx, res, "error", &msg);
+                res.extensions_mut().insert(crate::session_sync::Filters::Halted);
                 return Ok(res);
             }
-            // HTML path sets `flash[:error]` before redirecting to root_url.
-            return Err(Fallback("users#new no self registration flash redirect"));
+            return flash_redirect(&call.ctx, &format!("{}/", call.origin), "error", &msg, false);
         }
         if viewer.is_some() {
             let mut res = crate::redirect::found(&format!("{}/", call.origin));

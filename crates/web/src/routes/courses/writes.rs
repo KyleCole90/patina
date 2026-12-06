@@ -2373,9 +2373,7 @@ fn render_web_update_redirect(
             }
         }
     }
-    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("courses#update web missing cookie_key"));
-    };
+    let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
         cookie_key,

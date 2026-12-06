@@ -128,7 +128,8 @@ async fn change(call: Call, raw_id: String, nonce: String, headers: HeaderMap) -
     let body = crate::routes::users::model_json::pseudonym(pool, id).await.map_err(Fallback::after_write)?;
     let mut res = call.json(saved_order(body));
     // `reset_session`; the `PseudonymSession` is built but never saved
-    if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+    {
+        let key = &call.ctx.app.cookie_key;
         let now_ts = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
         sess.reset_saving_keys(&[]);

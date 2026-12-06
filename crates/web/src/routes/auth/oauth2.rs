@@ -415,9 +415,7 @@ async fn auth_action(
         ));
     }
 
-    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &ctx.app.cookie_key;
     let now_ts = ctx.clock.now().timestamp();
     let now = ctx.clock.now_naive();
     let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
@@ -678,9 +676,7 @@ async fn accept_action(
     params: Params,
     origin: String,
 ) -> Outcome {
-    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &ctx.app.cookie_key;
     let now_ts = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
 
@@ -765,9 +761,7 @@ async fn deny_action(
             "This endpoint requires a POST request",
         ));
     }
-    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &ctx.app.cookie_key;
     let now_ts = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
     let Some(oauth2_val) = sess.get("oauth2").cloned() else {

@@ -191,13 +191,10 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
             h.insert(k, axum::http::HeaderValue::from_static(v));
         }
         // the masked `_csrf_token` every Rails response sets
-        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
-        let masked = canvas_core::csrf::mask(&ctx.csrf.token, pad);
-        let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+        let masked = crate::session::masked_csrf_token(&ctx.csrf.token);
         h.append(
             header::SET_COOKIE,
-            axum::http::HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("cookie"))?,
+            axum::http::HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("cookie"))?,
         );
         Ok(res)
     })
@@ -371,14 +368,10 @@ async fn login_new_action(
             .as_ref()
             .is_some_and(|s| s.unported_page_state)
     {
-        let cookie = match ctx.app.cookie_key.as_ref() {
-            Some(key) => {
-                let now_ts = ctx.clock.now().timestamp();
-                SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after)
-                    .to_set_cookie(key, now_ts)
-            }
-            None => return Err(Fallback("no session cookie key")),
-        };
+        let key = &ctx.app.cookie_key;
+        let now_ts = ctx.clock.now().timestamp();
+        let cookie = SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after)
+            .to_set_cookie(key, now_ts);
         return cache_busted_redirect(&ctx, &format!("{origin}/"), Some(cookie));
     }
 
@@ -386,9 +379,7 @@ async fn login_new_action(
         return Err(Fallback("login needs_cookies unauthorized page"));
     }
 
-    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &ctx.app.cookie_key;
     let now_ts = ctx.clock.now().timestamp();
     // `invalidate_session` reset a void session: a fresh one is written
     let (mut sess, mut sess_dirty) = if ctx.voided_session {
@@ -602,9 +593,7 @@ async fn canvas_create_action(
         return Err(Fallback("no active canvas authentication provider"));
     };
 
-    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &ctx.app.cookie_key;
     let root_row = db::find_account(pool, ctx.domain_root_account.id)
         .await
         .map_err(crate::api::raised::db_err)?;
@@ -1321,9 +1310,7 @@ async fn logout_destroy_action(
             return Err(Fallback("CSRF token on logout"));
         }
     }
-    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &ctx.app.cookie_key;
     let pool = ctx.app.db.default_pool();
     let now_dt = ctx.clock.now();
     let now_ts = now_dt.timestamp();
@@ -1396,9 +1383,9 @@ async fn logout_landing_action(
     if ctx.login.is_some() {
         return logout_confirm_page(ctx, &parts).await;
     }
-    let has_flash_logged_out = ctx.app.cookie_key.as_ref().is_some_and(|k| {
+    let has_flash_logged_out = {
         let sess = SessionHash::from_headers_with_expiry(
-            k,
+            &ctx.app.cookie_key,
             &parts.headers,
             ctx.clock.now().timestamp(),
             ctx.session_expire_after,
@@ -1407,7 +1394,7 @@ async fn logout_landing_action(
             .and_then(|f| hash_get(f, "flashes"))
             .and_then(|fl| hash_get(fl, "logged_out"))
             .is_some_and(|v| !matches!(v, SessionVal::Nil | SessionVal::Bool(false)))
-    });
+    };
     if has_flash_logged_out {
         return Err(Fallback("logout_landing HTML page"));
     }
@@ -1442,7 +1429,7 @@ pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts)
         return Err(Fallback("404 page xhr or text format"));
     }
     let html_format = ext.is_none() && (accept.contains("text/html") || accept.starts_with("*/*"));
-    let key = ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    let key = &ctx.app.cookie_key;
     let now_ts = ctx.clock.now().timestamp();
     let mut sess = match ctx.session {
         Some(_) => SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after),
@@ -1479,14 +1466,8 @@ pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts)
     // the layout rendered the flash; `last_error_id` is nil, which
     // `session[]=` doesn't store
     sess.delete("flash");
-    let key = req
-        .ctx
-        .app
-        .cookie_key
-        .as_ref()
-        .ok_or(Fallback("404 page without a cookie key"))?;
-    res.headers_mut()
-        .append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    let key = &req.ctx.app.cookie_key;
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     // the rescue renders on a fresh response: `no-cache`, no `Pragma`
     res.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -1514,9 +1495,7 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
     let a = crate::page::assets::get().map_err(Fallback)?;
     let logo = a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("asset login logo"))?;
     let csrf_input = if req.ctx.csrf.protect {
-        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
-        let token = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+        let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
         format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, esc(&token))
     } else {
         String::new()

@@ -16,10 +16,11 @@
 //! request without one).
 //!
 //! [`Ctx::build`](crate::ctx::Ctx::build) records the user in the request's
-//! [`UserIdSlot`]; the layer writes the cookie after a Rust-served response
-//! that didn't already set the session cookie itself. Below 400 only for the
-//! user id and flash (after_actions don't run when a filter halts or an
-//! action raises); the browser keys a page wrote while rendering, always.
+//! [`UserIdSlot`]; the layer writes the cookie after a Rust-served response,
+//! or commits the one the handler set ([`commit`]). The user id always
+//! (`load_user` runs first); the flash discard below 400 only (after_actions
+//! don't run when a filter halts or an action raises) unless the response
+//! carries [`Filters`]; the browser keys a page wrote while rendering, always.
 
 use std::sync::{Arc, Mutex};
 
@@ -90,6 +91,49 @@ impl UserIdSlot {
     }
 }
 
+/// What ran around the action, when the status alone doesn't say: a
+/// `before_action` that answered halts the chain, so no after_action
+/// (`discard_flash_if_xhr`) runs; an action that renders a 4xx still runs
+/// them.
+#[derive(Clone, Copy)]
+pub(crate) enum Filters {
+    Halted,
+    Ran,
+}
+
+/// The session a handler wrote, as Rails commits it: `session_id` first,
+/// `load_user`'s
+/// `user_id` before the keys the action added, the after_actions' edits,
+/// and a new flash last (`commit_flash` runs at the end). `None` when it
+/// equals the request's session: the cookie store writes only a changed
+/// session (a Hash compare, so order aside).
+fn commit(
+    mut entries: Vec<(Value, Value)>,
+    original: Option<&[(Value, Value)]>,
+    edit: impl FnOnce(&mut Vec<(Value, Value)>) -> bool,
+) -> Option<Vec<(Value, Value)>> {
+    let had = |k: &Value| *k == text("session_id") || original.is_some_and(|o| o.iter().any(|(ok, _)| ok == k));
+    let has = |e: &[(Value, Value)], k: &str| e.iter().position(|(ek, _)| *ek == text(k));
+    let had_user_id = has(&entries, "user_id").is_some();
+    edit(&mut entries);
+    // the store loads `session_id` first
+    if let Some(p) = has(&entries, "session_id") {
+        let id = entries.remove(p);
+        entries.insert(0, id);
+    }
+    if !had_user_id && let Some(p) = has(&entries, "user_id") {
+        let u = entries.remove(p);
+        let at = entries.iter().rposition(|(k, _)| had(k)).map_or(0, |i| i + 1);
+        entries.insert(at, u);
+    }
+    if !had(&text("flash")) && let Some(p) = has(&entries, "flash") {
+        let f = entries.remove(p);
+        entries.push(f);
+    }
+    let same = original.is_some_and(|o| o.len() == entries.len() && o.iter().all(|e| entries.contains(e)));
+    (!same).then_some(entries)
+}
+
 fn text(s: &str) -> Value {
     Value::Str(std::rc::Rc::new(RString { bytes: s.as_bytes().to_vec(), encoding: Encoding::Utf8 }))
 }
@@ -131,15 +175,21 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     if res.extensions().get::<Proxied>().is_some() {
         return res;
     }
-    // the after_actions (and what this layer models of load_user) stop at a
-    // 4xx or 5xx; what a page wrote while rendering (`browser_supported?`) stays
+    // `load_user` ran before anything answered, so its `user_id` is stored
+    // whatever the status (a rescued error still commits the session); the
+    // after_actions stop at a 4xx or 5xx unless the handler says what ran;
+    // what a page wrote while rendering (`browser_supported?`) stays
     let failed = res.status().as_u16() >= 400;
+    let after_actions = match res.extensions().get::<Filters>() {
+        Some(Filters::Halted) => false,
+        Some(Filters::Ran) => true,
+        None => !failed,
+    };
     let mut seen = slot.take();
     if failed {
-        seen.store = None;
         seen.header = None;
     }
-    let discard_flash = discard_flash && !failed;
+    let discard_flash = discard_flash && after_actions;
     if let Some((user, real)) = seen.header {
         let h = res.headers_mut();
         if !h.contains_key("x-canvas-user-id") {
@@ -151,28 +201,41 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             h.insert("x-canvas-real-user-id", HeaderValue::from(real));
         }
     }
-    let Some(key) = app.cookie_key.as_ref() else {
-        return res;
+    let key = &app.cookie_key;
+    let pending = UserIdSlot(Arc::new(Mutex::new(Seen { store: seen.store, browser: seen.browser, header: None })));
+    let now = clock.now().timestamp();
+    let edit = |entries: &mut Vec<(Value, Value)>| {
+        let mut changed = false;
+        if discard_flash {
+            let before = entries.len();
+            entries.retain(|(k, _)| *k != text("flash"));
+            changed |= entries.len() != before;
+        }
+        pending.apply(entries) || changed
     };
+    let prefix = format!("{}=", session::COOKIE);
+    let written: Vec<HeaderValue> = res.headers().get_all(header::SET_COOKIE).iter().cloned().collect();
+    if let Some(i) = written.iter().position(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
+        let value = written[i].to_str().unwrap_or_default()[prefix.len()..].split(';').next().unwrap_or_default().to_string();
+        if let Some(entries) = session::entries(key, &value) {
+            let original = raw.as_deref().and_then(|r| session::entries(key, r));
+            let cookie = commit(entries, original.as_deref(), edit).and_then(|e| session::fresh(key, now, e));
+            res.headers_mut().remove(header::SET_COOKIE);
+            for (j, v) in written.into_iter().enumerate() {
+                if j != i {
+                    res.headers_mut().append(header::SET_COOKIE, v);
+                } else if let Some(c) = cookie.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
+                    res.headers_mut().append(header::SET_COOKIE, c);
+                }
+            }
+        }
+        return res;
+    }
     if seen.store.is_none() && seen.browser.is_none() && !discard_flash {
         return res;
     }
-    let prefix = format!("{}=", session::COOKIE);
-    if res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
-        return res;
-    }
-    let pending = UserIdSlot(Arc::new(Mutex::new(Seen { store: seen.store, browser: seen.browser, header: None })));
-    let now = clock.now().timestamp();
     let cookie = match raw {
-        Some(raw) => session::rewritten(key, &raw, now, |entries| {
-            let mut changed = false;
-            if discard_flash {
-                let before = entries.len();
-                entries.retain(|(k, _)| *k != text("flash"));
-                changed |= entries.len() != before;
-            }
-            pending.apply(entries) || changed
-        }),
+        Some(raw) => session::rewritten(key, &raw, now, &edit),
         // a new session: the store's id, then what the request wrote
         None if seen.browser.is_some() => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
             let mut entries = vec![(text("session_id"), text(&sid))];

@@ -42,9 +42,7 @@ async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<O
     let Some(login) = ctx.login.as_ref().filter(|l| l.real.is_none()) else {
         return Err(Fallback("login/otp without a login"));
     };
-    let Some(key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let key = &ctx.app.cookie_key;
     let sess = SessionHash::from_headers_with_expiry(key, &parts.headers, ctx.clock.now().timestamp(), ctx.session_expire_after);
     // waiting on the code for a configured factor: not reconfiguring, no
     // channel picked mid-setup, and nothing `require_password_session` or

@@ -427,9 +427,8 @@ async fn accept_invitation_action(
         }
         let loc = format!("{}/groups/{}", call.origin, group.id);
         let mut res = no_cache(crate::redirect::found(&loc));
-        if call.ctx.app.test_mode
-            && let Some(key) = call.ctx.app.cookie_key.as_ref()
         {
+            let key = &call.ctx.app.cookie_key;
             let now_ts = call.ctx.clock.now().timestamp();
             let mut sess =
                 crate::routes::auth::session_cookie::SessionHash::from_headers(key, &headers, now_ts);

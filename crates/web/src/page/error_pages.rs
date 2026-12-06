@@ -131,9 +131,7 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
 
 /// `session[:last_error_id] = nil`: the session cookie, rewritten.
 fn last_error_id(ctx: &crate::ctx::Ctx, parts: &Parts, res: &mut Response) -> Result<(), Fallback> {
-    let Some(key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let key = &ctx.app.cookie_key;
     let now = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
     sess.set("last_error_id", SessionVal::Nil);
@@ -220,9 +218,7 @@ async fn raised_page(
                 request_parameters: &request_parameters,
                 json: json_request,
             };
-            let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-                return Err(Fallback("no session cookie key"));
-            };
+            let key = &req.ctx.app.cookie_key;
             let rcid = crate::api::error_report::request_context_id();
             let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
             let mut res = crate::api::Encoding::default().render(
@@ -293,9 +289,7 @@ async fn raised_page(
             request_parameters: &request_parameters,
             json: json_request,
         };
-        let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-            return Err(Fallback("no session cookie key"));
-        };
+        let key = &req.ctx.app.cookie_key;
         let rcid = crate::api::error_report::request_context_id();
         let id = crate::api::error_report::log_team(&req.ctx, &parts2, &raised, &rcid, &team).await?;
         let now = req.ctx.clock.now().timestamp();
@@ -348,7 +342,7 @@ pub async fn render_not_found(
     if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("404 page session state"));
     }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = match req.ctx.session {
         Some(_) => SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after),

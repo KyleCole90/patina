@@ -27,7 +27,6 @@ use crate::AppState;
 use crate::api::{self, Call, Fallback, Param};
 use crate::page::{self, AccountShell, Owner, Page, Req, Shell};
 use crate::routes::accounts::{Outcome, Perm, english, resolve_account};
-use crate::routes::auth::crypto::random_bytes;
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_sym_hash};
 
 const OVERRIDES: [&str; 4] = ["js_overrides", "css_overrides", "mobile_js_overrides", "mobile_css_overrides"];
@@ -432,7 +431,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
     let lang = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let account = call_gate(&call, &raw, !matches!(action, Action::Destroy)).await?;
     let pool = call.ctx.app.db.default_pool();
-    let (mut session, before) = load_session(&call, &headers).await?;
+    let (mut session, before) = load_session(&call).await?;
     let old = session.delete("brand_config");
     let old_md5 = match &old {
         None | Some(SessionVal::Nil) => None,
@@ -446,9 +445,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
     match action {
         Action::Destroy => {
             english(&call, lang.as_deref()).await?;
-            if !session.flash_keep_set("notice", "Theme editor changes have been cancelled.") {
-                return Err(Fallback("brand_configs session flash"));
-            }
+            session.flash_keep_set("notice", "Theme editor changes have been cancelled.");
             if let Some(md5) = &old_md5 {
                 bdb::destroy_if_unused(pool, md5).await?;
             }
@@ -482,9 +479,8 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
                 ),
                 None => session.set("brand_config", SessionVal::Nil),
             }
-            if session.get("flash").is_some() {
-                return Err(Fallback("brand_configs session flash"));
-            }
+            // a stored flash rides along: `redirect_to` keeps it, and the
+            // kept flash stores as it was written (`discard` empty)
             if let Some(md5) = &old_md5
                 && Some(md5) != new_md5.as_ref()
             {
@@ -538,8 +534,7 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             }
             let body = json!({ "subAccountProgresses": [progress_json(&progress, &call.origin)] });
             let mut res = call.json(body);
-            write_session(&call, &mut res, session, before)
-                .map_err(crate::api::Fallback::after_write)?;
+            write_session(&call, &mut res, session, before);
             Ok(res)
         }
     }
@@ -554,21 +549,12 @@ type Entries = Option<Vec<(SessionVal, SessionVal)>>;
 
 /// The request's session (as `microfrontends::load`), with `load_user`'s
 /// `session[:user_id]`, and its entries as sent.
-async fn load_session(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, Entries), Fallback> {
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
-    if !call.ctx.app.test_mode {
-        return Err(Fallback("session cookie outside test mode"));
-    }
-    let now = call.ctx.clock.now().timestamp();
-    let mut session = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
-    if session.entries.is_empty()
-        && headers.get_all(header::COOKIE).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(crate::session::COOKIE)))
-    {
-        // a cookie the store rejected (expired or unreadable): Rails resets it
-        return Err(Fallback("brand_configs unreadable session"));
-    }
-    let before = (!session.entries.is_empty()).then(|| session.entries.clone());
-    session.ensure_session_id();
+async fn load_session(call: &Call) -> Result<(SessionHash, Entries), Fallback> {
+    // a cookie the store rejects (expired or unreadable) loads as an
+    // empty session, with the request's fresh id, as in Rails
+    let had_cookie = call.ctx.session.is_some();
+    let mut session = SessionHash::from_ctx(&call.ctx);
+    let before = had_cookie.then(|| session.entries.clone());
     if let Some(login) = &call.ctx.login {
         let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
         session.set_i64("user_id", shard * IDS_PER_SHARD + login.user.id);
@@ -576,25 +562,22 @@ async fn load_session(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, 
     Ok((session, before))
 }
 
-/// The session cookie (when changed), `log_session_id` and `_csrf_token`.
-fn write_session(call: &Call, res: &mut Response, mut session: SessionHash, before: Entries) -> Result<(), Fallback> {
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
+/// The session cookie (when changed) and `_csrf_token`; the
+/// `request_context` layer sends `log_session_id`.
+fn write_session(call: &Call, res: &mut Response, mut session: SessionHash, before: Entries) {
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
-    let sid = session.ensure_session_id();
     let h = res.headers_mut();
     if before.as_ref() != Some(&session.entries) {
         h.append(header::SET_COOKIE, session.to_set_cookie(key, now));
     }
-    let log = HeaderValue::from_str(&format!("log_session_id={sid}; path=/; httponly")).map_err(|_| Fallback("session cookie"))?;
-    h.append(header::SET_COOKIE, log);
-    let masked = canvas_core::csrf::mask(&call.ctx.csrf.token, random_bytes::<{ canvas_core::csrf::TOKEN_LEN }>());
-    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
-    h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("csrf cookie"))?);
-    Ok(())
+    let masked = crate::session::masked_csrf_token(&call.ctx.csrf.token);
+    h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("url-encoded token"));
 }
 
 fn redirect(call: &Call, session: SessionHash, before: Entries, to: &str) -> Outcome {
-    let mut res = crate::redirect::found(to);
-    write_session(call, &mut res, session, before)?;
+    // an action's redirect: `cache_buster` runs
+    let mut res = crate::routes::modules::redirect_302(to, true)?;
+    write_session(call, &mut res, session, before);
     Ok(res)
 }

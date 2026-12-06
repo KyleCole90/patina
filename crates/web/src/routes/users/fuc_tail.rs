@@ -117,7 +117,6 @@ async fn destroy_action(call: Call, raw: String) -> Outcome {
 /// ported: `feature_and_service_enabled?` is false, so the flash error and a
 /// redirect to the profile.
 pub async fn oauth(State(app): State<AppState>, req: Request) -> Response {
-    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
         if r.params.get("service") != Some("google_drive") {
             return Err(Fallback("users#oauth service other than google_drive"));
@@ -127,36 +126,10 @@ pub async fn oauth(State(app): State<AppState>, req: Request) -> Response {
             return Err(Fallback("users#oauth google_drive plugin enabled"));
         }
         let me = r.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("users#oauth login"))?;
-        let mut res = crate::redirect::found(&format!("{}/about/{me}", r.base_url()));
-        flash_error(&r, cookie.as_deref(), &mut res, "That service has not been enabled")?;
+        let res = crate::redirect::found(&format!("{}/about/{me}", r.base_url()));
+        let res = crate::routes::auth::session_cookie::with_flash(&r.ctx, res, "error", "That service has not been enabled");
         Ok(crate::routes::auth::login_redirect::no_cache(res))
     })
     .await
 }
 
-/// `flash[:error] = msg` on a redirect: the session cookie with the new flash.
-fn flash_error(r: &crate::page::Req, cookie: Option<&str>, res: &mut Response, msg: &str) -> Result<(), Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    use axum::http::{HeaderMap, HeaderValue, header};
-    let key = r.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash without cookie key"))?;
-    if r.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash) {
-        return Err(Fallback("flash with session state"));
-    }
-    let now = r.ctx.clock.now().timestamp();
-    let mut h = HeaderMap::new();
-    if let Some(c) = cookie {
-        h.insert(header::COOKIE, HeaderValue::from_str(c).map_err(|_| Fallback("cookie header"))?);
-    }
-    let mut sess = SessionHash::from_headers_with_expiry(key, &h, now, r.ctx.session_expire_after);
-    let flash = marshal_hash(vec![
-        ("discard", SessionVal::Array(Vec::new())),
-        (
-            "flashes",
-            marshal_hash(vec![("error", SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8))]),
-        ),
-    ]);
-    sess.set("flash", flash);
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
-    res.extensions_mut().insert(crate::page::FlashSwept);
-    Ok(())
-}

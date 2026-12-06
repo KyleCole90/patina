@@ -1959,9 +1959,7 @@ async fn student_view_action(
         return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
     }
     let fake_id = ensure_test_student(&call, &course).await?;
-    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback::after_write(Fallback("courses#student_view missing cookie_key")));
-    };
+    let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
     sess.set_i64("become_user_id", fake_id);
@@ -2003,9 +2001,7 @@ async fn leave_student_view_action(call: Call, headers: HeaderMap) -> Outcome {
     if call.ctx.login.is_none() {
         return Err(Fallback("courses#leave_student_view unauthenticated"));
     }
-    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("courses#leave_student_view missing cookie_key"));
-    };
+    let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
     sess.delete("become_user_id");
@@ -2072,9 +2068,7 @@ async fn reset_test_student_action(
         tracing::info!(why, "reset_test_student cascade");
         return Err(Fallback("courses#reset_test_student cascade destroy"));
     }
-    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("courses#reset_test_student missing cookie_key"));
-    };
+    let cookie_key = &call.ctx.app.cookie_key;
     if call.ctx.app.encryption_keys.first().is_none()
         || cdb::built_in_role_id(pool, "StudentEnrollment", course.root_account_id).await?.is_none()
     {
@@ -2157,9 +2151,7 @@ async fn enrollment_invitation_action(
             call.origin, course.id
         )));
     }
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("enrollment_invitation without a cookie key"));
-    };
+    let key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
     let invitation = call.params.get("invitation");
@@ -2169,10 +2161,6 @@ async fn enrollment_invitation_action(
     super::invitation::store_in_session(&mut sess, course.id, &p.enrollment);
     // without previews `check_enrollment` reruns the action with `accept=1`
     let accept = call.params.get("accept").is_some() || !p.previews;
-    // a stored flash Rust can't keep, checked before the transitions write
-    if !sess.clone().flash_keep_set("notice", "") {
-        return Err(Fallback("enrollment_invitation stored flash shape"));
-    }
     let (notice, target) = if call.params.get("reject").is_some() {
         super::invitation::transition(&call.ctx, &course, p.enrollment.id, "rejected").await?;
         sess.delete("enrollment_uuid");
@@ -2195,9 +2183,7 @@ async fn enrollment_invitation_action(
     } else {
         (super::invitation::PREVIEW_NOTICE.to_string(), format!("{}/courses/{}", call.origin, course.id))
     };
-    if !sess.flash_keep_set("notice", &notice) {
-        return Err(Fallback::AFTER_WRITE);
-    }
+    sess.flash_keep_set("notice", &notice);
     let mut res = crate::redirect::found(&target);
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
     Ok(res)

@@ -10,7 +10,6 @@
 //! defines, and anything that would enroll into a course with side effects.
 
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
 use canvas_core::yaml::{self, Time as YamlTime, Value as Yaml};
 use canvas_db::users_rows as cdb;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -145,11 +144,14 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         _ => false,
     };
     if !manage_user_logins && !self_reg_allowed {
-        // Rails also flashes into the session; without one there is none to keep
-        if call.ctx.session.is_some() {
-            return Err(Fallback("users#create self registration refused (flash)"));
-        }
-        return Ok(call.error(ApiError::Json(StatusCode::FORBIDDEN, json!({}))));
+        // `require_self_registration`: `flash[:error]`, then the JSON 403
+        let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::Account(root_id)).await?;
+        let msg = crate::i18n::t(&locale, "users.no_self_registration", "Self registration has not been enabled for this account", &[]);
+        let res = call.error(ApiError::Json(StatusCode::FORBIDDEN, json!({})));
+        // `require_self_registration` halts the chain
+        let mut res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg);
+        res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+        return Ok(res);
     }
     if call.ctx.session.as_ref().is_some_and(|s| s.has_oauth2 || s.unported_page_state) {
         return Err(Fallback("users#create session state"));
@@ -650,7 +652,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
 
     // `PseudonymSession` session maintenance for nobody logged in
     if login_now {
-        let key = call.ctx.app.cookie_key.as_ref().ok_or(crate::api::Fallback::AFTER_WRITE)?;
+        let key = &call.ctx.app.cookie_key;
         let now_ts = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
         sess.set_str("pseudonym_credentials", &persistence);

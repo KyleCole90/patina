@@ -37,6 +37,25 @@ pub fn found(location: &str) -> Response {
     res
 }
 
+/// `redirect_back_or_to(fallback)`'s target: the `Referer` (other hosts
+/// allowed, as Canvas leaves `raise_on_open_redirects` off), else
+/// `fallback`. A relative referer gets the request's origin, as
+/// `redirect_to` gives a String; `None` for an empty one or a header that
+/// isn't text, which the port doesn't model.
+pub fn back_or(headers: &axum::http::HeaderMap, origin: &str, fallback: String) -> Option<String> {
+    match headers.get(header::REFERER) {
+        None => Some(fallback),
+        Some(v) => {
+            let r = v.to_str().ok().filter(|r| !r.is_empty())?;
+            let scheme = r.split_once(':').is_some_and(|(s, _)| {
+                s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
+            });
+            Some(if scheme || r.starts_with("//") { r.to_string() } else { format!("{origin}{r}") })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

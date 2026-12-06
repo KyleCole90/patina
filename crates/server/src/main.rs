@@ -4,8 +4,8 @@
 //!
 //! Env: `CANVAS_UPSTREAM` (http://host:port, required), `PORT` (3000),
 //! `CANVAS_TEST_SERVER_MODE=1`, `ENCRYPTION_KEY` (`config/security.yml`),
-//! `CANVAS_SESSION_SECRET` (else `settings.session_secret_key`, except in test
-//! mode), and the
+//! `CANVAS_SESSION_SECRET` (else `settings.session_secret_key`, written when
+//! missing, except in test mode), and the
 //! database vars `canvas_db::DbConfig` reads.
 
 use std::env;
@@ -62,24 +62,21 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("database: {e}"))?;
 
     let test_mode = env::var("CANVAS_TEST_SERVER_MODE").as_deref() == Ok("1");
-    // Rails reads the secret once at boot, from the env or else this row. The
-    // spec harness deletes settings rows, so test mode takes only the env.
+    // Rails reads the secret once at boot, from the env or else this row,
+    // which it writes when missing (`config/initializers/session_store.rb`).
+    // The spec harness deletes settings rows, so test mode takes only the env.
     let secret = match env::var("CANVAS_SESSION_SECRET") {
-        Ok(s) => Some(s),
-        Err(_) if test_mode => {
+        Ok(s) if !s.is_empty() => s,
+        _ if test_mode => {
             return Err("test mode needs CANVAS_SESSION_SECRET (rust/config/test-mode.env)".into());
         }
-        Err(_) => settings::get(db.default_pool(), "session_secret_key")
+        _ => settings::get_or_set_nx(db.default_pool(), "session_secret_key", &canvas_web::session::random_secret())
             .await
-            .map_err(|e| format!("session secret: {e}"))?,
+            .map_err(|e| format!("session secret: {e}"))?
+            .ok_or("session secret: settings.session_secret_key is NULL")?,
     };
-    let cookie_key = match secret {
-        Some(s) => Some(CookieKey::new(&s).map_err(|e| format!("session secret: {e:?}"))?),
-        None => {
-            tracing::warn!("no session_secret_key; sessions will not be read");
-            None
-        }
-    };
+    let cookie_key = CookieKey::new(&secret).map_err(|e| format!("session secret: {e:?}"))?;
+    canvas_web::session::configure(canvas_web::session::load_store_options(db.default_pool(), test_mode).await?);
     let encryption_keys = match env::var("ENCRYPTION_KEY") {
         Ok(k) if k.len() >= 20 => canvas_web::EncryptionKeys::new(k, vec![]),
         _ => {

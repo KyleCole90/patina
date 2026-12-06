@@ -1364,17 +1364,15 @@ fn preference_json(v: &YVal) -> Result<Value, Fallback> {
 
 /// `flash[key] = msg` written into the session cookie on an API answer.
 pub(crate) fn add_flash_cookie(call: &Call, headers: &axum::http::HeaderMap, res: &mut Response, key: &str, msg: &str) {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else { return };
+    use crate::routes::auth::session_cookie::SessionHash;
+    let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, headers, now_ts);
-    let flash = marshal_hash(vec![
-        ("discard", SessionVal::Array(Vec::new())),
-        (
-            "flashes",
-            marshal_hash(vec![(key, SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8))]),
-        ),
-    ]);
-    sess.set("flash", flash);
+    // `redirect_to` keeps the loaded flash; a render discards it
+    if res.status().is_redirection() {
+        sess.flash_keep_set(key, msg);
+    } else {
+        sess.flash_set(key, msg);
+    }
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
 }

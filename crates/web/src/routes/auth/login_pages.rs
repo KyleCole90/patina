@@ -217,9 +217,17 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         return Err(Fallback("check_pending_otp"));
     }
+    // `require_reacceptance_of_terms`, then `initiate_session_from_token`
+    if ctx.session.as_ref().is_some_and(|s| s.require_terms) {
+        return crate::session::terms_required(crate::page::Req::from_parts(ctx, &parts)).await;
+    }
     let params = Params::from_query(parts.uri.query().unwrap_or(""));
     if params.get("session_token").is_some() {
-        return Err(Fallback("initiate_session_from_token"));
+        let cookie = super::session_cookie::cookie_raw(&parts.headers, crate::session::COOKIE).map(str::to_string);
+        let r = crate::page::Req::from_parts(ctx.clone(), &parts);
+        if let Some(res) = crate::session::initiate_session_from_token(&r, cookie.as_deref()).await? {
+            return Ok(res);
+        }
     }
 
     // `forbid_on_files_domain`
@@ -301,15 +309,15 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     let mut used_remember_me = false;
     let mut logged_out_flash = false;
     let mut flash_notices = Vec::new();
-    if let Some(cookie_key) = ctx.app.cookie_key.as_ref()
-        && ctx.voided_session
-    {
+    if ctx.voided_session {
+        let cookie_key = &ctx.app.cookie_key;
         // `invalidate_session` (`destroy_session`): a fresh session
         if super::session_cookie::has_remember_me_cookie(&parts.headers) {
             return Err(Fallback("voided session with remember me"));
         }
         outgoing_session_cookie = Some(SessionHash::default().to_set_cookie(cookie_key, now_ts));
-    } else if let Some(cookie_key) = ctx.app.cookie_key.as_ref() {
+    } else {
+        let cookie_key = &ctx.app.cookie_key;
         let mut sess = SessionHash::from_headers_with_expiry(
             cookie_key,
             &parts.headers,
@@ -1582,9 +1590,7 @@ async fn oauth2_confirm_page(
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let l = shell.locale.as_str();
-    let Some(cookie_key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let cookie_key = &req.ctx.app.cookie_key;
     let mut hdrs = HeaderMap::new();
     if let Some(c) = cookie_hdr {
         hdrs.insert(header::COOKIE, c);

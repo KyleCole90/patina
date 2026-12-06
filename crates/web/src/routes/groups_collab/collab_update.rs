@@ -88,7 +88,8 @@ async fn update(
         ("Course", c.id, c.account_id)
     };
     if !check_collaborations_configured(&call, ctx_type, ctx_id, account_id).await? {
-        return Err(Fallback("collaborations not configured redirect"));
+        let path = format!("/{}s/{ctx_id}", ctx_type.to_ascii_lowercase());
+        return super::before::collaborations_not_configured(&call, &path).await;
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
         if html_format {

@@ -59,7 +59,8 @@ fn wants_json(req: &Request) -> bool {
 }
 
 fn with_flash(call: &Call, headers: &HeaderMap, mut res: Response, key_name: &str, msg: &str) -> Response {
-    if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+    {
+        let key = &call.ctx.app.cookie_key;
         let now = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers(key, headers, now);
         sess.set(

@@ -333,7 +333,8 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     // Authlogic `maintain_sessions`: the session logged in with the changed
     // login is re-saved with its new persistence token.
     if let Some((ps_id, persistence)) = new_persistence {
-        if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+        {
+        let key = &call.ctx.app.cookie_key;
             let now_ts = call.ctx.clock.now().timestamp();
             let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
             if sess.get_i64("pseudonym_credentials_id") == Some(ps_id) {

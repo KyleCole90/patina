@@ -299,14 +299,14 @@ async fn backup_or_record_action(
     }
 
     let previewing = call.params.get("preview").is_some() && rights.preview;
-    let temp_code = call.ctx.app.cookie_key.as_ref().and_then(|k| {
+    let temp_code = {
         let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
-            k,
+            &call.ctx.app.cookie_key,
             &headers,
             call.ctx.clock.now().timestamp(),
         );
         super::common::temporary_user_code(&sess)
-    });
+    };
     let sub = if previewing || me_opt.is_none() {
         match temp_code.as_deref() {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, code).await?,

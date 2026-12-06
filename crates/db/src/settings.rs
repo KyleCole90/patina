@@ -13,6 +13,24 @@ pub async fn get_raw(pool: &PgPool, name: &str) -> Result<Option<Option<String>>
         .await
 }
 
+/// `Setting.get(name, default, set_if_nx: true)`: the row's value, else
+/// `default`, stored first. A concurrent writer's row wins, and its value
+/// is returned, so every process agrees on it.
+pub async fn get_or_set_nx(pool: &PgPool, name: &str, default: &str) -> Result<Option<String>, sqlx::Error> {
+    if let Some(v) = get_raw(pool, name).await? {
+        return Ok(v);
+    }
+    sqlx::query(
+        "INSERT INTO public.settings (name, value, created_at, updated_at) \
+         VALUES ($1, $2, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(name)
+    .bind(default)
+    .execute(pool)
+    .await?;
+    get(pool, name).await
+}
+
 /// `PluginSetting.find_by_name(name)`: `(settings, disabled)` if a row exists.
 pub async fn plugin_setting(
     pool: &PgPool,

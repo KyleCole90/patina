@@ -107,12 +107,10 @@ pub async fn quizzes_take_post(
     let remote = crate::remote_ip::remote_ip(&headers, crate::remote_ip::peer(&req));
     api::serve_json(app, req, move |call| async move {
         let given = call.params.get("access_code").map(str::to_string);
-        let key = app2.cookie_key.as_ref();
+        let key = &app2.cookie_key;
         let now = call.ctx.clock.now().timestamp();
-        let mut sess = key.map(|k| SessionHash::from_headers(k, &headers, now));
-        let session_code = sess.as_ref().and_then(|s| {
-            parse_id(&id).ok().flatten().and_then(|qid| session_access_code(s, qid))
-        });
+        let mut sess = SessionHash::from_headers(key, &headers, now);
+        let session_code = parse_id(&id).ok().flatten().and_then(|qid| session_access_code(&sess, qid));
         let mut resp =
             quizzes_take_post_action(
                 call,
@@ -126,11 +124,11 @@ pub async fn quizzes_take_post(
             )
             .await?;
         // `QuizEligibility#store_session_access_code`
-        if let (Some(code), Some(sess), Some(k), Some(qid)) =
-            (given, sess.as_mut(), key, parse_id(&id).ok().flatten())
+        if let (Some(code), Some(qid)) =
+            (given, parse_id(&id).ok().flatten())
         {
-            store_session_access_code(sess, qid, &code);
-            resp.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(k, now));
+            store_session_access_code(&mut sess, qid, &code);
+            resp.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
         }
         Ok(resp)
     })
@@ -802,9 +800,7 @@ async fn quizzes_take_get_inner(
     {
         return Err(Fallback("quizzes#take restricted quiz"));
     }
-    let sess = req.ctx.app.cookie_key.as_ref().map(|k| {
-        SessionHash::from_headers(k, &headers, req.ctx.clock.now().timestamp())
-    });
+    let sess = Some(SessionHash::from_headers(&req.ctx.app.cookie_key, &headers, req.ctx.clock.now().timestamp()));
     if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty() && !unpublished) {
         if !preview_param
             && sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code)
@@ -1928,9 +1924,7 @@ pub(super) async fn generate_preview_submission(
     me: i64,
 ) -> Result<(i64, Option<axum::http::HeaderValue>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("quizzes#take POST preview or special param"));
-    };
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now_naive();
     let ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, ts);

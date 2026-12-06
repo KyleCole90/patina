@@ -226,7 +226,7 @@ pub(crate) async fn server_error(
     if accept.starts_with("text/plain") {
         return Err(Fallback("rescue text format"));
     }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("rescue page without a cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now_ts = req.ctx.clock.now().timestamp();
     let mut sess = match req.ctx.session {
         Some(_) => SessionHash::from_headers_with_expiry(key, &f.parts.headers, now_ts, req.ctx.session_expire_after),

@@ -175,7 +175,7 @@ async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Res
     if user.preferences.as_deref().is_some_and(|p| p.contains("default_notifications_disabled")) {
         return Err(Fallback("confirm default_notifications_disabled"));
     }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("confirm without a cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now_ts = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now_ts);
     if sess.get("return_to").is_some() {
@@ -386,7 +386,7 @@ async fn confirm_register(
     if p.cc.confirmation_redirect.is_some() {
         return Err(Fallback("confirm confirmation_redirect"));
     }
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("confirm without a cookie key"))?;
+    let key = &call.ctx.app.cookie_key;
     let salt = friendly_token(20);
     let persistence = random_hex(64);
     let remote_ip = crate::remote_ip::remote_ip(&headers, peer).map(|ip| ip.to_string());

@@ -895,7 +895,19 @@ async fn user_messages_page_for(mut req: Req, user_id_raw: String, show: Option<
 
 /// `GET /register` & `GET /register_from_website` (`users#new`, 8 check-suite reqs).
 async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
+    // `require_self_registration`: `manage_user_logins` on the root account,
+    // or `self_registration_allowed_for?(params[:user][:initial_enrollment_type])`
+    if req.params.has("user") {
+        return Err(Fallback("users#new user params"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let root_id = req.ctx.domain_root_account.id;
+    let self_reg = db::canvas_auth_provider_self_registration(pool, root_id).await?;
+    let allowed = matches!(&self_reg, Some((true, t)) if t.as_deref().is_none_or(|t| t == "all"));
     if req.ctx.login.is_some() {
+        if !allowed {
+            return Err(Fallback("users#new logged in without self registration"));
+        }
         let mut resp = crate::redirect::found(&format!("{}/", req.base_url()));
         resp.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
@@ -907,12 +919,13 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
         );
         return Ok(resp);
     }
-    // `require_self_registration`: refused ones get a flash and a redirect
-    let pool = req.ctx.app.db.default_pool();
-    let root_id = req.ctx.domain_root_account.id;
-    match db::canvas_auth_provider_self_registration(pool, root_id).await? {
-        Some((true, Some(t))) if t == "all" => {}
-        _ => return Err(Fallback("users#new self registration not allowed")),
+    if !allowed {
+        let locale = crate::api::locale::infer(&req.ctx, crate::api::locale::Context::Account(root_id)).await?;
+        let msg = crate::i18n::t(&locale, "users.no_self_registration", "Self registration has not been enabled for this account", &[]);
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false);
+    }
+    if !matches!(&self_reg, Some((true, Some(t))) if t == "all") {
+        return Err(Fallback("users#new self registration type"));
     }
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let fenv = canvas_flags::Env {
@@ -1230,7 +1243,10 @@ async fn teacher_activity_page(
     let kinds = db::user_course_enrollment_kinds(pool, course_id, teacher_id).await?;
     let instructor = |k: &&(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment");
     if !kinds.iter().any(|k| instructor(&k)) {
-        return Err(Fallback("teacher_activity not an instructor"));
+        let msg = crate::i18n::t(&shell.locale, "users.errors.user_not_teacher", "That user is not a teacher in this course", &[]);
+        let target = crate::redirect::back_or(&headers, &req.base_url(), format!("{}/", req.base_url()))
+            .ok_or(Fallback("teacher_activity referer"))?;
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &target, "error", &msg, true);
     }
     if !course_ok {
         return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
@@ -1588,7 +1604,10 @@ async fn teacher_activity_student_page(
         any = true;
     }
     if !any {
-        return Err(Fallback("teacher_activity no shared courses"));
+        let msg = crate::i18n::t(l, "users.errors.no_teacher_courses", "There are no courses shared between this teacher and student", &[]);
+        let target = crate::redirect::back_or(&headers, &req.base_url(), format!("{}/", req.base_url()))
+            .ok_or(Fallback("teacher_activity referer"))?;
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &target, "error", &msg, true);
     }
     let page = Page {
         title: Some(crate::i18n::t(l, "users.teacher_activity.title", "Teacher Activity Report", &[])),

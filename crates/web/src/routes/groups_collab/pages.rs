@@ -1411,10 +1411,7 @@ async fn unauthorized_page_body(
     if headers.contains_key(header::REFERER) {
         return Err(Fallback("unauthorized referer send_broken_content"));
     }
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("unauthorized outside test mode"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("unauthorized without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
         return Err(Fallback("unauthorized return_to"));
     }
@@ -1505,10 +1502,7 @@ fn redirect_with_flash(
     message: &str,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("flash redirect outside test mode"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     let msg = SessionVal::Str(message.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);

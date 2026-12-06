@@ -286,7 +286,7 @@ async fn join(
     if new_participant && gdb::notification_exists(pool, "Web Conference Invitation").await? {
         return Err(Fallback("conference join invitation notification"));
     }
-    let cookie_key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let cookie_key = &req.ctx.app.cookie_key;
     let membership = if is_course {
         gdb::user_course_membership_type(pool, ctx_id, me).await?
     } else if gdb::user_has_group_membership(pool, ctx_id, me).await? {

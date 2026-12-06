@@ -205,8 +205,8 @@ async fn client_identifiers(
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .find_map(|c| c.trim().strip_prefix(crate::session::COOKIE)?.strip_prefix('='));
-    if let (Some(key), Some(raw)) = (&app.cookie_key, raw)
-        && let Some(s) = crate::session::read(key, raw, now)
+    if let Some(raw) = raw
+        && let Some(s) = crate::session::read(&app.cookie_key, raw, now)
     {
         if let Some(u) = s.user_id.filter(|u| !u.is_empty()) {
             ids.push(format!("user:{u}"));

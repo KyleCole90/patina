@@ -824,7 +824,8 @@ fn redirect_with_flash(
     flash_msg: &str,
 ) -> Response {
     let mut res = crate::redirect::found(target);
-    if let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() {
+    {
+        let cookie_key = &call.ctx.app.cookie_key;
         let now_ts = call.ctx.clock.now().timestamp();
         let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
             cookie_key, headers, now_ts,

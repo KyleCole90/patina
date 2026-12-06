@@ -126,10 +126,7 @@ struct LoginRedirectHeaders {
 /// (the referer), the warning flash, then a 302 to the absolute login URL.
 fn login_redirect(call: &Call, raw: &LoginRedirectHeaders) -> Outcome {
     use super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
-    if !call.ctx.app.test_mode {
-        return Err(Fallback("graphql: login redirect outside test mode"));
-    }
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("graphql: login redirect without cookie key"))?;
+    let key = &call.ctx.app.cookie_key;
     if call.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("graphql: login redirect with session state"));
     }
@@ -148,9 +145,7 @@ fn login_redirect(call: &Call, raw: &LoginRedirectHeaders) -> Outcome {
         _ => SessionHash::default(),
     };
     sess.set_str("return_to", &return_to);
-    if !sess.flash_keep_set("warning", "You must be logged in to access this page") {
-        return Err(Fallback("graphql: login redirect flash shape"));
-    }
+    sess.flash_keep_set("warning", "You must be logged in to access this page");
     let mut res = crate::redirect::found(&format!("{}/login", call.origin));
     let (_, csrf_cookie) = fresh_csrf_cookie();
     let h = res.headers_mut();

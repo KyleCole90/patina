@@ -1344,15 +1344,7 @@ fn request_wants_html(req: &Request) -> bool {
 
 fn login_redirect_store_location(call: &Call, headers: &HeaderMap, fullpath: &str) -> Outcome {
     use super::super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
-    if !call.ctx.app.test_mode {
-        return Err(Fallback("assignments login redirect outside test mode"));
-    }
-    let key = call
-        .ctx
-        .app
-        .cookie_key
-        .as_ref()
-        .ok_or(Fallback("assignments login redirect without cookie key"))?;
+    let key = &call.ctx.app.cookie_key;
     if call
         .ctx
         .session
@@ -1714,15 +1706,7 @@ fn login_redirect_store_location_page(
     fullpath: &str,
 ) -> Result<Response, Fallback> {
     use super::super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("assignments login redirect outside test mode"));
-    }
-    let key = req
-        .ctx
-        .app
-        .cookie_key
-        .as_ref()
-        .ok_or(Fallback("assignments login redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     if req
         .ctx
         .session
@@ -1756,20 +1740,10 @@ fn redirect_with_flash_page(
     msg: &str,
 ) -> Result<Response, Fallback> {
     use super::super::auth::session_cookie::SessionHash;
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("assignments flash redirect outside test mode"));
-    }
-    let key = req
-        .ctx
-        .app
-        .cookie_key
-        .as_ref()
-        .ok_or(Fallback("assignments flash redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    if !sess.flash_keep_set(flash_key, msg) {
-        return Err(Fallback("assignments flash shape"));
-    }
+    sess.flash_keep_set(flash_key, msg);
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::redirect::found(loc);
     res.headers_mut().append(header::SET_COOKIE, cookie);
@@ -1907,20 +1881,10 @@ async fn publish_or_unpublish_quizzes_action(
     // Prepare HTML flash redirect cookie BEFORE any DB write so we never fall back after writing.
     let html_cookie = if !wants_json {
         use super::super::auth::session_cookie::SessionHash;
-        if !call.ctx.app.test_mode {
-            return Err(Fallback("assignments quiz publish flash redirect outside test mode"));
-        }
-        let key = call
-            .ctx
-            .app
-            .cookie_key
-            .as_ref()
-            .ok_or(Fallback("assignments quiz publish without cookie key"))?;
+        let key = &call.ctx.app.cookie_key;
         let ts = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers(key, &headers, ts);
-        if !sess.flash_keep_set("notice", &msg) {
-            return Err(Fallback("assignments quiz publish flash shape"));
-        }
+        sess.flash_keep_set("notice", &msg);
         Some(sess.to_set_cookie(key, ts))
     } else {
         None

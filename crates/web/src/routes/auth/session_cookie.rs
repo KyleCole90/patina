@@ -11,12 +11,12 @@
 use std::rc::Rc;
 
 use axum::http::{HeaderMap, HeaderValue, header};
-use canvas_core::cookie::{CookieKey, rack_escape, rack_unescape};
+use canvas_core::cookie::{CookieKey, rack_unescape};
 use canvas_core::csrf;
 use canvas_core::marshal::{self, Encoding, RHash, RString, RTime, Value};
 
 use crate::routes::auth::crypto::{random_bytes, random_hex};
-use crate::session::{COOKIE, EXPIRE_AFTER_SECS};
+use crate::session::{COOKIE, expire_after};
 
 /// `Send`-safe representation of a `canvas_core::marshal::Value` entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,7 +117,7 @@ impl SessionHash {
     /// Decode an incoming `_normandy_session` cookie through `canvas_core::cookie`
     /// and `canvas_core::marshal`. Returns an empty hash if missing/expired/invalid.
     pub fn from_headers(key: &CookieKey, headers: &HeaderMap, now: i64) -> Self {
-        Self::from_headers_with_expiry(key, headers, now, EXPIRE_AFTER_SECS)
+        Self::from_headers_with_expiry(key, headers, now, expire_after())
     }
 
     /// Like [`Self::from_headers`], with an explicit `expire_after` window in seconds.
@@ -127,7 +127,30 @@ impl SessionHash {
         now: i64,
         expire_after: i64,
     ) -> Self {
-        let Some(raw) = cookie_raw(headers, COOKIE) else {
+        Self::from_raw(key, cookie_raw(headers, COOKIE), now, expire_after)
+    }
+
+    /// The request's session as [`crate::ctx::Ctx`] read it, for handlers
+    /// without the request headers.
+    /// The request's session, about to be written: a session without an
+    /// id takes the one this request already logged (or a fresh one), so
+    /// `log_session_id` names the id the cookie stores, as in Rails.
+    pub fn from_ctx(ctx: &crate::ctx::Ctx) -> Self {
+        let mut s = Self::from_raw(&ctx.app.cookie_key, ctx.session_cookie.as_deref(), ctx.clock.now().timestamp(), ctx.session_expire_after);
+        if s.get_str("session_id").is_none()
+            && let Some(id) = ctx.request_context.as_ref().and_then(|rc| rc.session_id())
+        {
+            s.set_str("session_id", &id);
+        }
+        let id = s.ensure_session_id();
+        if let Some(rc) = &ctx.request_context {
+            rc.load_session_id(&id);
+        }
+        s
+    }
+
+    fn from_raw(key: &CookieKey, raw: Option<&str>, now: i64, expire_after: i64) -> Self {
+        let Some(raw) = raw else {
             return Self::default();
         };
         let Some(unescaped) = rack_unescape(raw) else {
@@ -216,29 +239,37 @@ impl SessionHash {
 
     /// `flash[key] = msg` in an action that then redirects. Canvas's
     /// `redirect_to` runs `flash.keep`, so the flash this request loaded
-    /// (`flashes` minus the stored `discard`) survives, with `key` set.
-    /// `false` when the stored flash isn't the `FlashHash#to_session_value`
-    /// shape.
-    pub fn flash_keep_set(&mut self, key: &str, msg: &str) -> bool {
-        let mut flashes: Vec<(SessionVal, SessionVal)> = match self.get("flash") {
-            None | Some(SessionVal::Nil) => vec![],
-            Some(f @ SessionVal::Hash(..)) => {
-                let discard = match hash_get(f, "discard") {
-                    None | Some(SessionVal::Nil) => vec![],
-                    Some(SessionVal::Array(a)) => a.clone(),
-                    Some(_) => return false,
-                };
-                match hash_get(f, "flashes") {
-                    Some(SessionVal::Hash(entries, None)) => {
-                        entries.iter().filter(|(k, _)| !discard.contains(k)).cloned().collect()
-                    }
-                    _ => return false,
+    /// (`FlashHash.from_session_value`: `flashes` minus the stored
+    /// `discard`) survives, with `key` set, and is stored as
+    /// `to_session_value` stores it. A stored `flash` that isn't a Hash
+    /// loads as an empty flash, as in Rails. A Hash whose `flashes` isn't
+    /// one makes Rails raise; only Rails and this port write the cookie
+    /// (it is sealed with the shared secret) and both store a Hash there,
+    /// so that case loads as empty too.
+    pub fn flash_keep_set(&mut self, key: &str, msg: &str) {
+        let is = |v: &SessionVal, name: &str| matches!(v, SessionVal::Str(b, _) if b == name.as_bytes());
+        let (mut flashes, default) = match self.get("flash") {
+            Some(f @ SessionVal::Hash(..)) => match hash_get(f, "flashes") {
+                Some(SessionVal::Hash(entries, default)) => {
+                    let discard = match hash_get(f, "discard") {
+                        None | Some(SessionVal::Nil | SessionVal::Bool(false)) => vec![],
+                        Some(SessionVal::Array(a)) => a.clone(),
+                        Some(other) => vec![other.clone()],
+                    };
+                    let dropped = |k: &SessionVal| {
+                        discard.iter().any(|d| match (d, k) {
+                            (SessionVal::Str(a, _), SessionVal::Str(b, _)) => a == b,
+                            _ => d == k,
+                        })
+                    };
+                    (entries.iter().filter(|(k, _)| !dropped(k)).cloned().collect(), default.clone())
                 }
-            }
-            Some(_) => return false,
+                _ => (vec![], None),
+            },
+            _ => (vec![], None),
         };
         let val = SessionVal::str_utf8(msg);
-        match flashes.iter_mut().find(|(k, _)| matches!(k, SessionVal::Str(b, _) if b == key.as_bytes())) {
+        match flashes.iter_mut().find(|(k, _)| is(k, key)) {
             Some((_, v)) => *v = val,
             None => flashes.push((SessionVal::str_utf8(key), val)),
         }
@@ -246,10 +277,21 @@ impl SessionHash {
             "flash",
             marshal_hash(vec![
                 ("discard", SessionVal::Array(Vec::new())),
-                ("flashes", SessionVal::Hash(flashes, None)),
+                ("flashes", SessionVal::Hash(flashes, default)),
             ]),
         );
-        true
+    }
+
+    /// `flash[key] = msg` in an action that renders: the flash this
+    /// request loaded is discarded, so only `key` is stored.
+    pub fn flash_set(&mut self, key: &str, msg: &str) {
+        self.set(
+            "flash",
+            marshal_hash(vec![
+                ("discard", SessionVal::Array(Vec::new())),
+                ("flashes", marshal_hash(vec![(key, SessionVal::str_utf8(msg))])),
+            ]),
+        );
     }
 
     /// `reset_session_saving_keys(*keys)`: fresh `session_id`, keeping only `keys`.
@@ -274,12 +316,46 @@ impl SessionHash {
         let plain = marshal::encode(&root);
         let iv = random_bytes::<16>();
         let sealed = key.seal(&plain, iv, now.max(0) as u32);
-        let escaped = rack_escape(&sealed);
-        HeaderValue::from_str(&format!(
-            "{COOKIE}={escaped}; path=/; HttpOnly; SameSite=Lax"
-        ))
-        .expect("valid set-cookie header")
+        HeaderValue::from_str(&crate::session::set_cookie(&sealed)).expect("valid set-cookie header")
     }
+}
+
+/// `flash[kind] = msg; redirect_to location` in a handler that has only
+/// the [`crate::ctx::Ctx`]: `redirect_to` keeps the loaded flash.
+/// `no_store`: the after_actions (`cache_buster`) run; a `before_action`
+/// that redirects halts the chain, leaving Rails' `no-cache`
+/// ([`crate::session_sync::Filters::Halted`]).
+pub(crate) fn flash_redirect(
+    ctx: &crate::ctx::Ctx,
+    location: &str,
+    kind: &str,
+    msg: &str,
+    no_store: bool,
+) -> Result<axum::response::Response, crate::api::Fallback> {
+    let mut res = with_flash(ctx, crate::routes::modules::redirect_302(location, no_store)?, kind, msg);
+    if !no_store {
+        res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    }
+    Ok(res)
+}
+
+/// `flash[kind] = msg` in a handler that answers `res`: a redirect keeps
+/// the flash this request loaded (`redirect_to` runs `flash.keep`), and
+/// anything else discards it, storing only `kind`. The cookie store writes
+/// only a changed session, so the same flash again writes no cookie.
+pub(crate) fn with_flash(ctx: &crate::ctx::Ctx, mut res: axum::response::Response, kind: &str, msg: &str) -> axum::response::Response {
+    let mut sess = SessionHash::from_ctx(ctx);
+    let before = sess.entries.clone();
+    if res.status().is_redirection() {
+        sess.flash_keep_set(kind, msg);
+    } else {
+        sess.flash_set(kind, msg);
+    }
+    if sess.entries != before {
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(&ctx.app.cookie_key, ctx.clock.now().timestamp()));
+    }
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    res
 }
 
 pub fn marshal_hash(entries: Vec<(&str, SessionVal)>) -> SessionVal {
@@ -333,8 +409,7 @@ pub fn marshal_str_array(items: &[String]) -> SessionVal {
 pub fn fresh_csrf_cookie() -> (csrf::Raw, HeaderValue) {
     let raw = csrf::fresh(random_bytes::<32>());
     let masked = csrf::mask(&raw, random_bytes::<32>());
-    let escaped = rack_escape(&masked);
-    let hdr = HeaderValue::from_str(&format!("_csrf_token={escaped}; path=/; SameSite=Lax"))
+    let hdr = HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked))
         .expect("valid csrf cookie");
     (raw, hdr)
 }

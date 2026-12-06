@@ -37,7 +37,7 @@ pub(super) async fn inline_view(State(app): State<AppState>, req: Request) -> Re
             return Err(Fallback("inline_view rescue page with session state"));
         }
         let html_format = accept.contains("text/html") || accept.starts_with("*/*");
-        let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("rescue page without a cookie key"))?;
+        let key = &req.ctx.app.cookie_key;
         let now_ts = req.ctx.clock.now().timestamp();
         let mut sess = match req.ctx.session {
             Some(_) => SessionHash::from_headers_with_expiry(key, &headers, now_ts, req.ctx.session_expire_after),

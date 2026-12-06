@@ -342,6 +342,11 @@ where
     };
     match outcome {
         Ok(res) => res,
+        // `InvalidAuthenticityToken` from the handler's own check: the `AUT` answer
+        Err(Fallback("CSRF token")) => match axum::body::to_bytes(body, 1 << 20).await {
+            Ok(bytes) => Box::pin(crate::page::error_pages::invalid_authenticity(app, parts, bytes)).await,
+            Err(_) => axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        },
         Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
     }
 }
@@ -368,12 +373,7 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
     if res.status().is_redirection() {
         return Ok(res);
     }
-    // the cookie carries the attributes test mode uses; force_ssl adds
-    // `Secure; SameSite=None` (config/initializers/session_store.rb)
-    if !app.test_mode {
-        return Err(Fallback("flash outside test mode"));
-    }
-    let key = app.cookie_key.as_ref().ok_or(Fallback("flash without a cookie key"))?;
+    let key = &app.cookie_key;
     let raw = parts
         .headers
         .get_all(axum::http::header::COOKIE)

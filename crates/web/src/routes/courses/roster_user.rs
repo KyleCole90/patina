@@ -560,12 +560,7 @@ async fn memberships(
 /// the session cookie (as `assignments#show` does it).
 fn redirect_with_flash(req: &Req, headers: &axum::http::HeaderMap, loc: &str, msg: &str) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("roster_user flash redirect outside test mode"));
-    }
-    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("roster_user flash redirect without cookie key"));
-    };
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);

@@ -128,10 +128,7 @@ fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Resp
     if req.params.get("canvas_login").is_some() || req.params.get("authentication_provider").is_some() {
         return Err(Fallback("login redirect params"));
     }
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("login redirect outside test mode"));
-    }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("login redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("login redirect with session state"));
     }
@@ -148,8 +145,8 @@ fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Resp
     let return_to = clean_return_to(&req.fullpath, &origin).ok_or(Fallback("login redirect return_to"))?;
     sess.set_str("return_to", &return_to);
     // `redirect_to` keeps the incoming flash
-    if warning && req.path != "/" && !sess.flash_keep_set("warning", "You must be logged in to access this page") {
-        return Err(Fallback("login redirect flash shape"));
+    if warning && req.path != "/" {
+        sess.flash_keep_set("warning", "You must be logged in to access this page");
     }
     let mut res = crate::redirect::found(&format!("{origin}/login"));
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));

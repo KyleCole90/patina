@@ -16,7 +16,7 @@ use crate::api::{Call, Encoding, Fallback};
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
 use crate::page::{self, Crumb, Page, Req, Shell};
 use crate::redirect::html_escape as h;
-use crate::routes::auth::session_cookie::SessionVal;
+use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
 
 pub(super) async fn html_show(
     State(app): State<AppState>,
@@ -97,18 +97,32 @@ async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::Heade
     let Req { mut ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     ctx.localized = true;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, &raw, &pick, &headers).await;
+    let view = load(&call, &raw, &pick).await;
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     match view {
         Err(f) if f.0 == Fallback::NOT_FOUND.0 && !matches!(pick, Pick::First) => {
             super::not_found_after_rce(&req, &headers, matches!(pick, Pick::Entry(..) | Pick::EntryId(_))).await
         }
-        view => render(&req, view?).await,
+        Ok(Err(missing)) => Ok(missing),
+        view => render(&req, view?.expect("a view")).await,
     }
 }
 
-async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderMap) -> Result<View, Fallback> {
+/// `flash[:notice] = t(key, "Couldn't find that page")` and a redirect to
+/// the eportfolio, with the session `params[:verifier]` may have changed.
+async fn missing_page(call: &Call, mut sess: SessionHash, ep_id: i64, key: &str) -> Result<Response, Fallback> {
+    let locale = crate::api::locale::infer(&call.ctx, crate::api::locale::Context::None).await?;
+    let msg = crate::i18n::t(&locale, key, "Couldn't find that page", &[]);
+    sess.flash_keep_set("notice", &msg);
+    let mut res = crate::routes::modules::redirect_302(&format!("{}/eportfolios/{ep_id}", call.origin), true)?;
+    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(&call.ctx.app.cookie_key, call.ctx.clock.now().timestamp()));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(res)
+}
+
+/// The view, or the missing page's redirect.
+async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Response>, Fallback> {
     let mut e = Env::new(call, false, false).await?;
     if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
         return Err(Fallback("eportfolio deprecation notice flag"));
@@ -122,24 +136,15 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
         return Err(Fallback::NOT_FOUND);
     };
     // `session[:eportfolio_ids]`, which the read right checks
-    let mut session = super::session_eportfolio_ids(call, headers)?;
+    let (mut sess, mut ids) = super::session_eportfolio_ids(call)?;
     let verified = call.params.get("verifier").is_some() && call.params.get("verifier") == ep.uuid.as_deref();
-    let session_cookie = if verified {
+    if verified {
         // `session[:eportfolio_ids] << @portfolio.id`, a fresh `permissions_key`
-        let (sess, ids) = session.as_mut().ok_or(Fallback("verifier writes session"))?;
-        if !call.ctx.app.test_mode {
-            return Err(Fallback("verifier writes session"));
-        }
         ids.push(ep.id);
         sess.set("eportfolio_ids", SessionVal::Array(ids.iter().map(|&i| SessionVal::Int(i)).collect()));
         sess.set_str("permissions_key", &crate::file_store::generate_uuid_v4_like());
-        sess.delete("flash");
-        let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("verifier writes session"))?;
-        Some(sess.to_set_cookie(key, call.ctx.clock.now().timestamp()))
-    } else {
-        None
-    };
-    e.session_ep_ids = session.map(|(_, ids)| ids);
+    }
+    e.session_ep_ids = Some(ids);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         return Err(Fallback("eportfolio unauthorized HTML"));
@@ -188,24 +193,39 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
     let by_slug = |slug: &str| {
         let hits: Vec<_> = structure.iter().filter(|(c, _)| c.slug.as_deref() == Some(slug)).collect();
         match hits.as_slice() {
-            [one] => Ok(*one),
-            [] => Err(Fallback("eportfolio named category missing")),
+            [one] => Ok(Some(*one)),
+            [] => Ok(None),
             _ => Err(Fallback("eportfolio named category slug ties")),
         }
     };
+    // `eportfolio_categories#show` rescues its `RecordNotFound`, and
+    // `eportfolio_entries#show` checks for the page, with this redirect
+    let cat_missing = "eportfolio_categories.errors.missing_page";
+    let entry_missing = "eportfolio_entries.notices.missing_page";
     let (cat, page) = match pick {
         Pick::First => {
             let (cat, entries) = structure.first().ok_or(Fallback("eportfolio without a category"))?;
             (cat, entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?)
         }
         Pick::Category(slug) => {
-            let (cat, entries) = by_slug(slug)?;
-            (cat, entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?)
+            let Some((cat, entries)) = by_slug(slug)? else {
+                return missing_page(call, sess, ep.id, cat_missing).await.map(Err);
+            };
+            let Some(page) = entries.first().cloned() else {
+                return missing_page(call, sess, ep.id, cat_missing).await.map(Err);
+            };
+            (cat, page)
         }
         Pick::Entry(cslug, eslug) => {
-            let (cat, entries) = by_slug(cslug)?;
+            let Some((cat, entries)) = by_slug(cslug)? else {
+                return missing_page(call, sess, ep.id, entry_missing).await.map(Err);
+            };
             let hits: Vec<_> = entries.iter().filter(|e| e.slug.as_deref() == Some(eslug.as_str())).collect();
-            let [one] = hits.as_slice() else { return Err(Fallback("eportfolio named page missing or ambiguous")) };
+            let one = match hits.as_slice() {
+                [one] => one,
+                [] => return missing_page(call, sess, ep.id, entry_missing).await.map(Err),
+                _ => return Err(Fallback("eportfolio named page ambiguous")),
+            };
             // its content renders with the legacy math handling
             if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
                 return Err(Fallback("eportfolio named page legacy math content"));
@@ -275,7 +295,12 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
         return Err(Fallback("eportfolio page comments created_at ties"));
     }
     let entry_count = store::list_entries_for_eportfolio(e.pool, ep.id).await?.len();
-    Ok(View {
+    // the page renders the loaded flash, which then goes
+    let session_cookie = verified.then(|| {
+        sess.delete("flash");
+        sess.to_set_cookie(&call.ctx.app.cookie_key, call.ctx.clock.now().timestamp())
+    });
+    Ok(Ok(View {
         cat_id: cat.id,
         cat_name: cat.name.clone().unwrap_or_default(),
         cat_slug: cat.slug.clone().filter(|s| !s.is_empty()),
@@ -295,7 +320,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
         now: call.ctx.clock.now_naive(),
         session_cookie,
         ep,
-    })
+    }))
 }
 
 /// The editing templates' file list, `file_uuid_*` divs and submission list.

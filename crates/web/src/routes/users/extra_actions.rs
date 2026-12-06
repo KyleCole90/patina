@@ -392,12 +392,7 @@ async fn masquerade_action(
 
     // `before_action :require_password_session`
     let now_ts = call.ctx.clock.now().timestamp();
-    let mut sh = call
-        .ctx
-        .app
-        .cookie_key
-        .as_ref()
-        .map(|key| SessionHash::from_headers(key, headers, now_ts));
+    let mut sh = Some(SessionHash::from_headers(&call.ctx.app.cookie_key, headers, now_ts));
     if let Some(ref s) = sh
         && matches!(
             s.get("used_remember_me_token"),
@@ -430,9 +425,7 @@ async fn masquerade_action(
 
     let stop_acting = call.params.get("stop_acting_as_user") == Some("true");
     if is_post || stop_acting {
-        let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-            return Err(Fallback("session without a cookie key"));
-        };
+        let key = &call.ctx.app.cookie_key;
         let sh = sh.get_or_insert_with(|| SessionHash::from_headers(key, headers, now_ts));
         if login.real.as_ref().is_some_and(|r| r.user.id == target_id) {
             sh.delete("become_user_id");
@@ -791,9 +784,7 @@ pub(crate) async fn become_user_redirect(call: &Call, headers: &HeaderMap, path:
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(None);
     }
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("session without a cookie key"));
-    };
+    let key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sh = SessionHash::from_headers(key, headers, now_ts);
     // `session[:become_user_id].to_i`

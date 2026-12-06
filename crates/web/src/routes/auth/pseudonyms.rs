@@ -262,7 +262,8 @@ pub async fn create_web(
             return Err(Fallback("pseudonyms#create HTML format"));
         }
         // `flash[:notice] = ...` would merge into a flash already in the session.
-        if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+        {
+        let key = &call.ctx.app.cookie_key;
             let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
                 key,
                 &headers,
@@ -1584,7 +1585,8 @@ async fn update_web_inner(
         if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
             return Err(Fallback("pseudonyms#update non-session"));
         }
-        if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+        {
+        let key = &call.ctx.app.cookie_key;
             let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
                 key,
                 &headers,

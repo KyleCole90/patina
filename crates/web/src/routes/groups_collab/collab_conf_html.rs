@@ -427,7 +427,7 @@ pub(crate) async fn render_collaborations_index(
         let default = "Collaborations have not been enabled for this Canvas site";
         let msg = crate::i18n::t(&shell.locale, "collaborations.errors.not_enabled", default, &[]);
         let location = format!("{}{}", req.base_url(), info.path_prefix);
-        let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+        let key = &req.ctx.app.cookie_key;
         let now = req.ctx.clock.now().timestamp();
         return super::before::flash_redirect_with(key, now, &info.headers, &location, "error", &msg, false);
     }

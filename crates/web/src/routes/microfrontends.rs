@@ -46,9 +46,6 @@ async fn enabled(call: &Call) -> Result<(), Fallback> {
     if v.as_deref() != Some("true") {
         return Err(Fallback("microfrontends override disabled"));
     }
-    if !call.ctx.app.test_mode {
-        return Err(Fallback("session cookie outside test mode"));
-    }
     Ok(())
 }
 
@@ -124,7 +121,7 @@ async fn destroy_action(call: Call, headers: HeaderMap, delete: bool) -> Outcome
 /// A flash would be rewritten by `redirect_to`'s `flash.keep`, so it stays with Rails.
 /// Also returns the entries as the request sent them (`None` for a new session).
 async fn load(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, Option<Vec<(SessionVal, SessionVal)>>), Fallback> {
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
     let mut session = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
     if session.get("flash").is_some() {
@@ -147,7 +144,7 @@ async fn load(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, Option<V
 /// `log_session_id` and the `_csrf_token` every response carries. The store
 /// writes no session cookie when the hash is unchanged (`session_changed?`).
 fn respond(call: &Call, mut session: SessionHash, before: Option<Vec<(SessionVal, SessionVal)>>, to: &str) -> Outcome {
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
     let sid = session.ensure_session_id();
     let mut res = crate::redirect::found(to);
@@ -155,10 +152,9 @@ fn respond(call: &Call, mut session: SessionHash, before: Option<Vec<(SessionVal
     if before.as_ref() != Some(&session.entries) {
         h.append(header::SET_COOKIE, session.to_set_cookie(key, now));
     }
-    let log = HeaderValue::from_str(&format!("log_session_id={sid}; path=/; httponly")).map_err(|_| Fallback("session cookie"))?;
+    let log = HeaderValue::from_str(&crate::session::log_session_id_cookie(&sid)).map_err(|_| Fallback("session cookie"))?;
     h.append(header::SET_COOKIE, log);
     let masked = canvas_core::csrf::mask(&call.ctx.csrf.token, random_bytes::<{ canvas_core::csrf::TOKEN_LEN }>());
-    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
-    h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("csrf cookie"))?);
+    h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("csrf cookie"))?);
     Ok(res)
 }

@@ -714,7 +714,7 @@ pub(super) async fn quizzes_show_inner(
         return Err(Fallback("quizzes#show preview param without preview rights"));
     }
     let submission = if preview {
-        let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("quizzes#show preview without a cookie key"))?;
+        let key = &req.ctx.app.cookie_key;
         let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(key, &headers, req.ctx.clock.now().timestamp());
         let Some(code) = super::common::temporary_user_code(&sess) else {
             return Err(Fallback("quizzes#show preview without a temporary user code"));
@@ -2868,9 +2868,7 @@ pub(super) fn redirect_with_flash(
     msg: &str,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("quizzes#show not visible to user"));
-    };
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);

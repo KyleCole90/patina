@@ -44,7 +44,7 @@ async fn submission_page(
 ) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, &ep, &entry, &sub, &headers, &path).await;
+    let view = load(&call, &ep, &entry, &sub, &path).await;
     let Call { ctx, params, .. } = call;
     let mut req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     req.ctx.localized = true;
@@ -59,7 +59,6 @@ async fn load(
     raw_ep: &str,
     raw_entry: &str,
     raw_sub: &str,
-    headers: &axum::http::HeaderMap,
     path: &str,
 ) -> Result<View, Fallback> {
     // Rails redirects a logged-out request to the login page, even for a public portfolio
@@ -72,7 +71,7 @@ async fn load(
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    e.session_ep_ids = super::session_eportfolio_ids(call, headers)?.map(|(_, ids)| ids);
+    e.session_ep_ids = Some(super::session_eportfolio_ids(call)?.1);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         return Err(Fallback("eportfolio unauthorized HTML"));

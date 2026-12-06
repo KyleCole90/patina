@@ -22,7 +22,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 use super::{
     ContextObj, GRANULAR_MANAGE_COURSE_CONTENT, Outcome, api_prologue, check_context_english,
     course_tab_hidden, feature_enabled, find_course, find_group, is_token_request, local_id,
-    paginate_slice, params_array, proxy_with_reason, strip_ext, viewer_id,
+    paginate_slice, params_array, strip_ext, viewer_id,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -83,7 +83,7 @@ async fn course_potential_collaborators_action(
     let ctx = ContextObj::Course(course.clone());
     check_context_english(&call, &ctx).await?;
     if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
-        return Err(Fallback("collaborations not configured redirect"));
+        return super::before::collaborations_not_configured(&call, &format!("/courses/{}", course.id)).await;
     }
     if let Some(res) = reject_student_view(&call).await? {
         return Ok(res);
@@ -177,7 +177,7 @@ async fn group_potential_collaborators_action(
         Err(res) => return Ok(res),
     };
     if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
-        return Err(Fallback("collaborations not configured redirect"));
+        return super::before::collaborations_not_configured(&call, &format!("/groups/{}", group.id)).await;
     }
     if let Some(res) = reject_student_view(&call).await? {
         return Ok(res);
@@ -316,7 +316,7 @@ async fn collaborations_api_index(
             let ctx = ContextObj::Course(course.clone());
             check_context_english(&call, &ctx).await?;
             if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
-                return Err(Fallback("collaborations not configured redirect"));
+                return super::before::collaborations_not_configured(&call, &format!("/courses/{}", course.id)).await;
             }
             if let Some(res) = reject_student_view(&call).await? {
                 return Ok(res);
@@ -358,7 +358,7 @@ async fn collaborations_api_index(
                 Err(res) => return Ok(res),
             };
             if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
-                return Err(Fallback("collaborations not configured redirect"));
+                return super::before::collaborations_not_configured(&call, &format!("/groups/{}", group.id)).await;
             }
             if let Some(res) = reject_student_view(&call).await? {
                 return Ok(res);
@@ -552,7 +552,8 @@ async fn collaboration_members_action(
         _ => return Err(Fallback("collaboration unknown context")),
     };
     if !check_collaborations_configured(&call, &collab.context_type, collab.context_id, account_id).await? {
-        return Err(Fallback("collaborations not configured redirect"));
+        let path = format!("/{}s/{}", collab.context_type.to_ascii_lowercase(), collab.context_id);
+        return super::before::collaborations_not_configured(&call, &path).await;
     }
     if let Some(res) = reject_student_view(&call).await? {
         return Ok(res);
@@ -679,9 +680,6 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
         .iter()
         .filter_map(|p| plugin_conference_type_name(&p.name).map(str::to_string))
         .collect();
-    if enabled_types.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
-    }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let lti_placement = feature_enabled(
         &call,
@@ -692,6 +690,9 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     if lti_placement {
         return Err(Fallback("conference_selection_lti_placement enabled"));
     }
+    if !plugins.is_empty() && enabled_types.is_empty() {
+        return Err(Fallback("conference plugins without a known type"));
+    }
 
     let (ctx_type, ctx_id, root_account_id, ctx_name, base_path, can_manage_content) = match ctx_in {
         ConfContext::Course(raw) => {
@@ -699,6 +700,9 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
                 Ok(c) => c,
                 Err(res) => return Ok(res),
             };
+            if plugins.is_empty() {
+                return super::before::conferences_not_configured(&call, &format!("/courses/{}", course.id)).await;
+            }
             if let Some(res) = reject_student_view(&call).await? {
                 return Ok(res);
             }
@@ -733,6 +737,9 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
                 Ok(g) => g,
                 Err(res) => return Ok(res),
             };
+            if plugins.is_empty() {
+                return super::before::conferences_not_configured(&call, &format!("/groups/{}", group.id)).await;
+            }
             if let Some(res) = reject_student_view(&call).await? {
                 return Ok(res);
             }
@@ -1015,15 +1022,15 @@ pub async fn recording_ready(
         };
         // `require_config`
         let plugins = gdb::enabled_conference_plugins(pool).await?;
-        if plugins.is_empty() {
-            return Err(Fallback("conferences require_config redirect"));
-        }
-        if plugins.iter().any(|p| p.name == "big_blue_button") {
-            return Err(Fallback("conference recording_ready plugin JWT"));
-        }
         let site_admin = crate::site_admin::id(&call.ctx).await?;
         if feature_enabled(&call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
             return Err(Fallback("conference_selection_lti_placement enabled"));
+        }
+        if plugins.is_empty() {
+            return super::before::conferences_not_configured(&call, &format!("/courses/{}", course.id)).await;
+        }
+        if plugins.iter().any(|p| p.name == "big_blue_button") {
+            return Err(Fallback("conference recording_ready plugin JWT"));
         }
         // `get_conference`
         let id = local_id(&conf_id)?;

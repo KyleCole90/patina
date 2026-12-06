@@ -918,8 +918,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let csp_header = csp_header.unwrap_or_default();
     set(h, "content-security-policy", &format!("{csp_header}frame-ancestors 'self' {};", shell.default_host));
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());
-    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
-    h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).expect("cookie"));
+    h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("cookie"));
     Ok(res)
 }
 

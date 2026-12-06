@@ -109,9 +109,7 @@ fn redirect_with_flash(
     target: &str,
     flashes: &[(&str, &str)],
 ) -> Result<Response, Fallback> {
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("quiz submit flash without cookie key"));
-    };
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
     let vals = flashes
         .iter()
@@ -161,9 +159,7 @@ async fn create_action(
         // `require_quiz`; the controller sets no tab
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     };
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("quiz submit flash without cookie key"));
-    };
+    let key = &call.ctx.app.cookie_key;
     let mut sess = SessionHash::from_headers(key, &headers, call.ctx.clock.now().timestamp());
     if sess.get("lockdown_browser_popup").is_some() {
         return Err(Fallback("quiz submit lockdown browser popup"));

@@ -320,14 +320,12 @@ async fn web_show(
         return show_html::html_show(State(app), Path(params), req).await;
     }
     let xhr = is_xhr(&req);
-    let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
         let mut e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
-        e.session_ep_ids = session_eportfolio_ids(&call, &headers)?.map(|(_, ids)| ids);
-        web_show_action(&e, params).await.map(|r| e.finish(r))
+        web_show_action(&mut e, params).await.map(|r| e.finish(r))
     })
     .await
 }
@@ -452,11 +450,11 @@ async fn cat_show(
         if call.ctx.login.is_none() {
             return Ok(web_unauthenticated(&call));
         }
-        let e = Env::new(&call, false, xhr).await?;
+        let mut e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
-        cat_show_action(&e, params).await.map(|r| e.finish(r))
+        cat_show_action(&mut e, params).await.map(|r| e.finish(r))
     })
     .await
 }
@@ -735,18 +733,10 @@ async fn not_found_after_rce(
     crate::page::error_pages::render_not_found(req, Some(&shell), headers, nf).await
 }
 
-/// The session and its `eportfolio_ids` (Integers), or `None` without a
-/// cookie key to read it with.
-fn session_eportfolio_ids(
-    call: &Call,
-    headers: &axum::http::HeaderMap,
-) -> Result<Option<(crate::routes::auth::session_cookie::SessionHash, Vec<i64>)>, Fallback> {
+/// The session and its `eportfolio_ids` (Integers).
+fn session_eportfolio_ids(call: &Call) -> Result<(crate::routes::auth::session_cookie::SessionHash, Vec<i64>), Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Ok(None);
-    };
-    let now = call.ctx.clock.now().timestamp();
-    let sess = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
+    let sess = SessionHash::from_ctx(&call.ctx);
     let ids = match sess.get("eportfolio_ids") {
         None | Some(SessionVal::Nil) => vec![],
         Some(SessionVal::Array(a)) => {
@@ -757,7 +747,36 @@ fn session_eportfolio_ids(
         }
         Some(_) => return Err(Fallback("session eportfolio_ids")),
     };
-    Ok(Some((sess, ids)))
+    Ok((sess, ids))
+}
+
+/// `session[:eportfolio_ids] << @portfolio.id` and a fresh
+/// `permissions_key` when `params[:verifier]` is the portfolio's uuid, so
+/// the read right sees it: the changed session, which the response stores
+/// whatever it renders.
+fn verify_session(
+    e: &mut Env<'_>,
+    ep: &EportfolioRow,
+) -> Result<Option<crate::routes::auth::session_cookie::SessionHash>, Fallback> {
+    use crate::routes::auth::session_cookie::SessionVal;
+    let (mut sess, mut ids) = session_eportfolio_ids(e.call)?;
+    let verified = e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref();
+    if verified {
+        ids.push(ep.id);
+        sess.set("eportfolio_ids", SessionVal::Array(ids.iter().map(|&i| SessionVal::Int(i)).collect()));
+        sess.set_str("permissions_key", &crate::file_store::generate_uuid_v4_like());
+    }
+    e.session_ep_ids = Some(ids);
+    Ok(verified.then_some(sess))
+}
+
+/// `res` with the session [`verify_session`] changed.
+fn with_session(e: &Env<'_>, sess: Option<crate::routes::auth::session_cookie::SessionHash>, mut res: Response) -> Response {
+    if let Some(mut sess) = sess {
+        let now = e.call.ctx.clock.now().timestamp();
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(&e.call.ctx.app.cookie_key, now));
+    }
+    res
 }
 
 // --- Shared environment & policy evaluation ---
@@ -1222,17 +1241,16 @@ async fn api_restore_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
 
 // --- Web EportfoliosController JSON actions ---
 
-async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn web_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref() {
-        return Err(Fallback("verifier writes session"));
-    }
+    let sess = verify_session(e, &ep)?;
+    let e = &*e;
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Ok(e.unauthorized());
+        return Ok(with_session(e, sess, e.unauthorized()));
     }
     e.ensure_defaults(&ep).await?;
     let ep = store::find_active_eportfolio(e.pool, ep.id)
@@ -1245,6 +1263,7 @@ async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
                 if me == ep.user_id {
                     Some(format!("{}/about/{}", e.call.origin, ep.user_id))
                 } else {
+                    // write-safety: `ensure_defaults` writes what Rails' rerun finds
                     return Err(Fallback("address_book known_user check"));
                 }
             } else if me == ep.user_id {
@@ -1263,7 +1282,7 @@ async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
             owner_url.map_or(Value::Null, Value::String),
         );
     }
-    Ok(e.call.json(val))
+    Ok(with_session(e, sess, e.call.json(val)))
 }
 
 async fn web_create_action(e: &Env<'_>) -> Outcome {
@@ -1378,12 +1397,10 @@ async fn web_destroy_html(e: &Env<'_>, params: Vec<(String, String)>, headers: &
         return Err(Fallback("eportfolio unauthorized HTML"));
     }
     let me = e.me().ok_or(Fallback("eportfolio HTML form"))?;
-    let key = e.call.ctx.app.cookie_key.as_ref().filter(|_| e.call.ctx.app.test_mode).ok_or(Fallback("eportfolio HTML flash"))?;
+    let key = &e.call.ctx.app.cookie_key;
     let now_ts = e.call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, headers, now_ts, e.call.ctx.session_expire_after);
-    if !sess.flash_keep_set("notice", "ePortfolio successfully deleted") {
-        return Err(Fallback("eportfolio HTML flash"));
-    }
+    sess.flash_keep_set("notice", "ePortfolio successfully deleted");
     store::soft_delete_eportfolio(e.pool, ep.id, e.now()).await?;
     let mut res = crate::redirect::found(&format!("{}/about/{me}", e.call.origin));
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
@@ -1503,21 +1520,31 @@ async fn cat_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
     Ok(e.call.json(Value::Array(items)))
 }
 
-async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+async fn cat_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
         return Err(Fallback::NOT_FOUND);
     };
-    if e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref() {
-        return Err(Fallback("verifier writes session"));
-    }
+    let sess = verify_session(e, &ep)?;
+    let e = &*e;
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Ok(e.unauthorized());
+        return Ok(with_session(e, sess, e.unauthorized()));
     }
+    // `rescue ActiveRecord::RecordNotFound`: `flash[:notice]` and a
+    // redirect to the portfolio
+    let ep_id = ep.id;
+    let missing = |sess: Option<crate::routes::auth::session_cookie::SessionHash>| async move {
+        let mut sess = sess.unwrap_or_else(|| crate::routes::auth::session_cookie::SessionHash::from_ctx(&e.call.ctx));
+        let locale = crate::api::locale::infer(&e.call.ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t(&locale, "eportfolio_categories.errors.missing_page", "Couldn't find that page", &[]);
+        sess.flash_keep_set("notice", &msg);
+        let res = crate::routes::modules::redirect_302(&format!("{}/eportfolios/{ep_id}", e.call.origin), false)?;
+        Ok::<_, Fallback>(with_session(e, Some(sess), res))
+    };
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
-        return Err(Fallback("category missing redirect"));
+        return missing(sess).await;
     };
     let entries = store::list_entries_for_category(e.pool, cat.id).await?;
     if entries.is_empty() {
@@ -1541,11 +1568,16 @@ async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
             .await?;
             store::touch_eportfolio(e.pool, ep.id, now).await?;
         } else {
-            // write-safety: the write is in the other branch
-            return Err(Fallback("category missing page redirect"));
+            return missing(sess).await;
         }
     }
-    Ok(e.call.json(eportfolio_category_api_json(&cat)))
+    // `eportfolio_page_attributes`: `Folder.unfiled_folder(@current_user)`
+    if let Some(l) = &e.call.ctx.login {
+        canvas_db::files_store::get_or_create_unfiled_folder(e.pool, "User", l.user.id, 0, e.now())
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    Ok(with_session(e, sess, e.call.json(eportfolio_category_api_json(&cat))))
 }
 
 async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {

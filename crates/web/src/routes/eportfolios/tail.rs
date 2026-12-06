@@ -242,9 +242,8 @@ pub(super) async fn entry_attachment(
     req: Request,
 ) -> Response {
     let xhr = is_xhr(&req);
-    let headers = req.headers().clone();
     api::serve(app, req, move |call| {
-        entry_attachment_action(call, eportfolio_id, entry_id, attachment_uuid, xhr, headers)
+        entry_attachment_action(call, eportfolio_id, entry_id, attachment_uuid, xhr)
     })
     .await
 }
@@ -255,7 +254,6 @@ async fn entry_attachment_action(
     raw_entry: String,
     att_uuid: String,
     xhr: bool,
-    headers: axum::http::HeaderMap,
 ) -> Outcome {
     let mut e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(&raw_ep)?;
@@ -263,8 +261,7 @@ async fn entry_attachment_action(
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
         return Err(Fallback("eportfolio_entries#attachment not found"));
     };
-    let session = super::session_eportfolio_ids(&call, &headers)?;
-    e.session_ep_ids = session.map(|(_, ids)| ids);
+    e.session_ep_ids = Some(super::session_eportfolio_ids(&call)?.1);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         return Err(Fallback("eportfolio_entries#attachment unauthorized"));

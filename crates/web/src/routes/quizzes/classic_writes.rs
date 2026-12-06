@@ -1405,7 +1405,8 @@ pub async fn classic_quizzes_put_item(
 fn update_failed_json(call: &Call, headers: &axum::http::HeaderMap, body: Value, is_xhr: bool) -> Response {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
     let mut res = add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, body), is_xhr);
-    if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+    {
+        let key = &call.ctx.app.cookie_key;
         let now = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers(key, headers, now);
         sess.set(

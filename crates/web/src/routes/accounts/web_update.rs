@@ -1552,7 +1552,8 @@ async fn web_update_action(
 
 fn redirect_with_flash_error(call: &Call, headers: &HeaderMap, target: &str) -> Response {
     let mut res = crate::redirect::found(target);
-    if let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() {
+    {
+        let cookie_key = &call.ctx.app.cookie_key;
         let now_ts = call.ctx.clock.now().timestamp();
         let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
             cookie_key, headers, now_ts,

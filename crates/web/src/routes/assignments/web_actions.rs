@@ -1252,7 +1252,8 @@ pub(super) fn ar_row_as_json(raw: &str) -> Result<serde_json::Map<String, Value>
 /// `flash[:notice] = msg`: the session cookie carries it to the next page.
 fn with_flash_notice(call: &Call, headers: &axum::http::HeaderMap, mut res: Response, msg: &str) -> Response {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+    {
+        let key = &call.ctx.app.cookie_key;
         let now = call.ctx.clock.now().timestamp();
         let mut sess = SessionHash::from_headers(key, headers, now);
         sess.set(

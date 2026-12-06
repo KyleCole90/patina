@@ -9,7 +9,7 @@ use axum::response::Response;
 use crate::api::Fallback;
 use crate::page::Req;
 use crate::routes::auth::login_redirect;
-use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+use crate::routes::auth::session_cookie::SessionHash;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -83,7 +83,7 @@ pub(crate) async fn conferences_require_config(
     let location = format!("{}{ctx_path}", req.base_url());
     let default = "Web conferencing has not been enabled for this Canvas site";
     let msg = crate::i18n::t(locale, "conferences.disabled_error", default, &[]);
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     flash_redirect_with(key, req.ctx.clock.now().timestamp(), headers, &location, "error", &msg, false).map(Some)
 }
 
@@ -95,7 +95,7 @@ pub(crate) fn flash_redirect(
     kind: &str,
     message: &str,
 ) -> Result<Response, Fallback> {
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     flash_redirect_with(key, req.ctx.clock.now().timestamp(), headers, location, kind, message, true)
 }
 
@@ -112,15 +112,57 @@ pub(crate) fn flash_redirect_with(
     no_store: bool,
 ) -> Result<Response, Fallback> {
     let mut sess = SessionHash::from_headers(key, headers, now);
-    let msg = SessionVal::Str(message.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
-    sess.set(
-        "flash",
-        marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![(kind, msg)]))]),
-    );
+    // `redirect_to` runs `flash.keep`
+    sess.flash_keep_set(kind, message);
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(location, no_store)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    if !no_store {
+        res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    }
     Ok(res)
+}
+
+/// `require_collaborations_configured` or `require_config` refusing a
+/// request that has no page [`Req`]: `flash[:error] = t(key)` in the
+/// request's locale (the context's, then the user's, and so on), and a
+/// redirect to the context (`named_context_url(@context, :context_url)`;
+/// `ctx_path` as `/courses/1`). The `before_action` halts the chain, so the
+/// `cache_buster` after action never runs.
+pub(crate) async fn context_error_redirect(
+    call: &crate::api::Call,
+    ctx_path: &str,
+    key: &str,
+    default: &str,
+) -> Result<Response, Fallback> {
+    use crate::api::locale::{Context, infer};
+    let locale = match crate::page::locale::context_rows(&call.ctx, ctx_path).await? {
+        (Some((l, a)), _) => infer(&call.ctx, Context::Course(l.as_deref(), a)).await?,
+        (None, Some(a)) => infer(&call.ctx, Context::Account(a)).await?,
+        (None, None) => infer(&call.ctx, Context::None).await?,
+    };
+    let msg = crate::i18n::t(&locale, key, default, &[]);
+    let mut sess = SessionHash::from_ctx(&call.ctx);
+    sess.flash_keep_set("error", &msg);
+    let now = call.ctx.clock.now().timestamp();
+    let mut res = crate::routes::modules::redirect_302(&format!("{}{ctx_path}", call.origin), false)?;
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(&call.ctx.app.cookie_key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    Ok(res)
+}
+
+/// [`context_error_redirect`] for `require_collaborations_configured`.
+pub(crate) async fn collaborations_not_configured(call: &crate::api::Call, ctx_path: &str) -> Result<Response, Fallback> {
+    let default = "Collaborations have not been enabled for this Canvas site";
+    context_error_redirect(call, ctx_path, "collaborations.errors.not_enabled", default).await
+}
+
+/// [`context_error_redirect`] for `ConferencesController#require_config`.
+pub(crate) async fn conferences_not_configured(call: &crate::api::Call, ctx_path: &str) -> Result<Response, Fallback> {
+    let default = "Web conferencing has not been enabled for this Canvas site";
+    context_error_redirect(call, ctx_path, "conferences.disabled_error", default).await
 }
 
 /// A `find` inside the context raising `RecordNotFound` (`get_conference`,

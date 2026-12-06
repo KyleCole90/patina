@@ -266,7 +266,7 @@ fn rights(r: [bool; 5]) -> Rights {
 /// `require_config` and `reject_student_view_student`, plus the LTI conference placement
 /// the port doesn't model.
 /// `require_config` and `reject_student_view_student` (the JSON 401).
-async fn prologue(call: &Call) -> Result<Result<Vec<String>, Response>, Fallback> {
+async fn prologue(call: &Call, ctx_path: &str) -> Result<Result<Vec<String>, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(call).expect("require_user");
     let plugins: Vec<String> = gdb::enabled_conference_plugins(pool)
@@ -274,14 +274,14 @@ async fn prologue(call: &Call) -> Result<Result<Vec<String>, Response>, Fallback
         .into_iter()
         .map(|p| p.name)
         .collect();
-    if plugins.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
-    }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     if super::feature_enabled(call, canvas_db::feature_flags::ContextRef::Account(site_admin), "conference_selection_lti_placement")
         .await?
     {
         return Err(Fallback("conference_selection_lti_placement enabled"));
+    }
+    if plugins.is_empty() {
+        return super::before::conferences_not_configured(call, ctx_path).await.map(Err);
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
         return Ok(Err(crate::routes::modules::web_unauthorized(call, true)?));
@@ -314,7 +314,11 @@ async fn create_action(
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let (ctx, r) = load_ctx(&call, kind, &raw_ctx).await?;
-    let plugins = match prologue(&call).await? {
+    let ctx_path = match ctx.kind {
+        Kind::Course => format!("/courses/{}", ctx.id),
+        Kind::Group => format!("/groups/{}", ctx.id),
+    };
+    let plugins = match prologue(&call, &ctx_path).await? {
         Ok(p) => p,
         Err(res) => return Ok(res),
     };

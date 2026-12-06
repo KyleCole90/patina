@@ -983,9 +983,7 @@ fn empty_module_redirect(
     name: &str,
 ) -> Outcome {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("module_redirect empty module flash"));
-    };
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     let msg = format!("There are no items in the module \"{name}\"");

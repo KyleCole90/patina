@@ -69,9 +69,7 @@ fn unreadable_redirect(
     announcement: bool,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("discussion_topics#show unauthorized redirect"));
-    };
+    let key = &req.ctx.app.cookie_key;
     let (msg, list) = if announcement {
         ("You do not have access to the requested announcement.", "announcements")
     } else {

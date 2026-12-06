@@ -1538,9 +1538,7 @@ pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow, csrf
     let uuid_attr = html_escape_attr(uuid);
     // `form_tag` adds the token while forgery protection is on
     let token = if csrf.protect {
-        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
-        let t = canvas_core::csrf::mask(&csrf.token, pad);
+        let t = crate::session::masked_csrf_token(&csrf.token);
         format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, html_escape_attr(&t))
     } else {
         String::new()

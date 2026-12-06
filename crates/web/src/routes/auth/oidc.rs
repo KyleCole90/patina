@@ -227,9 +227,7 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String, 
     if header(&parts.headers, "user-agent").is_some_and(|ua| ua.contains("ms-office") || ua.contains("Microsoft Office")) {
         return Err(Fallback("oidc ms office"));
     }
-    let Some(key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let key = &ctx.app.cookie_key;
     if ctx.voided_session {
         return Err(Fallback("oidc voided session"));
     }
@@ -343,12 +341,8 @@ fn rails_redirect(ctx: &Ctx, url: &str, session_cookie: HeaderValue) -> Outcome 
 /// The flash redirect every `validate_request` failure and the rescue answer
 /// with: `flash[:delegated_message]` and a redirect to `/login`.
 fn flash_redirect(ctx: &Ctx, mut sess: SessionHash, origin: &str, msg: &str) -> Outcome {
-    let Some(key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
-    if !sess.flash_keep_set("delegated_message", msg) {
-        return Err(Fallback("oidc stored flash shape"));
-    }
+    let key = &ctx.app.cookie_key;
+    sess.flash_keep_set("delegated_message", msg);
     rails_redirect(ctx, &format!("{origin}/login"), sess.to_set_cookie(key, ctx.clock.now().timestamp()))
 }
 
@@ -424,9 +418,7 @@ async fn connect_failure(ep: &TokenEndpoint) -> Option<String> {
 
 pub async fn callback_action(ctx: Ctx, parts: Parts, params: Params, origin: String) -> Outcome {
     forbid_on_files_domain(&parts)?;
-    let Some(key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let key = &ctx.app.cookie_key;
     if ctx.voided_session {
         return Err(Fallback("oidc voided session"));
     }

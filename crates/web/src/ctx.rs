@@ -57,6 +57,11 @@ pub struct Ctx {
     pub voided_session: bool,
     /// `request.headers["Accept-Language"]`, for `infer_locale`.
     pub accept_language: Option<String>,
+    /// The raw `_normandy_session` cookie, for handlers that rewrite the
+    /// whole session ([`crate::routes::auth::session_cookie::SessionHash::from_ctx`]).
+    pub session_cookie: Option<String>,
+    /// The request's `RequestContext`: the session id `log_session_id` sends.
+    pub(crate) request_context: Option<crate::request_context::RequestContext>,
 }
 
 /// The request's clock. Real outside test mode.
@@ -288,14 +293,10 @@ impl Ctx {
             let row = canvas_db::settings::plugin_setting(pool, "sessions").await?;
             session::expire_after_from_plugin(row)
         } else {
-            session::EXPIRE_AFTER_SECS
+            session::expire_after()
         };
-        let mut session = match (&app.cookie_key, raw_session_cookie) {
-            (Some(key), Some(raw)) => {
-                session::read_with_expiry(key, raw, clock.now().timestamp(), session_expire_after)
-            }
-            _ => None,
-        };
+        let mut session = raw_session_cookie
+            .and_then(|raw| session::read_with_expiry(&app.cookie_key, raw, clock.now().timestamp(), session_expire_after));
 
         let request = auth::Request {
             api,
@@ -500,6 +501,8 @@ impl Ctx {
             localized: false,
             voided_session,
             accept_language: parts.headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string),
+            session_cookie: raw_session_cookie.map(str::to_string),
+            request_context: rc.cloned(),
         })
     }
 }

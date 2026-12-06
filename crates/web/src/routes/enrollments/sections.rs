@@ -23,7 +23,7 @@ use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::page::env_helpers::insert_student_context_cards_js_env;
 use crate::page::rce::ToolContext;
 use crate::page::{self, CourseShell, Crumb, Page as HtmlPage, Req, Shell};
-use crate::redirect::{found, html_escape};
+use crate::redirect::html_escape;
 use crate::routes::courses::{
     Outcome, Perm, accept_language, english, english_context, find_course, require_user,
     ruby_array, unauthorized, view,
@@ -523,11 +523,15 @@ pub async fn update(
     let locale =
         crate::api::locale::settled_locale(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?;
     let settled = locale.is_some();
-    let res = update_in(call, raw_course, raw_id, is_api, lang, accept_json, locale, headers).await?;
-    // a failed save sets `flash[:error]` too; its 400s come before any write
+    let ctx = call.ctx.clone();
+    let error_locale = locale.clone().unwrap_or_else(|| "en".into());
+    let mut res = update_in(call, raw_course, raw_id, is_api, lang, accept_json, locale, headers).await?;
+    // a failed save sets `flash[:error]`; the HTML form's redirect has it already
     if !is_api && res.status() == axum::http::StatusCode::BAD_REQUEST {
-        // write-safety: update_in answers 400 before it writes
-        return Err(Fallback("sections#update failed save flash"));
+        let msg = crate::i18n::t(&error_locale, "sections.section_update_error", "Section update failed", &[]);
+        res = crate::routes::auth::session_cookie::with_flash(&ctx, res, "error", &msg);
+        // the action rendered: `discard_flash_if_xhr` runs
+        res.extensions_mut().insert(crate::session_sync::Filters::Ran);
     }
     // a redirect (the HTML form's answer) is a success too
     if settled && !(res.status().is_success() || res.status().is_redirection()) {
@@ -545,15 +549,11 @@ async fn update_in(
     lang: Option<String>,
     accept_json: bool,
     locale: Option<String>,
-    headers: axum::http::HeaderMap,
+    _headers: axum::http::HeaderMap,
 ) -> Outcome {
     let settled = locale.is_some();
     if !settled {
         check_english(&call, lang.as_deref()).await?;
-    }
-    // `flash[:notice]` merges into a flash already in the session
-    if !is_api && call.ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.unported_page_state) {
-        return Err(Fallback("sections#update with page state in the session"));
     }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -626,11 +626,11 @@ async fn update_in(
         let n = params.get("course_section[name]").unwrap_or("").to_string();
         if n.is_empty() {
             if !is_api && !accept_json {
-                return Err(Fallback("sections#update HTML validation error"));
+                return failed_save_redirect(&call, &course, &section, locale.as_deref());
             }
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "is too short (minimum is 1 character)"}]}}),
+                json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "too_short"}]}}),
             )));
         }
         if n.chars().count() > 255 {
@@ -659,7 +659,7 @@ async fn update_in(
     if let (Some(s), Some(e)) = (new_start, new_end) {
         if e < s {
             if !is_api && !accept_json {
-                return Err(Fallback("sections#update HTML validation error"));
+                return failed_save_redirect(&call, &course, &section, locale.as_deref());
             }
             let msg = "End date cannot be before start date";
             return Ok(call.error(ApiError::Json(
@@ -674,7 +674,7 @@ async fn update_in(
         if let Some(ref s) = new_sis {
             if store::section_sis_taken(pool, section.root_account_id, s, Some(section.id)).await? {
                 if !is_api && !accept_json {
-                    return Err(Fallback("sections#update HTML validation error"));
+                    return failed_save_redirect(&call, &course, &section, locale.as_deref());
                 }
                 let msg = format!("SIS ID \"{s}\" is already in use");
                 return Ok(call.error(ApiError::Json(
@@ -688,7 +688,7 @@ async fn update_in(
         if let Some(ref i) = new_int {
             if store::section_integration_taken(pool, section.root_account_id, i, Some(section.id)).await? {
                 if !is_api && !accept_json {
-                    return Err(Fallback("sections#update HTML validation error"));
+                    return failed_save_redirect(&call, &course, &section, locale.as_deref());
                 }
                 let msg = format!("INTEGRATION ID \"{i}\" is already in use");
                 return Ok(call.error(ApiError::Json(
@@ -782,16 +782,26 @@ async fn update_in(
     tx.commit().await?;
 
     let mut res = if !is_api && !accept_json {
-        found(&format!("{}/courses/{}/sections/{}", call.origin, course.id, updated.id))
+        // an action's redirect: `cache_buster` runs
+        crate::routes::modules::redirect_302(&format!("{}/courses/{}/sections/{}", call.origin, course.id, updated.id), true)
+            .map_err(Fallback::after_write)?
     } else {
         render_written_section(&call, &course, &updated, is_api).await.map_err(Fallback::after_write)?
     };
     if !is_api {
         // `flash[:notice] = t("section_updated", ...)`, whatever the format
         let msg = crate::i18n::t(locale.as_deref().unwrap_or("en"), "sections.section_updated", "Section successfully updated!", &[]);
-        crate::routes::accounts::reports_misc::add_flash_cookie(&call, &headers, &mut res, "notice", &msg);
+        res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", &msg);
     }
     Ok(res)
+}
+
+/// The HTML form's failed save: `flash[:error]` and the redirect back to
+/// the section.
+fn failed_save_redirect(call: &Call, course: &CourseRow, section: &SectionRow, locale: Option<&str>) -> Outcome {
+    let msg = crate::i18n::t(locale.unwrap_or("en"), "sections.section_update_error", "Section update failed", &[]);
+    let res = crate::routes::modules::redirect_302(&format!("{}/courses/{}/sections/{}", call.origin, course.id, section.id), true)?;
+    Ok(crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg))
 }
 
 /// `DELETE /api/v1/sections/:id(.json)` and `DELETE /courses/:course_id/sections/:id`.

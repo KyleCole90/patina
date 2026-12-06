@@ -758,8 +758,7 @@ pub(crate) fn password_session_redirect(
     locale: &str,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
-    // a session was read, so the cookie key is set
-    let key = req.ctx.app.cookie_key.as_ref().expect("session without a cookie key");
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after);
     let origin = req.base_url();
@@ -771,9 +770,7 @@ pub(crate) fn password_session_redirect(
         &[],
     );
     sess.set_str("return_to", &return_to);
-    if !sess.flash_keep_set("warning", &msg) {
-        return Err(Fallback("login redirect flash shape"));
-    }
+    sess.flash_keep_set("warning", &msg);
     let mut res = crate::redirect::found(&format!("{origin}/login"));
     res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
     res.extensions_mut().insert(crate::page::FlashSwept);

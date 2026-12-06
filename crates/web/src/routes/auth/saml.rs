@@ -154,13 +154,10 @@ fn plain_bad_request(ctx: &Ctx, msg: &str) -> Result<Response, Fallback> {
     ] {
         h.insert(k, HeaderValue::from_static(v));
     }
-    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-    getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
-    let masked = canvas_core::csrf::mask(&ctx.csrf.token, pad);
-    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+    let masked = crate::session::masked_csrf_token(&ctx.csrf.token);
     h.append(
         header::SET_COOKIE,
-        HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/"))
+        HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked))
             .map_err(|_| Fallback("csrf cookie"))?,
     );
     Ok(res)

@@ -113,19 +113,23 @@ fn to_rights(r: [bool; 5]) -> Rights {
 
 /// `require_config` and `reject_student_view_student`; `json`: the request
 /// renders the JSON 401 (an HTML refusal still goes to Rails).
-async fn check_conf_config(call: &Call, json: bool) -> Result<Result<Vec<String>, Response>, Fallback> {
+async fn check_conf_config(call: &Call, json: bool, kind: CtxKind, ctx_id: i64) -> Result<Result<Vec<String>, Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let plugins: Vec<String> = gdb::enabled_conference_plugins(pool)
         .await?
         .into_iter()
         .map(|p| p.name)
         .collect();
-    if plugins.is_empty() {
-        return Err(Fallback("conferences require_config redirect"));
-    }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     if feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
         return Err(Fallback("conference_selection_lti_placement enabled"));
+    }
+    if plugins.is_empty() {
+        let path = match kind {
+            CtxKind::Course => format!("/courses/{ctx_id}"),
+            CtxKind::Group => format!("/groups/{ctx_id}"),
+        };
+        return super::before::conferences_not_configured(call, &path).await.map(Err);
     }
     if let Some(me) = viewer_id(call) {
         if gdb::user_has_student_view_enrollment(pool, me).await? {
@@ -360,7 +364,7 @@ async fn serve_recording_ready(
                 Err(res) => return Ok(res),
             },
         };
-        let plugins = match check_conf_config(&call, true).await? {
+        let plugins = match check_conf_config(&call, true, kind, ctx_id).await? {
             Ok(p) => p,
             Err(res) => return Ok(res),
         };
@@ -578,7 +582,7 @@ async fn recording_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = check_conf_config(&call, json_req).await? {
+    if let Err(res) = check_conf_config(&call, json_req, kind, ctx_id).await? {
         return Ok(res);
     }
     let conf_id = local_id(&raw_id)?;
@@ -651,7 +655,7 @@ async fn delete_recording_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = check_conf_config(&call, json_req).await? {
+    if let Err(res) = check_conf_config(&call, json_req, kind, ctx_id).await? {
         return Ok(res);
     }
     let conf_id = local_id(&raw_id)?;
@@ -732,7 +736,7 @@ async fn destroy_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = check_conf_config(&call, json_req).await? {
+    if let Err(res) = check_conf_config(&call, json_req, kind, ctx_id).await? {
         return Ok(res);
     }
     let conf_id = local_id(&raw_id)?;
@@ -858,7 +862,7 @@ async fn close_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = check_conf_config(&call, crate::routes::modules::wants_json(headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()))).await? {
+    if let Err(res) = check_conf_config(&call, crate::routes::modules::wants_json(headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok())), kind, ctx_id).await? {
         return Ok(res);
     }
     let conf_id = local_id(&raw_id)?;
@@ -957,7 +961,7 @@ async fn update_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = check_conf_config(&call, json_req).await? {
+    if let Err(res) = check_conf_config(&call, json_req, kind, ctx_id).await? {
         return Ok(res);
     }
     let conf_id = local_id(&raw_id)?;

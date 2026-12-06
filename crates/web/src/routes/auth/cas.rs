@@ -65,9 +65,7 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
     }
     let service = cgi_escape(&format!("{origin}/login/cas"));
     let Some(ticket) = params.get("ticket") else {
-        let Some(key) = ctx.app.cookie_key.as_ref() else {
-            return Err(Fallback("no session cookie key"));
-        };
+        let key = &ctx.app.cookie_key;
         let sess = SessionHash::from_headers_with_expiry(key, &parts.headers, ctx.clock.now().timestamp(), ctx.session_expire_after);
         if sess.get("just_logged_out").is_some() {
             return Err(Fallback("cas force_login_after_logout"));
@@ -115,9 +113,7 @@ pub async fn new_action(ctx: Ctx, parts: Parts, params: Params, origin: String) 
     }
     let _ = ticket;
     let name = root.and_then(|r| r.name).unwrap_or_default();
-    let Some(key) = ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("no session cookie key"));
-    };
+    let key = &ctx.app.cookie_key;
     let now = ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, &parts.headers, now, ctx.session_expire_after);
     let msg = format!("There was a problem logging in at {name}");

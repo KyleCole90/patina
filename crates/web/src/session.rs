@@ -6,8 +6,148 @@ use canvas_core::id::GlobalId;
 use canvas_core::marshal::{self, Value};
 
 pub const COOKIE: &str = "_normandy_session";
-/// `config[:expire_after] ||= 1.day` (`config/initializers/session_store.rb`).
-pub const EXPIRE_AFTER_SECS: i64 = 86_400;
+
+/// The cookie store's options, built at boot the way
+/// `config/initializers/session_store.rb` builds them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreOptions {
+    pub domain: Option<String>,
+    pub secure: bool,
+    /// Rack's `samesite=` value; none without one (Canvas leaves
+    /// `cookies_same_site_protection` unset).
+    pub same_site: Option<&'static str>,
+    /// `config[:expire_after] ||= 1.day`, in seconds.
+    pub expire_after: i64,
+}
+
+impl StoreOptions {
+    /// Test mode: no `force_ssl`, no Consul, no `config/session_store.yml`.
+    pub const TEST: StoreOptions = StoreOptions { domain: None, secure: false, same_site: None, expire_after: 86_400 };
+
+    /// `base_config` (secure with `same_site: :none` under `force_ssl`)
+    /// merged with the `session_store` config (`Canvas.load_config_from_consul`).
+    /// Keys the port doesn't model are an error, so the cookie is never
+    /// written with attributes Rails wouldn't give it.
+    pub fn build(force_ssl: bool, config: Option<&canvas_core::yaml::Value>) -> Result<StoreOptions, String> {
+        use canvas_core::yaml::Value;
+        let mut o = StoreOptions { secure: force_ssl, same_site: force_ssl.then_some("none"), ..Self::TEST };
+        let entries = match config {
+            None | Some(Value::Nil) => &[][..],
+            Some(c) => c.as_hash().ok_or("session_store config is not a Hash")?,
+        };
+        for (k, v) in entries {
+            let (Value::Str(k) | Value::Symbol(k)) = k else { return Err(format!("session_store key {k:?}")) };
+            let truthy = !matches!(v, Value::Nil | Value::Bool(false));
+            match (k.as_str(), v) {
+                // read elsewhere, or by the store's choice Canvas fixes
+                ("session_store" | "expire_remember_me_after", _) => {}
+                ("key", Value::Str(s)) if s == COOKIE => {}
+                ("secure", _) => o.secure = truthy,
+                ("domain", Value::Nil) => o.domain = None,
+                ("domain", Value::Str(s)) if s != "all" => o.domain = Some(s.clone()),
+                ("expire_after", Value::Int(n)) => o.expire_after = *n,
+                ("expire_after", Value::Nil) => {}
+                ("same_site", Value::Nil | Value::Bool(false)) => o.same_site = None,
+                ("same_site", Value::Bool(true)) => o.same_site = Some("strict"),
+                ("same_site", Value::Str(s) | Value::Symbol(s)) => {
+                    o.same_site = Some(match s.to_ascii_lowercase().as_str() {
+                        "lax" => "lax",
+                        "strict" => "strict",
+                        "none" => "none",
+                        other => return Err(format!("session_store same_site {other:?}")),
+                    })
+                }
+                _ => return Err(format!("session_store option {k} = {v:?} is not ported")),
+            }
+        }
+        Ok(o)
+    }
+
+    /// The `Set-Cookie` attributes after the value, as Rack writes them.
+    fn attrs(&self) -> String {
+        let domain = self.domain.as_deref().map(|d| format!("; domain={d}")).unwrap_or_default();
+        let secure = if self.secure { "; secure" } else { "" };
+        let same_site = self.same_site.map(|s| format!("; samesite={s}")).unwrap_or_default();
+        format!("{domain}; path=/{secure}; httponly{same_site}")
+    }
+}
+
+/// The store's options for this process: `force_ssl` is on in production
+/// (`config/environments/production.rb`), and the `session_store` config
+/// comes from Consul's private tree, else `config/session_store.yml`
+/// (`Canvas.load_config_from_consul`). Test mode reads neither, as the
+/// test environment has neither.
+pub async fn load_store_options(pool: &canvas_db::PgPool, test_mode: bool) -> Result<StoreOptions, String> {
+    if test_mode {
+        return Ok(StoreOptions::TEST);
+    }
+    let env = crate::dynamic_settings::rails_env(false);
+    let decode = |text: &str| canvas_core::yaml::decode(text).map_err(|e| format!("session_store config: {e}"));
+    let consul = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(pool), false, "session_store.yml")
+        .await;
+    let blank = |v: &canvas_core::yaml::Value| v.as_hash().is_none_or(<[_]>::is_empty);
+    let mut config = match consul.as_deref() {
+        Some(text) => decode(text)?,
+        None => canvas_core::yaml::Value::Nil,
+    };
+    if blank(&config) {
+        let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+        config = match std::fs::read_to_string(root.join("config/session_store.yml")) {
+            Ok(text) if text.contains("<%") => return Err("config/session_store.yml uses ERB".into()),
+            Ok(text) => decode(&text)?.get(&env).cloned().unwrap_or(canvas_core::yaml::Value::Nil),
+            Err(_) => canvas_core::yaml::Value::Nil,
+        };
+    }
+    StoreOptions::build(env == "production", Some(&config))
+}
+
+static OPTIONS: std::sync::OnceLock<StoreOptions> = std::sync::OnceLock::new();
+
+/// Fixes the store's options for the process; the first call wins.
+pub fn configure(o: StoreOptions) {
+    let _ = OPTIONS.set(o);
+}
+
+pub fn options() -> &'static StoreOptions {
+    OPTIONS.get().unwrap_or(&StoreOptions::TEST)
+}
+
+/// `options[:expire_after]`.
+pub fn expire_after() -> i64 {
+    options().expire_after
+}
+
+/// `_normandy_session=<sealed>` with the store's attributes.
+pub fn set_cookie(sealed: &str) -> String {
+    format!("{COOKIE}={}{}", canvas_core::cookie::rack_escape(sealed), options().attrs())
+}
+
+/// `MaskingSecrets.masked_token`: `token` under a fresh one-time pad.
+pub fn masked_csrf_token(token: &canvas_core::csrf::Raw) -> String {
+    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    getrandom::fill(&mut pad).expect("OS randomness");
+    canvas_core::csrf::mask(token, pad)
+}
+
+/// `cookies["_csrf_token"] = masked` with `authenticity_token_options`:
+/// the session store's `domain` and `secure` (`httponly` only on the
+/// files host, which this port doesn't serve pages for).
+pub fn csrf_set_cookie(masked: &str) -> String {
+    let o = options();
+    let value: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+    let domain = o.domain.as_deref().map(|d| format!("; domain={d}")).unwrap_or_default();
+    let secure = if o.secure { "; secure" } else { "" };
+    format!("_csrf_token={value}{domain}; path=/{secure}")
+}
+
+/// `RequestContext::Session`'s `log_session_id` cookie: secure when the
+/// session cookie is, and no `samesite` (the cookie jar's default is unset).
+pub fn log_session_id_cookie(sid: &str) -> String {
+    let secure = if options().secure { "; secure" } else { "" };
+    format!("log_session_id={sid}; path=/{secure}; httponly")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -75,6 +215,13 @@ pub struct Session {
     pub microfrontend_overrides: Vec<(String, String)>,
 }
 
+/// `SecureRandom.hex(64)`: the secret Rails stores when it boots without one.
+pub fn random_secret() -> String {
+    let mut b = [0u8; 64];
+    getrandom::fill(&mut b).expect("OS randomness");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
 /// (`FlashHash` sweeping it), sealed the way `SessionHash::to_set_cookie` does.
 pub fn without_flash(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<String> {
@@ -94,19 +241,20 @@ pub fn rewritten(
     now: i64,
     edit: impl FnOnce(&mut Vec<(Value, Value)>) -> bool,
 ) -> Option<String> {
+    let mut entries = entries(key, raw_cookie)?;
+    if !edit(&mut entries) {
+        return None;
+    }
+    fresh(key, now, entries)
+}
+
+/// The entries of `raw_cookie`'s session, unless it doesn't open.
+pub fn entries(key: &CookieKey, raw_cookie: &str) -> Option<Vec<(Value, Value)>> {
     let opened = key.open(&rack_unescape(raw_cookie)?).ok()?;
     let Value::Hash(hash) = marshal::decode(&opened.plain).ok()? else {
         return None;
     };
-    let mut hash = (*hash).clone();
-    if !edit(&mut hash.entries) {
-        return None;
-    }
-    let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(hash)));
-    let mut iv = [0u8; 16];
-    getrandom::fill(&mut iv).ok()?;
-    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    Some(format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed)))
+    Some(hash.entries.clone())
 }
 
 /// The `Set-Cookie` value for a new session holding `entries`, sealed the
@@ -116,7 +264,7 @@ pub fn fresh(key: &CookieKey, now: i64, entries: Vec<(Value, Value)>) -> Option<
     let mut iv = [0u8; 16];
     getrandom::fill(&mut iv).ok()?;
     let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    Some(format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed)))
+    Some(set_cookie(&sealed))
 }
 
 /// `ApplicationController#flash_notices` keys.
@@ -154,21 +302,21 @@ fn flash_pairs(v: &Value) -> Option<Vec<(String, String)>> {
 }
 
 /// `SessionsTimeout#get_cookie`: reads `session_timeout` (minutes) from the
-/// `sessions` plugin setting when enabled, else falls back to [`EXPIRE_AFTER_SECS`].
+/// `sessions` plugin setting when enabled, else falls back to [`expire_after()`].
 pub fn expire_after_from_plugin(row: Option<(Option<String>, Option<bool>)>) -> i64 {
     let Some((Some(raw), disabled)) = row else {
-        return EXPIRE_AFTER_SECS;
+        return expire_after();
     };
     if disabled.unwrap_or(false) {
-        return EXPIRE_AFTER_SECS;
+        return expire_after();
     }
     let Ok(doc) = canvas_core::yaml::decode(&raw) else {
-        return EXPIRE_AFTER_SECS;
+        return expire_after();
     };
     let entries = match &doc {
         canvas_core::yaml::Value::Hash(e)
         | canvas_core::yaml::Value::HashWithIndifferentAccess(e) => e,
-        _ => return EXPIRE_AFTER_SECS,
+        _ => return expire_after(),
     };
     let val = entries.iter().find_map(|(k, v)| match k {
         canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s)
@@ -184,7 +332,7 @@ pub fn expire_after_from_plugin(row: Option<(Option<String>, Option<bool>)>) -> 
         Some(canvas_core::yaml::Value::Str(s)) if !s.trim().is_empty() => {
             (ruby_to_f(s) * 60.0) as i64
         }
-        _ => EXPIRE_AFTER_SECS,
+        _ => expire_after(),
     }
 }
 
@@ -225,7 +373,7 @@ fn ruby_to_f(s: &str) -> f64 {
 /// `None` wherever Rails would see no session: bad crypto, no timestamp,
 /// expired, or a payload that isn't a hash of supported values.
 pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
-    read_with_expiry(key, raw_cookie, now, EXPIRE_AFTER_SECS)
+    read_with_expiry(key, raw_cookie, now, expire_after())
 }
 
 /// Like [`read`], using an explicit `expire_after` window in seconds
@@ -378,9 +526,7 @@ pub(crate) async fn terms_required(mut req: crate::page::Req) -> Result<axum::re
     let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback("asset login logo"))?;
     // `form_tag` emits a token only while forgery protection is on
     let csrf_input = if req.ctx.csrf.protect {
-        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
-        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
-        let token = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+        let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
         format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, crate::page::nav::esc(&token))
     } else {
         String::new()
@@ -517,7 +663,7 @@ pub(crate) async fn initiate_session_from_token(
         return Err(Fallback("session_token mobile consent"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("session_token without a cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let raw_cookie = raw_cookie.filter(|_| req.ctx.session.is_some());
     let shard = canvas_db::default_shard_id(pool).await?;
@@ -708,7 +854,7 @@ fn token_login_cookie(
     }
     let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
     let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    let cookie = format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed));
+    let cookie = set_cookie(&sealed);
     Some((return_to, has_oauth2, Some(cookie)))
 }
 
@@ -741,7 +887,7 @@ fn token_become_cookie(
     entries.push((text("become_user_id"), Value::int(become_user_id)));
     let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
     let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    Some(format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed)))
+    Some(set_cookie(&sealed))
 }
 
 #[cfg(test)]
@@ -749,8 +895,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn store_options_write_rack_attributes() {
+        use canvas_core::yaml::decode;
+        // `Rack::Utils.set_cookie_header` (rack 3.2.6) for each option set
+        assert_eq!(StoreOptions::TEST.attrs(), "; path=/; httponly");
+        let prod = StoreOptions::build(true, None).unwrap();
+        assert_eq!(prod.attrs(), "; path=/; secure; httponly; samesite=none");
+        let yml = decode("secure: true\ndomain: x.com\nexpire_after: 3600\nsession_store: encrypted_cookie_store\n").unwrap();
+        let o = StoreOptions::build(false, Some(&yml)).unwrap();
+        assert_eq!(o.attrs(), "; domain=x.com; path=/; secure; httponly");
+        assert_eq!(o.expire_after, 3600);
+        let o = StoreOptions::build(true, Some(&decode("domain: x.com\n").unwrap())).unwrap();
+        assert_eq!(o.attrs(), "; domain=x.com; path=/; secure; httponly; samesite=none");
+        let o = StoreOptions::build(true, Some(&decode(":same_site: :lax\n").unwrap())).unwrap();
+        assert_eq!(o.same_site, Some("lax"));
+        assert!(StoreOptions::build(false, Some(&decode("max_age: 5\n").unwrap())).is_err());
+        assert!(StoreOptions::build(false, Some(&decode("key: other\n").unwrap())).is_err());
+    }
+
+    #[test]
     fn expire_after_from_plugin_parses_sessions_timeout() {
-        assert_eq!(expire_after_from_plugin(None), EXPIRE_AFTER_SECS);
+        assert_eq!(expire_after_from_plugin(None), expire_after());
         assert_eq!(
             expire_after_from_plugin(Some((Some("---\nsession_timeout: '1'\n".into()), Some(false)))),
             60
@@ -761,11 +926,11 @@ mod tests {
         );
         assert_eq!(
             expire_after_from_plugin(Some((Some("---\nsession_timeout: '1'\n".into()), Some(true)))),
-            EXPIRE_AFTER_SECS
+            expire_after()
         );
         assert_eq!(
             expire_after_from_plugin(Some((Some("---\nsession_timeout: ''\n".into()), Some(false)))),
-            EXPIRE_AFTER_SECS
+            expire_after()
         );
     }
 }

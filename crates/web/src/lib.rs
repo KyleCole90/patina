@@ -49,8 +49,8 @@ pub use ctx::{Clock, Ctx, CtxError};
 /// Boot-time state, fixed for the process's lifetime.
 pub struct App {
     pub db: Shards,
-    /// From `CANVAS_SESSION_SECRET` or `settings.session_secret_key`. `None` means no session can be read.
-    pub cookie_key: Option<CookieKey>,
+    /// From `CANVAS_SESSION_SECRET` or `settings.session_secret_key`.
+    pub cookie_key: CookieKey,
     pub encryption_keys: EncryptionKeys,
     /// Booted with `CANVAS_TEST_SERVER_MODE=1`: honor the `X-Canvas-Test-*` headers.
     pub test_mode: bool,

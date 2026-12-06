@@ -123,10 +123,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         if let Ok(v) = HeaderValue::from_str(sid) {
             hs.insert("x-session-id", v);
         }
-        // `RequestContext::Session`: secure when the session cookie is
-        // (`config/initializers/session_store.rb`: off in test)
-        let secure = if app.test_mode { "" } else { "; secure" };
-        if let Ok(v) = HeaderValue::from_str(&format!("log_session_id={sid}; path=/{secure}; httponly")) {
+        if let Ok(v) = HeaderValue::from_str(&crate::session::log_session_id_cookie(sid)) {
             hs.append(header::SET_COOKIE, v);
         }
     }

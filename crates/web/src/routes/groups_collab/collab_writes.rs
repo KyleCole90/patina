@@ -156,7 +156,8 @@ async fn destroy_action(
         }
     };
     if !check_collaborations_configured(&call, ctx_type, ctx_id, account_id).await? {
-        return Err(Fallback("collaborations not configured redirect"));
+        let path = format!("/{}s/{ctx_id}", ctx_type.to_ascii_lowercase());
+        return super::before::collaborations_not_configured(&call, &path).await;
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
         // `reject_student_view_student`; only JSON reaches here
@@ -331,7 +332,7 @@ async fn show_action(
         .await?
         .map_err(|_| Fallback::not_found_at(ErrorAt::default()))?;
     if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
-        return Err(Fallback("collaborations not configured redirect"));
+        return super::before::collaborations_not_configured(&call, &format!("/courses/{}", course.id)).await;
     }
     if gdb::user_has_student_view_enrollment(pool, me).await? {
         return Err(Fallback("collaborations student view"));
@@ -380,7 +381,7 @@ async fn show_action(
 /// `flash[:error]` and a redirect to the course's collaborations list.
 fn masquerade_flash_redirect(call: &Call, headers: &axum::http::HeaderMap, course_id: i64) -> Outcome {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let key = &call.ctx.app.cookie_key;
     let now = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     let msg = "Viewing a collaboration while acting as another user is not permitted.";

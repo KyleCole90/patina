@@ -2825,7 +2825,7 @@ async fn sessionless_launch_page(
 /// redirect to the course.
 fn tool_not_found(req: &page::Req, headers: &HeaderMap, course_id: i64) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("external tool not found without a cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     let msg = "Couldn't find valid settings for this tool";
@@ -2840,8 +2840,7 @@ fn tool_not_found(req: &page::Req, headers: &HeaderMap, course_id: i64) -> Resul
     let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
     let _ = getrandom::fill(&mut pad);
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
-    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
-    let csrf = HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("csrf cookie"))?;
+    let csrf = HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("csrf cookie"))?;
     res.headers_mut().append(header::SET_COOKIE, csrf);
     Ok(res)
 }

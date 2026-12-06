@@ -256,15 +256,7 @@ pub(crate) async fn render_course_unauthorized(
     if headers.contains_key(header::REFERER) {
         return Err(Fallback("unauthorized referer send_broken_content"));
     }
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("unauthorized outside test mode"));
-    }
-    let key = req
-        .ctx
-        .app
-        .cookie_key
-        .as_ref()
-        .ok_or(Fallback("unauthorized without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
         return Err(Fallback("unauthorized return_to"));
     }
@@ -466,17 +458,10 @@ pub(crate) fn redirect_course_tab_disabled(
     course_id: i64,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("tab disabled outside test mode"));
-    }
-    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("tab disabled without cookie key"));
-    };
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    if !sess.flash_keep_set("notice", "That page has been disabled for this course") {
-        return Err(Fallback("tab disabled flash shape"));
-    }
+    sess.flash_keep_set("notice", "That page has been disabled for this course");
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}"), true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);
@@ -555,12 +540,10 @@ pub(crate) fn redirect_with_notice(
     msg: &str,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    if !sess.flash_keep_set("notice", msg) {
-        return Err(Fallback("flash redirect flash shape"));
-    }
+    sess.flash_keep_set("notice", msg);
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(loc, true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);
@@ -1767,9 +1750,7 @@ fn unreadable_topic_redirect(
     announcement: bool,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
-    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("discussion_topics#show unauthorized redirect"));
-    };
+    let key = &req.ctx.app.cookie_key;
     let (msg, list) = if announcement {
         ("You do not have access to the requested announcement.", "announcements")
     } else {
@@ -1777,9 +1758,7 @@ fn unreadable_topic_redirect(
     };
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    if !sess.flash_keep_set("error", msg) {
-        return Err(Fallback("unreadable topic flash shape"));
-    }
+    sess.flash_keep_set("error", msg);
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}/{list}"), true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);

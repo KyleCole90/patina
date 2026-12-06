@@ -1581,18 +1581,11 @@ fn redirect_with_flash(
     msg: &str,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
-    if !req.ctx.app.test_mode {
-        return Err(Fallback("wiki_pages flash redirect outside test mode"));
-    }
-    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("wiki_pages flash redirect without cookie key"));
-    };
+    let key = &req.ctx.app.cookie_key;
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     // `redirect_to` keeps the incoming flash
-    if !sess.flash_keep_set(flash_key, msg) {
-        return Err(Fallback("wiki_pages flash shape"));
-    }
+    sess.flash_keep_set(flash_key, msg);
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(loc, true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);

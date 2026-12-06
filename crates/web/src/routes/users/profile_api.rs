@@ -260,9 +260,7 @@ async fn report_avatar_image_action(call: Call, user_id: String, headers: axum::
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Err(Fallback("report_avatar_image missing user"));
     };
-    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("report_avatar_image without a cookie key"));
-    };
+    let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
     let key = format!("reported_{target_id}");
@@ -858,12 +856,10 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     }
     // `session.delete(:require_terms)` and `flash[:notice]`, settled before any write
     let redirect_sess = if redirect_back {
-        let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("users#update redirect_to_previous without a cookie key"))?;
+        let key = &call.ctx.app.cookie_key;
         let mut sess = SessionHash::from_headers_with_expiry(key, &headers, call.ctx.clock.now().timestamp(), call.ctx.session_expire_after);
         sess.delete("require_terms");
-        if !sess.flash_keep_set("notice", "User was successfully updated.") {
-            return Err(Fallback("users#update unexpected flash shape"));
-        }
+        sess.flash_keep_set("notice", "User was successfully updated.");
         Some(sess)
     } else {
         None
@@ -1326,7 +1322,8 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await.map_err(Fallback::after_write)?;
     extra.viewer_locale = pre_save_locale;
     extra.avatar_location_plain = location_plain;
-    if let (Some(mut sess), Some(key)) = (redirect_sess, call.ctx.app.cookie_key.as_ref()) {
+    if let Some(mut sess) = redirect_sess {
+        let key = &call.ctx.app.cookie_key;
         // `redirect_back_or_to(user_url(@user))`, other hosts allowed
         let now_ts = call.ctx.clock.now().timestamp();
         let target = headers

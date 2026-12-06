@@ -36,7 +36,7 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
         if call.ctx.api || !call.ctx.app.test_mode {
             return Err(Fallback("file_session outside test mode"));
         }
-        let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
+        let key = &call.ctx.app.cookie_key;
         let now = call.ctx.clock.now().timestamp();
         let (mut session, mut res) = if voided {
             // `invalidate_session`: `destroy_session` (a fresh session), then
@@ -44,9 +44,7 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
             let mut session = SessionHash::default();
             let return_to = clean_return_to(&fullpath, &call.origin).ok_or(Fallback("login redirect return_to"))?;
             session.set_str("return_to", &return_to);
-            if !session.flash_keep_set("warning", "You must be logged in to access this page") {
-                return Err(Fallback("login redirect flash shape"));
-            }
+            session.flash_keep_set("warning", "You must be logged in to access this page");
             (session, crate::redirect::found(&format!("{}/login", call.origin)))
         } else {
             let mut session = SessionHash::from_headers_with_expiry(key, &headers, now, call.ctx.session_expire_after);
@@ -90,11 +88,10 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
             h.insert("x-canvas-user-id", HeaderValue::from(shard * 10_000_000_000_000 + l.user.id));
         }
         h.append(header::SET_COOKIE, session.to_set_cookie(key, now));
-        let log = HeaderValue::from_str(&format!("log_session_id={sid}; path=/; httponly")).map_err(|_| Fallback("session cookie"))?;
+        let log = HeaderValue::from_str(&crate::session::log_session_id_cookie(&sid)).map_err(|_| Fallback("session cookie"))?;
         h.append(header::SET_COOKIE, log);
         let masked = canvas_core::csrf::mask(&call.ctx.csrf.token, crate::routes::auth::crypto::random_bytes::<{ canvas_core::csrf::TOKEN_LEN }>());
-        let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
-        h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("csrf cookie"))?);
+        h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).map_err(|_| Fallback("csrf cookie"))?);
         Ok(res)
     })
     .await

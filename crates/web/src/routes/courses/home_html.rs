@@ -3764,7 +3764,7 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
         }
         return Ok(None);
     }
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("invitation without a cookie key"))?;
+    let key = &req.ctx.app.cookie_key;
     let now_ts = req.ctx.clock.now().timestamp();
     let mut hdrs = axum::http::HeaderMap::new();
     if let Some(c) = cookie_header.and_then(|c| axum::http::HeaderValue::from_str(c).ok()) {
@@ -3813,9 +3813,7 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
         // `flash[:notice]` is set, but `check_for_readonly_enrollment_state`'s
         // `html_notice` is the one `flash_notices` renders (and deletes), so the
         // notice stays in the session for the next page
-        if !sess.flash_keep_set("notice", invitation::PREVIEW_NOTICE) {
-            return Err(Fallback("courses#show invitation preview flash"));
-        }
+        sess.flash_keep_set("notice", invitation::PREVIEW_NOTICE);
         let pool = req.ctx.app.db.default_pool();
         let row = canvas_db::dashboard_rows::dashboard_invitations(pool, req.ctx.login.as_ref().map(|l| l.user.id).unwrap_or_default())
             .await?
