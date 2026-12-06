@@ -1095,7 +1095,7 @@ async fn handle_poll_sessions_available(
     let mut items = Vec::new();
     for s in page.slice(&sessions) {
         let Some(poll) = db::find_poll(e.pool, s.poll_id).await? else {
-            return Err(Fallback("poll missing for session"));
+            return Err(Fallback::NOT_FOUND);
         };
         items.push(serialize_poll_session(e, &poll, s).await?);
     }

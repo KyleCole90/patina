@@ -60,7 +60,7 @@ use crate::policy_flags::PolicyFlags;
 fn require_put_override(call: &Call) -> Result<(), Fallback> {
     match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
         Some("put") => Ok(()),
-        _ => Err(Fallback("POST without _method=put")),
+        _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
     }
 }
 
@@ -636,9 +636,7 @@ pub(crate) fn parse_user_id_param(call: &Call, raw: &str) -> Result<i64, Fallbac
             .map(|l| l.user.id)
             .ok_or(Fallback("self without login"));
     }
-    let Some(id) = parse_local_id(raw)? else {
-        return Err(Fallback("invalid user_id"));
-    };
+    let id = parse_local_id(raw)?.expect("parse_local_id gives Some or an error");
     Ok(id)
 }
 

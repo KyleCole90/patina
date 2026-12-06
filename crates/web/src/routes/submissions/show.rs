@@ -120,7 +120,7 @@ async fn download_show_action(
     let download_id = crate::api::paginate::ruby_to_i(download_raw);
 
     let Some(viewer) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback("submissions/downloads#show unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
@@ -152,7 +152,7 @@ async fn download_show_action(
         };
         s
     } else {
-        return Err(Fallback("submissions/downloads#show missing id"));
+        unreachable!("both routes pass a user_id or an anonymous_id");
     };
 
     // Authorization: course `:read` + `authorized_action(@submission, @current_user, :read)`
@@ -228,7 +228,7 @@ async fn download_show_action(
     let att_root = att.root_account_id.unwrap_or(domain_root);
     let att_root_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Account(att_root))
         .await?
-        .ok_or(Fallback("submissions/downloads#show root target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let disable_verifier = env
         .feature_enabled(&att_root_target, "disable_file_verifier_access")
         .await?;
@@ -338,7 +338,7 @@ async fn submission_show_action(
     }
 
     let Some(course) = sgdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("submissions#show missing course"));
+        return Err(Fallback::NOT_FOUND);
     };
     let Some(asg) = sgdb::assignment_in_course(pool, cid, asg_id, true).await? else {
         return Err(Fallback("submissions#show missing assignment"));
@@ -378,7 +378,7 @@ async fn submission_show_action(
         };
         (u, sub)
     } else {
-        return Err(Fallback("submissions#show missing id"));
+        unreachable!("both routes pass a user_id or an anonymous_id");
     };
 
     let target_uid = target_user.id;
@@ -706,7 +706,7 @@ async fn submission_show_action(
         canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
     )
     .await?
-    .ok_or(Fallback("submissions#show root target"))?;
+    .ok_or(Fallback::NOT_FOUND)?;
 
     // Check `restrict_quantitative_data` (`applies_to: RootAccount` + course setting)
     let restrict_quant_course = course

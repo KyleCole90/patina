@@ -122,7 +122,7 @@ async fn index(State(app): State<AppState>, Path(account_id): Path<String>, req:
 /// request for JSON is served here.
 fn web_json(call: &Call, json: bool) -> Result<(), Fallback> {
     if call.ctx.login.is_none() {
-        return Err(Fallback("sis_imports outside /api logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if !json {
         return Err(Fallback("sis_imports outside /api non-JSON format"));

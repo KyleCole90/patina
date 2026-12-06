@@ -1179,7 +1179,7 @@ async fn api_update_action(
         use canvas_db::speedgrader_rows as sgdb;
         let sub_for_ra = sg::load_submission_by_id(pool, target_sub_id)
             .await?
-            .ok_or(Fallback("submissions_api#update reload rubric sub"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let existing_ra = sgdb::find_rubric_assessment_by_key(
             pool,
             assoc.id,
@@ -1654,10 +1654,10 @@ pub(crate) async fn ensure_provisional_grade(
     let (pg, created) = if let Some((grade_str, prefer_points_over_scheme)) = grade_input {
         let ga = sg::load_grading_assignment(pool, sga.id)
             .await?
-            .ok_or(GradeError::Fallback("provisional_grade load assignment"))?;
+            .ok_or(GradeError::NotFound)?;
         let gc = sg::load_grading_course(pool, course_id)
             .await?
-            .ok_or(GradeError::Fallback("provisional_grade load course"))?;
+            .ok_or(GradeError::NotFound)?;
         let gs = sg::resolve_grading_standard_or_default(pool, &ga, &gc, now).await?;
         let (computed_grade, computed_score) = sg::compute_grade_and_score(
             Some(grade_str),
@@ -2255,7 +2255,7 @@ async fn create_submission_action(
         Err(r) => return Ok(r),
     };
     if !is_api && call.ctx.login.is_none() {
-        return Err(Fallback("submissions#create web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(unauth) = require_user(&call)? {
         return Ok(unauth);
@@ -2501,7 +2501,7 @@ async fn create_submission_action(
 
     let meta = sg::load_assignment_submit_meta(pool, asg.id)
         .await?
-        .ok_or(Fallback("submissions#create missing assignment meta"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
         return Err(Fallback("submissions#create turnitin/tool/asset_processor"));
     }
@@ -2946,7 +2946,7 @@ async fn web_update_action(
         Err(r) => return Ok(r),
     };
     if call.ctx.login.is_none() {
-        return Err(Fallback("submissions#update web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english_context(&call, &ctx.course).await?;
 

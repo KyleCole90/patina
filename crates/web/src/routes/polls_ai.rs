@@ -197,13 +197,7 @@ impl<'a> Env<'a> {
 }
 
 pub(super) fn eval_fallback(e: EvalError) -> Fallback {
-    match e {
-        EvalError::Unported(what) => Fallback(what),
-        EvalError::Db(e) => {
-            tracing::error!("polls-ai flags: {e}");
-            Fallback("database error")
-        }
-    }
+    crate::api::raised::db_err(e)
 }
 
 pub(super) fn parse_id(raw: &str) -> Result<i64, Fallback> {

@@ -120,7 +120,7 @@ pub(super) async fn resubmit(
     submission_id: i64,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let sub = tdb::submission(pool, submission_id).await?.ok_or(Fallback("resubmit_to_turnitin submission"))?;
+    let sub = tdb::submission(pool, submission_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let submission_type = sub.submission_type.as_deref().unwrap_or("");
     let vericite_plugin = tdb::vericite_enabled(pool).await?;
     let service = if vericite_plugin {
@@ -329,7 +329,7 @@ pub(super) async fn resubmit_vericite(
     let pool = call.ctx.app.db.default_pool();
     let sub = tdb::submission(pool, submission_id)
         .await?
-        .ok_or(Fallback("resubmit_to_vericite submission"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let submission_type = sub.submission_type.as_deref().unwrap_or("");
     let vericite_enabled = tdb::assignment_vericite_enabled(pool, assignment_id).await?;
     if tdb::grading_ignores_exist(pool, assignment_id).await? {

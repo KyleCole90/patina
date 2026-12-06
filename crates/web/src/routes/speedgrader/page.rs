@@ -148,7 +148,7 @@ async fn speed_grader_page_action(
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let Some(course) = db::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
 
     let account_chain = penv::account_chain_settings(pool, course.account_id).await?;

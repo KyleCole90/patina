@@ -132,7 +132,7 @@ pub(super) async fn web_comment_post_override(
         {
             Some("delete") => web_comment_destroy_action(call, id, lang).await,
             Some("patch") | Some("put") => web_comment_update_action(call, id, lang).await,
-            _ => Err(Fallback("POST /submission_comments/:id without _method")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -768,7 +768,7 @@ async fn web_submissions_index_action(
         Err(r) => return Ok(r),
     };
     if call.ctx.login.is_none() {
-        return Err(Fallback("submissions#index web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english_context(&call, &ctx.course).await?;
 
@@ -1012,7 +1012,7 @@ async fn web_redo_submission_action(
         Err(r) => return Ok(r),
     };
     if call.ctx.login.is_none() {
-        return Err(Fallback("submissions#redo_submission web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english_context(&call, &ctx.course).await?;
 
@@ -1106,7 +1106,7 @@ async fn web_resubmit_to_turnitin_action(
         Err(r) => return Ok(r),
     };
     if call.ctx.login.is_none() {
-        return Err(Fallback("submissions#index web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     english_context(&call, &ctx.course).await?;
 
@@ -1804,7 +1804,7 @@ async fn web_comment_update_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("submission_comments#update web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let Some(cid) = parse_local_id(&raw_id)? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1952,7 +1952,7 @@ async fn web_comment_destroy_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("submission_comments#destroy web unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let Some(cid) = parse_local_id(&raw_id)? else {
         return Ok(call.error(ApiError::NotFound));

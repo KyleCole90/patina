@@ -69,9 +69,9 @@ async fn index_status(State(app): State<AppState>, Path(course_id): Path<String>
         };
         let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
             .await
-            .map_err(|_| Fallback("smart_search index_status flag"))?;
+            .map_err(crate::api::raised::db_err)?;
         let on = match target {
-            Some(t) => env.feature_enabled(&t, "smart_search").await.map_err(|_| Fallback("smart_search index_status flag"))?,
+            Some(t) => env.feature_enabled(&t, "smart_search").await.map_err(crate::api::raised::db_err)?,
             None => false,
         };
         if on && !crate::routes::discussions::llm_summary::bedrock_creds_missing()? {

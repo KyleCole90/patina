@@ -998,16 +998,14 @@ async fn handle_html_show(mut req: Req, course_id_raw: String, id_raw: String, h
         Err(res) => return Ok(res),
     };
     let course_id = ctx.course.id;
-    let exp_id = id_raw
-        .parse::<i64>()
-        .map_err(|_| Fallback("ai_experiences not found html"))?;
-    let pool = req.ctx.app.db.default_pool();
-    let Some(exp) = db::find_ai_experience(pool, exp_id).await? else {
-        return Err(Fallback("ai_experiences not found html"));
+    // `load_experience`: `find_by(id:)`, else `render_404`
+    let Some(exp_id) = crate::api::find::where_id(&id_raw) else {
+        return render_404_page(&mut req, &shell, ctx, &headers).await;
     };
-    if exp.course_id != course_id || exp.workflow_state == "deleted" {
-        return Err(Fallback("ai_experiences not found html"));
-    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(exp) = db::find_ai_experience(pool, exp_id).await?.filter(|e| e.course_id == course_id && e.workflow_state != "deleted") else {
+        return render_404_page(&mut req, &shell, ctx, &headers).await;
+    };
     if !(can_manage || (exp.workflow_state == "published" && read_as_member)) {
         return Err(Fallback("ai_experiences unauthorized html"));
     }
@@ -1081,16 +1079,14 @@ async fn handle_html_edit(mut req: Req, course_id_raw: String, id_raw: String, h
         Err(res) => return Ok(res),
     };
     let course_id = ctx.course.id;
-    let exp_id = id_raw
-        .parse::<i64>()
-        .map_err(|_| Fallback("ai_experiences not found html"))?;
-    let pool = req.ctx.app.db.default_pool();
-    let Some(exp) = db::find_ai_experience(pool, exp_id).await? else {
-        return Err(Fallback("ai_experiences not found html"));
+    // `load_experience`: `find_by(id:)`, else `render_404`
+    let Some(exp_id) = crate::api::find::where_id(&id_raw) else {
+        return render_404_page(&mut req, &shell, ctx, &headers).await;
     };
-    if exp.course_id != course_id || exp.workflow_state == "deleted" {
-        return Err(Fallback("ai_experiences not found html"));
-    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(exp) = db::find_ai_experience(pool, exp_id).await?.filter(|e| e.course_id == course_id && e.workflow_state != "deleted") else {
+        return render_404_page(&mut req, &shell, ctx, &headers).await;
+    };
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
     let l = shell.locale.as_str();

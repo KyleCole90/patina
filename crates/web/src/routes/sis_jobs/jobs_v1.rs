@@ -144,7 +144,7 @@ fn parse_v1_flavor(s: &str) -> Option<V1Flavor> {
 
 async fn index_action(call: Call, is_api: bool) -> Outcome {
     if !is_api && call.ctx.login.is_none() {
-        return Err(Fallback("jobs_v1 unauthenticated browser route"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
@@ -229,7 +229,7 @@ async fn index_action(call: Call, is_api: bool) -> Outcome {
 
 async fn show_action(call: Call, raw_id: String, is_api: bool) -> Outcome {
     if !is_api && call.ctx.login.is_none() {
-        return Err(Fallback("jobs_v1 unauthenticated browser route"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
@@ -251,7 +251,7 @@ async fn show_action(call: Call, raw_id: String, is_api: bool) -> Outcome {
 
 async fn batch_update_action(call: Call, is_api: bool) -> Outcome {
     if !is_api && call.ctx.login.is_none() {
-        return Err(Fallback("jobs_v1 unauthenticated browser route"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = require_site_admin_permission(&call, "manage_jobs").await? {
         return Ok(res);

@@ -152,9 +152,9 @@ async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, F
 
 /// Checks `require_site_admin_with_permission(:manage_release_notes)` for all 6 API actions,
 /// then checks whether DynamoDB (`release_notes.yml` `ddb_table_name`) is configured.
-async fn gate_api(call: &Call) -> Result<Option<Response>, Fallback> {
+async fn gate_api(call: &Call) -> Result<Response, Fallback> {
     if let Some(res) = require_site_admin_permission(call, "manage_release_notes").await? {
-        return Ok(Some(res));
+        return Ok(res);
     }
     // Authorized site admin: DynamoDB-backed CRUD falls back to Rails if configured or unconfigured
     // (before any write occurs).
@@ -163,60 +163,42 @@ async fn gate_api(call: &Call) -> Result<Option<Response>, Fallback> {
 
 async fn index(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        if let Some(res) = gate_api(&call).await? {
-            return Ok(res);
-        }
-        Err(Fallback("release_notes index"))
+        gate_api(&call).await
     })
     .await
 }
 
 async fn create(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, |call| async move {
-        if let Some(res) = gate_api(&call).await? {
-            return Ok(res);
-        }
-        Err(Fallback("release_notes create"))
+        gate_api(&call).await
     })
     .await
 }
 
 async fn update(State(app): State<AppState>, Path(_id): Path<String>, req: Request) -> Response {
     api::serve_json(app, req, |call| async move {
-        if let Some(res) = gate_api(&call).await? {
-            return Ok(res);
-        }
-        Err(Fallback("release_notes update"))
+        gate_api(&call).await
     })
     .await
 }
 
 async fn destroy(State(app): State<AppState>, Path(_id): Path<String>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        if let Some(res) = gate_api(&call).await? {
-            return Ok(res);
-        }
-        Err(Fallback("release_notes destroy"))
+        gate_api(&call).await
     })
     .await
 }
 
 async fn publish(State(app): State<AppState>, Path(_id): Path<String>, req: Request) -> Response {
     api::serve_json(app, req, |call| async move {
-        if let Some(res) = gate_api(&call).await? {
-            return Ok(res);
-        }
-        Err(Fallback("release_notes publish"))
+        gate_api(&call).await
     })
     .await
 }
 
 async fn unpublish(State(app): State<AppState>, Path(_id): Path<String>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
-        if let Some(res) = gate_api(&call).await? {
-            return Ok(res);
-        }
-        Err(Fallback("release_notes unpublish"))
+        gate_api(&call).await
     })
     .await
 }

@@ -114,7 +114,7 @@ async fn context_grants_any(
             })
             .await
         }
-        _ => Err(Fallback("progress nested context_type not ported")),
+        _ => unreachable!("the scope match returned for any other context_type"),
     }
 }
 

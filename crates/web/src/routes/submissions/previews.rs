@@ -171,7 +171,7 @@ async fn preview_show_action(
         let sub = sdb::find_preview_submission_by_user(pool, asg.id, uid).await?;
         (u, sub)
     } else {
-        return Err(Fallback("submissions/previews#show missing id"));
+        unreachable!("both routes pass a user_id or an anonymous_id");
     };
 
     let target_uid = target_user.id;

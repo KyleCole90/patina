@@ -409,9 +409,7 @@ async fn unstuck_action(call: Call) -> Outcome {
             UnblockResult::Unblocked(count) => Ok(call.json(json!({ "status": "OK", "count": count }))),
         };
     }
-    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback("jobs2 unstuck without user"));
-    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).expect("require_site_admin_permission requires a login");
     let shard_ids: Vec<RubyValue> = ruby_array(&call.params, "job_shards")
         .unwrap_or_default()
         .into_iter()
@@ -694,7 +692,7 @@ async fn jobs_redirect_page(mut req: crate::page::Req) -> Result<Response, Fallb
     let v2 = env_flags
         .feature_enabled(&sa_target, "jobs_v2")
         .await
-        .map_err(|_| Fallback("jobs_redirect flag eval"))?;
+        .map_err(crate::api::raised::db_err)?;
     let dest = if v2 {
         format!("{}/jobs_v2", req.base_url())
     } else {

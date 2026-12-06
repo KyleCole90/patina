@@ -1012,7 +1012,7 @@ async fn submit_peer_review(
     let submitted_at = times.iter().take(required.max(0) as usize).max().copied();
     let (_, post_manually) = canvas_db::graphql_w12_writes::assignment_due_and_post_manually(pool, pr_sub_id)
         .await?
-        .ok_or(Fallback("rubric_assessments#create peer_review_sub_assignment"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let ek = crate::routes::submissions::sub_encryption_key(call)?.to_string();
     let opts = sg::SubmitHomeworkOpts {
         submission_type: Some("peer_review"),
