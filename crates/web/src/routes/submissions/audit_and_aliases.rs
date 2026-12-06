@@ -31,6 +31,18 @@ fn query_param(req: &Request, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// `request.format` is HTML (or `js` for an XHR): Rails ignores a missing or
+/// browser-like Accept, so `respond_to { format.json }` raises
+/// `UnknownFormat`.
+fn html_format(req: &Request) -> bool {
+    let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let xhr = crate::routes::inbox::is_xhr(req);
+    if req.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("format="))) {
+        return false;
+    }
+    accept.trim().is_empty() || (!xhr && crate::routes::files::browser_like_accept(accept)) || accept.trim() == "text/html"
+}
+
 fn accepts_json(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
         return true;
@@ -51,8 +63,9 @@ pub(super) async fn audit_events(
 ) -> Response {
     let lang = accept_language(&req);
     let wants_json = accepts_json(&req);
+    let html = html_format(&req);
     serve_web(app, req, false, move |call| {
-        audit_events_action(call, course_id, submission_id, wants_json, lang)
+        audit_events_action(call, course_id, submission_id, wants_json, html, lang)
     })
     .await
 }
@@ -62,6 +75,7 @@ async fn audit_events_action(
     raw_course: String,
     raw_sub: String,
     wants_json: bool,
+    html: bool,
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
@@ -92,8 +106,11 @@ async fn audit_events_action(
     let Some(meta) = sdb::find_audit_submission_meta(pool, sub_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if html {
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", ctx.course.id, None)));
+    }
     if !wants_json {
-        return Err(Fallback("submissions#audit_events non-json 406"));
+        return Err(Fallback("submissions#audit_events non-json Accept"));
     }
 
     let events = sdb::audit_events_for_submission(pool, meta.assignment_id, meta.id).await?;
