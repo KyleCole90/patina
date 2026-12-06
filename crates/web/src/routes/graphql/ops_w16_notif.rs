@@ -237,12 +237,12 @@ async fn find_all_for(req: &GqlRequest, s: &Shared, cc_id: i64) -> Result<Vec<db
 /// are served; English only.
 async fn load(req: &GqlRequest) -> Result<(Prefs, Shared), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    let user = db::user_facts(pool, req.user_id).await.map_err(db_err)?.ok_or(Fallback("graphql: notification preferences user"))?;
+    let user = db::user_facts(pool, req.user_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
     let root = req.call.ctx.domain_root_account.id;
     let (_, root_locale) = db::account_settings_and_locale(pool, root)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: notification preferences root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     if user.locale.is_some() || root_locale.is_some() {
         return Err(Fallback("graphql: notification preferences locale"));
     }
@@ -262,7 +262,7 @@ async fn push_enabled(req: &GqlRequest) -> Result<bool, Fallback> {
     let (settings, _) = db::account_settings_and_locale(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: notification preferences root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let parsed = match settings.as_deref().filter(|s| !s.trim().is_empty()) {
         None => YVal::Nil,
         Some(s) => crate::api::raised::yaml(s)?,

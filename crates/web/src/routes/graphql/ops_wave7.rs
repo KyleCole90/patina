@@ -33,6 +33,7 @@ use super::ops_discussions::{
     PREFERRED_LANGUAGES, compute_subscription_hold, resolve_topic_context, view_entries,
 };
 use canvas_db::discussions_store::{self as dstore, TopicParticipantUpsert};
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome, flag_env};
 
 const DOC_SPLITSCREEN_PLAIN: &str = r#"
@@ -1091,14 +1092,14 @@ fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
 /// `preferences[:discussions_splitscreen_view]` and `save!`s the user.
 async fn update_splitscreen(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(Value::Bool(on)) = req.variables.get("discussionsSplitscreenView") else {
-        return Err(Fallback("graphql: splitscreen non-boolean variable"));
+        return required_variable(req, "discussionsSplitscreenView");
     };
     let on = *on;
     let pool = req.call.ctx.app.db.default_pool();
     let row = ddb::user_prefs(pool, req.user_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: user not found"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let mut pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(row.preferences.as_deref())?;
     let key = "discussions_splitscreen_view";
     if pairs.iter().any(|(k, _)| matches!(k, YVal::Str(s) if s == key)) {
@@ -2276,7 +2277,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         "DiscussionTopic",
         "graphql: CreateDiscussionEntry invalid topic id",
     )? else {
-        return Err(Fallback("graphql: CreateDiscussionEntry missing topic id"));
+        return required_variable(req, "discussionTopicId");
     };
     // the controller's `DiscussionTopic.find` casts the raw variable with
     // `to_i`, so a relay id finds another row or none
@@ -2697,7 +2698,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 .await
                 .map_err(db_err)?
             }
-            _ => return Err(Fallback("graphql: CreateDiscussionEntry unsupported stream context")),
+            _ => unreachable!("resolve_topic_context accepts only Course and Group topics"),
         };
         if let Some(author_id) = topic.user_id {
             if !recips.contains(&author_id) {

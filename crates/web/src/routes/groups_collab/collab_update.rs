@@ -69,7 +69,7 @@ async fn update(
         return Err(Fallback("CSRF token"));
     }
     let Some(me) = r.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback("collaborations update without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     if r.params.has("contentItems") || r.params.has("become_user_id") {
         return Err(Fallback("collaborations web update"));

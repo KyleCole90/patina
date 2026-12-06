@@ -242,7 +242,9 @@ async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::h
         || ctx.can("manage_groups_manage")
         || ctx.can("manage_groups_delete");
     if !ctx.can("read_roster") || !can_manage_any {
-        return Err(Fallback("account groups HTML unauthorized"));
+        // `context_index`'s `authorized_action`, before `page_has_instui_topnav`
+        return super::pages::render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), None, None, false)
+            .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -644,7 +646,7 @@ pub async fn context_group_show_html(
         let id = routed?;
         // `require_user`, then `get_context`: `api_find(Course.active |
         // Account.active, ...)`, then `find_group`: `api_find(groups, params[:id])`
-        let me = req.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
+        let me = req.ctx.login.as_ref().ok_or(Fallback::LOGIN_REQUIRED)?.user.id;
         let cid = match context_type {
             "Course" => crate::api::find::course_id_in(&req.ctx, &context_id).await?,
             _ => crate::api::find::account_id(&req.ctx, &context_id).await?,
@@ -679,7 +681,8 @@ pub async fn context_group_show_html(
             }
         } else {
             match canvas_db::groups_web_rows::account_membership(pool, cid, me).await? {
-                (false, _) => return Err(Fallback("account not active")),
+                // `api_find(Account.active, ...)`
+                (false, _) => return Err(Fallback::NOT_FOUND),
                 (true, true) => return Err(Fallback("account user feed code")),
                 (true, false) => None,
             }
@@ -1052,7 +1055,7 @@ fn group_as_json_for_show(g: &gdb::GroupShowRow) -> Value {
 pub(crate) async fn group_roster_page_with_headers(
     mut req: Req,
     raw_group: String,
-    headers: Option<axum::http::HeaderMap>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_group)?;
     req.ctx.localized = true;
@@ -1069,9 +1072,6 @@ pub(crate) async fn group_roster_page_with_headers(
     let extra = &["read_roster", "manage_students"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
     if !ctx.can("read_roster") {
-        let Some(headers) = headers else {
-            return Err(Fallback("context#roster group unauthorized"));
-        };
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
         return render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(Page { js_env_from_view: true, ..p })), public.as_deref(), None, false)
             .await;

@@ -530,7 +530,7 @@ pub async fn conversation_batch_json(
     let root_msg = inbox_store::find_messages_by_ids(pool, &[batch.root_conversation_message_id])
         .await?
         .pop()
-        .ok_or(Fallback("batch root_conversation_message missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let msg_json = conversation_message_json(call, pool, viewer_id, &root_msg).await?;
     let tags: Vec<&str> = batch
         .tags

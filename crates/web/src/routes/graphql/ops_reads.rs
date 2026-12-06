@@ -1198,7 +1198,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
         .await
         .map_err(super::raised::db_err)?
-        .ok_or(Fallback("graphql: StudentContextCard missing course target"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let fgo_enabled = env
         .feature_enabled(&course_target, "final_grades_override")
         .await
@@ -1557,8 +1557,9 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         .map_err(db_err)?
         .ok_or(Fallback("graphql: GetStudentAssignment missing submission"))?;
     let reviewer_sub = if with_reviewer {
-        let raw = var_id_str(req, "reviewerSubmissionID")?
-            .ok_or(Fallback("graphql: GetStudentAssignment missing reviewerSubmissionID"))?;
+        let Some(raw) = var_id_str(req, "reviewerSubmissionID")? else {
+            return required_variable(req, "reviewerSubmissionID");
+        };
         let rid = decode_submission_id(&raw).ok_or(Fallback("graphql: GetStudentAssignment submission id"))?;
         let r = rdb::student_submission(pool, rid)
             .await
@@ -1649,7 +1650,7 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
             return Err(Fallback("graphql: GetStudentAssignment submission content"));
         }
     }
-    let (rubric, rubric_assoc) = student_rubric(pool, &a, &course).await?;
+    let (rubric, rubric_assoc) = student_rubric(req, &a, &course).await?;
 
     // `low_level_locked_for?(current_user, check_policies: true)`
     let lock = if a.unlock_at.is_some_and(|u| u > now) {
@@ -1782,7 +1783,7 @@ async fn module_locked(req: &GqlRequest, a: &rdb::StudentAsgRow, me: i64) -> Res
         .map_err(super::raised::db_err)?;
     facts.wiki.module_locks = load_module_locks(pool, &[("Assignment", a.id)], &[UserId(me)])
         .await
-        .map_err(|_| Fallback("graphql: module lock load error"))?;
+        .map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -2090,17 +2091,29 @@ async fn submission_rights(
 
 /// `assignment.rubric` / `rubric_association` (`{_id hidePoints}`) as in `GetRubric`.
 async fn student_rubric(
-    pool: &canvas_db::PgPool,
+    req: &GqlRequest,
     a: &rdb::StudentAsgRow,
     course: &gdb::CourseRow,
 ) -> Result<(Value, Value), Fallback> {
-    use super::ops_grading::{course_has_restrict_quantitative_data, parse_rubric_criteria};
+    use super::ops_grading::parse_rubric_criteria;
+    let pool = req.call.ctx.app.db.default_pool();
     let Some(rr) = ggdb::find_active_rubric_for_assignment(pool, a.id).await.map_err(db_err)? else {
         return Ok((Value::Null, Value::Null));
     };
-    if !rr.hide_points && course_has_restrict_quantitative_data(pool, course.id, course.account_id).await? {
-        return Err(Fallback("graphql: restrict_quantitative_data rubric hide_points"));
-    }
+    // `RubricAssociation#hide_points(user)`: true where the assignment
+    // restricts quantitative data for this user
+    let hide_points = rr.hide_points
+        || crate::routes::gradebook::restrict_quantitative_data(
+            pool,
+            &flag_env(&req.call).await?,
+            &req.call.ctx.app.flags,
+            &canvas_policy::facts::Settings::parse(course.settings.as_deref()),
+            course.root_account_id,
+            course.account_id,
+            req.user_id,
+            req.call.ctx.clock.now_naive(),
+        )
+        .await?;
     let criteria = parse_rubric_criteria(rr.rubric_data.as_deref())?;
     let crit: Vec<Value> = criteria
         .iter()
@@ -2157,7 +2170,7 @@ async fn student_rubric(
         "Rubric",
     );
     let assoc = obj(
-        vec![("_id", Value::String(rr.association_id.to_string())), ("hidePoints", Value::Bool(rr.hide_points))],
+        vec![("_id", Value::String(rr.association_id.to_string())), ("hidePoints", Value::Bool(hide_points))],
         "RubricAssociation",
     );
     Ok((rubric, assoc))
@@ -2257,7 +2270,9 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     if var_str(&req.variables, "outcomesContextType") != Some("Course") {
         return Err(Fallback("graphql: SearchOutcomeAlignments non-course context"));
     }
-    let ctx_raw = var_id_str(req, "outcomesContextId")?.ok_or(Fallback("graphql: SearchOutcomeAlignments context id"))?;
+    let Some(ctx_raw) = var_id_str(req, "outcomesContextId")? else {
+        return required_variable(req, "outcomesContextId");
+    };
     let course_id = legacy_id(&ctx_raw).ok_or(Fallback("graphql: SearchOutcomeAlignments context id"))?;
     let filter = var_str(&req.variables, "searchFilter");
     let cursor = var_str(&req.variables, "outcomesCursor");
@@ -2586,7 +2601,7 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: ViewableSubmissions root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     let origin = req.call.origin.as_str();
 
@@ -2979,7 +2994,7 @@ pub(super) async fn inbox_comment_node(req: &GqlRequest, sid: i64, cid: Option<i
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     let mut cache = HashMap::new();
     let (_, nodes) =
@@ -3021,7 +3036,7 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: GetInboxSubmissionComments course nicknames"));
     }
     // `legacyNode(type: Submission)` checks `:read`.
-    let st = rdb::student_submission(pool, sid).await.map_err(db_err)?.ok_or(Fallback("graphql: db error"))?;
+    let st = rdb::student_submission(pool, sid).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
     let (readable, _) = submission_rights(req, s.course_id, s.assignment_id, &st).await?;
     if !readable {
         let mut data = Map::new();
@@ -3031,7 +3046,7 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     let mut cache = HashMap::new();
     let (_, nodes) =

@@ -28,6 +28,7 @@ use crate::routes::outcomes_rubrics::common::{
 
 use super::doc::doc_hash;
 use super::helpers::{data_response, parse_relay_or_legacy_id};
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 
 const DOC_UPDATE_OUTCOME: &str = r#"
@@ -241,11 +242,13 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 // ---- shared helpers ----
 
 
-fn input(req: &GqlRequest) -> Result<&Map<String, Value>, Fallback> {
-    req.variables
-        .get("input")
-        .and_then(Value::as_object)
-        .ok_or(Fallback("graphql: outcome mutation missing input"))
+fn input(req: &GqlRequest) -> Option<&Map<String, Value>> {
+    req.variables.get("input").and_then(Value::as_object)
+}
+
+/// The context's type and id: `load_ctx` gives only an Account or a Course.
+fn context_pair(ctx: &ContextObj) -> (&'static str, i64) {
+    ctx.context_pair().expect("load_ctx gives an Account or a Course")
 }
 
 /// A `String` argument: absent, explicit null, or a string.
@@ -484,7 +487,9 @@ fn errors_json(errors: &[(i64, String)]) -> Value {
 // ---- UpdateLearningOutcome ----
 
 async fn update_outcome(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let id = parse_id(input.get("id"), "LearningOutcome")?;
@@ -639,7 +644,9 @@ async fn touch_group_chain(req: &GqlRequest, group_id: i64, now: NaiveDateTime) 
 }
 
 async fn create_outcome(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let group = active_group(req, parse_id(input.get("groupId"), "LearningOutcomeGroup")?).await?;
@@ -692,7 +699,7 @@ async fn create_outcome(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: CreateLearningOutcome validation error"));
     }
 
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("graphql: global outcome context"))?;
+    let (ct, cid) = context_pair(&ctx);
     let code = format!("{}_{}", ct.to_ascii_lowercase(), cid);
     let outcome = writes::create_outcome(
         pool,
@@ -740,7 +747,9 @@ async fn create_outcome(req: &GqlRequest) -> Outcome {
 // ---- CreateLearningOutcomeGroup ----
 
 async fn create_group(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let parent = active_group(req, parse_id(input.get("id"), "LearningOutcomeGroup")?).await?;
@@ -762,7 +771,7 @@ async fn create_group(req: &GqlRequest) -> Outcome {
     {
         return Err(Fallback("graphql: CreateLearningOutcomeGroup validation error"));
     }
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("graphql: global outcome context"))?;
+    let (ct, cid) = context_pair(&ctx);
     let id = wdb::insert_child_group(
         pool,
         ct,
@@ -796,7 +805,9 @@ async fn create_group(req: &GqlRequest) -> Outcome {
 // ---- MoveOutcomeLinks ----
 
 async fn move_links(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let group = active_group(req, parse_id(input.get("groupId"), "LearningOutcomeGroup")?).await?;
@@ -840,7 +851,9 @@ async fn move_links(req: &GqlRequest) -> Outcome {
 // ---- DeleteOutcomeLinks ----
 
 async fn delete_links(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let ids = parse_ids(input.get("ids"), "ContentTag")?;
@@ -969,7 +982,7 @@ async fn guard_outcome_destroy(
     } else {
         true
     };
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("graphql: global outcome context"))?;
+    let (ct, cid) = context_pair(&ctx);
     let stable_code = o.context_code.as_deref() == Some(&format!("{}_{}", ct.to_ascii_lowercase(), cid));
     let roots = o.root_account_ids.as_ref().is_some_and(|r| !r.is_empty());
     if !(stable_method && stable_crit && stable_code && roots && o.workflow_state != "deleted") {
@@ -984,7 +997,9 @@ async fn guard_outcome_destroy(
 // ---- SetOutcomeFriendlyDescription ----
 
 async fn set_friendly(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let context_type = match input.get("contextType") {
@@ -1082,7 +1097,9 @@ fn context_arg(input: &Map<String, Value>, ty: &str, id: &str) -> Result<Option<
 /// `Mutations::ImportOutcomes` for the `outcomeId` + target context path:
 /// a `Progress` and its `Progress::Work` job, which Rails' job worker runs.
 async fn import_outcomes(req: &GqlRequest) -> Outcome {
-    let input = input(req)?;
+    let Some(input) = input(req) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     for k in ["groupId", "targetGroupId"] {

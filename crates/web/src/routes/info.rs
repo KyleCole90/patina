@@ -165,7 +165,7 @@ async fn shard_info(State(app): State<AppState>, req: Request) -> Response {
         let pool = call.ctx.app.db.default_pool();
         let db_name = canvas_db::auth_admin_rows::current_database_name(pool)
             .await
-            .map_err(|_| Fallback("shard_info db"))?;
+            .map_err(crate::api::raised::db_err)?;
         let shard_id = canvas_db::default_shard_id(pool).await.unwrap_or(0);
         let shard_val = if shard_id == 0 {
             Value::String("default".into())
@@ -185,7 +185,7 @@ async fn health_prognosis(State(app): State<AppState>, req: Request) -> Response
         let pool = call.ctx.app.db.default_pool();
         let tables = canvas_db::auth_admin_rows::partition_table_names(pool)
             .await
-            .map_err(|_| Fallback("health_prognosis pg_tables"))?;
+            .map_err(crate::api::raised::db_err)?;
         let table_set: HashSet<String> = tables.iter().cloned().collect();
         let now = call.ctx.clock.now_naive().date();
 

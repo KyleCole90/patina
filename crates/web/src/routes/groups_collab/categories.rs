@@ -426,7 +426,7 @@ pub async fn web_index(State(app): State<AppState>, req: Request) -> Response {
             return Err(Fallback("group_categories web index non-JSON"));
         }
         if call.ctx.login.is_none() && !xhr {
-            return Err(Fallback("group_categories web index without a login"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
             return Ok(res);
@@ -475,7 +475,7 @@ pub async fn web_show(
             return Err(Fallback("group_categories#show non-JSON"));
         }
         if call.ctx.login.is_none() && !xhr {
-            return Err(Fallback("group_categories web show without a login"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let res = show_action(call, cat_id, lang).await?;
         Ok(finish_web_resp(res, xhr))
@@ -905,7 +905,7 @@ async fn create_action(
         && !json_fmt
         && !xhr
     {
-        return Err(Fallback("web group_category create without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -1098,7 +1098,7 @@ async fn update_action(
         && !json_fmt
         && !xhr
     {
-        return Err(Fallback("web group_category update without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -1299,7 +1299,7 @@ async fn destroy_action(
         && !json_fmt
         && !xhr
     {
-        return Err(Fallback("web group_category destroy without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);

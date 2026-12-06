@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use super::doc::doc_hash;
 use super::helpers::{data_response, prepared_find_id, root_field_error};
 use super::ops_discussions::{compute_subscription_hold, discussion_node};
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 use crate::api::Fallback;
 
@@ -68,10 +69,10 @@ async fn subscribe(req: &GqlRequest) -> Outcome {
     let raw = match req.variables.get("discussionTopicId") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
-        _ => return Err(Fallback("graphql: subscribeToDiscussionTopic id")),
+        _ => return required_variable(req, "discussionTopicId"),
     };
     let Some(Value::Bool(subscribed)) = req.variables.get("subscribed").cloned() else {
-        return Err(Fallback("graphql: subscribeToDiscussionTopic subscribed"));
+        return required_variable(req, "subscribed");
     };
     let topic_id = match prepared_find_id(req, &raw, "DiscussionTopic", "subscribeToDiscussionTopic") {
         Ok(id) => id,

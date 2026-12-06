@@ -2174,7 +2174,7 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
 
 async fn reorder_module_items(req: &GqlRequest) -> Outcome {
     let Some(Value::Object(input)) = req.variables.get("input") else {
-        return Err(Fallback("graphql: ReorderModuleItems missing input"));
+        return required_variable(req, "input");
     };
     // `courseId: ID!`, `moduleId: ID!`, `itemIds: [ID!]!`, already coerced
     let (Some(raw_course_id), Some(raw_module_id)) = (var_id(input, "courseId"), var_id(input, "moduleId")) else {
@@ -2277,7 +2277,7 @@ async fn reorder_module_items(req: &GqlRequest) -> Outcome {
     let mut tx = pool
         .begin()
         .await
-        .map_err(|_| Fallback("graphql: tx begin error"))?;
+        .map_err(db_err)?;
     if source_mod.id != target_mod.id
         && gdb::module_tags_with_could_be_locked(&mut tx, &item_ids)
             .await

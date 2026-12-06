@@ -543,11 +543,11 @@ async fn collaboration_members_action(
     let account_id = match collab.context_type.as_str() {
         "Course" => gdb::find_course(pool, collab.context_id)
             .await?
-            .ok_or(Fallback("collaboration course missing"))?
+            .ok_or(Fallback::NOT_FOUND)?
             .account_id,
         "Group" => gdb::find_group(pool, collab.context_id)
             .await?
-            .ok_or(Fallback("collaboration group missing"))?
+            .ok_or(Fallback::NOT_FOUND)?
             .account_id,
         _ => return Err(Fallback("collaboration unknown context")),
     };

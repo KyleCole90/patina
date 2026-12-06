@@ -225,10 +225,8 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         return create_diff_tag_memberships(call, group).await;
     }
 
-    let raw_uid = call
-        .params
-        .get("user_id")
-        .ok_or(Fallback("membership create missing user_id"))?;
+    // `api_find(User, nil)` raises `RecordNotFound`
+    let raw_uid = call.params.get("user_id").ok_or(Fallback::NOT_FOUND)?;
     let target_uid = match resolve_user_id(&call, raw_uid).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),

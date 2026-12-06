@@ -98,7 +98,7 @@ async fn context_group_members_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("context_group_members unauthenticated HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -131,7 +131,7 @@ async fn context_group_members_action(
         .await?;
     if !can_read {
         if !json_fmt && !xhr {
-            return Err(Fallback("context_group_members unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Group", group.id, None)));
         }
         return Ok(finish_web(unauthorized(&call), xhr));
     }
@@ -179,7 +179,7 @@ async fn unassigned_members_action(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("unassigned_members unauthenticated HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -195,7 +195,7 @@ async fn unassigned_members_action(
             Err(res) => return Ok(finish_web(res, xhr)),
         }
     } else {
-        return Err(Fallback("unassigned_members missing context"));
+        unreachable!("both routes pass a context id")
     };
     check_context_english(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -249,7 +249,7 @@ async fn unassigned_members_action(
             // `MissingAttributeError: short_name` whenever >= 1 unassigned user exists.
             if !can_manage {
                 if !json_fmt && !xhr {
-                    return Err(Fallback("unassigned_members unauthorized HTML"));
+                    return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Account", a.id, None)));
                 }
                 return Ok(finish_web(unauthorized(&call), xhr));
             }
@@ -283,7 +283,7 @@ async fn unassigned_members_action(
             }
             if !can_manage {
                 if !json_fmt && !xhr {
-                    return Err(Fallback("unassigned_members unauthorized HTML"));
+                    return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", c.id, None)));
                 }
                 return Ok(finish_web(unauthorized(&call), xhr));
             }
@@ -363,7 +363,7 @@ async fn accept_invitation_action(
     headers: HeaderMap,
 ) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("accept_invitation unauthenticated HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);

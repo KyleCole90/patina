@@ -31,6 +31,7 @@ use crate::routes::inbox::serialize::replies_locked_for;
 use super::doc::doc_hash;
 use super::helpers::{data_response, encode_relay_id, parse_relay_or_legacy_id};
 use super::ops_inbox_outcomes::{build_message_nodes, inbox_participant_json};
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 
 const DOC_CREATE_CONVERSATION: &str = r#"
@@ -386,7 +387,7 @@ async fn render_ctx(req: &GqlRequest) -> Result<Render, Fallback> {
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: inbox root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     Ok(Render { root, can_add_pronouns })
 }
@@ -460,7 +461,7 @@ async fn participant_with_conversation(
         },
         "__typename": "Conversation",
     });
-    let mut out = match inbox_participant_json(
+    let Value::Object(mut out) = inbox_participant_json(
         cp.id,
         cp.label.as_deref(),
         &cp.workflow_state,
@@ -469,9 +470,9 @@ async fn participant_with_conversation(
         &r.root,
         r.can_add_pronouns,
         true,
-    )? {
-        Value::Object(m) => m,
-        _ => return Err(Fallback("graphql: inbox participant json")),
+    )?
+    else {
+        unreachable!("inbox_participant_json builds an object")
     };
     // graphql-ruby keeps the fragment's `__typename` at its first position.
     out.insert("conversation".into(), conversation);
@@ -488,7 +489,9 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     {
         return Err(Fallback("graphql: CreateConversation attachments or media"));
     }
-    let body = opt_string(v.get("body"))?.ok_or(Fallback("graphql: CreateConversation body"))?;
+    let Some(body) = opt_string(v.get("body"))? else {
+        return required_variable(req, "body");
+    };
     let recipients = str_list(v.get("recipients"))?;
     let Some(context_code) = opt_string(v.get("contextCode"))?.filter(|s| !s.is_empty()) else {
         return Err(Fallback("graphql: CreateConversation blank context"));
@@ -629,9 +632,11 @@ async fn add_message(req: &GqlRequest) -> Outcome {
     let conv_id = match v.get("conversationId") {
         Some(Value::String(s)) => parse_relay_or_legacy_id(s, "Conversation")
             .map_err(|_| Fallback("graphql: AddConversationMessage conversation id"))?,
-        _ => return Err(Fallback("graphql: AddConversationMessage conversation id")),
+        _ => return required_variable(req, "conversationId"),
     };
-    let body = opt_string(v.get("body"))?.ok_or(Fallback("graphql: AddConversationMessage body"))?;
+    let Some(body) = opt_string(v.get("body"))? else {
+        return required_variable(req, "body");
+    };
     let conv = inbox_store::find_conversation(pool, conv_id)
         .await
         .map_err(db_err)?
@@ -710,7 +715,7 @@ async fn delete_conversations(req: &GqlRequest) -> Outcome {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(Fallback("graphql: DeleteConversations bad id"))?,
-        _ => return Err(Fallback("graphql: DeleteConversations ids")),
+        _ => return required_variable(req, "ids"),
     };
     if ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
         return Err(Fallback("graphql: DeleteConversations duplicate ids"));

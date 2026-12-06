@@ -35,7 +35,7 @@ async fn inbox_index_page(mut req: Req, headers: axum::http::HeaderMap) -> Resul
         let mut res = (StatusCode::FOUND, "").into_response();
         res.headers_mut().insert(
             header::LOCATION,
-            HeaderValue::from_str(&loc).map_err(|_| Fallback("redirect location"))?,
+            HeaderValue::from_str(&loc).expect("CGI.escape gives printable ASCII"),
         );
         return Ok(res);
     }
@@ -259,7 +259,7 @@ async fn all_courses_xhr(
         .ok_or(Fallback::NOT_FOUND)?;
     let root_settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
     if !root_settings.truthy("enable_course_catalog") {
-        return Err(Fallback("course catalog disabled (unauthorized)"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
     }
     let (inner_html, link) = render_catalog_inner(
         pool,
@@ -289,7 +289,7 @@ async fn all_courses_page(mut req: Req) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = if logged_in { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
     if !shell.root_settings.truthy("enable_course_catalog") {
-        return Err(Fallback("course catalog disabled (unauthorized)"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
     }
     let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
@@ -368,7 +368,7 @@ async fn render_catalog_inner(
         .get("per_page")
         .map_or(12i64, crate::api::paginate::ruby_to_i)
         .clamp(1, crate::api::paginate::MAX_PER_PAGE);
-    let mut page = ApiPage::from_params(params, courses.len()).ok_or(Fallback("invalid page"))?;
+    let mut page = ApiPage::from_params(params, courses.len()).ok_or(Fallback::INVALID_PAGE)?;
     page.per_page = per_page;
 
     let base_url = "/search/all_courses/";

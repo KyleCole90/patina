@@ -657,7 +657,7 @@ async fn create_action(
         && !json_fmt
         && !xhr
     {
-        return Err(Fallback("web group create without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -711,7 +711,7 @@ async fn create_action(
         CreateSource::Community => {
             let root = gdb::find_account(pool, call.ctx.domain_root_account.id)
                 .await?
-                .ok_or(Fallback("domain root account missing"))?;
+                .ok_or(Fallback::NOT_FOUND)?;
             let cat = gdb::find_or_create_role_category(
                 pool,
                 "Account",
@@ -1182,7 +1182,7 @@ async fn update_action(
         && !json_fmt
         && !xhr
     {
-        return Err(Fallback("web group update without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -1576,7 +1576,7 @@ async fn destroy_action(
         && !json_fmt
         && !xhr
     {
-        return Err(Fallback("web group destroy without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -1701,7 +1701,7 @@ async fn web_add_user_action(
     xhr: bool,
 ) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("web group add_user without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -1786,7 +1786,7 @@ async fn web_remove_user_action(
     xhr: bool,
 ) -> Outcome {
     if call.ctx.login.is_none() && !json_fmt && !xhr {
-        return Err(Fallback("web group remove_user without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -1980,12 +1980,13 @@ pub async fn preview_html(
 /// `GroupsController#preview_html`: `authorized_action(@context, @current_user, :read)`.
 async fn preview_html_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
     crate::routes::courses::english(&call, lang.as_deref()).await?;
-    let Some(me) = viewer_id(&call) else {
-        return Err(Fallback("group preview_html without a user"));
-    };
+    // `skip_before_action :require_user`: `get_context`, then `authorized_action`
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
         Err(res) => return Ok(res),
+    };
+    let Some(me) = viewer_id(&call) else {
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Group", group.id, None)));
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -2029,7 +2030,7 @@ async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    let me = viewer_id(&call).ok_or(Fallback("group invite without a user"))?;
+    let me = viewer_id(&call).expect("api_prologue's require_user");
     let scope = GroupScope { users: vec![UserId(me)], groups: vec![group.id], ..Default::default() };
     let mut perm = Perm::load(&call, &scope).await?;
     let can_manage = perm

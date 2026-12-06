@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use super::doc::doc_hash;
 use super::helpers::{data_response, encode_cursor, encode_relay_id, parse_relay_or_legacy_id, var_id, var_str};
 use super::ops_discussions::discussion_node;
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 use crate::api::Fallback;
 use crate::routes::inbox::address_book::AddressBook;
@@ -43,7 +44,9 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 async fn mentionable(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
-    let raw = var_id(&req.variables, "discussionTopicId").ok_or(Fallback("graphql: GetMentionableUsers id"))?;
+    let Some(raw) = var_id(&req.variables, "discussionTopicId") else {
+        return required_variable(req, "discussionTopicId");
+    };
     if var_str(&req.variables, "searchTerm") != Some("") {
         return Err(Fallback("graphql: GetMentionableUsers search term"));
     }
@@ -61,7 +64,7 @@ async fn mentionable(req: &GqlRequest) -> Outcome {
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    let topic = ddb::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback("graphql: GetMentionableUsers topic"))?;
+    let topic = ddb::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
     let connection = if topic.anonymous_state.is_some() {
         // `return nil if object.anonymous?`
         Value::Null

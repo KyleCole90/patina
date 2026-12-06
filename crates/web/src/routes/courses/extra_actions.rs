@@ -309,7 +309,7 @@ pub async fn group_roster(
 ) -> Response {
     let headers = req.headers().clone();
     page::serve(app, req, move |r| {
-        crate::routes::groups_collab::pages::group_roster_page_with_headers(r, group_id, Some(headers))
+        crate::routes::groups_collab::pages::group_roster_page_with_headers(r, group_id, headers)
     })
     .await
 }

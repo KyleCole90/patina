@@ -27,6 +27,7 @@ use super::doc::doc_hash;
 use super::helpers::{
     IdArg, data_response, encode_relay_id, field_invalid_input, id_arg, parse_relay_or_legacy_id, root_field_error,
 };
+use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 
 const DOC_UPDATE_SUBMISSION_SCORE: &str = r#"
@@ -298,11 +299,9 @@ fn prepared_id(req: &GqlRequest, raw: Option<&Value>, ty: &str) -> Result<Option
 }
 
 async fn set_override_score(req: &GqlRequest) -> Outcome {
-    let input = req
-        .variables
-        .get("input")
-        .and_then(Value::as_object)
-        .ok_or(Fallback("graphql: SetOverrideScore missing input"))?;
+    let Some(input) = req.variables.get("input").and_then(Value::as_object) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     let not_found = || root_field_error(req, "setOverrideScore", "not found");
@@ -344,7 +343,7 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
         wdb::course_grading_facts(pool, course.id)
             .await
             .map_err(db_err)?
-            .ok_or(Fallback("graphql: SetOverrideScore not found"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
     // `Course#score_to_grade` (override_grade in the audit record): the
     // default scheme for `grading_standard_id = 0`, nil with no scheme.
     let default_scheme = match grading_standard_id {
@@ -441,8 +440,9 @@ async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
     if matches!(v.get("gradedOnly"), Some(Value::Bool(true))) {
         return Err(Fallback("graphql: PostAssignmentGrades graded only"));
     }
-    let aid = parse_id(v.get("assignmentId"), "Assignment")?
-        .ok_or(Fallback("graphql: PostAssignmentGrades bad id"))?;
+    let Some(aid) = parse_id(v.get("assignmentId"), "Assignment")? else {
+        return required_variable(req, "assignmentId");
+    };
     // `RecordNotFound` and `verify_authorized_action!(assignment, :grade)`
     let not_found = || root_field_error(req, "postAssignmentGrades", "not found");
     let Some(asg) = wdb::assignment_brief(pool, aid).await.map_err(db_err)? else {
@@ -623,11 +623,9 @@ async fn update_submission_score(req: &GqlRequest) -> Outcome {
 /// `Mutations::CreateAllocationRule`, non-reciprocal rules between active
 /// students on an assignment everyone sees, with no existing rule for the pair.
 async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
-    let input = req
-        .variables
-        .get("input")
-        .and_then(Value::as_object)
-        .ok_or(Fallback("graphql: CreateAllocationRule missing input"))?;
+    let Some(input) = req.variables.get("input").and_then(Value::as_object) else {
+        return required_variable(req, "input");
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
     // `Boolean`s, already coerced

@@ -370,7 +370,7 @@ async fn serve_recording_ready(
         };
         let conf_id = local_id(&raw_conf)?;
         let Some(conf) = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf_id).await? else {
-            return Err(Fallback("recording_ready conference not found"));
+            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         };
         if conf.kind.as_deref() != Some("BigBlueButtonConference") {
             return Err(Fallback("recording_ready conference type"));
@@ -496,7 +496,7 @@ async fn settings_action(
     };
     if shell.fake_student() {
         if !req.html_format {
-            return Err(Fallback("conferences student view non-HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         }
         return super::pages::reject_student_view_in(&req, &shell, &headers, unauth_page.1, Some("conferences")).await;
     }
@@ -515,7 +515,7 @@ async fn settings_action(
     };
     if !(can_create && can_edit && !finished) {
         if !req.html_format {
-            return Err(Fallback("conference settings unauthorized non-HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(kind.type_name(), ctx_id, Some("conferences"))));
         }
         return super::pages::render_unauthorized_page(
             &req,
@@ -571,7 +571,7 @@ async fn recording_action(
     json_req: bool,
 ) -> Outcome {
     if !json_req && call.ctx.login.is_none() {
-        return Err(Fallback("conference recording HTML unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -645,7 +645,7 @@ async fn delete_recording_action(
     json_req: bool,
 ) -> Outcome {
     if !json_req && call.ctx.login.is_none() {
-        return Err(Fallback("conference delete_recording HTML unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -726,7 +726,7 @@ async fn destroy_action(
     json_req: bool,
 ) -> Outcome {
     if !json_req && call.ctx.login.is_none() {
-        return Err(Fallback("conference destroy HTML unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -950,7 +950,7 @@ async fn update_action(
     json_req: bool,
 ) -> Outcome {
     if !json_req && call.ctx.login.is_none() {
-        return Err(Fallback("conference update HTML unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);

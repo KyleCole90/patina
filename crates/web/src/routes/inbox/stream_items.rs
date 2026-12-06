@@ -55,7 +55,7 @@ pub(super) async fn generate(
     }
     let conv = store::conversation_by_id(pool, conversation_id)
         .await?
-        .ok_or(Fallback("conversation stream item without conversation"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let context = match (conv.context_type.as_deref(), conv.context_id) {
         (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
         (None, _) | (_, None) => None,
@@ -75,7 +75,7 @@ pub(crate) async fn check_regenerate_supported(
 ) -> Result<(), Fallback> {
     let conv = store::conversation_by_id(pool, conversation_id)
         .await?
-        .ok_or(Fallback("conversation stream item without conversation"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let tags = super::serialize::parse_context_tags(conv.tags.as_deref());
     let utc = store::request_zone_is_utc(pool, user_id, root_account_id).await?;
     check_supported(pool, &tags, utc).await
@@ -86,7 +86,7 @@ pub(crate) async fn check_regenerate_supported(
 pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
     let conv = store::conversation_by_id(pool, conversation_id)
         .await?
-        .ok_or(Fallback("conversation stream item without conversation"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let context = match (conv.context_type.as_deref(), conv.context_id) {
         (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
         (None, _) | (_, None) => None,

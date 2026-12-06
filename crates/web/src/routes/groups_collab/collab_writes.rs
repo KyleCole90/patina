@@ -112,7 +112,7 @@ async fn serve(app: AppState, req: Request, kind: Kind, ctx: String, id: String,
             match method.as_deref() {
                 Some("delete") => {}
                 Some("put") | Some("patch") => return Err(Fallback("collaborations web update")),
-                _ => return Err(Fallback("POST without _method override")),
+                _ => return Err(Fallback::method_override_or_no_route(method.as_deref())),
             }
         }
         let me = viewer_id(&call);
@@ -314,7 +314,7 @@ async fn show_action(
         return Ok(res);
     }
     if call.ctx.login.is_none() {
-        return Err(Fallback("collaborations#show without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     // masquerading is answered below, after the read check
     crate::routes::courses::english(&call, lang.as_deref()).await?;

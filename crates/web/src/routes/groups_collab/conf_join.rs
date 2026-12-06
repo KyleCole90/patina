@@ -77,7 +77,7 @@ struct Settings(Vec<(RubyValue, RubyValue)>);
 impl Settings {
     fn decode(raw: Option<&str>) -> Result<Settings, Fallback> {
         let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { return Ok(Settings(vec![])) };
-        match yaml::decode(raw).map(RubyValue::from).map_err(|_| Fallback("web_conference settings yaml"))? {
+        match RubyValue::from(crate::api::raised::yaml(raw)?) {
             RubyValue::Hash(e) => Ok(Settings(e)),
             RubyValue::Nil => Ok(Settings(vec![])),
             _ => Err(Fallback("web_conference settings shape")),
@@ -242,7 +242,7 @@ async fn join(
     };
     if shell.fake_student() {
         if !req.html_format {
-            return Err(Fallback("conferences student view non-HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(if is_course { "Course" } else { "Group" }, ctx_id, Some("conferences"))));
         }
         return super::pages::reject_student_view_in(&req, &shell, &headers, wrap_page, Some("conferences")).await;
     }
@@ -259,7 +259,7 @@ async fn join(
     let can_join = (my_type.is_some() && can_read) || (cc && (can_add || can_edit || can_del));
     if !can_join {
         if !req.html_format {
-            return Err(Fallback("conference join unauthorized non-HTML"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(if is_course { "Course" } else { "Group" }, ctx_id, Some("conferences"))));
         }
         return super::pages::render_unauthorized_page(
             &req,

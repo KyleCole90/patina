@@ -818,14 +818,8 @@ async fn update_user_ann_lock_pref(
     let row = ddb::user_prefs(pool, req.user_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: CreateDiscussionTopic user not found"))?;
-    let mut pairs: Vec<(YVal, YVal)> = match row.preferences.as_deref() {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
-            Ok(YVal::Hash(h)) => h,
-            _ => return Err(Fallback("graphql: CreateDiscussionTopic prefs yaml")),
-        },
-        _ => Vec::new(),
-    };
+        .ok_or(Fallback::NOT_FOUND)?;
+    let mut pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(row.preferences.as_deref())?;
     let key = "create_announcements_unlocked";
     if pairs.iter().any(|(k, _)| matches!(k, YVal::Str(s) if s == key)) {
         return Err(Fallback("graphql: CreateDiscussionTopic string pref key"));
@@ -883,7 +877,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     let vars: &Map<String, Value> = if widget {
         match req.variables.get("input") {
             Some(Value::Object(m)) => m,
-            _ => return Err(Fallback("graphql: CreateDiscussionTopic missing input")),
+            _ => return required_variable(req, "input"),
         }
     } else {
         &req.variables
@@ -1001,7 +995,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             .await
             .map_err(db_err)?
         else {
-            return Err(Fallback("graphql: CreateDiscussionTopic course not found"));
+            return root_field_error(req, "createDiscussionTopic", "Not found");
         };
         let raid = c.root_account_id;
         (Some(c), None, raid)
@@ -1010,7 +1004,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             .await
             .map_err(db_err)?
         else {
-            return Err(Fallback("graphql: CreateDiscussionTopic group not found"));
+            return root_field_error(req, "createDiscussionTopic", "Not found");
         };
         let parent_c = if g.context_type == "Course" {
             gdisc::find_course_meta(pool, g.context_id)
@@ -1341,13 +1335,15 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
 
     // 6. Attachment ownership + attach permission check.
     if let Some(fid) = file_id {
-        let Some(owner_id) = gw7::find_attachment_owner(pool, fid).await.map_err(db_err)? else {
-            return Err(Fallback("graphql: CreateDiscussionTopic attachment not found"));
-        };
-        if owner_id != Some(req.user_id) {
-            return Err(Fallback(
-                "graphql: CreateDiscussionTopic attachment wrong owner",
-            ));
+        // `Attachment.find` and the owner check raise `RecordNotFound`,
+        // rescued as "Not found". A graded topic's `CreateAssignment` and
+        // checkpoints run first in Rails.
+        let owner_id = gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?;
+        if owner_id.flatten() != Some(req.user_id) {
+            if graded_input.is_some() || create_checkpoints.is_some() {
+                return Err(Fallback("graphql: CreateDiscussionTopic graded topic attachment not found"));
+            }
+            return root_field_error(req, "createDiscussionTopic", "Not found");
         }
         if !can_attach {
             return create_topic_validation_error(req, apollo, "Insufficient attach permissions");
@@ -1495,7 +1491,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             .await
             .map_err(db_err)?;
         let Some(att) = atts.get(&fid).cloned() else {
-            return Err(Fallback("graphql: CreateDiscussionTopic att load"));
+            return Err(Fallback::NOT_FOUND);
         };
         Some(att)
     } else {
@@ -2029,7 +2025,7 @@ async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
         "graphql: UpdateDiscussionEntry invalid id",
     )?
     else {
-        return Err(Fallback("graphql: UpdateDiscussionEntry missing id"));
+        return required_variable(req, "discussionEntryId");
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
@@ -2300,7 +2296,7 @@ async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
         "graphql: DeleteDiscussionEntry invalid id",
     )?
     else {
-        return Err(Fallback("graphql: DeleteDiscussionEntry missing id"));
+        return required_variable(req, "id");
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
@@ -2436,7 +2432,7 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
         "graphql: RestoreDeletedDiscussionEntry invalid id",
     )?
     else {
-        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry missing id"));
+        return required_variable(req, "discussionEntryId");
     };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
@@ -2456,20 +2452,20 @@ async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> 
         "Course" => Target::load(&env, canvas_db::feature_flags::ContextRef::Course(topic.context_id))
             .await
             .map_err(super::raised::db_err)?
-            .ok_or(Fallback("graphql: RestoreDeletedDiscussionEntry missing target"))?,
+            .ok_or(Fallback::NOT_FOUND)?,
         "Group" => {
             if let Some(c) = &ctx.course {
                 Target::load(&env, canvas_db::feature_flags::ContextRef::Course(c.id))
                     .await
                     .map_err(super::raised::db_err)?
-                    .ok_or(Fallback("graphql: RestoreDeletedDiscussionEntry missing target"))?
+                    .ok_or(Fallback::NOT_FOUND)?
             } else {
                 Target::account(&env, ctx.root_account_id)
                     .await
                     .map_err(super::raised::db_err)?
             }
         }
-        _ => return Err(Fallback("graphql: RestoreDeletedDiscussionEntry unsupported context")),
+        _ => unreachable!("resolve_topic_context accepts only Course and Group topics"),
     };
     if !env
         .feature_enabled(&target, "restore_discussion_entry")
@@ -2677,12 +2673,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     {
         return fb("graphql: UpdateDiscussionTopic sections");
     }
-    let topic_id = parse_id_var(
+    let Some(topic_id) = parse_id_var(
         vars.get("discussionTopicId"),
         "DiscussionTopic",
         "graphql: UpdateDiscussionTopic bad id",
     )?
-    .ok_or(Fallback("graphql: UpdateDiscussionTopic bad id"))?;
+    else {
+        return required_variable(req, "discussionTopicId");
+    };
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
         return root_field_error(req, "updateDiscussionTopic", "not found");
     };

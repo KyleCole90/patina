@@ -963,7 +963,14 @@ async fn course_conference_show_inner(
                 || ctx.can("manage_course_content_edit")
                 || ctx.can("manage_course_content_delete")));
     if !can_read {
-        return Err(Fallback("conference show unauthorized"));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("conferences"), ..Default::default() },
+        )
+        .await;
     }
     let loc = format!("{}/courses/{cid}/conferences#conference_{id}", shell.base_url);
     Ok(crate::redirect::found(&loc))
@@ -1237,7 +1244,17 @@ async fn group_conference_show_inner(
                 || ctx.can("manage_course_content_edit")
                 || ctx.can("manage_course_content_delete")));
     if !can_read {
-        return Err(Fallback("conference show unauthorized"));
+        let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
+        return super::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |p| ctx.page(p)),
+            public.as_deref(),
+            Some("conferences"),
+            false,
+        )
+        .await;
     }
     let loc = format!("{}/groups/{gid}/conferences#conference_{id}", shell.base_url);
     Ok(crate::redirect::found(&loc))

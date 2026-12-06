@@ -115,7 +115,7 @@ async fn context_inbox(State(app): State<AppState>, req: Request) -> Response {
 
 /// `reject_student_view_student`: the 401 page with the Student View message.
 async fn reject_fake_student(r: &crate::page::Req, headers: &axum::http::HeaderMap) -> Result<Option<Response>, Fallback> {
-    let me = r.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
+    let me = r.ctx.login.as_ref().expect("serve_user requires a login").user.id;
     let pool = r.ctx.app.db.default_pool();
     let (prefs, student_view) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
     if student_view && Settings::parse(prefs.as_deref()).truthy("fake_student") {
@@ -152,11 +152,11 @@ where
     F: std::future::Future<Output = Outcome>,
 {
     if !logged_in && !xhr {
-        return Err(Fallback("web path without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let res = run.await?;
     if res.status() == StatusCode::NOT_FOUND {
-        return Err(Fallback("conversation not found on a web path"));
+        return Err(Fallback::NOT_FOUND);
     }
     Ok(if xhr { res } else { crate::routes::auth::login_redirect::no_cache(res) })
 }
@@ -329,7 +329,7 @@ async fn web_find_recipients(State(app): State<AppState>, req: Request) -> Respo
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
         if call.ctx.login.is_none() {
-            return Err(Fallback("find_recipients outside /api logged out"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         if call.params.get("user_id").is_some_and(|s| !s.is_empty()) {
             return Err(Fallback("find_recipients outside /api user_id lookup"));

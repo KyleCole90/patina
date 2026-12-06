@@ -51,7 +51,7 @@ use crate::policy_flags::PolicyFlags;
 use super::doc::doc_hash;
 use super::helpers::{prepared_find_id, prepared_root_id, 
     DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, root_field_error, iso8601_utc, opt_iso8601_utc,
-    paginate_connection, parse_relay_or_legacy_id, var_bool, var_i64, var_id, var_str,
+    paginate_connection, var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
 
@@ -2153,8 +2153,10 @@ async fn handle_external_tools(req: &GqlRequest, include_typename: bool) -> Outc
     let Some(raw_cid) = var_id(&req.variables, "courseID") else {
         return required_variable(req, "courseID");
     };
-    let course_id = parse_relay_or_legacy_id(&raw_cid, "Course")
-        .map_err(|_| Fallback("graphql: ExternalTools invalid courseID"))?;
+    let course_id = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
 
     let Some((course, _facts)) = load_readable_course(req, course_id).await? else {
         let mut data = Map::new();
@@ -2626,10 +2628,10 @@ fn valid_hex_color(color: &str) -> bool {
 
 async fn handle_upsert_custom_grading_status(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(color) = req.variables.get("color").and_then(Value::as_str) else {
-        return Err(Fallback("graphql: UpsertCustomGradingStatus missing color"));
+        return required_variable(req, "color");
     };
     let Some(name) = req.variables.get("name").and_then(Value::as_str) else {
-        return Err(Fallback("graphql: UpsertCustomGradingStatus missing name"));
+        return required_variable(req, "name");
     };
     // `input[:id] ? custom_grade_statuses.active.find(input[:id]) : new` (no
     // prepare): any given id, `""` too, is a `find`
@@ -2834,7 +2836,7 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
         return required_variable(req, "courseId");
     };
     let Some(comment) = req.variables.get("comment").and_then(Value::as_str) else {
-        return Err(Fallback("graphql: CreateCommentBankItem missing comment"));
+        return required_variable(req, "comment");
     };
     if comment.trim().is_empty() || comment.len() > 65535 {
         return Err(Fallback("graphql: CreateCommentBankItem validation error"));
@@ -2900,7 +2902,7 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
         return required_variable(req, "id");
     };
     let Some(comment) = req.variables.get("comment").and_then(Value::as_str) else {
-        return Err(Fallback("graphql: UpdateCommentBankItem missing comment"));
+        return required_variable(req, "comment");
     };
     if comment.trim().is_empty() || comment.len() > 65535 {
         return Err(Fallback("graphql: UpdateCommentBankItem validation error"));
@@ -3276,7 +3278,7 @@ async fn handle_update_learner_dashboard_tab_selection(
     include_typename: bool,
 ) -> Outcome {
     let Some(tab) = req.variables.get("tab").and_then(Value::as_str) else {
-        return Err(Fallback("graphql: UpdateLearnerDashboardTabSelection missing tab"));
+        return required_variable(req, "tab");
     };
     // a `LearnerDashboardTabType` (dashboard or courses), already coerced
 
@@ -3284,7 +3286,7 @@ async fn handle_update_learner_dashboard_tab_selection(
     let user_row = ddb::user_prefs(pool, req.user_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: user not found"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_row.preferences.as_deref())?;
 
@@ -3392,7 +3394,7 @@ async fn handle_update_widget_dashboard_layout(
     include_typename: bool,
 ) -> Outcome {
     let Some(layout_str) = req.variables.get("layout").and_then(Value::as_str) else {
-        return Err(Fallback("graphql: UpdateWidgetDashboardLayout missing layout"));
+        return required_variable(req, "layout");
     };
 
     let layout_val: Option<Value> = if layout_str.trim().is_empty() {
@@ -3433,7 +3435,7 @@ async fn handle_update_widget_dashboard_layout(
     let user_row = ddb::user_prefs(pool, req.user_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: user not found"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
 
     let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_row.preferences.as_deref())?;
 
@@ -3863,14 +3865,14 @@ async fn handle_create_student_submission_comment(
     inbox: bool,
 ) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, if inbox { "submissionId" } else { "id" }) else {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment missing id"));
+        return required_variable(req, if inbox { "submissionId" } else { "id" });
     };
     let sub_id = match prepared_find_id(req, &raw_sid, "Submission", "createSubmissionComment") {
         Ok(id) => id,
         Err(out) => return out,
     };
     let Some(raw_comment) = req.variables.get(if inbox { "body" } else { "comment" }).and_then(Value::as_str) else {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment missing comment"));
+        return required_variable(req, if inbox { "body" } else { "comment" });
     };
     let comment = raw_comment.trim();
     if comment.is_empty() || comment.contains('<') || comment.contains('&') {
@@ -4427,12 +4429,10 @@ fn json_to_yaml(v: &Value) -> Result<YVal, Fallback> {
         Value::Null => Ok(YVal::Nil),
         Value::Bool(b) => Ok(YVal::Bool(*b)),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(YVal::Int(i))
-            } else if let Some(f) = n.as_f64() {
-                Ok(YVal::Float(f))
-            } else {
-                Err(Fallback("graphql: unsupported json number"))
+            match n.as_i64() {
+                Some(i) => Ok(YVal::Int(i)),
+                // serde_json without `arbitrary_precision` has every number as an f64
+                None => Ok(YVal::Float(n.as_f64().expect("serde_json number as f64"))),
             }
         }
         Value::String(s) => Ok(YVal::Str(s.clone())),

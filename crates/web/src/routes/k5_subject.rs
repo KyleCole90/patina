@@ -65,7 +65,7 @@ async fn flag_enabled_on(
         .map_err(crate::api::raised::db_err)?;
     fenv.feature_enabled(&target, name)
         .await
-        .map_err(|_| Fallback("feature flag lookup"))
+        .map_err(crate::api::raised::db_err)
 }
 
 fn cookie_value<'a>(cookie_header: Option<&'a str>, name: &str) -> Option<&'a str> {
