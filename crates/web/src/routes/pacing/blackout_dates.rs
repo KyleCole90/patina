@@ -179,28 +179,9 @@ fn permitted(call: &Call) -> Result<Result<Input, Response>, Fallback> {
     Ok(Ok(Input { start_date: date("start_date")?, end_date: date("end_date")?, event_title }))
 }
 
-/// ActiveModel's Date cast of a string: `YYYY-MM-DD` (nil when not a real
-/// date), blank as nil, an ISO time by its date part. Anything else goes
-/// through `Date._parse`, which isn't ported.
+/// ActiveModel's Date cast of a string.
 fn cast_date(s: &str) -> Result<Option<NaiveDate>, Fallback> {
-    if s.trim().is_empty() {
-        return Ok(None);
-    }
-    let b = s.as_bytes();
-    let iso = b.len() >= 10
-        && b[..10].iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
-    if !iso {
-        return Err(Fallback("blackout date in a non-ISO format"));
-    }
-    if b.len() == 10 {
-        return Ok(NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-    }
-    if b[10] != b'T' {
-        return Err(Fallback("blackout date in a non-ISO format"));
-    }
-    NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d")
-        .map(Some)
-        .map_err(|_| Fallback("blackout date in a non-ISO format"))
+    Ok(crate::time_parse::date_cast(s)?)
 }
 
 /// `BlackoutDate`'s validations, in declaration order, as `full_messages`.

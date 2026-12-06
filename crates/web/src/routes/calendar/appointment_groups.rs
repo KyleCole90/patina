@@ -29,7 +29,7 @@ use super::json::{EventJsonOpts, appointment_group_json, calendar_event_json};
 use super::{
     CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, ascii_collation_key,
     course_concluded, ensure_single_shard, invalid_page, param_strings, parse_id,
-    parse_write_timestamp, require_user, unauthorized, user_appointment_context_codes,
+    require_user, unauthorized, user_appointment_context_codes,
     user_manageable_appointment_context_codes,
 };
 use crate::AppState;
@@ -605,7 +605,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     }
 
     // Parse & validate new_appointments
-    let new_slots = parse_new_appointments(&call)?;
+    let new_slots = parse_new_appointments(&call).await?;
     if let Some(err_resp) = validate_appointments(&call, &[], &new_slots) {
         return Ok(err_resp);
     }
@@ -842,7 +842,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .get(&ag.id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let new_slots = parse_new_appointments(&call)?;
+    let new_slots = parse_new_appointments(&call).await?;
     if let Some(err_resp) = validate_appointments(&call, existing_appts, &new_slots) {
         return Ok(err_resp);
     }
@@ -1410,7 +1410,11 @@ fn opt_i32(call: &Call, key: &str) -> Option<i32> {
     raw.parse().ok()
 }
 
-fn parse_new_appointments(call: &Call) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, Fallback> {
+/// `new_appointments=`: each pair builds an appointment, whose `start_at`/`end_at`
+/// cast in `Time.zone`.
+async fn parse_new_appointments(call: &Call) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, Fallback> {
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
     let Some(param) = call.params.value("appointment_group[new_appointments]") else {
         return Ok(vec![]);
     };
@@ -1428,8 +1432,9 @@ fn parse_new_appointments(call: &Call) -> Result<Vec<(NaiveDateTime, NaiveDateTi
         ) else {
             continue;
         };
-        let s = parse_write_timestamp(s_raw).ok_or(Fallback("new_appointments timestamp"))?;
-        let e = parse_write_timestamp(e_raw).ok_or(Fallback("new_appointments timestamp"))?;
+        // a time that casts to nil fails the appointment's validation
+        let cast = |raw| crate::time_parse::ar_cast(&zone, raw, now).ok_or(Fallback("new_appointments nil timestamp"));
+        let (s, e) = (cast(s_raw)?, cast(e_raw)?);
         out.push((s, e));
     }
     Ok(out)

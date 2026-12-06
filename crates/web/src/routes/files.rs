@@ -21,7 +21,7 @@ use canvas_serializers::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, CONTENT_LICENSES,
     attachment_json, folder_json, usage_rights_json,
 };
-use chrono::{DateTime, NaiveDateTime};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::ported;
@@ -1134,23 +1134,11 @@ async fn attachment_gated_tag_locks(
         .await
 }
 
-fn parse_optional_datetime(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.naive_utc()));
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(Some(dt));
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(Some(dt));
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(0, 0, 0));
-    }
-    Err(Fallback("unparsed datetime format"))
+/// `lock_at=`/`unlock_at=` with a param: the attribute cast in `Time.zone`.
+async fn parse_optional_datetime(call: &Call, raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(s) = raw else { return Ok(None) };
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
 }
 
 // ===========================================================================
@@ -2271,8 +2259,8 @@ async fn folder_create_action(
         "visible"
     };
 
-    let lock_at = parse_optional_datetime(call.params.get("lock_at"))?;
-    let unlock_at = parse_optional_datetime(call.params.get("unlock_at"))?;
+    let lock_at = parse_optional_datetime(&call, call.params.get("lock_at")).await?;
+    let unlock_at = parse_optional_datetime(&call, call.params.get("unlock_at")).await?;
     let position = match call.params.get("position").and_then(|s| s.parse::<i32>().ok()) {
         Some(p) => p,
         None => fdb::next_folder_position(pool, parent.id).await?,
@@ -2431,12 +2419,12 @@ async fn folder_update_inner(call: Call, raw_id: String) -> Outcome {
             }
         }
         let lock_at = if call.params.has("lock_at") {
-            parse_optional_datetime(call.params.get("lock_at"))?
+            parse_optional_datetime(&call, call.params.get("lock_at")).await?
         } else {
             folder.lock_at
         };
         let unlock_at = if call.params.has("unlock_at") {
-            parse_optional_datetime(call.params.get("unlock_at"))?
+            parse_optional_datetime(&call, call.params.get("unlock_at")).await?
         } else {
             folder.unlock_at
         };
@@ -3594,12 +3582,12 @@ async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
             };
         }
         let lock_at = if call.params.has("lock_at") {
-            parse_optional_datetime(call.params.get("lock_at"))?
+            parse_optional_datetime(&call, call.params.get("lock_at")).await?
         } else {
             att.lock_at
         };
         let unlock_at = if call.params.has("unlock_at") {
-            parse_optional_datetime(call.params.get("unlock_at"))?
+            parse_optional_datetime(&call, call.params.get("unlock_at")).await?
         } else {
             att.unlock_at
         };

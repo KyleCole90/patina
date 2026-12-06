@@ -99,11 +99,10 @@ pub(crate) async fn create_module_action(
     let unlock_at = match p("unlock_at") {
         None => None,
         Some(v) if is_default_module_param("unlock_at", v) => None,
-        Some(Param::Str(t)) => Some(
-            chrono::DateTime::parse_from_rfc3339(t)
-                .map_err(|_| Fallback("context_modules#create unlock_at value"))?
-                .naive_utc(),
-        ),
+        Some(Param::Str(t)) => {
+            let zone = crate::time_parse::request_zone(&call.ctx).await?;
+            crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive())
+        }
         Some(_) => return Err(Fallback("context_modules#create unlock_at value")),
     };
     let require_seq = call
@@ -678,12 +677,10 @@ pub(crate) async fn update_module_action(
     let unlock_at = match p("unlock_at") {
         None => cm.unlock_at,
         Some(v) if is_default_module_param("unlock_at", v) => None,
-        // An explicit offset parses the same in every time zone.
-        Some(Param::Str(t)) => Some(
-            chrono::DateTime::parse_from_rfc3339(t)
-                .map_err(|_| Fallback("context_modules#update unlock_at value"))?
-                .naive_utc(),
-        ),
+        Some(Param::Str(t)) => {
+            let zone = crate::time_parse::request_zone(&call.ctx).await?;
+            crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive())
+        }
         Some(_) => return Err(Fallback("context_modules#update unlock_at value")),
     };
     let require_seq = match p("require_sequential_progress") {

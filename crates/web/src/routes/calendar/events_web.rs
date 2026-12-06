@@ -17,7 +17,7 @@ use super::{
     unauthorized,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::api::{self, Call, Fallback, Param};
 use crate::routes::auth::login_redirect::no_cache;
 use crate::routes::courses::{accept_language, english};
 
@@ -460,13 +460,7 @@ async fn create_action(
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
     let parse_ts = |k: &str| -> Result<Option<NaiveDateTime>, Fallback> {
-        match cal_param_str(ce_pairs, k) {
-            None | Some("") => Ok(None),
-            Some(s) => req_tz
-                .parse_write_timestamp(s)
-                .map(Some)
-                .ok_or(Fallback("calendar_events web timestamp parse")),
-        }
+        Ok(cal_param_str(ce_pairs, k).and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive())))
     };
     let base_start = parse_ts("start_at")?;
     let base_end = parse_ts("end_at")?;
@@ -632,26 +626,12 @@ async fn update_action(
         || cal_param_has(ce_pairs, "all_day");
     if dates_touched {
         let s0 = if cal_param_has(ce_pairs, "start_at") {
-            match cal_param_str(ce_pairs, "start_at") {
-                None | Some("") => None,
-                Some(s) => Some(
-                    req_tz
-                        .parse_write_timestamp(s)
-                        .ok_or(Fallback("calendar_events web timestamp parse"))?,
-                ),
-            }
+            cal_param_str(ce_pairs, "start_at").and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()))
         } else {
             event.start_at
         };
         let e0 = if cal_param_has(ce_pairs, "end_at") {
-            match cal_param_str(ce_pairs, "end_at") {
-                None | Some("") => None,
-                Some(s) => Some(
-                    req_tz
-                        .parse_write_timestamp(s)
-                        .ok_or(Fallback("calendar_events web timestamp parse"))?,
-                ),
-            }
+            cal_param_str(ce_pairs, "end_at").and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()))
         } else {
             event.end_at
         };

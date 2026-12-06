@@ -56,26 +56,13 @@ fn ar_bool(v: &Param) -> Result<Option<bool>, Fallback> {
     }
 }
 
-fn parse_unlock_at(v: &Param) -> Result<Option<NaiveDateTime>, Fallback> {
+/// `unlock_at=` with a param: the attribute cast in `Time.zone`.
+async fn parse_unlock_at(call: &Call, v: &Param) -> Result<Option<NaiveDateTime>, Fallback> {
     match v {
         Param::Null => Ok(None),
-        Param::Str(s) if s.trim().is_empty() => Ok(None),
         Param::Str(t) => {
-            if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
-                return Ok(Some(d.naive_utc()));
-            }
-            // Ruby `Time#to_s` ("2026-11-28 17:00:00 UTC" or "... +0100"), which
-            // `Time.zone.parse` reads with its explicit zone.
-            let t = t.trim();
-            if let Some(base) = t.strip_suffix(" UTC") {
-                if let Ok(n) = NaiveDateTime::parse_from_str(base, "%Y-%m-%d %H:%M:%S") {
-                    return Ok(Some(n));
-                }
-            }
-            if let Ok(d) = chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S %z") {
-                return Ok(Some(d.naive_utc()));
-            }
-            Err(Fallback("context_modules_api unlock_at format"))
+            let zone = crate::time_parse::request_zone(&call.ctx).await?;
+            Ok(crate::time_parse::ar_cast(&zone, t, call.ctx.clock.now_naive()))
         }
         _ => Err(Fallback("context_modules_api unlock_at shape")),
     }
@@ -159,7 +146,7 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
 
     let unlock_at = match m.get("unlock_at") {
         None => None,
-        Some(v) => parse_unlock_at(v)?,
+        Some(v) => parse_unlock_at(&call, v).await?,
     };
     let req_seq = match m.get("require_sequential_progress") {
         None => None,
@@ -332,7 +319,7 @@ pub(super) async fn update_action(
     };
     let unlock_at = match m.get("unlock_at") {
         None => cm.unlock_at,
-        Some(v) => parse_unlock_at(v)?,
+        Some(v) => parse_unlock_at(&call, v).await?,
     };
     let require_seq = match m.get("require_sequential_progress") {
         None => cm.require_sequential_progress,

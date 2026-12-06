@@ -1315,6 +1315,7 @@ struct ChildEventSpec {
 fn parse_child_event_specs(
     params: &crate::api::Params,
     req_tz: &CalTz,
+    now: NaiveDateTime,
 ) -> Result<Option<Vec<ChildEventSpec>>, Fallback> {
     let raw = params.value("calendar_event[child_event_data]");
     let remove = params.boolean("calendar_event[remove_child_events]");
@@ -1342,12 +1343,14 @@ fn parse_child_event_specs(
         let parse_ts = |key: &str| -> Result<Option<NaiveDateTime>, Fallback> {
             match item.get(key) {
                 None | Some(Param::Null) => Ok(None),
-                Some(v) => match v.text().filter(|s| !s.is_empty()) {
+                // `update`/`build` cast in `Time.zone`; the validation's
+                // `Time.zone.parse` raises where the cast is nil
+                Some(v) => match v.text() {
                     None => Ok(None),
-                    Some(s) => req_tz
-                        .parse_write_timestamp(s)
-                        .map(Some)
-                        .ok_or(Fallback("non-ISO timestamp parse")),
+                    Some(s) => match crate::time_parse::zone_parse(req_tz, s, now) {
+                        Ok(_) => Ok(crate::time_parse::ar_cast(req_tz, s, now)),
+                        Err(_) => Err(Fallback("child_event_data time Time.zone.parse rejects")),
+                    },
                 },
             }
         };
@@ -1642,7 +1645,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         user_row.as_ref().and_then(|u| u.time_zone.as_deref()),
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
-    let child_specs = parse_child_event_specs(&call.params, &req_tz)?;
+    let child_specs = parse_child_event_specs(&call.params, &req_tz, call.ctx.clock.now_naive())?;
     let tz_edited_raw = call
         .params
         .get("calendar_event[time_zone_edited]")
@@ -1753,10 +1756,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let parse_opt_ts = |key: &str| -> Result<Option<NaiveDateTime>, Fallback> {
         match call.params.get(key) {
             None | Some("") => Ok(None),
-            Some(s) => match req_tz.parse_write_timestamp(s) {
-                Some(dt) => Ok(Some(dt)),
-                None => Err(Fallback("non-ISO timestamp parse")),
-            },
+            Some(s) => Ok(crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive())),
         }
     };
     let base_start = parse_opt_ts("calendar_event[start_at]")?;
@@ -2558,7 +2558,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
         let parse = |name: &str| -> Result<Option<NaiveDateTime>, Fallback> {
             match call.params.get(name).filter(|s| !s.is_empty()) {
                 None => Ok(None),
-                Some(s) => req_tz.parse_write_timestamp(s).map(Some).ok_or(Fallback("non-ISO timestamp parse")),
+                Some(s) => Ok(crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive())),
             }
         };
         let (s0, e0) = (parse("calendar_event[start_at]")?, parse("calendar_event[end_at]")?);
@@ -2583,7 +2583,7 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     }
 
     let remove_child_events = call.params.boolean("calendar_event[remove_child_events]");
-    let child_specs = parse_child_event_specs(&call.params, &req_tz)?;
+    let child_specs = parse_child_event_specs(&call.params, &req_tz, call.ctx.clock.now_naive())?;
 
     // Series update branch (`update_from_series` & single-to-series conversion)
     let param_rrule_present = call.params.has("calendar_event[rrule]");
@@ -2688,30 +2688,10 @@ async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -
     let old_start = event.start_at;
     let old_end = event.end_at;
     if let Some(v) = call.params.value("calendar_event[start_at]") {
-        event.start_at = match v {
-            Param::Null => None,
-            _ => match v.text().filter(|s| !s.is_empty()) {
-                None => None,
-                Some(s) => Some(
-                    req_tz
-                        .parse_write_timestamp(s)
-                        .ok_or(Fallback("non-ISO timestamp parse"))?,
-                ),
-            },
-        };
+        event.start_at = v.text().and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()));
     }
     if let Some(v) = call.params.value("calendar_event[end_at]") {
-        event.end_at = match v {
-            Param::Null => None,
-            _ => match v.text().filter(|s| !s.is_empty()) {
-                None => None,
-                Some(s) => Some(
-                    req_tz
-                        .parse_write_timestamp(s)
-                        .ok_or(Fallback("non-ISO timestamp parse"))?,
-                ),
-            },
-        };
+        event.end_at = v.text().and_then(|s| crate::time_parse::ar_cast(&req_tz, s, call.ctx.clock.now_naive()));
     }
     let dates_changed = event.start_at != old_start || event.end_at != old_end;
     let explicit_all_day = call

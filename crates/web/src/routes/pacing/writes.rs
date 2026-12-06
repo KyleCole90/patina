@@ -23,12 +23,9 @@ use super::{Outcome, authorize_course, course_flags, ensure_pacing_enabled, ensu
 use crate::api::{ApiError, Call, Fallback, Param};
 
 /// Parse a date string as Ruby `Date.parse` handles ISO dates (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS...`).
-fn parse_date(raw: &str) -> Option<NaiveDate> {
-    let s = raw.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()
+/// ActiveModel's Date cast of a string.
+fn parse_date(raw: &str) -> Result<Option<NaiveDate>, Fallback> {
+    Ok(crate::time_parse::date_cast(raw)?)
 }
 
 fn parse_i64_param(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
@@ -82,8 +79,9 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
         if title.is_empty() || title.chars().count() > 255 {
             return Err(Fallback("blackout_date validation"));
         }
-        let start_date = parse_date(start_str).ok_or(Fallback("blackout_date date parse"))?;
-        let end_date = parse_date(end_str).ok_or(Fallback("blackout_date date parse"))?;
+        // a date that casts to nil fails `create!`/`update!`'s presence validation
+        let start_date = parse_date(start_str)?.ok_or(Fallback("blackout_date validation"))?;
+        let end_date = parse_date(end_str)?.ok_or(Fallback("blackout_date validation"))?;
         if end_date < start_date {
             return Err(Fallback("blackout_date validation"));
         }
@@ -169,10 +167,7 @@ pub(super) fn parse_pace_params(call: &Call, key: &str, allow_item_id: bool) -> 
     let end_date = match cp.get("end_date") {
         None | Some(Param::Null) => None,
         Some(Param::Str(s)) if s.trim().is_empty() => None,
-        Some(other) => {
-            let s = other.text().ok_or(Fallback("non-string end_date"))?;
-            Some(parse_date(s).ok_or(Fallback("unparseable end_date"))?)
-        }
+        Some(other) => parse_date(other.text().ok_or(Fallback("non-string end_date"))?)?,
     };
 
     let start_date_override = match cp.get("start_date") {
@@ -180,7 +175,11 @@ pub(super) fn parse_pace_params(call: &Call, key: &str, allow_item_id: bool) -> 
         Some(Param::Str(s)) if s.trim().is_empty() => None,
         Some(other) => {
             let s = other.text().ok_or(Fallback("non-string start_date"))?;
-            Some(parse_date(s).ok_or(Fallback("unparseable start_date"))?)
+            // `Date.parse` (with two-digit year completion) isn't ported: a
+            // leading `YYYY-MM-DD` only
+            let t = s.trim();
+            let lead = t.get(..10).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+            Some(lead.ok_or(Fallback("unparseable start_date"))?)
         }
     };
 
@@ -366,8 +365,8 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
         .collect();
     if let Some(Param::List(extra_bds)) = call.params.value("blackout_dates") {
         for bd in extra_bds {
-            let s = bd.get("start_date").and_then(Param::text).and_then(parse_date);
-            let e = bd.get("end_date").and_then(Param::text).and_then(parse_date);
+            let s = bd.get("start_date").and_then(Param::text).map(parse_date).transpose()?.flatten();
+            let e = bd.get("end_date").and_then(Param::text).map(parse_date).transpose()?.flatten();
             if let (Some(sd), Some(ed)) = (s, e) {
                 blackout_ranges.push((sd, ed));
             }

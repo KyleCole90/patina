@@ -15,7 +15,7 @@ use canvas_jobs::ruby::{
 };
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
-use chrono::{DateTime, NaiveDateTime};
+use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
 use super::common::{
@@ -23,6 +23,7 @@ use super::common::{
     reject, scope_for_context, unauthorized,
 };
 use crate::AppState;
+use crate::routes::calendar::tz::CalTz;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 
 pub async fn assessments_index(
@@ -281,30 +282,9 @@ fn parse_bool_param(p: Option<&Param>) -> Option<bool> {
     }
 }
 
-fn parse_assessed_at(p: Option<&Param>) -> Option<NaiveDateTime> {
-    let raw = p.and_then(Param::text)?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.naive_utc());
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S %z",
-        "%Y-%m-%d %H:%M:%S%.f %z",
-        "%Y-%m-%d %H:%M:%S UTC",
-        "%Y-%m-%d %H:%M:%S%.f UTC",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(raw, fmt) {
-            return Some(dt.naive_utc());
-        }
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(raw, fmt) {
-            return Some(ndt);
-        }
-    }
-    None
+/// `assessed_at:` from the param: the time-zone-aware attribute cast.
+fn parse_assessed_at(zone: &CalTz, now: NaiveDateTime, p: Option<&Param>) -> Option<NaiveDateTime> {
+    crate::time_parse::ar_cast(zone, p.and_then(Param::text)?, now)
 }
 
 async fn create_results(
@@ -337,6 +317,8 @@ async fn create_results(
             "missing required key :results",
         ));
     };
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
 
     let mut grouped_order: Vec<i64> = Vec::new();
     let mut grouped: std::collections::HashMap<i64, Vec<(bool, NaiveDateTime)>> =
@@ -360,8 +342,9 @@ async fn create_results(
         let Some(passed) = parse_bool_param(item.get("passed")) else {
             return Err(Fallback("live_assessments_results invalid passed"));
         };
-        let Some(assessed_at) = parse_assessed_at(item.get("assessed_at")) else {
-            return Err(Fallback("live_assessments_results unparseable assessed_at"));
+        // nil fails `save!`'s presence validation inside the transaction
+        let Some(assessed_at) = parse_assessed_at(&zone, now, item.get("assessed_at")) else {
+            return Err(Fallback("live_assessments_results nil assessed_at"));
         };
         if !grouped.contains_key(&uid) {
             grouped_order.push(uid);

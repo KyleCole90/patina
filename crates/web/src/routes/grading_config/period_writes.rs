@@ -7,12 +7,13 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use canvas_db::grading_config_rows::{self as rows, Group, Period, PeriodsOf};
 use canvas_jobs::ruby;
-use chrono::{DateTime, NaiveDateTime, Timelike};
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::json;
 
 use super::context::{Context, Kind, On, Outcome, Perms, render_json_unauthorized, unauthorized};
 use super::periods::{group_rights, period_json, set_json};
 use crate::api::find::find_id;
+use crate::routes::calendar::tz::CalTz;
 use crate::api::{ApiError, Call, Fallback, Param};
 
 fn global_id(shard: i64, local_id: i64) -> i64 {
@@ -130,21 +131,13 @@ fn opt_float(v: Option<&Param>) -> Result<Option<Option<f64>>, Fallback> {
     }
 }
 
-fn parse_utc(v: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(p) = v else { return Ok(None) };
-    let Param::Str(s) = p else {
-        return match p {
-            Param::Null => Ok(None),
-            _ => Err(Fallback("non-string date")),
-        };
-    };
-    if s.trim().is_empty() {
-        return Ok(None);
+/// A date param as the time-zone-aware attribute casts it in `Time.zone`.
+fn parse_utc(zone: &CalTz, now: NaiveDateTime, v: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+    match v {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s)) => Ok(crate::time_parse::ar_cast(zone, s, now)),
+        Some(_) => Err(Fallback("non-string date")),
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
-        return Ok(Some(dt.naive_utc()));
-    }
-    Err(Fallback("non-ISO8601 grading period date"))
 }
 
 fn parse_term_ids(call: &Call) -> Result<Vec<i64>, Fallback> {
@@ -411,6 +404,8 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
         Ok(_) => return Err(Fallback("non-list grading_periods param")),
         Err(e) => return Ok(call.error(e)),
     };
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
     let Some(Param::Hash(p_map)) = list.first() else {
         return Err(Fallback("grading_periods first item missing"));
     };
@@ -428,11 +423,11 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
         None => p.title.clone(),
     };
     let start_date = match p_map.get("start_date") {
-        Some(v) => parse_utc(Some(v))?,
+        Some(v) => parse_utc(&zone, now, Some(v))?,
         None => Some(p.start_date),
     };
     let end_date = match p_map.get("end_date") {
-        Some(v) => parse_utc(Some(v))?,
+        Some(v) => parse_utc(&zone, now, Some(v))?,
         None => Some(p.end_date),
     };
     // `adjust_close_date_for_course_period`, then `ensure_close_date`
@@ -440,7 +435,7 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
         end_date
     } else {
         match p_map.get("close_date") {
-            Some(v) => parse_utc(Some(v))?.or(end_date),
+            Some(v) => parse_utc(&zone, now, Some(v))?.or(end_date),
             None => p.close_date.or(end_date),
         }
     };
@@ -534,6 +529,8 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
 
 /// `PATCH /api/v1/grading_period_sets/:set_id/grading_periods/batch_update`
 pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
     // `GradingPeriodGroup.active.find(params.fetch(:set_id))`
     let raw_set_id = crate::api::format::api_segment(raw_set_id)?;
     if raw_set_id.contains('.') {
@@ -608,16 +605,16 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             None => old.and_then(|o| o.title.clone()),
         };
         let start_date = match m.get("start_date") {
-            Some(v) => parse_utc(Some(v))?,
+            Some(v) => parse_utc(&zone, now, Some(v))?,
             None => old.map(|o| o.start_date),
         };
         let end_date = match m.get("end_date") {
-            Some(v) => parse_utc(Some(v))?,
+            Some(v) => parse_utc(&zone, now, Some(v))?,
             None => old.map(|o| o.end_date),
         };
         // `ensure_close_date`
         let close_date = match m.get("close_date") {
-            Some(v) => parse_utc(Some(v))?.or(end_date),
+            Some(v) => parse_utc(&zone, now, Some(v))?.or(end_date),
             None => old.and_then(|o| o.close_date).or(end_date),
         };
         let weight = match m.get("weight") {

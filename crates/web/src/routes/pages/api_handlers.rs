@@ -17,7 +17,7 @@ use super::json::{
 };
 use super::{
     ContextKind, PageContext, WikiPerm, ensure_wiki, errors_json, find_wiki_page,
-    is_pages_tab_enabled, iso8601, load_context, parse_iso8601_utc, tab_disabled_response,
+    is_pages_tab_enabled, iso8601, load_context, tab_disabled_response,
     unauthorized, value_to_bool,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -748,11 +748,13 @@ async fn perform_save(
         )
         .await?;
     let publish_at_param = params.has("wiki_page[publish_at]");
+    // `publish_at=` and `todo_date=` with a param: the attribute cast in `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let cast = |s: &str| crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive());
     let publish_at_val = if publish_at_param {
-        match params.get("wiki_page[publish_at]") {
-            None | Some("") => None,
-            Some(s) => {
-                let dt = parse_iso8601_utc(s).ok_or(Fallback("unparseable publish_at"))?;
+        match params.get("wiki_page[publish_at]").and_then(cast) {
+            None => None,
+            Some(dt) => {
                 if scheduled_pub_enabled && dt > call.ctx.clock.now_naive() {
                     // Enqueues delayed job `publish_if_scheduled`
                     return Err(Fallback("scheduled_page_publication delayed job"));
@@ -953,11 +955,7 @@ async fn perform_save(
     let mut new_todo_date = existing.and_then(|p| p.todo_date);
     if can_edit_todo {
         if let Some(raw_todo) = params.get("wiki_page[student_todo_at]") {
-            if !raw_todo.is_empty() {
-                new_todo_date = Some(
-                    parse_iso8601_utc(raw_todo).ok_or(Fallback("unparseable student_todo_at"))?,
-                );
-            }
+            new_todo_date = cast(raw_todo);
         }
         if params.has("wiki_page[student_planner_checkbox]")
             && !params.boolean("wiki_page[student_planner_checkbox]")
