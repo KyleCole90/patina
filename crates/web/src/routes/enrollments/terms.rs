@@ -325,7 +325,7 @@ async fn load_account_for_terms_write(
     if !is_api && call.ctx.login.is_none() {
         // outside `/api`, `require_user` answers a login redirect or a 401
         // without `WWW-Authenticate`, by format
-        return Err(Fallback("terms write outside /api logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if let Some(res) = require_user(call)? {
         return Ok(Err(res));
@@ -1237,7 +1237,7 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
         return Err(Fallback("terms_api#index non-root account HTML"));
     }
     if !ctx.can("read_terms") || !ctx.can("manage_account_settings") {
-        return Err(Fallback("terms_api#index unauthorized HTML"));
+        return Err(match req.ctx.login { None => Fallback::LOGIN_REQUIRED, Some(_) => Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Account", account_id, None) }) });
     }
 
     let pool = req.ctx.app.db.default_pool();

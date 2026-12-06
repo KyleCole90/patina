@@ -207,7 +207,7 @@ async fn sections_web_method_override(
         match method.as_deref() {
             Some("put") | Some("patch") => sections::update(call, Some(course), id, false, lang, json, headers).await,
             Some("delete") => sections::destroy(call, Some(course), id, false, lang, json).await,
-            _ => Err(Fallback("POST sections without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -393,7 +393,7 @@ async fn terms_web_method_override(
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put") | Some("patch") => terms::update(call, account, id, false, lang).await,
             Some("delete") => terms::destroy(call, account, id, false, lang).await,
-            _ => Err(Fallback("POST terms without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method"))),
         }
     })
     .await
@@ -456,7 +456,7 @@ async fn enrollments_destroy_override(
         if call.params.get("_method").map(str::to_ascii_lowercase).as_deref() == Some("delete") {
             api::destroy(call, course, id, lang).await
         } else {
-            Err(Fallback("POST enrollments/:id without _method=delete"))
+            Err(Fallback::method_override_or_no_route(call.params.get("_method")))
         }
     })
     .await
@@ -499,7 +499,7 @@ async fn enrollments_reactivate_override(
         if call.params.get("_method").map(str::to_ascii_lowercase).as_deref() == Some("put") {
             api::reactivate(call, course, id, lang).await
         } else {
-            Err(Fallback("POST enrollments/:id/reactivate without _method=put"))
+            Err(Fallback::method_override_or_no_route(call.params.get("_method")))
         }
     })
     .await

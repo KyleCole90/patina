@@ -981,7 +981,7 @@ pub async fn crosslist_check(
         .as_object()
         .and_then(|m| m.get("course_section"))
         .cloned()
-        .ok_or(Fallback("crosslist_check section json"))?;
+        .expect("section_web_json has course_section");
     Ok(no_store(call.json(json!({
         "allowed": true,
         "section": section_obj,
@@ -996,7 +996,7 @@ fn normalize_ar_row_json(
     has_stuck_sis_fields: bool,
 ) -> Result<Map<String, Value>, Fallback> {
     let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(raw) else {
-        return Err(Fallback("ar row_to_json not object"));
+        unreachable!("row_to_json is a JSON object")
     };
     for (k, v) in m.iter_mut() {
         if let Value::String(s) = v {
@@ -1617,7 +1617,7 @@ pub async fn web_show_html(
             (read, upd, nx, sis)
         })
         .await
-        .map_err(|_| Fallback("sections#show policy eval"))?;
+        .map_err(crate::api::raised::db_err)?;
 
     if !can_read {
         return Err(Fallback("sections#show unauthorized HTML"));
