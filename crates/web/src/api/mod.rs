@@ -81,6 +81,18 @@ impl Fallback {
     /// is missing: the router's 404 page, before any controller runs.
     pub const NO_ROUTE: Fallback = Fallback("ActionController::RoutingError");
 
+    /// `respond_to` with no block for the request's format
+    /// (`ActionController::UnknownFormat`, or `MissingExactTemplate` for an
+    /// action with no HTML view) before any write: Rails' 406 page, rendered
+    /// like [`Fallback::NOT_FOUND`].
+    pub const UNKNOWN_FORMAT: Fallback = Fallback("ActionController::UnknownFormat");
+
+    /// [`Fallback::UNKNOWN_FORMAT`] in `at`'s context.
+    pub fn unknown_format_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
+        crate::after_write::note_error_at(at);
+        Fallback::UNKNOWN_FORMAT
+    }
+
     /// `Rack::MethodOverride`'s verbs: a `POST` with any other `_method`
     /// (or none) stays a `POST`.
     pub fn method_override_or_no_route(method: Option<&str>) -> Fallback {

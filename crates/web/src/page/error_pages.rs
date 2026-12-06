@@ -236,27 +236,7 @@ async fn raised_page(
             Some(_) => crate::page::Shell::load(&req).await?,
             None => crate::page::Shell::load_anonymous(&req).await?,
         };
-        let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
-        let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
-        let email = match req.ctx.login.as_ref() {
-            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
-            None => Some(String::new()),
-        };
-        let content = format!(
-            r##"<div class="ic-Error-page">
-  <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
-  <h1>Page Error</h1>
-  <p>Something broke unexpectedly.
-  <br>If you have a moment, <a href="#" class="submit_error_link">click here to tell us what happened</a>.</p>
-  <div class="ic-Error-form">
-    
-{}
-
-  </div>
-</div>
-"##,
-            error_form("500", &url, roles.as_deref(), email.as_deref())
-        );
+        let content = page_error_content(&req, &shell).await?;
         // a non-HTML request renders the template with an empty `js_env`
         let mut env = serde_json::Map::new();
         if !json_request {
@@ -299,6 +279,32 @@ async fn raised_page(
         Ok(res)
     })
     .await
+}
+
+/// `shared/errors/500_message` with its `_error_form` partial (category 500),
+/// as `render_rescue_action` renders it for any status but 404.
+async fn page_error_content(req: &crate::page::Req, shell: &crate::page::Shell) -> Result<String, Fallback> {
+    let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
+    let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
+    let email = match req.ctx.login.as_ref() {
+        Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
+        None => Some(String::new()),
+    };
+    Ok(format!(
+        r##"<div class="ic-Error-page">
+  <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
+  <h1>Page Error</h1>
+  <p>Something broke unexpectedly.
+  <br>If you have a moment, <a href="#" class="submit_error_link">click here to tell us what happened</a>.</p>
+  <div class="ic-Error-form">
+    
+{}
+
+  </div>
+</div>
+"##,
+        error_form("500", &url, roles.as_deref(), email.as_deref())
+    ))
 }
 
 /// `rescue_action_in_public` for a `RecordNotFound` an HTML action raised
@@ -428,6 +434,130 @@ pub async fn not_found_in_context(
     render_not_found(req, Some(shell), headers, NotFound { layout: Some(Box::new(layout)), ..NotFound::default() }).await
 }
 
+/// `rescue_action_in_public` for `ActionController::UnknownFormat` (406):
+/// no `ErrorReport` (the rescue logs it at `:info`),
+/// `session[:last_error_id] = nil`, `clear_crumbs`, and
+/// `shared/errors/500_message` in the application layout, with the action's
+/// context from `nf`; for an XHR, `render_xhr_exception`'s JSON. The page
+/// renders as HTML (`request.format = :html`), but `js_env` calls made
+/// before that, under a non-HTML format, set nothing.
+pub async fn render_not_acceptable(
+    req: &mut crate::page::Req,
+    shell: Option<&crate::page::Shell>,
+    headers: &axum::http::HeaderMap,
+    nf: NotFound<'_>,
+) -> Result<Response, Fallback> {
+    use axum::http::HeaderValue;
+    not_acceptable_unported(req, headers, shell)?;
+    let html = html_request(req, headers);
+    let key = &req.ctx.app.cookie_key;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = match req.ctx.session {
+        Some(_) => SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after),
+        None => SessionHash::default(),
+    };
+    let mut res = if is_xhr(headers) {
+        crate::api::Encoding::default().render(
+            StatusCode::NOT_ACCEPTABLE,
+            serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "406 Not Acceptable" }),
+        )
+    } else {
+        req.html_format = true;
+        let req = &*req;
+        let loaded;
+        let shell = match shell {
+            Some(s) => s,
+            None => {
+                loaded = load_shell(req).await?;
+                &loaded
+            }
+        };
+        not_acceptable_unported(req, headers, Some(shell))?;
+        // `provide :page_title`: an `@page_title` the action set wins in `<title>`
+        let mut p = crate::page::Page {
+            title: Some("Page Error".into()),
+            header_title: Some("Page Error".into()),
+            body_classes: vec!["full-width"],
+            js_bundles: vec!["error_form"],
+            active_tab: nf.active_tab,
+            env: nf.env,
+            content: page_error_content(req, shell).await?,
+            ..Default::default()
+        };
+        if let Some(layout) = nf.layout {
+            p = layout(p);
+        }
+        if html {
+            // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
+            p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
+        } else {
+            p.env.clear();
+            p.js_env_from_view = true;
+            // `get_context` sets `@set_badge_counts` only `if request.format.html?`
+            if let Some(c) = p.context.as_mut().and_then(|c| c.course.as_mut()) {
+                c.badge = None;
+                c.badge_write = None;
+            }
+        }
+        // `clear_crumbs`
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.context_crumbs = 0;
+        let mut res = crate::page::render(req, shell, p).await?;
+        *res.status_mut() = StatusCode::NOT_ACCEPTABLE;
+        let h = res.headers_mut();
+        // the rescue renders outside the action's caching headers
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.remove(header::PRAGMA);
+        res
+    };
+    sess.set("last_error_id", SessionVal::Nil);
+    sess.delete("flash");
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(res)
+}
+
+/// What [`render_not_acceptable`] leaves to Rails, for a handler to check
+/// before it writes: session state the layout reads, `format.text`'s
+/// `render_xhr_exception`, and a locale the page isn't translated to.
+pub fn not_acceptable_unported(
+    req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    shell: Option<&crate::page::Shell>,
+) -> Result<(), Fallback> {
+    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("406 page session state"));
+    }
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let text = match request_format(req) {
+        Some(f) => f == "text",
+        None => accept.starts_with("text/plain"),
+    };
+    if text {
+        return Err(Fallback("406 page for format text"));
+    }
+    if !is_xhr(headers) && shell.is_some_and(|s| s.locale != "en") {
+        return Err(Fallback("406 page locale"));
+    }
+    Ok(())
+}
+
+/// `request.format.html?` before the rescue sets it: the path's
+/// `(.:format)`, else the Accept (an empty one is HTML).
+fn html_request(req: &crate::page::Req, headers: &axum::http::HeaderMap) -> bool {
+    let empty_accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.trim().is_empty());
+    request_format(req).map_or(req.html_format || empty_accept, |f| f == "html")
+}
+
+/// `request.format.symbol` from the path's `(.:format)` suffix (`""` for an
+/// extension Rails has no type for); `None` without one, when the Accept
+/// header decides.
+fn request_format(req: &crate::page::Req) -> Option<&'static str> {
+    let last = req.path.rsplit('/').next()?;
+    last.split_once('.').map(|(_, ext)| crate::api::format::mime_symbol(ext))
+}
+
 /// Where an action stood when it raised `RecordNotFound` or called
 /// `render_unauthorized_action`: its `@context` and active tab. A handler with
 /// no page request (a [`crate::api::Call`] one) hands this over with
@@ -524,30 +654,57 @@ pub(crate) async fn render_unauthorized(
 
 /// The 404 page in `at`'s context, after the action's `get_context`.
 async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::HeaderMap, at: ErrorAt) -> Result<Response, Fallback> {
-    use crate::page::{AccountShell, CourseShell, GroupShell, Shell};
-    let shell = match req.ctx.login {
-        Some(_) => Shell::load(req).await?,
-        None => Shell::load_anonymous(req).await?,
-    };
-    let layout: Option<Box<dyn FnOnce(crate::page::Page) -> crate::page::Page + Send>> = match at.ctx {
+    let shell = load_shell(req).await?;
+    let layout = context_layout(req, &shell, headers, at).await?;
+    render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
+}
+
+/// The 406 page in `at`'s context, after the action's `get_context`.
+async fn render_not_acceptable_at(
+    req: &mut crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    // the context loads as `get_context` did, under the request's own format
+    req.html_format = html_request(req, headers);
+    let shell = load_shell(req).await?;
+    let layout = context_layout(req, &shell, headers, at).await?;
+    render_not_acceptable(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
+}
+
+async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallback> {
+    match req.ctx.login {
+        Some(_) => crate::page::Shell::load(req).await,
+        None => crate::page::Shell::load_anonymous(req).await,
+    }
+}
+
+/// `@context`'s layout for an error page at `at`.
+async fn context_layout(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Option<Box<dyn FnOnce(crate::page::Page) -> crate::page::Page + Send>>, Fallback> {
+    use crate::page::{AccountShell, CourseShell, GroupShell};
+    Ok(match at.ctx {
         None => None,
         Some(("Course", id)) => {
-            let c = CourseShell::load_any_root(req, &shell, id, &[]).await?;
+            let c = CourseShell::load_any_root(req, shell, id, &[]).await?;
             Some(Box::new(move |p| c.page(p)))
         }
         Some(("Group", id)) => {
-            let g = GroupShell::load_any_root(req, &shell, id, &[]).await?;
+            let g = GroupShell::load_any_root(req, shell, id, &[]).await?;
             Some(Box::new(move |p| g.page(p)))
         }
         Some(("Account", id)) => {
-            let a = AccountShell::load_any_root(req, &shell, id, &[]).await?;
+            let a = AccountShell::load_any_root(req, shell, id, &[]).await?;
             Some(Box::new(move |p| a.page(p)))
         }
-        // an XHR's 404 is JSON: no layout to build
+        // an XHR's error is JSON: no layout to build
         Some(_) if is_xhr(headers) => None,
-        Some(_) => return Err(Fallback("404 page outside a known context")),
-    };
-    render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
+        Some(_) => return Err(Fallback("error page outside a known context")),
+    })
 }
 
 /// `why` as the sentinel [`rescue`] answers, if it is one.
@@ -558,6 +715,7 @@ pub(crate) fn rescued(why: &str) -> Option<&'static str> {
         Fallback::INVALID_PAGE.0,
         Fallback::LOGIN_REQUIRED.0,
         Fallback::NO_ROUTE.0,
+        Fallback::UNKNOWN_FORMAT.0,
     ]
         .into_iter()
         .find(|s| *s == why)
@@ -585,6 +743,16 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         }
         let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
         return crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
+    }
+    if why == Fallback::UNKNOWN_FORMAT.0 {
+        if api {
+            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API UnknownFormat").await;
+        }
+        let headers = parts.headers.clone();
+        return crate::page::serve_error_page(app.clone(), parts, bytes, move |mut req| async move {
+            render_not_acceptable_at(&mut req, &headers, at).await
+        })
+        .await;
     }
     let not_found = why != Fallback::UNAUTHORIZED.0;
     if api {
@@ -652,7 +820,7 @@ async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::
     .await
 }
 
-fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn is_xhr(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())

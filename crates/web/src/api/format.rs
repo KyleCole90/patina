@@ -4,8 +4,9 @@
 //! segment) or `/courses/12.a.b` matches no route at all. Axum hands the
 //! whole segment to the handler, so handlers split it here.
 //!
-//! Not for `/api/v1` routes: `ApiRouteSet`'s `ID_REGEX` keeps every dot but
-//! a `.json` one in the id.
+//! `/api/v1` routes split differently: `ApiRouteSet::V1`'s `ID_REGEX` keeps
+//! every dot in an id but a `.json` that ends the segment ([`api_segment`],
+//! [`api_id`]).
 
 use axum::extract::Request;
 use axum::response::Response;
@@ -47,6 +48,23 @@ pub fn split(raw: &str) -> Result<(&str, Format<'_>), Fallback> {
         // `xhtml` is `Mime::EXTENSION_LOOKUP`'s html too
         Some((id, fmt)) if mime_symbol(fmt) == "html" => Ok((id, Format::Html)),
         Some((id, fmt)) => Ok((id, Format::Other(fmt))),
+    }
+}
+
+/// An `:id` segment before the last one on an `ApiRouteSet::V1` route:
+/// `ID_REGEX` (`(?:[^/?.]|\.(?!json(?:\z|[/?])))+`) takes any dot but a
+/// `.json` right before the `/`, which matches no route.
+pub fn api_segment(raw: &str) -> Result<&str, Fallback> {
+    if raw.is_empty() || raw.ends_with(".json") { Err(Fallback::NO_ROUTE) } else { Ok(raw) }
+}
+
+/// The last `:id` segment of an `ApiRouteSet::V1` route: a final `.json` is
+/// the `(.:format)`, and any other dot stays in the id (`1.xml`,
+/// `sis_course_id:a.b`). `1.json.json` matches no route (measured on Rails).
+pub fn api_id(raw: &str) -> Result<&str, Fallback> {
+    match raw.strip_suffix(".json").unwrap_or(raw) {
+        id if id.is_empty() || id.ends_with(".json") => Err(Fallback::NO_ROUTE),
+        id => Ok(id),
     }
 }
 
@@ -133,5 +151,21 @@ mod tests {
         assert_eq!(mime_symbol("xml"), "xml");
         assert_eq!(mime_symbol("txt"), "text");
         assert_eq!(mime_symbol("foo"), "");
+    }
+
+    #[test]
+    fn splits_like_api_route_set() {
+        for (raw, id) in [("1", "1"), ("1.json", "1"), ("1.xml", "1.xml"), ("1.", "1."), ("sis_course_id:a.b.json", "sis_course_id:a.b")] {
+            assert_eq!(api_id(raw).unwrap(), id, "{raw}");
+        }
+        for bad in [".json", "1.json.json"] {
+            assert_eq!(api_id(bad).unwrap_err().0, Fallback::NO_ROUTE.0, "{bad}");
+        }
+        for ok in ["1", "1.xml", "1.json.x", "1."] {
+            assert_eq!(api_segment(ok).unwrap(), ok);
+        }
+        for bad in ["1.json", "1.json.json", ".json"] {
+            assert_eq!(api_segment(bad).unwrap_err().0, Fallback::NO_ROUTE.0, "{bad}");
+        }
     }
 }
