@@ -272,16 +272,6 @@ async fn log_for_team_fmt(
     js: bool,
 ) -> Result<i64, canvas_db::Error> {
     let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let host = header("host").unwrap_or_else(|| "localhost".into());
-    let (server_name, server_port) = match host.rsplit_once(':') {
-        Some((n, p)) => (n.to_string(), p.to_string()),
-        None => (host.clone(), "80".into()),
-    };
-    let path = parts.uri.path();
-    let query = parts.uri.query().unwrap_or("");
-    let scheme = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
-    let url = if query.is_empty() { format!("{scheme}://{host}{path}") } else { format!("{scheme}://{host}{path}?{query}") };
-    let filter = |s: &str| filter_query_string(s);
     let s = |v: &str| Y::Str(v.into());
     let mut data: Vec<(Y, Y)> = vec![
         (s("inst.team"), s(team)),
@@ -294,6 +284,51 @@ async fn log_for_team_fmt(
         (s("meta_headers"), s(raised.meta_headers)),
         (s("format"), mime(raised.json, js, header("accept").as_deref())),
     ];
+    push_request_env(&mut data, parts, raised.path_parameters, raised.request_parameters);
+    data.push((s("exception_message"), s(&truncate(raised.message))));
+    data.push((s("hostname"), Y::Str(hostname())));
+    data.push((s("pid"), Y::Int(std::process::id().into())));
+
+    let user_id = who.user_id;
+    let email = match user_id {
+        Some(id) => canvas_db::chrome_counts::user_email(pool, id).await?.filter(|e| !e.is_empty()),
+        None => None,
+    }
+    .unwrap_or_else(unknown_email);
+    let method = parts.method.as_str().to_ascii_lowercase();
+    let message = truncate(raised.message);
+    let user_agent = header("user-agent");
+    let data = yaml::encode(&Y::Hash(data));
+    let row = canvas_db::auth_error_reports::ExceptionRow {
+        message: &message,
+        category: raised.class,
+        backtrace: "",
+        email: &email,
+        user_agent: user_agent.as_deref(),
+        request_method: &method,
+        request_context_id,
+        user_id,
+        account_id: Some(who.account_id),
+        data: &data,
+    };
+    Ok(canvas_db::auth_error_reports::insert(pool, &row, now).await?)
+}
+
+/// `Canvas::Errors::Info.useful_http_env_stuff_from_request`: the env keys
+/// a request has, `REMOTE_ADDR` and the filtered parameters.
+fn push_request_env(data: &mut Vec<(Y, Y)>, parts: &Parts, path_parameters: &[(&str, &str)], request_parameters: &str) {
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let host = header("host").unwrap_or_else(|| "localhost".into());
+    let (server_name, server_port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n.to_string(), p.to_string()),
+        None => (host.clone(), "80".into()),
+    };
+    let path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
+    let scheme = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
+    let url = if query.is_empty() { format!("{scheme}://{host}{path}") } else { format!("{scheme}://{host}{path}?{query}") };
+    let filter = |s: &str| filter_query_string(s);
+    let s = |v: &str| Y::Str(v.into());
     let env: [(&str, Option<String>); 17] = [
         ("HTTP_ACCEPT", header("accept")),
         ("HTTP_ACCEPT_ENCODING", header("accept-encoding")),
@@ -322,38 +357,76 @@ async fn log_for_team_fmt(
     let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer);
     data.push((s("REMOTE_ADDR"), remote_ip.map_or(Y::Nil, |ip| Y::Str(ip.to_string()))));
     let path_params: Vec<String> =
-        raised.path_parameters.iter().map(|(k, v)| format!("{k}: {}", ruby_str(v))).collect();
+        path_parameters.iter().map(|(k, v)| format!("{k}: {}", ruby_str(v))).collect();
     data.push((s("path_parameters"), Y::Str(format!("{{{}}}", path_params.join(", ")))));
-    let query_params = inspect_form(query.as_bytes());
-    data.push((s("query_parameters"), Y::Str(query_params)));
-    data.push((s("request_parameters"), Y::Str(raised.request_parameters.chars().take(65_535).collect())));
-    data.push((s("exception_message"), s(&truncate(raised.message))));
+    data.push((s("query_parameters"), Y::Str(inspect_form(query.as_bytes()))));
+    data.push((s("request_parameters"), Y::Str(request_parameters.chars().take(65_535).collect())));
+}
+
+/// `Canvas::Errors.capture("<message>", info)` with a String "exception"
+/// inside a request: `ErrorReport.log_error` takes the string as the
+/// category, and the tags and extras that name a column (`account_id`,
+/// `user_id`, `request_context_id`, `request_method`, `user_agent`,
+/// `message`) fill it. No backtrace, no `exception_message`.
+pub struct Captured<'a> {
+    pub category: &'a str,
+    /// `tags[:type]`, a Symbol.
+    pub type_symbol: &'a str,
+    /// `extra[:message]` (the `message` column).
+    pub message: &'a str,
+    /// The meta headers when `capture` ran.
+    pub meta_headers: &'a str,
+    /// `request.request_parameters`, already Ruby-`inspect`ed.
+    pub request_parameters: &'a str,
+    /// The extras after the request's own (`canvas_error_info` and the
+    /// caller's), in order.
+    pub extra: Vec<(&'a str, Y)>,
+}
+
+pub async fn log_captured(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    who: &Who,
+    parts: &Parts,
+    c: &Captured<'_>,
+    request_context_id: &str,
+) -> Result<i64, canvas_db::Error> {
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let s = |v: &str| Y::Str(v.into());
+    let mut data: Vec<(Y, Y)> = vec![
+        (s("inst.team"), s("unknown")),
+        (s("type"), Y::Symbol(c.type_symbol.into())),
+        (s("request_id"), s(request_context_id)),
+        (s("session_id"), log_session_id(&parts.headers).map_or(Y::Nil, Y::Str)),
+        (s("meta_headers"), s(c.meta_headers)),
+        (s("format"), mime(parts.uri.path().starts_with("/api/"), false, header("accept").as_deref())),
+    ];
+    let path_parameters = route_path_parameters(parts);
+    let path_parameters: Vec<(&str, &str)> = path_parameters.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    push_request_env(&mut data, parts, &path_parameters, c.request_parameters);
+    for (k, v) in &c.extra {
+        data.push((s(k), v.clone()));
+    }
     data.push((s("hostname"), Y::Str(hostname())));
     data.push((s("pid"), Y::Int(std::process::id().into())));
-
-    let user_id = who.user_id;
-    let email = match user_id {
+    let email = match who.user_id {
         Some(id) => canvas_db::chrome_counts::user_email(pool, id).await?.filter(|e| !e.is_empty()),
         None => None,
     }
     .unwrap_or_else(unknown_email);
-    let method = parts.method.as_str().to_ascii_lowercase();
-    let message = truncate(raised.message);
     let user_agent = header("user-agent");
-    let data = yaml::encode(&Y::Hash(data));
-    let row = canvas_db::auth_error_reports::ExceptionRow {
-        message: &message,
-        category: raised.class,
-        backtrace: "",
+    let row = canvas_db::auth_error_reports::CapturedRow {
+        message: c.message,
+        category: c.category,
         email: &email,
         user_agent: user_agent.as_deref(),
-        request_method: &method,
+        request_method: &parts.method.as_str().to_ascii_lowercase(),
         request_context_id,
-        user_id,
+        user_id: who.user_id,
         account_id: Some(who.account_id),
-        data: &data,
+        data: &yaml::encode(&Y::Hash(data)),
     };
-    Ok(canvas_db::auth_error_reports::insert(pool, &row, now).await?)
+    Ok(canvas_db::auth_error_reports::insert_captured_request(pool, &row, now).await?)
 }
 
 /// `Canvas::Errors.capture(e, { type:, account_id:, ... })` from inside an
