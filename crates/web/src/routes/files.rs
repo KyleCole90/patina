@@ -4004,7 +4004,7 @@ async fn user_create_file(
         }
         // `authorized_action(@user.attachments.build, :create)`, then the
         // preflight goes to `@current_user`'s own files
-        let me = viewer_id(&call).ok_or(Fallback("users#create_file other user"))?;
+        let me = viewer_id(&call).expect("require_user");
         if rctx.context_id != me {
             let target = rctx.file_context();
             if !perm.ask(|p| p.file_context_grants(target, Some(UserId(me)), "manage_files_add")).await? {
@@ -4657,7 +4657,7 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
             root_account_id: rctx.root_account_id,
             usage_rights_required: rctx.usage_rights_required,
         };
-        let me = viewer.ok_or(Fallback("create_pending without a user"))?;
+        let me = viewer.expect("require_user");
         let (check_quota, temporary) =
             match super::submissions::create_pending_intent(&call, &store, &pending_ctx, me, intent, asset_string, &preflight_params)
                 .await?

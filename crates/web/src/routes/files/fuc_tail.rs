@@ -95,9 +95,9 @@ pub(super) async fn reorder(
     for (id, granted) in ids.iter().zip(rights) {
         let att = fdb::attachment_by_id(pool, *id).await?.ok_or(Fallback("files#reorder attachment row"))?;
         let raw = fdb::attachment_row_json(pool, *id).await?.ok_or(Fallback("files#reorder attachment row"))?;
-        let mut val: Value = serde_json::from_str(&raw).map_err(|_| Fallback("attachment json"))?;
+        let mut val: Value = serde_json::from_str(&raw).expect("row_to_json is JSON");
         super::w16_b2_more::fix_pg_timestamps(&mut val);
-        let obj = val.as_object_mut().ok_or(Fallback("attachment json"))?;
+        let obj = val.as_object_mut().expect("row_to_json is an object");
         let currently_locked = att.locked.unwrap_or(false)
             || att.lock_at.is_some_and(|d| d <= now)
             || att.unlock_at.is_some_and(|d| d > now);
