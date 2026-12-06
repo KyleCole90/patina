@@ -22,6 +22,12 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// `ActionController::ParameterMissing` (`params.require`, `params.expect`)
+    /// as `api_error_json` renders it.
+    pub fn param_missing(param: &str) -> ApiError {
+        ApiError::Json(StatusCode::BAD_REQUEST, json!({"errors": [{"message": format!("{param} is missing")}]}))
+    }
+
     pub fn render(self, enc: Encoding) -> Response {
         match self {
             ApiError::Unauthenticated => {

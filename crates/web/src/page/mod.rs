@@ -13,6 +13,7 @@ pub mod context;
 mod env;
 pub mod env_helpers;
 pub mod error_pages;
+pub mod feed_problem;
 pub(crate) mod layout;
 pub(crate) mod locale;
 pub mod nav;

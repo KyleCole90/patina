@@ -226,6 +226,14 @@ pub(crate) fn request_clock(app: &AppState, headers: &HeaderMap) -> Clock {
 }
 
 impl Ctx {
+    /// `@current_user`'s id. A web (non-`/api/`) route's login is always the
+    /// session's: Rails reads an access token only for `api_request?` (or a
+    /// controller's `token_auth_allowed?`, behind a site admin flag), and
+    /// [`Ctx::build`] does the same, so a bearer token there is ignored.
+    pub fn user_id(&self) -> Option<i64> {
+        self.login.as_ref().map(|l| l.user.id)
+    }
+
     /// `RequestContextGenerator.request_id` (this request's page view id),
     /// the way auditor records store it; "MISSING" outside the page view layer.
     pub fn request_id(&self) -> String {

@@ -39,6 +39,18 @@ impl Param {
         }
     }
 
+    /// `value.blank?`: nil, a whitespace-only string, an empty list or hash
+    /// (`false.blank?` is true, but `require` lets `false` through).
+    pub fn blank(&self) -> bool {
+        match self {
+            Param::Null => true,
+            Param::Str(s) => s.chars().all(char::is_whitespace),
+            Param::List(l) => l.is_empty(),
+            Param::Hash(h) => h.is_empty(),
+            Param::Num(_) | Param::Bool(_) => false,
+        }
+    }
+
     /// `hash[key]`, for a hash.
     pub fn get(&self, key: &str) -> Option<&Param> {
         match self {
@@ -160,6 +172,16 @@ impl Params {
             at = at.get(s)?;
         }
         Some(at)
+    }
+
+    /// `params.require(name)`: the value unless it's missing or blank
+    /// (`present? || value == false`), else `ActionController::ParameterMissing`,
+    /// which Rails rescues at `:info` (no `ErrorReport`) into a 400.
+    pub fn require(&self, name: &str) -> Result<&Param, super::ApiError> {
+        match self.value(name) {
+            Some(v) if !v.blank() || *v == Param::Bool(false) => Ok(v),
+            _ => Err(super::ApiError::param_missing(name)),
+        }
     }
 
     /// `params[name].to_s` for a scalar (the last one a form gave).

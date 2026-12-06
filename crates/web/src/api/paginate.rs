@@ -104,6 +104,26 @@ impl Page {
     }
 }
 
+/// `BookmarkedCollection::Collection#page_to_bookmark`: a page that matches
+/// `/^\d+$/` (on any line) with `to_i > 1` raises `InvalidPage`, which
+/// [`invalid_page`] answers. Any other page that isn't a decodable
+/// `bookmark:` is the first page.
+pub fn bookmark_page_invalid(page: &str) -> bool {
+    page.split('\n').any(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())) && ruby_to_i(page) > 1
+}
+
+/// `BookmarkedCollection::InvalidPage` (`response_status` 400, rescued at
+/// `:info`: no `ErrorReport`) as `api_error_json` renders it.
+pub fn invalid_page() -> super::ApiError {
+    super::ApiError::Json(
+        axum::http::StatusCode::BAD_REQUEST,
+        serde_json::json!({
+            "status": "bad_request",
+            "errors": [{ "page": "Invalid page; please restart iteration and follow `next` links" }],
+        }),
+    )
+}
+
 /// `String#to_i`: leading digits after optional whitespace and sign, else 0.
 /// Saturates where Ruby would grow a Bignum.
 pub fn ruby_to_i(s: &str) -> i64 {
