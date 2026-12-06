@@ -1,0 +1,5 @@
+26	item_redirect content that can be locked	spec/selenium/dashboard/elementary/k5_course_dashboard_teacher_spec.rb spec/selenium/differentiated_assignments/da_modules_spec.rb spec/selenium/context_modules/context_modules_spec.rb spec/selenium/dashboard/elementary/k5_course_dashboard_student_spec.rb spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb
+6	auth_providers saml entity id persist	spec/selenium/admin/account_admin_auth_providers_spec.rb
+2	404 page with a referer	spec/selenium/discussions/discussions_reply_attachment_spec.rb
+2	stored yaml TimeWithZone as json	spec/selenium/grades/gradebook/gradebook_anonymous_moderated_spec.rb
+1	assignment update invalid date	spec/apis/v1/calendar_events_api_spec.rb
