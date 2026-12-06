@@ -243,6 +243,27 @@ pub(crate) fn preflight_context(req: &Req, shell: &Shell, group: bool) -> Result
     Ok(())
 }
 
+/// `global_navigation_granted_permissions` checks a tool's
+/// `required_permissions` on the page's `@context`; the shell checked them
+/// on the domain root account only.
+pub(crate) fn preflight_global_nav(shell: &Shell, context_asset: &str) -> Result<(), Fallback> {
+    if shell.global_nav_needs_root_context && context_asset != format!("account_{}", shell.root.id) {
+        return Err(Fallback("global_navigation tool required_permissions in a context"));
+    }
+    Ok(())
+}
+
+/// [`preflight_global_nav`] for the contexts `page` renders in.
+pub(crate) fn preflight_page_global_nav(shell: &Shell, page: &Page) -> Result<(), Fallback> {
+    if page.user_current_context.is_some() {
+        preflight_global_nav(shell, "user")?;
+    }
+    if let Some(asset) = page.context.as_ref().map(|c| c.asset_string.as_str()).or(page.context_asset.as_deref()) {
+        preflight_global_nav(shell, asset)?;
+    }
+    Ok(())
+}
+
 /// `ENV.CONTEXT_TIMEZONE`'s script, for a context shell that sets it.
 pub(crate) fn preflight_zone(zone: &str) -> Result<(), Fallback> {
     let a = assets::get().map_err(Fallback)?;
@@ -290,6 +311,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let a = assets::get().map_err(Fallback)?;
     // write-safety: `preflight`
     let dashboard_env = dashboard_env(shell)?;
+    // write-safety: the context shells ran it at load; rescue runs it before its write
+    preflight_page_global_nav(shell, &page)?;
     let pool = req.ctx.app.db.default_pool();
     // `@context` is the page's. `set_page_view`'s page view: its id and update
     // url go in the page, and `users#user_dashboard` turns page views

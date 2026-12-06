@@ -233,6 +233,9 @@ pub(crate) async fn server_error(
         None => SessionHash::default(),
     };
     let format = if f.xhr() { None } else { Some(request_format(f, act)?) };
+    if !f.xhr() {
+        crate::page::layout::preflight_page_global_nav(shell, &page)?;
+    }
     let request_context_id = crate::api::error_report::request_context_id();
     let html_xhr = req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
     let id = log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?;

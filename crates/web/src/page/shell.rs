@@ -91,6 +91,9 @@ pub struct Shell {
     /// `external_tools/_global_nav_menu_items`: the root account's
     /// `global_navigation` tools this user sees.
     pub global_nav_tools: Vec<GlobalNavTool>,
+    /// A `global_navigation` tool has `required_permissions`, checked on the
+    /// domain root account: a page with another `@context` falls back.
+    pub global_nav_needs_root_context: bool,
     /// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation`
     /// tools this user sees on the profile's tabs.
     pub user_nav_tools: Vec<super::nav::ToolTab>,
@@ -634,10 +637,11 @@ impl Shell {
             masquerade,
             anonymous: false,
             global_nav_tools: vec![],
+            global_nav_needs_root_context: false,
             user_nav_tools: vec![],
             visited_tabs,
         };
-        shell.global_nav_tools = global_nav_tools(req, &shell).await?;
+        (shell.global_nav_tools, shell.global_nav_needs_root_context) = global_nav_tools(req, &shell).await?;
         shell.user_nav_tools = user_nav_tools(req, &shell).await?;
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
@@ -807,6 +811,7 @@ impl Shell {
             masquerade: None,
             anonymous: true,
             global_nav_tools: vec![],
+            global_nav_needs_root_context: false,
             user_nav_tools: vec![],
             visited_tabs: None,
         };
@@ -1155,12 +1160,12 @@ async fn user_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<super::nav::Tool
 
 /// `ContextExternalTool.filtered_global_navigation_tools` for the domain root
 /// account, rendered as `external_tools/_global_nav_menu_items` renders them.
-async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>, Fallback> {
+async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<(Vec<GlobalNavTool>, bool), Fallback> {
     use super::nav::esc;
     use yaml_rust2::Yaml;
     let root = shell.root.id;
     if !shell.tools.iter().any(|t| t.context_type == "Account" && t.context_id == root && t.placements.iter().any(|p| p == "global_navigation")) {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     let pool = req.ctx.app.db.default_pool();
     let deployments = if shell.flag(super::Owner::Root, "lti_registrations_next") {
@@ -1173,10 +1178,11 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>
     let mut parsed = vec![];
     for t in &tools {
         let ts = super::context::ToolSettings::new(t, "global_navigation");
-        // `global_navigation_permissions_to_check` asks the page's context
-        if ts.get("required_permissions").is_some() {
-            return Err(Fallback("global_navigation tool required_permissions"));
-        }
+        // `global_navigation_permissions_to_check`: `required_permissions.split(",")`
+        let required: Option<Vec<String>> = match ts.get("required_permissions") {
+            None => None,
+            Some(v) => Some(v.as_str().ok_or(Fallback("global_navigation required_permissions not a string"))?.split(',').map(str::to_string).collect()),
+        };
         // `url_with_environment_overrides` on a test cluster
         if t.lti_version == "1.1" && ts.s.get("environments").is_some() {
             return Err(Fallback("global_navigation tool environments"));
@@ -1184,8 +1190,44 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>
         let p = ts.placement_hash().cloned().unwrap_or_default();
         let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null()).cloned();
         let label = ts.label(&shell.locale)?;
-        parsed.push((t, get("visibility"), label, ts.get("windowTarget").cloned(), ts.get("icon_svg_path_64").cloned(), ts.get("icon_url").cloned()));
+        parsed.push((t, get("visibility"), label, ts.get("windowTarget").cloned(), ts.get("icon_svg_path_64").cloned(), ts.get("icon_url").cloned(), required));
     }
+    // `context.grants_right?(user, session, permission)` for each, on the
+    // domain root account (the page's `@context` is checked in `layout::render`)
+    let mut perms: Vec<&str> = vec![];
+    for p in parsed.iter().flat_map(|x| x.6.iter().flatten()) {
+        if !perms.contains(&p.as_str()) {
+            perms.push(p);
+        }
+    }
+    let context_dependent = !perms.is_empty();
+    let granted: HashMap<String, bool> = if perms.is_empty() {
+        HashMap::new()
+    } else {
+        let env = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(root),
+            local: req.ctx.app.test_mode,
+        };
+        let now = req.ctx.clock.now_naive();
+        let me = shell.me();
+        let facts = &shell.facts;
+        crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&env, |flags| {
+                let pol = canvas_policy::Policy::new(facts, flags, now);
+                let a = facts.accounts.get(&AccountId(root));
+                perms
+                    .iter()
+                    .map(|p| {
+                        let r = <canvas_policy::facts::Account as canvas_policy::Model>::right(p);
+                        (p.to_string(), r.is_some_and(|r| a.is_some_and(|a| pol.grants(a, Some(me), r))))
+                    })
+                    .collect()
+            })
+            .await?
+    };
     // `global_navigation_granted_permissions`: admin-only tools need a granular
     // manage-course-content right on the root or a course the user manages
     let needs_admin = parsed.iter().any(|x| x.1.as_ref().and_then(Yaml::as_str) == Some("admins"));
@@ -1216,8 +1258,11 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>
         false
     };
     let mut out = vec![];
-    for (t, visibility, label, window_target, svg, icon) in parsed {
+    for (t, visibility, label, window_target, svg, icon, required) in parsed {
         if !admin && visibility.as_ref().and_then(Yaml::as_str) == Some("admins") {
+            continue;
+        }
+        if required.is_some_and(|r| !r.iter().all(|p| granted.get(p).copied().unwrap_or(false))) {
             continue;
         }
         let str_of = |v: Option<&Yaml>| v.and_then(Yaml::as_str).map(str::to_string);
@@ -1254,7 +1299,7 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>
             new_tab,
         });
     }
-    Ok(out)
+    Ok((out, context_dependent))
 }
 
 async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {

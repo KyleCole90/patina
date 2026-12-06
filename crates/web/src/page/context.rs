@@ -286,6 +286,7 @@ impl CourseShell {
     ) -> Result<CourseShell, Fallback> {
         let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, defer_badge } = opts;
         super::layout::preflight_context(req, shell, false)?;
+        super::layout::preflight_global_nav(shell, &format!("course_{id}"))?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -683,6 +684,7 @@ impl AccountShell {
         borderless: bool,
     ) -> Result<AccountShell, Fallback> {
         super::layout::preflight_context(req, shell, false)?;
+        super::layout::preflight_global_nav(shell, &format!("account_{id}"))?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -981,6 +983,7 @@ impl GroupShell {
         any_root: bool,
     ) -> Result<GroupShell, Fallback> {
         super::layout::preflight_context(req, shell, true)?;
+        super::layout::preflight_global_nav(shell, &format!("group_{id}"))?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let group = db::group(pool, id).await?.ok_or(Fallback("group row"))?;
