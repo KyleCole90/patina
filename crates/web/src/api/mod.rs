@@ -155,7 +155,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, false, true, None, handler).await
+    run(app, req, BodyKind::Form, true, None, handler).await
 }
 
 /// [`serve`] for a handler that also takes an `application/json` body. Rails
@@ -167,7 +167,17 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, true, true, None, handler).await
+    run(app, req, BodyKind::Json, true, None, handler).await
+}
+
+/// [`serve_json`] for an action that also takes a JSON body that isn't an
+/// object (a bulk array): Rails' params parser files it under `_json`.
+pub async fn serve_json_any<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Call) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    run(app, req, BodyKind::JsonAny, true, None, handler).await
 }
 
 /// [`serve_json`] for controllers whose Rails `protect_from_forgery except:`
@@ -177,7 +187,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, true, false, None, handler).await
+    run(app, req, BodyKind::Json, false, None, handler).await
 }
 
 /// [`serve_json`] for an action that reads one uploaded file as
@@ -212,9 +222,9 @@ where
     let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     match split_upload(ct, &bytes, &field) {
         Some((text, file)) => {
-            run(app, Request::from_parts(parts, Body::from(text)), true, true, Some(bytes), move |c| handler(c, Some(file))).await
+            run(app, Request::from_parts(parts, Body::from(text)), BodyKind::Json, true, Some(bytes), move |c| handler(c, Some(file))).await
         }
-        None => run(app, Request::from_parts(parts, Body::from(bytes)), true, true, None, move |c| handler(c, None)).await,
+        None => run(app, Request::from_parts(parts, Body::from(bytes)), BodyKind::Json, true, None, move |c| handler(c, None)).await,
     }
 }
 
@@ -243,10 +253,21 @@ fn split_upload(ct: &str, body: &[u8], field: &dyn Fn(&str) -> bool) -> Option<(
     Some((text, file))
 }
 
+/// Which request bodies [`run`] reads into `params`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    /// Forms only.
+    Form,
+    /// Forms and a JSON object.
+    Json,
+    /// Forms and any JSON value (a non-object under `_json`).
+    JsonAny,
+}
+
 async fn run<F, Fut>(
     app: AppState,
     req: Request,
-    json: bool,
+    json: BodyKind,
     check_csrf: bool,
     original: Option<axum::body::Bytes>,
     handler: F,
@@ -300,16 +321,20 @@ where
     }
 }
 
-fn parse_params(parts: &Parts, body: &[u8], json: bool) -> Result<Params, Fallback> {
+fn parse_params(parts: &Parts, body: &[u8], json: BodyKind) -> Result<Params, Fallback> {
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     if !body.is_empty() {
         let content_type = h("content-type").unwrap_or("");
         if content_type.starts_with("application/x-www-form-urlencoded") {
             params = params.with_form(body);
-        } else if json && content_type.starts_with("application/json") {
+        } else if json != BodyKind::Form && content_type.starts_with("application/json") {
             match serde_json::from_slice(body) {
                 Ok(serde_json::Value::Object(map)) => params = params.with_json(map),
+                // `{ _json: data }` (`ActionDispatch::Request#parse_formatted_parameters`)
+                Ok(other) if json == BodyKind::JsonAny => {
+                    params = params.with_json(serde_json::Map::from_iter([("_json".to_string(), other)]))
+                }
                 _ => return Err(Fallback("JSON body that isn't an object")),
             }
         } else if content_type.starts_with("multipart/form-data") {
