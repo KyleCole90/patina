@@ -213,10 +213,8 @@ async fn success_page(
 
     let mut messages = Map::new();
     for k in ["lti_msg", "lti_log", "lti_errormsg", "lti_errorlog"] {
+        // a structured value returned above, so this is a string or false
         let v = param_if_set(&r, k);
-        if v.is_null() {
-            return Err(Fallback("external_content#success structured lti message"));
-        }
         if v != Value::Bool(false) {
             messages.insert(k.into(), v);
         }
@@ -313,11 +311,17 @@ async fn context_layout(r: &Req, shell: &Shell, ctx: Ctx, cid: Option<&str>) -> 
         return Err(Fallback("external_tool_dialog without a context"));
     };
     let pool = r.ctx.app.db.default_pool();
-    let id: i64 = match raw.parse() {
-        Ok(i) if i > 0 && !raw.starts_with('0') => i,
-        _ => return Err(Fallback("external_content#success non-numeric context id")),
-    };
     let not_found = || Fallback::not_found_at(ErrorAt::default());
+    // `get_context`'s `api_find`
+    let found = match ctx {
+        Ctx::Course => crate::api::find::course_id_in(&r.ctx, raw).await?,
+        Ctx::Group => crate::api::find::group_id(&r.ctx, raw).await?,
+        Ctx::Account => crate::api::find::account_id(&r.ctx, raw).await?,
+        Ctx::User | Ctx::None => return Err(Fallback("external_tool_dialog in a user context")),
+    };
+    let Some(id) = found else {
+        return Err(not_found());
+    };
     match ctx {
         Ctx::Course => {
             // `Course.active`

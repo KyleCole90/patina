@@ -252,7 +252,7 @@ fn parse_time(v: &Y) -> Result<Y, Fallback> {
         while padded.len() < 9 {
             padded.push('0');
         }
-        nsec = padded.parse().map_err(|_| Fallback("ims-lti timestamp fraction"))?;
+        nsec = padded.parse().expect("nine ASCII digits fit a u32");
         rest = &frac[digits..];
     }
     let (utc, utc_offset) = if rest == "Z" {

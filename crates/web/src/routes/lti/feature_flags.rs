@@ -83,7 +83,7 @@ async fn action(call: &ServiceCall, kind: &str, raw_id: &str, feature: &str) -> 
         None => ContextRef::Account(account_id),
     };
     let opts = Lookup::default();
-    let target = Target::load(&env, ctx).await?.ok_or(Fallback("LTI feature flags target"))?;
+    let target = Target::load(&env, ctx).await?.ok_or(Fallback::NOT_FOUND)?;
     let mut flag = env.lookup(&target, feature, opts).await?;
     if flag.is_none() {
         if let Some(sa) = site_admin {
@@ -95,7 +95,7 @@ async fn action(call: &ServiceCall, kind: &str, raw_id: &str, feature: &str) -> 
         None => Value::Null,
         Some(Resolved::Default(s)) => json!({ "state": s.as_str(), "feature": feature }),
         Some(Resolved::Row(r)) => {
-            let f = rows::feature_flag_json(pool, r.id).await?.ok_or(Fallback("LTI feature flag row"))?;
+            let f = rows::feature_flag_json(pool, r.id).await?.ok_or(Fallback::NOT_FOUND)?;
             let t = |d: chrono::NaiveDateTime| crate::api::json::time(d.and_utc());
             json!({ "feature_flag": {
                 "id": f.id, "context_id": f.context_id, "context_type": f.context_type, "feature": f.feature,

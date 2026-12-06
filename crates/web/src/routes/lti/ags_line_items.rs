@@ -175,8 +175,7 @@ async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Re
     let base = format!("{}/api/lti/courses/{}/line_items", call.origin, adv.course.id);
     let mut res = json_with(StatusCode::OK, &Value::Array(out), CONTAINER_MIME_TYPE);
     let link = page.link_header(&base, &call.params);
-    res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
-    Ok(res)
+    Ok(crate::api::with_link(res, &link))
 }
 
 /// `Lti::LineItem.active.where(id: raw).take`: `where`'s cast of the id

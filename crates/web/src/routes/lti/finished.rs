@@ -83,20 +83,20 @@ async fn finished(mut req: page::Req, kind: Ctx, raw_id: String) -> Result<Respo
         Ctx::Course => {
             let cs = CourseShell::load_any_root(&req, &shell, id, &["read"]).await?;
             if !cs.can("read") {
-                return Err(Fallback("external_tools#finished unauthorized"));
+                return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", id, None) }));
             }
             cs.page(page)
         }
         Ctx::Account => {
             if req.ctx.login.is_none() {
-                return Err(Fallback("external_tools#finished without a user"));
+                return Err(Fallback::LOGIN_REQUIRED);
             }
             AccountShell::load(&req, &shell, id, &[]).await?.page(page)
         }
         Ctx::Group => {
             let gs = GroupShell::load_any_root(&req, &shell, id, &["read"]).await?;
             if !gs.can("read") {
-                return Err(Fallback("external_tools#finished unauthorized"));
+                return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Group", id, None) }));
             }
             gs.page(page)
         }

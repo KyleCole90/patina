@@ -223,14 +223,14 @@ pub(super) async fn assignment_login(
         None => tool.url.clone().filter(|u| !u.is_empty()).ok_or(Fallback("lti 1.3 launch no tool url"))?,
     };
     let roles = all_roles_lti13(pool, user_id, Some(course.id), course.account_id, course.root_account_id).await?;
-    let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback("lti 1.3 launch root account"))?;
+    let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let eula = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(tool.root_account_id), "lti_asset_processor").await?;
     let contexts = super::super::tool_finder::course_contexts(pool, course.id, course.account_id).await?;
     let assoc = super::super::tool_finder::associated_1_1_tool(pool, tool, &contexts, Some(&target_link_uri)).await?;
     // `tool.deployment_id`: the tool's own context's opaque id
     let tool_ctx = match (tool.context_type.as_deref(), tool.context_id) {
         (Some("Course"), Some(id)) if id == course.id => None,
-        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback("lti 1.3 tool account"))?),
+        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?),
         _ => return Err(Fallback("lti 1.3 launch tool context")),
     };
     let (lti_id, user_ctx_id) = db::user_lti_ids(pool, user_id).await?;

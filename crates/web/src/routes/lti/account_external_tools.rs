@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::lti_rows::{self as db, AccountRow, ExternalToolRow};
 
@@ -123,8 +123,7 @@ async fn index_action(call: &ServiceCall, raw_ctx: &str) -> Result<Response, Fal
     let mut res = json_with(StatusCode::OK, &serde_json::Value::Array(body), MIME_TYPE);
     // `account_external_tools_index_path`: a path, not a URL
     let link = page.link_header(&format!("/api/lti/accounts/{raw_ctx}/external_tools"), &call.params);
-    res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
-    Ok(res)
+    Ok(crate::api::with_link(res, &link))
 }
 
 async fn show_action(call: &ServiceCall, raw_ctx: &str, raw_tool: &str) -> Result<Response, Fallback> {

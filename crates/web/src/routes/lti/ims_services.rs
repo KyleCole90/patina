@@ -664,7 +664,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
         .encryption_keys.current();
     let course = db::find_course(&call.pool, assignment.context_id)
         .await?
-        .ok_or(Fallback("missing assignment course"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let global_course_id = shard * IDS_PER_SHARD + course.id;
     let lti_course_id = match course.lti_context_id {
         Some(id) => id,
@@ -885,7 +885,7 @@ async fn tcp_show_action(
     } else {
         db::find_account(&call.pool, account.resolved_root_id())
             .await?
-            .ok_or(Fallback("missing root account"))?
+            .ok_or(Fallback::NOT_FOUND)?
     };
 
     // Check Bearer token for custom developer key TCP

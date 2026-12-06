@@ -130,6 +130,10 @@ pub(super) async fn context_opaque_id(req: &Req, c: &LaunchCtx, shard: i64) -> R
 }
 
 async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_id: String) -> Result<Response, Fallback> {
+    // `ApplicationController`'s `require_user` runs first
+    let Some(login) = req.ctx.login.as_ref() else {
+        return Err(Fallback::LOGIN_REQUIRED);
+    };
     let pool = req.ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
     let cid = parse_local_id(&raw_ctx_id, shard)?;
@@ -137,12 +141,12 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     // before_actions: require_tool, require_context, require_feature_enabled,
     // require_access_to_context, require_1_3_tool
     let Some(tool) = db::find_external_tool(pool, tid).await? else {
-        return Err(Fallback("eula_launch tool not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let shell = Shell::load(&req).await?;
     let (c, cshell) = if kind == "Course" {
-        let Some(course) = db::find_course(pool, cid).await? else {
-            return Err(Fallback("eula_launch course not found"));
+        let Some(course) = db::find_course(pool, cid).await?.filter(|c| c.workflow_state != "deleted") else {
+            return Err(Fallback::NOT_FOUND);
         };
         let cshell = CourseShell::load(&req, &shell, cid, &["read"]).await?;
         let c = LaunchCtx {
@@ -157,10 +161,10 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
         (c, CtxShell::Course(cshell))
     } else {
         let Some(account) = db::find_account(pool, cid).await? else {
-            return Err(Fallback("eula_launch account not found"));
+            return Err(Fallback::NOT_FOUND);
         };
         if account.workflow_state == "deleted" {
-            return Err(Fallback("eula_launch deleted account"));
+            return Err(Fallback::NOT_FOUND);
         }
         let ashell = AccountShell::load(&req, &shell, cid, &[]).await?;
         let c = LaunchCtx {
@@ -176,15 +180,12 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     };
     let root_ref = canvas_db::feature_flags::ContextRef::Account(c.root_account_id);
     if !page_flag_enabled(&req, &shell, root_ref, "lti_asset_processor").await? {
-        return Err(Fallback("eula_launch feature off (404)"));
+        // `require_feature_enabled`: `not_found` after `get_context`
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(kind, c.id, None)));
     }
-    // `require_access_to_context`: `require_user` for an account
-    let Some(login) = req.ctx.login.as_ref() else {
-        return Err(Fallback("eula_launch without a user"));
-    };
     if let CtxShell::Course(cs) = &cshell {
         if !cs.can("read") {
-            return Err(Fallback("eula_launch unauthorized"));
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
         }
     }
     if tool.lti_version != "1.3" {

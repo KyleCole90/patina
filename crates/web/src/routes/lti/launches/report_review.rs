@@ -23,32 +23,34 @@ pub async fn launch_report(
 }
 
 async fn report_launch(req: Req, raw_ap: String, raw_report: String) -> Result<Response, Fallback> {
+    // `ApplicationController`'s `require_user` runs first
+    let Some(login) = req.ctx.login.as_ref() else {
+        return Err(Fallback::LOGIN_REQUIRED);
+    };
     let pool = req.ctx.app.db.default_pool();
     let shard = canvas_db::default_shard_id(pool).await?;
     let ap_id = parse_local_id(&raw_ap, shard)?;
     let report_id = parse_local_id(&raw_report, shard)?;
     // before_actions, in order
     let Some(ap) = rows::asset_processor(pool, ap_id).await? else {
-        return Err(Fallback("report launch processor not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let course_id = ap.course_id.ok_or(Fallback("report launch non-course assignment"))?;
     let Some(course) = db::find_course(pool, course_id).await? else {
-        return Err(Fallback("report launch course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let shell = Shell::load(&req).await?;
     let root_ref = canvas_db::feature_flags::ContextRef::Account(course.root_account_id);
     if !page_flag_enabled(&req, &shell, root_ref, "lti_asset_processor").await? {
-        return Err(Fallback("report launch feature off (404)"));
+        // `require_feature_enabled`: `not_found` in the assignment's course
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     }
-    let Some(login) = req.ctx.login.as_ref() else {
-        return Err(Fallback("report launch without a user"));
-    };
     let cshell = CourseShell::load(&req, &shell, course_id, &["read", "manage_grades", "view_all_grades"]).await?;
     if !cshell.can("read") {
-        return Err(Fallback("report launch unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     }
     let Some(report) = rows::asset_report(pool, report_id).await? else {
-        return Err(Fallback("report launch report not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     };
     if report.asset_processor_id != ap_id {
         let mut res = (StatusCode::BAD_REQUEST, "invalid_request").into_response();
@@ -62,13 +64,12 @@ async fn report_launch(req: Req, raw_ap: String, raw_report: String) -> Result<R
             || cshell.can("manage_grades")
             || cshell.can("view_all_grades"));
     if !visible {
-        // `render_unauthorized_action`'s page in this controller's layout
-        return Err(Fallback("report launch report not visible"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     }
 
     // `ReportReviewRequest`, everything read before the first write
     let Some(tool) = db::find_external_tool(pool, ap.context_external_tool_id).await? else {
-        return Err(Fallback("report launch tool"));
+        return Err(Fallback::NOT_FOUND);
     };
     if tool.lti_version != "1.3" {
         return Err(Fallback("report launch 1.1 tool"));
@@ -126,12 +127,12 @@ async fn report_launch(req: Req, raw_ap: String, raw_report: String) -> Result<R
     let jwt_key = crate::security_yml::jwt_encryption_key()?.to_string();
     let enc_key = req.ctx.app.encryption_keys.current().clone();
     let roles = all_roles_lti13(pool, me, Some(course.id), course.account_id, course.root_account_id).await?;
-    let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback("report launch root account"))?;
+    let root = db::find_account(pool, course.root_account_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let contexts = super::super::tool_finder::course_contexts(pool, course.id, course.account_id).await?;
     let assoc = super::super::tool_finder::associated_1_1_tool(pool, &tool, &contexts, Some(&target_link_uri)).await?;
     let tool_account = match (tool.context_type.as_deref(), tool.context_id) {
         (Some("Course"), Some(id)) if id == course.id => None,
-        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback("report launch tool account"))?),
+        (Some("Account"), Some(id)) => Some(db::find_account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?),
         _ => return Err(Fallback("report launch tool context")),
     };
     let (lti_id, user_ctx_id) = db::user_lti_ids(pool, me).await?;

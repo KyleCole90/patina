@@ -67,7 +67,7 @@ async fn jwt_token(e: &Env<'_>, course: db::CourseRow) -> Outcome {
             computed
         }
     };
-    let (scheme, host) = call.origin.split_once("://").ok_or(Fallback("request origin"))?;
+    let (scheme, host) = call.origin.split_once("://").expect("api::Call builds origin as scheme://host");
     let lr = LaunchReq { ctx: &call.ctx, host, scheme };
     // `@return_url ||= url_for(@context)`
     let return_url = format!("{}/courses/{}", call.origin, course.id);

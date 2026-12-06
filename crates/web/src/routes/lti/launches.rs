@@ -422,7 +422,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
     let verifier = random_hex(32);
     let redis_key = format!("{}:{SESSIONLESS_LAUNCH_PREFIX}{verifier}", ctx.db_type());
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(e.call.ctx.app.test_mode))?;
-    let payload_str = serde_json::to_string(&launch_settings).map_err(|_| Fallback("json"))?;
+    let payload_str = serde_json::to_string(&launch_settings).expect("a serde_json Value serializes");
     if !redis.setex(&redis_key, 300, &payload_str) {
         return Err(Fallback("redis setex failed"));
     }
@@ -480,11 +480,11 @@ async fn external_tool_show_html_action(
     let shell = Shell::load(&req).await?;
     let cshell = CourseShell::load(&req, &shell, cid, &["read"]).await?;
     if !cshell.can("read") {
-        return Err(Fallback("external_tool_show unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, None) }));
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let chain = db::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
@@ -846,14 +846,14 @@ async fn resource_selection_action(
     let shell = Shell::load(&req).await?;
     let cshell = CourseShell::load_any_root(&req, &shell, cid, &["read"]).await?;
     if !cshell.can("read") {
-        return Err(Fallback("external_tool_show unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, None) }));
     }
     if shell.root_settings.truthy("require_confirmed_email") {
         return Err(Fallback("require_confirmed_email"));
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let chain = db::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
@@ -1477,7 +1477,7 @@ async fn maybe_session_token(e: &Env<'_>) -> Result<Option<String>, Fallback> {
         "consent_from_mobile": Value::Null,
         "signature": sig,
     });
-    let raw = serde_json::to_string(&payload).map_err(|_| Fallback("session_token json"))?;
+    let raw = serde_json::to_string(&payload).expect("a serde_json Value serializes");
     Ok(Some(URL_SAFE_NO_PAD.encode(raw.as_bytes())))
 }
 
@@ -1497,7 +1497,7 @@ async fn build_lti1_launch_params(
     let mut out = BTreeMap::new();
     let root = db::find_account(e.pool, ctx.root_account_id())
         .await?
-        .ok_or(Fallback("missing root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let key = e
         .call
         .ctx
@@ -1724,7 +1724,7 @@ async fn lti1_html_params(
     let pool = req.ctx.app.db.default_pool();
     let root = db::find_account(pool, course.root_account_id)
         .await?
-        .ok_or(Fallback("missing root account"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let key = req
         .ctx
         .app
@@ -1950,7 +1950,7 @@ async fn tag_launch_inner(
     let pool = req.ctx.app.db.default_pool();
     let (url, new_tab) = (tag.url.to_string(), tag.new_tab);
     let Some(course) = db::find_course(pool, tag.course_id).await? else {
-        return Err(Fallback("course not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let chain = db::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|x| x.id).collect();
@@ -2439,7 +2439,7 @@ async fn page_flag_enabled(
     };
     fenv.feature_enabled(&t, flag)
         .await
-        .map_err(|_| Fallback("flag eval"))
+        .map_err(crate::api::raised::db_err)
 }
 
 /// Renders `app/views/lti/_lti_message.html.erb` + `app/views/lti/_launch_iframe.html.erb`.
@@ -2696,7 +2696,7 @@ async fn sessionless_launch_page(
         "Course" => {
             let cshell = CourseShell::load_opts(&req, &shell, ctx_id, &[], LoadOpts { borderless: true, ..LoadOpts::default() }).await?;
             let Some(course) = db::find_course(pool, ctx_id).await? else {
-                return Err(Fallback("course not found"));
+                return Err(Fallback::NOT_FOUND);
             };
             let chain = db::account_chain(pool, course.account_id).await?;
             let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();

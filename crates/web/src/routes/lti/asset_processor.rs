@@ -49,7 +49,7 @@ async fn check(call: &ServiceCall, raw_id: &str, scope: &str) -> Result<Result<A
     let Some(p) = rows::active_asset_processor(pool, raw_id.parse().unwrap_or(0)).await? else {
         return Ok(Err(not_found()));
     };
-    let course = canvas_db::lti_rows::find_course(pool, p.course_id).await?.ok_or(Fallback("asset processor course"))?;
+    let course = canvas_db::lti_rows::find_course(pool, p.course_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if !advantage::usable_in(call, &key.key, course.account_id, course.root_account_id).await? {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key")));
     }

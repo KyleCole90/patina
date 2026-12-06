@@ -643,7 +643,7 @@ impl<'a> Env<'a> {
         let target = facts
             .accounts
             .get(&AccountId(account_id))
-            .ok_or(Fallback("account facts"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let env = self.flag_env();
         let now = self.call.ctx.clock.now_naive();
         let granted = PolicyFlags::new(&self.call.ctx.app.flags)
@@ -663,7 +663,7 @@ impl<'a> Env<'a> {
         let target = facts
             .courses
             .get(&CourseId(course_id))
-            .ok_or(Fallback("course facts"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let env = self.flag_env();
         let now = self.call.ctx.clock.now_naive();
         let granted = PolicyFlags::new(&self.call.ctx.app.flags)

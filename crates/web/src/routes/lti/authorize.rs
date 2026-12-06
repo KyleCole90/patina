@@ -121,7 +121,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
                 None => false,
             }
     } else {
-        let key = canvas_db::developer_keys::find(pool, dk_id).await?.ok_or(Fallback("authorize developer key"))?;
+        let key = canvas_db::developer_keys::find(pool, dk_id).await?.ok_or(Fallback::NOT_FOUND)?;
         let chain = db::account_chain(pool, binding_account).await?;
         let chain_root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
         let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);

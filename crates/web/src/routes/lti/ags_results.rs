@@ -3,7 +3,7 @@
 //! `ResultsSerializer`.
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::lti_ags::{self as rows, ResultRow};
 use serde_json::{Map, Value, json};
@@ -129,6 +129,5 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
     let mut res = json_with(StatusCode::OK, &Value::Array(out), MIME_TYPE);
     // `Api.paginate(results, self, "#{line_item_url}/results")`
     let link = page.link_header(&format!("{li_url}/results"), &call.params);
-    res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
-    Ok(res)
+    Ok(crate::api::with_link(res, &link))
 }

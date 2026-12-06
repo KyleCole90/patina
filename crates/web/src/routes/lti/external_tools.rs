@@ -612,7 +612,7 @@ async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
     }
     let Some(existing) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await?
     else {
-        return not_found(e);
+        return tool_not_found(e, &ctx);
     };
     if !e.grants_context(&ctx, "manage_lti_edit").await? {
         return e.render(ApiError::Unauthorized);
@@ -815,7 +815,7 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     }
     let Some(existing) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await?
     else {
-        return not_found(e);
+        return tool_not_found(e, &ctx);
     };
     if !e.grants_context(&ctx, "manage_lti_delete").await? {
         return e.render(ApiError::Unauthorized);
@@ -866,10 +866,20 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     Ok(e.call.json(list.remove(0)))
 }
 
-/// `RecordNotFound`: the API's JSON 404, or off the API path Rails' 404 page.
+/// `get_context`'s `RecordNotFound`: the API's JSON 404, or off the API
+/// path Rails' 404 page with no `@context`.
 fn not_found(e: &Env<'_>) -> Outcome {
     if !e.call.ctx.api {
-        return Err(Fallback("external_tools web 404 page"));
+        return Err(Fallback::NOT_FOUND);
+    }
+    e.render(ApiError::NotFound)
+}
+
+/// A tool missing from a found context: off the API path the 404 page
+/// renders in that context.
+fn tool_not_found(e: &Env<'_>, ctx: &ContextKind) -> Outcome {
+    if !e.call.ctx.api {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx.db_type(), ctx.id(), None)));
     }
     e.render(ApiError::NotFound)
 }

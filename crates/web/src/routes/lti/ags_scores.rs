@@ -221,7 +221,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             return Ok(parameter_missing(k));
         }
     }
-    let asg = rows::score_assignment(pool, li.assignment_id).await?.ok_or(Fallback("AGS scores assignment row"))?;
+    let asg = rows::score_assignment(pool, li.assignment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     // `verify_assignment_published`
     if !matches!(asg.workflow_state.as_str(), "published" | "duplicating" | "failed_to_duplicate" | "importing" | "fail_to_import" | "migrating" | "failed_to_migrate") {
         return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "This assignment is still unpublished"));
