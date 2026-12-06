@@ -12,6 +12,7 @@
 #
 # Usage: rust/scripts/parallel-specs.sh <run> <stock|external|rust> [files/dirs]
 #   N=8          workers (at most 14, one redis db each)
+#   SLOTS="1 2 3" slot numbers to use instead of 1..N (N is their count)
 #   FILE_TIMEOUT=5400  seconds before a spec file is killed
 #   SUITE=rust/oracle/check-suite.txt  run only the example ids listed there
 #   CANVAS_BUILD_PROFILE=gate  cargo profile for the rust-mode binary (or release)
@@ -25,6 +26,8 @@ N=${N:-8}
 FILE_TIMEOUT=${FILE_TIMEOUT:-5400}
 INFRA_ERRORS='too many clients already|the database system is (starting up|shutting down)|ConnectionNotEstablished'
 (( N >= 1 && N <= 14 )) || { echo "N must be 1..14" >&2; exit 2; }
+read -ra slots <<<"${SLOTS:-$(seq 1 "$N")}"
+N=${#slots[@]}
 dir=rust/runs/$run
 mkdir -p "$dir"/{results,logs,traffic,examples}
 exec 9>"$dir/lock"
@@ -170,7 +173,7 @@ worker() {
 }
 
 teardown() {
-  for n in $(seq 1 "$N"); do stop_worker "$n" & done
+  for n in "${slots[@]}"; do stop_worker "$n" & done
   wait
 }
 trap 'teardown; exit 130' INT TERM
@@ -191,16 +194,16 @@ psql -c "DROP DATABASE IF EXISTS canvas_test_tmpl WITH (FORCE)" -c "CREATE DATAB
   { echo "could not copy canvas_test" >&2; exit 1; }
 
 pids=()
-for n in $(seq 1 "$N"); do setup_worker "$n" & pids+=($!); done
+for n in "${slots[@]}"; do setup_worker "$n" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p" || { echo "worker setup failed" >&2; teardown; exit 1; }; done
 
 # selenium needs the production build (as in Canvas CI): the dev build's React
 # warnings fail examples through the browser console check
-docker exec canvas-spec-1 test -s public/dist/webpack-production/webpack-manifest.json ||
+docker exec "canvas-spec-${slots[0]}" test -s public/dist/webpack-production/webpack-manifest.json ||
   { echo "build assets first: docker compose run --rm web yarn webpack-production" >&2; teardown; exit 1; }
 
 start=$(date +%s)
-for n in $(seq 1 "$N"); do worker "$n" & done
+for n in "${slots[@]}"; do worker "$n" & done
 wait
 end=$(date +%s)
 teardown
