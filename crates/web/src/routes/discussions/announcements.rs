@@ -556,7 +556,7 @@ fn a11y_scan_json_for(
     if completed {
         for iss in issues {
             let meta: Value = serde_json::from_str(&iss.metadata)
-                .map_err(|_| Fallback("a11y issue metadata"))?;
+                .expect("jsonb metadata::text is JSON");
             let rule = a11y_rules::RULES.iter().find(|r| r.id == iss.rule_type);
             let why = match rule.and_then(|r| r.why.as_ref()) {
                 None => Value::Null,
@@ -686,7 +686,7 @@ pub(crate) async fn topic_accessibility_scan(
     let slug = if is_ann { "announcement" } else { "discussion_topic" };
 
     if queued {
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
         if let Some(existing) = ddb::find_pending_topic_a11y_scan(&mut tx, topic.id, is_ann).await? {
             tx.commit().await?;
             return Ok(call.json(a11y_scan_json_for(&existing, topic.id, is_ann, &[])?));
@@ -865,7 +865,7 @@ pub(crate) async fn web_show(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() {
-        return Err(Fallback("announcements#show unauthenticated redirect"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     super::super::courses::english(&call, lang.as_deref()).await?;
     let ctx = match resolve_context(&call, &ContextParam::Course(course_raw)).await? {
@@ -895,7 +895,7 @@ pub(crate) async fn web_group_show(
     lang: Option<String>,
 ) -> Outcome {
     if call.ctx.login.is_none() {
-        return Err(Fallback("announcements#show unauthenticated redirect"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     super::super::courses::english(&call, lang.as_deref()).await?;
     let ctx = match resolve_context(&call, &ContextParam::Group(group_raw)).await? {
@@ -943,7 +943,7 @@ pub(crate) async fn web_account_index(
 /// Rails raises 500 (no `account_discussion_topic_url`); logged-out redirects.
 pub(crate) async fn web_account_show(call: Call) -> Outcome {
     if call.ctx.login.is_none() {
-        return Err(Fallback("announcements#show unauthenticated redirect"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     Err(Fallback("accounts announcements#show Rails 500"))
 }

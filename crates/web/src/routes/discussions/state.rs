@@ -990,9 +990,11 @@ pub(crate) async fn summary_feedback(
             json!({ "error": "Summary not found." }),
         ));
     };
-    let Some(action) = call.params.get("_action") else {
-        return Err(Fallback("discussion_topic#summary_feedback missing _action"));
+    let action = match call.params.value("_action") {
+        None | Some(crate::api::Param::Null) => return Err(Fallback::nil_method("to_sym")),
+        Some(_) => call.params.get("_action").ok_or(Fallback("discussion_topic#summary_feedback non-string _action"))?,
     };
+
     let existing = ddb::find_summary_feedback(pool, summary_id, me).await?;
     let (mut liked, mut disliked, mut summary_disabled, mut comment) = match &existing {
         Some(f) => (f.liked, f.disliked, f.summary_disabled, f.comment.clone()),

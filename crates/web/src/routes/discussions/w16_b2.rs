@@ -146,10 +146,8 @@ pub(crate) async fn web_entry_show(
     let raw = ddb::entry_row_json(pool, entry.id)
         .await?
         .ok_or(Fallback("discussion_entries#show row"))?;
-    let Value::Object(mut m) = serde_json::from_str::<Value>(&raw)
-        .map_err(|_| Fallback("discussion_entries#show json"))?
-    else {
-        return Err(Fallback("discussion_entries#show non-object"));
+    let Value::Object(mut m) = serde_json::from_str::<Value>(&raw).expect("row_to_json is JSON") else {
+        unreachable!("row_to_json is an object")
     };
     for v in m.values_mut() {
         if let Value::String(s) = v {

@@ -378,10 +378,10 @@ pub(crate) async fn render_course_unauthorized(
             if rest.is_empty() {
                 res.headers_mut().remove(header::CONTENT_SECURITY_POLICY);
             } else {
-                res.headers_mut().insert(
-                    header::CONTENT_SECURITY_POLICY,
-                    HeaderValue::from_str(&rest).map_err(|_| Fallback("csp header"))?,
-                );
+                // a prefix of a value `to_str` accepted is a valid value too
+                if let Ok(v) = HeaderValue::from_str(&rest) {
+                    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+                }
             }
         }
     }
@@ -1043,7 +1043,7 @@ async fn group_topics_index_inner(
                         || p.grants(c, Some(UserId(me)), "read_as_admin")
                 })
                 .await
-                .map_err(|_| Fallback("group course admin policy"))?
+                .map_err(crate::api::raised::db_err)?
         } else {
             false
         };
@@ -1091,7 +1091,7 @@ async fn group_topics_index_inner(
     }
     let mut by_id: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
     for (id, raw) in ddb::topics_ar_json(pool, &all_ids).await? {
-        let v: Value = serde_json::from_str(&raw).map_err(|_| Fallback("topic as_json"))?;
+        let v: Value = serde_json::from_str(&raw).expect("row_to_json is JSON");
         by_id.insert(id, v);
     }
     if let Some(cid) = course_id {
@@ -2041,18 +2041,14 @@ async fn course_topic_show_inner(
             && !course_paces
             && topic.effective_delayed_post_at().is_some_and(|t| t > now));
 
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#show course target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#show account target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
-        .await?
-        .ok_or(Fallback("discussion_topics#show root target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("discussion_topics#show site_admin target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
+        .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(shell.root.id))
+        .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin))
+        .await?;
 
     let enhanced_rubrics = fenv.feature_enabled(&course_target, "enhanced_rubrics").await?;
     if enhanced_rubrics && topic.assignment_id.is_some() {
@@ -2588,9 +2584,8 @@ async fn course_topic_insights_inner(
         return Err(Fallback("discussion_topics#insights deleted topic"));
     }
     let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("insights course target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id))
+        .await?;
     let is_instructor =
         ctx.can("read_as_admin") || ddb::user_is_course_instructor(pool, course_id, me).await?;
     let allowed = !topic.is_announcement()
@@ -2756,9 +2751,8 @@ async fn group_topic_insights_inner(
         false
     } else if let Some(cid) = parent_course_id {
         let fenv = flag_env(&req, &shell);
-        let course_target = Target::load(&fenv, ContextRef::Course(cid))
-            .await?
-            .ok_or(Fallback("insights course target"))?;
+        let course_target = Target::existing(&fenv, ContextRef::Course(cid))
+            .await?;
         if !fenv.feature_enabled(&course_target, "discussion_insights").await? {
             false
         } else {

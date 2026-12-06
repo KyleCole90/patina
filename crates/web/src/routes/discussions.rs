@@ -730,7 +730,7 @@ async fn course_topic_method_override(
                 call.params.remove("_method");
                 topics::update(call, ContextParam::Course(course_id), topic_id, lang, None).await
             }
-            _ => Err(Fallback("POST discussion topic without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(call.params.get("_method").filter(|_| form))),
         }
     })
     .await
