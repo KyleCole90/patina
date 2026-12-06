@@ -2641,7 +2641,7 @@ async fn dashboard_view_action(call: Call) -> Outcome {
     // Non-API web route: requires a session user (not Bearer token); if unauthenticated,
     // fall back to Rails so it redirects to login.
     let Some(login) = call.ctx.login.as_ref() else {
-        return Err(Fallback("dashboard_view unauthenticated web redirect"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     if !matches!(login.source, crate::auth::Source::Session) {
         return Err(Fallback("dashboard_view non-api bearer auth"));

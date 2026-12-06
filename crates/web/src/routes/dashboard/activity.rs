@@ -2088,7 +2088,7 @@ async fn ignore_item_action(call: Call, asset_string: String, purpose: String) -
     let aid = parse_local_id(raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     if !db::asset_exists_for_ignore(pool, asset_type, aid).await? {
-        return Err(Fallback("ignore asset not found"));
+        return Err(Fallback::nil_method("ignores"));
     }
     let permanent = call.params.get("permanent") == Some("1");
     let now = call.ctx.clock.now_naive();

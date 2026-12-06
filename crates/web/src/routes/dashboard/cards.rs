@@ -756,9 +756,12 @@ async fn set_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
 }
 
 fn extract_positions_param(call: &Call) -> Result<Map<String, Value>, Fallback> {
-    let Some(Param::Hash(h)) = call.params.value("dashboard_positions") else {
-        return Err(Fallback("missing dashboard_positions param"));
+    let h = match call.params.value("dashboard_positions") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("each")),
+        Some(_) => return Err(Fallback("non-hash dashboard_positions param")),
     };
+
     let mut out = Map::new();
     for (k, v) in h {
         let jv = match v {

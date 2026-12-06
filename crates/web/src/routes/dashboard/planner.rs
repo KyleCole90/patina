@@ -115,7 +115,7 @@ fn planner_note_json(note: &PlannerNoteRow, origin: &str) -> Result<Value, Fallb
                 format!("{origin}/api/v1/courses/{cid}/quizzes/{lid}"),
                 format!("{origin}/courses/{cid}/quizzes/{lid}"),
             ),
-            _ => return Err(Fallback("unknown linked_object_type")),
+            _ => unreachable!("linked_object_api_type knows only these"),
         };
         m.insert("linked_object_id".into(), json!(lid));
         m.insert("linked_object_type".into(), json!(api_type));
