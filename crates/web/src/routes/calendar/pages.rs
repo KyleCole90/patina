@@ -1708,7 +1708,7 @@ async fn calendar_event_form_page(
 
     let raw_course = path
         .get("course_id")
-        .ok_or(Fallback("calendar_events form non-course context"))?;
+        .expect("form routes capture a context id");
     let cid = match crate::routes::courses::page_course_id(&req, raw_course, &headers, None).await? {
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),
@@ -1909,7 +1909,7 @@ async fn calendar_event_show_json(
         return Ok(call.error(crate::api::ApiError::Unauthorized));
     };
     let viewer_id = login.user.id;
-    let id = parse_id(path.get("id").ok_or(Fallback("calendar_events#show id"))?)?;
+    let id = parse_id(path.get("id").expect("show routes capture id"))?;
     let pool = call.ctx.app.db.default_pool();
     let ev = cdb::calendar_event_by_id(pool, id)
         .await?
@@ -1929,7 +1929,7 @@ async fn calendar_event_show_json(
     } else if let Some(r) = path.get("account_id") {
         ("Account", if r == "self" { call.ctx.domain_root_account.id } else { parse_id(r)? })
     } else {
-        return Err(Fallback("calendar_events#show json unknown context"));
+        unreachable!("show routes capture a context id");
     };
     if ev.context_type != ctx_type || ev.context_id != ctx_id {
         return Err(Fallback("calendar_events#show json cross-context"));
@@ -2006,7 +2006,7 @@ pub async fn section_calendar_event_show(
 
 /// `calendar_events#show` HTML for a plain event of a course, group, user, or account.
 async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<String, String>) -> Result<Response, Fallback> {
-    let id = parse_id(path.get("id").ok_or(Fallback("calendar_events#show id"))?)?;
+    let id = parse_id(path.get("id").expect("show routes capture id"))?;
     let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // `require_context`, then `CalendarEvent.find`: a course's 404 pages
@@ -2153,7 +2153,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
                 0,
             )
         } else {
-            return Err(Fallback("calendar_events#show unknown context"));
+            unreachable!("show routes capture a context id");
         };
 
     let base = &shell.base_url;

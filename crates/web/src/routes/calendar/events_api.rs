@@ -4855,7 +4855,7 @@ async fn set_course_timetable_events_action(
         ..RubyOptions::default()
     };
     let now = call.ctx.clock.now_naive();
-    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    let mut conn = pool.acquire().await.map_err(crate::api::raised::db_err)?;
     enqueue_ruby(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;

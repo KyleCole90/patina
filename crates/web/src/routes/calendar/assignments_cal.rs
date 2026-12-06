@@ -651,7 +651,7 @@ pub(crate) async fn show_assignment_event(
 ) -> Outcome {
     let rest = raw_id
         .strip_prefix("assignment_")
-        .ok_or(Fallback("invalid assignment id"))?;
+        .expect("callers match the assignment_ prefix");
     let aid = parse_id(rest)?;
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;

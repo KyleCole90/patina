@@ -147,10 +147,7 @@ impl ResolvedCtx {
             "account" => "Account",
             _ => return Fallback("calendar_events web event not found in a user"),
         };
-        match id.parse() {
-            Ok(id) => Fallback::not_found_at(ErrorAt::new(kind, id, None)),
-            Err(_) => Fallback("calendar_events web event not found"),
-        }
+        Fallback::not_found_at(ErrorAt::new(kind, id.parse().expect("asset_string has an i64 id"), None))
     }
 }
 
