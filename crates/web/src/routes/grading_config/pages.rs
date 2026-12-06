@@ -19,7 +19,7 @@ async fn context_id(req: &Req, which: Which, raw: &str) -> Result<i64, Fallback>
     crate::api::format::segment(raw)?;
     // logged out, Rails redirects to the login page before the lookup
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let id = match which {
         Which::Course => crate::api::find::course_id_in(&req.ctx, raw).await?,

@@ -181,7 +181,7 @@ async fn blank_submission_page(mut req: Req, raw_course: String) -> Result<Respo
     crate::api::format::segment(&raw_course)?;
     // logged out, Rails redirects to the login page before the lookup
     if req.ctx.login.is_none() {
-        return Err(Fallback("page without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     // `require_context`: `api_find(Course.active, ..)`, `RecordNotFound` the 404 page
     let course_id = crate::api::find::course_id_in(&req.ctx, &raw_course).await?.ok_or(Fallback::NOT_FOUND)?;

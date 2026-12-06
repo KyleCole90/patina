@@ -596,7 +596,7 @@ async fn course_usage_json(
         return Ok(finish_web(unauthorized(&call), xhr));
     }
     let Some(uid) = uid else {
-        return Err(Fallback("course usage user not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     };
     if udb::find_course_user(pool, cid, uid).await?.is_none() {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
@@ -681,7 +681,7 @@ async fn course_usage_html(
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(uid) = uid else {
-        return Err(Fallback("course usage user not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     };
     let Some(user) = udb::find_course_user(pool, cid, uid).await? else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
@@ -700,7 +700,7 @@ async fn course_usage_html(
         .ok_or(Fallback("course usage leap year expiration"))?;
     let exp_dt = exp_date
         .and_hms_opt(0, 0, 0)
-        .ok_or(Fallback("course usage expiration dt"))?;
+        .expect("midnight is a valid time");
     let exp_str = crate::i18n::date_string(l, exp_dt, now);
 
     let name = user.name.clone().unwrap_or_default();

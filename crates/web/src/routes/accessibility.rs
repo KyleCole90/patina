@@ -236,7 +236,7 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
     };
     let shard = canvas_db::default_shard_id(pool).await?;
     let global = shard * 10_000_000_000_000 + c.course;
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     let progress = canvas_jobs::progress::create(&mut tx, SCAN_TAG, "Course", c.course, None, now()).await?;
     if use_ruby_job {
         let mut opts = canvas_jobs::ruby::progress_job_options(
@@ -766,7 +766,7 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
             return Err(Fallback("fix produced no content"));
         };
 
-        let mut tx = c.env.pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+        let mut tx = c.env.pool.begin().await.map_err(crate::api::raised::db_err)?;
         match target {
             IssueResource::WikiPage(id) => {
                 db::update_wiki_page_body(&mut tx, id, res.extra_id, c.course, &fixed_html, now).await?;

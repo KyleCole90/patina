@@ -195,7 +195,7 @@ impl<'a> Env<'a> {
         let dummy_uuid = crate::ctx::random_alnum(40);
         canvas_db::developer_keys::ensure_default(self.pool, &api_key, &site_admin_uuid, &dummy_uuid, now)
             .await
-            .map_err(|_| Fallback("db error"))
+            .map_err(crate::api::raised::db_err)
     }
 
     async fn opts(&self, context: &AccountRow, inherited: bool, include_tool_config: bool) -> Result<Opts, Fallback> {

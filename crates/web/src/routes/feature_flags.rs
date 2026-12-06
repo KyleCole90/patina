@@ -62,13 +62,7 @@ scoped!(user_show, Scope::User, show);
 
 impl From<EvalError> for Fallback {
     fn from(e: EvalError) -> Fallback {
-        match e {
-            EvalError::Unported(what) => Fallback(what),
-            EvalError::Db(e) => {
-                tracing::error!("feature flags: {e}");
-                Fallback("database error")
-            }
-        }
+        crate::api::raised::db_err(e)
     }
 }
 
