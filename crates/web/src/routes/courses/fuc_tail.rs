@@ -83,8 +83,10 @@ async fn update_scan_action(call: Call, raw_course: String, raw_scan: String, la
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if call.params.get("new_quizzes_scan_status").is_none_or(|v| v.trim().is_empty()) {
-        return Err(Fallback("youtube scan update missing new_quizzes_scan_status"));
+    match call.params.require("new_quizzes_scan_status") {
+        Ok(p) if p.text().is_some() => {}
+        Ok(_) => return Err(Fallback("youtube scan update non-scalar new_quizzes_scan_status")),
+        Err(e) => return Ok(call.error(e)),
     }
     let pool = call.ctx.app.db.default_pool();
     let (found, stuck) = canvas_db::courses_rows::youtube_scan_state(pool, course_id, ruby_to_i(&raw_scan)).await?;
@@ -156,11 +158,7 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         Ok(c) => c,
         Err(_) => return Err(Fallback::NOT_FOUND),
     };
-    let me = match &call.ctx.login {
-        None => None,
-        Some(l) if matches!(l.source, crate::Source::Session) => Some(l.user.id),
-        Some(_) => return Err(Fallback("non-api route bearer token")),
-    };
+    let me = call.ctx.user_id();
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),
         courses: vec![CourseId(course.id)],

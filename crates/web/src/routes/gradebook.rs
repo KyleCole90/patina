@@ -348,12 +348,10 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     }
 }
 
+/// `render_json_unauthorized` (no `set_no_cache_headers`, unlike
+/// `render_unauthorized_action`).
 pub(crate) fn render_json_unauthorized(call: &Call) -> Response {
-    if call.ctx.login.is_none() {
-        call.error(ApiError::Unauthenticated)
-    } else {
-        call.error(ApiError::Unauthorized)
-    }
+    crate::routes::grading_config::context::render_json_unauthorized(call)
 }
 
 pub(crate) fn not_found(call: &Call) -> Response {

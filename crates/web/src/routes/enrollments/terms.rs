@@ -472,8 +472,11 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
             Ok(v) => v,
             Err(res) => return Ok(res),
         };
-    if !matches!(call.params.value("enrollment_term"), Some(Param::Hash(h)) if !h.is_empty()) {
-        return Err(Fallback("params.require(:enrollment_term)"));
+    match call.params.require("enrollment_term") {
+        Ok(Param::Hash(_)) => {}
+        Ok(_) => return Err(Fallback("non-hash enrollment_term param")),
+        Err(e) if is_api => return Ok(call.error(e)),
+        Err(_) => return Err(Fallback("web params.require(:enrollment_term)")),
     }
     let overrides = match parse_overrides(&call)? {
         Ok(o) => o,
@@ -569,8 +572,11 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         Ok(_) => return Ok(call.error(ApiError::NotFound)),
         Err(res) => return Ok(res),
     };
-    if !matches!(call.params.value("enrollment_term"), Some(Param::Hash(h)) if !h.is_empty()) {
-        return Err(Fallback("params.require(:enrollment_term)"));
+    match call.params.require("enrollment_term") {
+        Ok(Param::Hash(_)) => {}
+        Ok(_) => return Err(Fallback("non-hash enrollment_term param")),
+        Err(e) if is_api => return Ok(call.error(e)),
+        Err(_) => return Err(Fallback("web params.require(:enrollment_term)")),
     }
     if call.params.has("override_sis_stickiness") && !call.params.boolean("override_sis_stickiness") {
         if term.stuck_sis_fields.as_deref().is_some_and(|s| !s.is_empty()) {

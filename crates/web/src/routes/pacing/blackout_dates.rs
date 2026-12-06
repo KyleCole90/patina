@@ -157,18 +157,10 @@ struct Input {
 }
 
 fn permitted(call: &Call) -> Result<Result<Input, Response>, Fallback> {
-    let missing = || {
-        Ok(Err(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": [{ "message": "blackout_date is missing" }] }),
-        ))))
-    };
-    let h = match call.params.value("blackout_date") {
-        None | Some(Param::Null) => return missing(),
-        Some(Param::Str(s)) if s.is_empty() => return missing(),
-        Some(Param::Hash(h)) if h.is_empty() => return missing(),
-        Some(Param::Hash(h)) => h,
-        Some(_) => return Err(Fallback("non-hash blackout_date param")),
+    let h = match call.params.require("blackout_date") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash blackout_date param")),
+        Err(e) => return Ok(Err(call.error(e))),
     };
     let date = |k: &str| -> Result<Option<Option<NaiveDate>>, Fallback> {
         match h.get(k) {

@@ -1134,8 +1134,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
 
     let peer_review_flag = course_peer_review_enabled(&call, course.id).await?;
 
-    let Some(Param::Hash(ap)) = call.params.value("assignment") else {
-        return Err(Fallback("assignment create missing assignment param"));
+    let ap = match call.params.require("assignment") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("assignment create non-hash assignment param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     // Validate submission_types early so `check_complex_assignment_params` knows if external_tool is used.
@@ -2000,24 +2002,35 @@ async fn update_action_as(
         })
         .await?;
 
-    let Some(Param::Hash(ap)) = call.params.value("assignment") else {
-        return Err(Fallback("assignment update missing assignment param"));
+    // `params.require(:assignment)` raises after both permission checks;
+    // a string or array crashes `needs_grading_permission?`'s `dig` first
+    if matches!(call.params.value("assignment"), Some(Param::Str(_) | Param::List(_))) {
+        return Err(Fallback("assignment update non-hash assignment param"));
+    }
+    let ap = match call.params.require("assignment") {
+        Ok(Param::Hash(h)) => Some(h),
+        Ok(_) => return Err(Fallback("assignment update non-hash assignment param")),
+        Err(_) => None,
     };
 
     // `needs_grading_permission?` check runs before `authorized_action(..., :update)`.
-    let changing_grade_attr = (ap.contains_key("points_possible")
-        && ap.get("points_possible").and_then(param_to_f64) != existing.points_possible)
-        || (ap.contains_key("grading_type")
-            && ap.get("grading_type").and_then(Param::text) != existing.grading_type.as_deref())
-        || (ap.contains_key("grading_standard_id")
-            && ap.get("grading_standard_id").and_then(Param::text).and_then(|s| s.parse::<i64>().ok())
-                != existing.grading_standard_id);
+    let changing_grade_attr = ap.is_some_and(|ap| {
+        (ap.contains_key("points_possible") && ap.get("points_possible").and_then(param_to_f64) != existing.points_possible)
+            || (ap.contains_key("grading_type")
+                && ap.get("grading_type").and_then(Param::text) != existing.grading_type.as_deref())
+            || (ap.contains_key("grading_standard_id")
+                && ap.get("grading_standard_id").and_then(Param::text).and_then(|s| s.parse::<i64>().ok())
+                    != existing.grading_standard_id)
+    });
     if changing_grade_attr && store::assignment_has_graded_submissions(pool, asg_id).await? && !can_grade {
         return Ok(unauthorized(&call));
     }
     if !can_update {
         return Ok(unauthorized(&call));
     }
+    let Some(ap) = ap else {
+        return Ok(call.error(ApiError::param_missing("assignment")));
+    };
 
     let peer_review_flag = course_peer_review_enabled(&call, course.id).await?;
 

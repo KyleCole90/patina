@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{
     Outcome, Perms, load_course, not_found, param_to_bool, parse_id, progress_json,
-    render_json_unauthorized, str_to_bool, unauthorized,
+    str_to_bool, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -115,6 +115,13 @@ async fn handle_create(call: Call, raw_course_id: String) -> Outcome {
     let Some(ref login) = call.ctx.login else {
         return Ok(unauthorized(&call));
     };
+    // `column_params` runs before `update_column`'s authorization
+    let col_params = match call.params.require("column") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash column param")),
+        Err(e) => return Ok(call.error(e)),
+    };
+
     let mut perms = Perms::load(&call, &course).await?;
     if !perms
         .grants_course_any(course.id, Some(login.user.id), &["view_all_grades", "manage_grades"])
@@ -122,10 +129,6 @@ async fn handle_create(call: Call, raw_course_id: String) -> Outcome {
     {
         return Ok(unauthorized(&call));
     }
-
-    let Some(Param::Hash(col_params)) = call.params.value("column") else {
-        return Err(Fallback("missing column param"));
-    };
 
     let title = col_params
         .get("title")
@@ -222,6 +225,13 @@ async fn handle_update(call: Call, raw_course_id: String, raw_id: String) -> Out
         return Ok(not_found(&call));
     };
 
+    // `column_params` runs before `update_column`'s authorization
+    let col_params = match call.params.require("column") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash column param")),
+        Err(e) => return Ok(call.error(e)),
+    };
+
     let mut perms = Perms::load(&call, &course).await?;
     if !perms
         .grants_course_any(course.id, Some(login.user.id), &["view_all_grades", "manage_grades"])
@@ -229,10 +239,6 @@ async fn handle_update(call: Call, raw_course_id: String, raw_id: String) -> Out
     {
         return Ok(unauthorized(&call));
     }
-
-    let Some(Param::Hash(col_params)) = call.params.value("column") else {
-        return Err(Fallback("missing column param"));
-    };
 
     let title = match col_params.get("title") {
         None => existing.title.clone(),
@@ -502,8 +508,10 @@ async fn handle_data_update(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(cd_params)) = call.params.value("column_data") else {
-        return Err(Fallback("missing column_data param"));
+    let cd_params = match call.params.require("column_data") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash column_data param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let content = match cd_params.get("content") {
@@ -642,7 +650,7 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
         .grants_course_any(course.id, Some(login.user.id), &["view_all_grades", "manage_grades"])
         .await?
     {
-        return Ok(render_json_unauthorized(&call));
+        return Ok(unauthorized(&call));
     }
 
     let vis = perms.visibility_filter(pool, course.id, login.user.id).await?;
@@ -651,7 +659,7 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::
         .into_iter()
         .collect();
     if user_ids.iter().any(|u| !allowed.contains(u)) {
-        return Ok(render_json_unauthorized(&call));
+        return Ok(unauthorized(&call));
     }
 
     let now = call.ctx.clock.now_naive();

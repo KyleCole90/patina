@@ -87,11 +87,10 @@ async fn create_action(call: &ServiceCall, raw_id: &str) -> Result<Response, Fal
     }
     let bad = |m: &str| render_error(StatusCode::BAD_REQUEST, "bad_request", m);
     // `verify_valid_type`
-    let report_type = match call.params.value("type") {
-        None | Some(Param::Null) => return Err(Fallback("asset report type missing (ParameterMissing)")),
-        Some(Param::Str(s)) if !s.is_empty() => s.clone(),
-        Some(Param::Str(_)) => return Err(Fallback("asset report blank type (ParameterMissing)")),
-        Some(_) => return Ok(bad("type must be a non-empty string")),
+    let report_type = match call.params.require("type") {
+        Ok(Param::Str(s)) => s.clone(),
+        Ok(_) => return Ok(bad("type must be a non-empty string")),
+        Err(e) => return Ok(e.render(call.enc)),
     };
     // `verify_valid_report_timestamp`: `Time.zone.iso8601`, modeled for RFC 3339 times
     let ts = match call.params.value("timestamp") {

@@ -326,8 +326,11 @@ async fn create_inner(
         return Err(Fallback("account_notifications#create unauthorized HTML"));
     }
 
-    let Some(Param::Hash(an_map)) = call.params.value("account_notification") else {
-        return Err(Fallback("missing account_notification param"));
+    let an_map = match call.params.require("account_notification") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash account_notification param")),
+        Err(e) if is_api => return Ok(call.error(e)),
+        Err(_) => return Err(Fallback("web params.require(:account_notification)")),
     };
 
     let subject = an_map.get("subject").and_then(Param::text).unwrap_or("").to_string();
@@ -494,8 +497,11 @@ async fn update_inner(
         }
         return Err(Fallback("account_notifications#update missing HTML"));
     };
-    let Some(Param::Hash(an_map)) = call.params.value("account_notification") else {
-        return Err(Fallback("missing account_notification param"));
+    let an_map = match call.params.require("account_notification") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash account_notification param")),
+        Err(e) if is_api => return Ok(call.error(e)),
+        Err(_) => return Err(Fallback("web params.require(:account_notification)")),
     };
 
     let now = call.ctx.clock.now_naive();

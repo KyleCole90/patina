@@ -182,8 +182,11 @@ async fn handle_update_settings(call: Call, raw_course_id: String) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(raw_settings)) = call.params.value("gradebook_settings") else {
-        return Err(Fallback("missing gradebook_settings param"));
+    // `params.expect(gradebook_settings: [...])`
+    let raw_settings = match call.params.require("gradebook_settings") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash gradebook_settings param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let mut permitted_course = Map::new();
@@ -376,8 +379,10 @@ async fn handle_filters_create(call: Call, raw_course_id: String) -> Outcome {
     let Some(ref login) = call.ctx.login else {
         return Ok(unauthorized(&call));
     };
-    let Some(Param::Hash(gf_params)) = call.params.value("gradebook_filter") else {
-        return Err(Fallback("missing gradebook_filter param"));
+    let gf_params = match call.params.require("gradebook_filter") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash gradebook_filter param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let name = match gf_params.get("name") {
@@ -450,8 +455,10 @@ async fn handle_filters_update(call: Call, raw_course_id: String, raw_id: String
     else {
         return Ok(not_found(&call));
     };
-    let Some(Param::Hash(gf_params)) = call.params.value("gradebook_filter") else {
-        return Err(Fallback("missing gradebook_filter param"));
+    let gf_params = match call.params.require("gradebook_filter") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash gradebook_filter param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let name = match gf_params.get("name") {
@@ -639,8 +646,10 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
         ));
     }
 
-    let Some(Param::Hash(lp)) = call.params.value("late_policy") else {
-        return Err(Fallback("missing late_policy param"));
+    let lp = match call.params.require("late_policy") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash late_policy param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let missing_enabled = lp
@@ -731,8 +740,10 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
     let Some(existing) = db::find_late_policy(pool, course.id).await? else {
         return Ok(not_found(&call));
     };
-    let Some(Param::Hash(lp)) = call.params.value("late_policy") else {
-        return Err(Fallback("missing late_policy param"));
+    let lp = match call.params.require("late_policy") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash late_policy param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let missing_enabled = lp

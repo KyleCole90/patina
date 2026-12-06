@@ -1839,8 +1839,14 @@ async fn create_sub_account_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(am)) = call.params.value("account") else {
-        return Err(Fallback("sub_accounts#create missing account param"));
+    // a string or array crashes the action's `dig` before `require`
+    if matches!(call.params.value("account"), Some(Param::Str(_) | Param::List(_))) {
+        return Err(Fallback("sub_accounts#create non-hash account param"));
+    }
+    let am = match call.params.require("account") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("sub_accounts#create non-hash account param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     let parent_id = if let Some(pid_param) = am.get("parent_account_id") {

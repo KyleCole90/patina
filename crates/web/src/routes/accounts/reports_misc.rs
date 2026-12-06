@@ -856,6 +856,16 @@ async fn shared_brand_config_create_inner(
         Err(r) => return Ok(r),
     };
     english_account(&call, account.id).await?;
+    // `new(shared_brand_config_params)` runs before `authorized_action`;
+    // a logged-out request is refused earlier, without no-cache headers
+    if call.ctx.login.is_none() {
+        return Ok(call.error(crate::api::ApiError::Unauthenticated));
+    }
+    let sbc = match call.params.require("shared_brand_config") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash shared_brand_config param")),
+        Err(e) => return Ok(call.error(e)),
+    };
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -877,9 +887,6 @@ async fn shared_brand_config_create_inner(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(sbc)) = call.params.value("shared_brand_config") else {
-        return Err(Fallback("missing shared_brand_config param"));
-    };
     let md5 = sbc.get("brand_config_md5").and_then(Param::text).unwrap_or("");
     let name = sbc.get("name").and_then(Param::text);
 
@@ -944,8 +951,10 @@ async fn shared_brand_config_update_inner(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(sbc)) = call.params.value("shared_brand_config") else {
-        return Err(Fallback("missing shared_brand_config param"));
+    let sbc = match call.params.require("shared_brand_config") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash shared_brand_config param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let name = match sbc.get("name") {
         Some(p) => p.text(),

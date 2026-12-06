@@ -316,8 +316,10 @@ async fn create_action(call: Call, raw_user_id: String) -> Outcome {
         };
     let pool = call.ctx.app.db.default_pool();
 
-    let Some(Param::Hash(token_param)) = call.params.value("token") else {
-        return Err(Fallback("missing token param (ParameterMissing)"));
+    let token_param = match call.params.require("token") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash token param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let Some(purpose_param) = token_param.get("purpose") else {
         return Ok(render_token_error(&call, "token[purpose] is missing"));
@@ -464,8 +466,10 @@ async fn update_action(call: Call, raw_user_id: String, raw_id: String) -> Outco
         }
     }
 
-    let Some(Param::Hash(token_param)) = call.params.value("token") else {
-        return Err(Fallback("missing token param (ParameterMissing)"));
+    let token_param = match call.params.require("token") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash token param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let default_key = ensure_default_developer_key(&call).await?;
     if token_param.contains_key("scopes") && default_key.require_scopes {

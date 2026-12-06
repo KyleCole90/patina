@@ -60,8 +60,12 @@ async fn update_action(call: &ServiceCall) -> Result<Response, Fallback> {
         return Err(Fallback("public_jwk non-JSON body"));
     }
     let body: Map<String, Value> = serde_json::from_slice(&call.raw_body).map_err(|_| Fallback("public_jwk body"))?;
-    let Some(Value::Object(dk)) = body.get("developer_key").filter(|v| !value_blank(v)) else {
-        return Err(Fallback("public_jwk developer_key missing (ParameterMissing)"));
+    let dk = match body.get("developer_key") {
+        Some(Value::Object(dk)) if !dk.is_empty() => dk,
+        // `false` passes `require`, then `false[:public_jwk]` raises
+        Some(Value::Bool(false)) => return Err(Fallback("public_jwk developer_key false")),
+        Some(v) if !value_blank(v) => return Err(Fallback("public_jwk non-hash developer_key")),
+        _ => return Ok(crate::api::ApiError::param_missing("developer_key").render(call.enc)),
     };
     let jwk = match dk.get("public_jwk") {
         None | Some(Value::Null) => None,

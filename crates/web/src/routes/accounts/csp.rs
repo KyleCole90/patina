@@ -226,8 +226,9 @@ async fn set_account_csp_lock_inner(call: Call, account_id: String, al: Option<S
             json!({ "message": "CSP must be explicitly set on this account" }),
         ));
     }
-    let Some(locked_val) = call.params.value("settings_locked") else {
-        return Err(Fallback("missing settings_locked param"));
+    let locked_val = match call.params.require("settings_locked") {
+        Ok(v) => v,
+        Err(e) => return Ok(call.error(e)),
     };
     let locked = param_to_bool(Some(locked_val))?;
     let new_yaml = set_account_csp_locked(account.settings.as_deref(), locked)?;
@@ -272,8 +273,9 @@ async fn add_domain_inner(call: Call, account_id: String, al: Option<String>) ->
         return Ok(unauthorized(&call));
     }
 
-    let Some(dom_param) = call.params.value("domain") else {
-        return Err(Fallback("missing domain param"));
+    let dom_param = match call.params.require("domain") {
+        Ok(v) => v,
+        Err(e) => return Ok(call.error(e)),
     };
     let Param::Str(domain) = dom_param else {
         return Ok(status_json(
@@ -333,8 +335,10 @@ async fn add_multiple_domains_inner(call: Call, account_id: String, al: Option<S
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::List(list)) = call.params.value("domains") else {
-        return Err(Fallback("missing domains param"));
+    let list = match call.params.require("domains") {
+        Ok(Param::List(l)) => l,
+        Ok(_) => return Err(Fallback("non-list domains param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let mut domains: Vec<String> = Vec::with_capacity(list.len());
     for item in list {
@@ -408,8 +412,9 @@ async fn remove_domain_inner(call: Call, account_id: String, al: Option<String>)
         return Ok(unauthorized(&call));
     }
 
-    let Some(dom_param) = call.params.value("domain") else {
-        return Err(Fallback("missing domain param"));
+    let dom_param = match call.params.require("domain") {
+        Ok(v) => v,
+        Err(e) => return Ok(call.error(e)),
     };
     let Param::Str(domain) = dom_param else {
         return Ok(status_json(

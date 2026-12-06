@@ -139,10 +139,13 @@ struct ParsedItemParam {
     root_account_id: Option<i64>,
 }
 
-fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<ParsedPaceParams, Fallback> {
-    let cp = call.params.value("course_pace").ok_or(Fallback("missing course_pace param"))?;
-    let Param::Hash(_) = cp else {
-        return Err(Fallback("non-object course_pace param"));
+/// `params.require(:course_pace).permit(...)`: `Ok(Err(_))` is its
+/// `ParameterMissing`.
+fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<Result<ParsedPaceParams, ApiError>, Fallback> {
+    let cp = match call.params.require("course_pace") {
+        Ok(cp @ Param::Hash(_)) => cp,
+        Ok(_) => return Err(Fallback("non-object course_pace param")),
+        Err(e) => return Ok(Err(e)),
     };
 
     let mut course_section_id = parse_i64_param(cp.get("course_section_id"))?;
@@ -233,7 +236,7 @@ fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<ParsedPaceParam
         _ => return Err(Fallback("non-list course_pace_module_items_attributes")),
     };
 
-    Ok(ParsedPaceParams {
+    Ok(Ok(ParsedPaceParams {
         course_section_id,
         user_id,
         end_date,
@@ -245,7 +248,7 @@ fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<ParsedPaceParam
         assignments_weighting,
         items,
         start_date_override,
-    })
+    }))
 }
 
 /// `POST /api/v1/courses/:course_id/course_pacing/compress_dates` (`course_paces#compress_dates`).
@@ -267,7 +270,10 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     let chain = db::account_chain(pool, course.account_id).await?;
     ensure_utc_course(&call, &course, &chain).await?;
 
-    let parsed = parse_pace_params(&call, false)?;
+    let parsed = match parse_pace_params(&call, false)? {
+        Ok(p) => p,
+        Err(e) => return Ok(call.error(e)),
+    };
     if parsed.course_section_id.is_some() && parsed.user_id.is_some() {
         return Ok(call.error(ApiError::Json(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -427,7 +433,10 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     ensure_utc_course(&call, &course, &chain).await?;
 
     let flags = course_flags(&call, &course).await?;
-    let parsed = parse_pace_params(&call, false)?;
+    let parsed = match parse_pace_params(&call, false)? {
+        Ok(p) => p,
+        Err(e) => return Ok(call.error(e)),
+    };
 
     let will_publish = if flags.draft_state {
         parsed.workflow_state.as_deref() == Some("active")
@@ -541,7 +550,10 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     ensure_utc_course(&call, &course, &chain).await?;
 
     let flags = course_flags(&call, &course).await?;
-    let parsed = parse_pace_params(&call, true)?;
+    let parsed = match parse_pace_params(&call, true)? {
+        Ok(p) => p,
+        Err(e) => return Ok(call.error(e)),
+    };
     let should_publish_flag = flags.draft_state
         && (existing.workflow_state == "active" || parsed.workflow_state.as_deref() == Some("active"));
     let next_state = if should_publish_flag {

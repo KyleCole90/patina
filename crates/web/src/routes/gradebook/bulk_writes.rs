@@ -104,16 +104,13 @@ async fn handle_update_final_grade_overrides(
         None
     };
 
-    let Some(override_param) = call.params.value("override_scores") else {
-        return Err(Fallback("update_final_grade_overrides missing override_scores"));
+    let override_param = match call.params.require("override_scores") {
+        Ok(p) => p,
+        Err(e) => return Ok(call.error(e)),
     };
     let Some(items) = param_list(override_param) else {
         return Err(Fallback("update_final_grade_overrides non-array override_scores"));
     };
-    if items.is_empty() {
-        // `params.require(:override_scores)` raises ParameterMissing on empty array too
-        return Err(Fallback("update_final_grade_overrides empty override_scores"));
-    }
 
     let mut ruby_updates = Vec::with_capacity(items.len());
     for item in items {

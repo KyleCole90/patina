@@ -251,8 +251,10 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
-    let Some(Param::Hash(incoming)) = call.params.value("learning_mastery_gradebook_settings") else {
-        return Err(Fallback("missing learning_mastery_gradebook_settings param"));
+    let incoming = match call.params.require("learning_mastery_gradebook_settings") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash learning_mastery_gradebook_settings param")),
+        Err(e) => return Ok(call.error(e)),
     };
 
     const PERMITTED: &[&str] = &[

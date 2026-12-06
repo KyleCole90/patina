@@ -97,7 +97,7 @@ fn bool_param(v: Option<&Param>) -> Result<Option<bool>, Fallback> {
         Some(Param::Null) => Ok(None),
         Some(Param::Str(s)) => match s.as_str() {
             "true" | "1" | "t" | "T" | "TRUE" => Ok(Some(true)),
-            "false" | "0" | "f" | "F" | "FALSE" | "" => Ok(Some(false)),
+            "false" | "0" | "f" | "F" | "FALSE" => Ok(Some(false)),
             _ => Err(Fallback("non-boolean grading period param")),
         },
         _ => Err(Fallback("non-boolean grading period param")),
@@ -203,8 +203,10 @@ pub async fn sets_create(call: &Call, ctx: &Context) -> Outcome {
     if !account.is_root() || !perms.grants(On::Account(account.id), "manage").await? {
         return Ok(render_json_unauthorized(call));
     }
-    let Some(Param::Hash(set_map)) = call.params.value("grading_period_set") else {
-        return Err(Fallback("grading_period_set param missing"));
+    let set_map = match call.params.require("grading_period_set") {
+        Ok(Param::Hash(h)) => h,
+        Ok(_) => return Err(Fallback("non-hash grading_period_set param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let title = opt_string(set_map.get("title"))?.flatten();
     let weighted = bool_param(set_map.get("weighted"))?;
@@ -254,8 +256,29 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let Some(g) = found.filter(|g| g.account_id == Some(account.id)) else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(Param::Hash(set_map)) = call.params.value("grading_period_set") else {
-        return Err(Fallback("grading_period_set param missing"));
+    // `set_params` raises only after `enrollment_terms=` saved the terms
+    let set_map = match call.params.require("grading_period_set") {
+        Ok(Param::Hash(h)) => Some(h),
+        Ok(_) => return Err(Fallback("non-hash grading_period_set param")),
+        Err(_) => None,
+    };
+    let new_terms = parse_term_ids(call)?;
+    if !new_terms.is_empty() {
+        let found = rows::active_terms_in_account(pool, account.id, &new_terms).await?;
+        if found.len() != new_terms.len() {
+            return Err(Fallback("enrollment term not found"));
+        }
+    }
+    let old_terms = rows::group_term_ids(pool, g.id).await?;
+    let removed: Vec<i64> = old_terms.iter().copied().filter(|t| !new_terms.contains(t)).collect();
+    let added: Vec<i64> = new_terms.iter().copied().filter(|t| !old_terms.contains(t)).collect();
+    let Some(set_map) = set_map else {
+        // the term changes save before `set_params` raises, and their score
+        // recompute runs inline in test mode (`delay_if_production`)
+        if !removed.is_empty() || !added.is_empty() {
+            return Err(Fallback("grading_period_set missing with term changes"));
+        }
+        return Ok(call.error(ApiError::param_missing("grading_period_set")));
     };
     let title = match opt_string(set_map.get("title"))? {
         Some(t) => t,
@@ -269,16 +292,6 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         Some(v) => bool_param(Some(v))?.unwrap_or(false),
         None => g.display_totals_for_all_grading_periods,
     };
-    let new_terms = parse_term_ids(call)?;
-    if !new_terms.is_empty() {
-        let found = rows::active_terms_in_account(pool, account.id, &new_terms).await?;
-        if found.len() != new_terms.len() {
-            return Err(Fallback("enrollment term not found"));
-        }
-    }
-    let old_terms = rows::group_term_ids(pool, g.id).await?;
-    let removed: Vec<i64> = old_terms.iter().copied().filter(|t| !new_terms.contains(t)).collect();
-    let added: Vec<i64> = new_terms.iter().copied().filter(|t| !old_terms.contains(t)).collect();
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(shard);
     let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
@@ -400,8 +413,10 @@ async fn find_own_period(pool: &canvas_db::PgPool, ctx: &Context, raw_id: &str) 
 
 /// `PUT /api/v1/courses/:course_id/grading_periods/:id`
 pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
-    let Some(Param::List(list)) = call.params.value("grading_periods") else {
-        return Err(Fallback("grading_periods param missing"));
+    let list = match call.params.require("grading_periods") {
+        Ok(Param::List(l)) => l,
+        Ok(_) => return Err(Fallback("non-list grading_periods param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let Some(Param::Hash(p_map)) = list.first() else {
         return Err(Fallback("grading_periods first item missing"));
@@ -546,8 +561,10 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
     if !perms.grants(On::Account(account_id), "manage_grades").await? {
         return Ok(unauthorized(call));
     }
-    let Some(Param::List(items)) = call.params.value("grading_periods") else {
-        return Err(Fallback("grading_periods param missing"));
+    let items = match call.params.require("grading_periods") {
+        Ok(Param::List(l)) => l,
+        Ok(_) => return Err(Fallback("non-list grading_periods param")),
+        Err(e) => return Ok(call.error(e)),
     };
     let rights = group_rights(&mut perms, &g).await?;
     let existing = rows::group_active_periods(pool, g.id).await?;
