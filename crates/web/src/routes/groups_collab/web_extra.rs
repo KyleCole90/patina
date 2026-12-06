@@ -499,8 +499,8 @@ async fn course_new_page(req: Req, raw_course: String, headers: HeaderMap) -> Re
         )
         .await;
     }
-    // `app/views/groups/new.html.erb` does not exist -> Rails 406 MissingTemplate
-    Err(Fallback("groups#new missing template 406"))
+    let layout = Some(Box::new(move |p| ctx.page(p)) as Box<dyn FnOnce(Page) -> Page + Send>);
+    new_missing_template(req, &shell, &headers, layout).await
 }
 
 pub async fn account_new_html(
@@ -526,5 +526,24 @@ async fn account_new_page(req: Req, raw_account: String, headers: HeaderMap) -> 
         )
         .await;
     }
-    Err(Fallback("groups#new missing template 406"))
+    let layout = Some(Box::new(move |p| ctx.page(p)) as Box<dyn FnOnce(Page) -> Page + Send>);
+    new_missing_template(req, &shell, &headers, layout).await
+}
+
+/// `groups#new` has no view: `default_render` raises `MissingExactTemplate`
+/// (Rails' 406) for `interactive_browser_request?` (a non-XHR GET whose
+/// format is HTML) and answers anything else with `head :no_content`.
+async fn new_missing_template(
+    mut req: Req,
+    shell: &Shell,
+    headers: &HeaderMap,
+    layout: Option<Box<dyn FnOnce(Page) -> Page + Send>>,
+) -> Result<Response, Fallback> {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+    let html = accept.is_empty() || crate::routes::files::browser_like_accept(accept) || accept.starts_with("text/html");
+    if crate::page::error_pages::is_xhr(headers) || !html {
+        return Err(Fallback("groups#new head :no_content"));
+    }
+    let nf = crate::page::error_pages::NotFound { layout, ..Default::default() };
+    crate::page::error_pages::render_not_acceptable(&mut req, Some(shell), headers, nf).await
 }
