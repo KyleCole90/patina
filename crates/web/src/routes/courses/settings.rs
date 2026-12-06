@@ -60,7 +60,7 @@ pub async fn update_settings_post(
         if matches!(m.as_deref(), Some("put" | "patch")) {
             update_settings_action(call, course_id, lang).await
         } else {
-            Err(Fallback("POST /api/v1/courses/:id/settings without PUT override"))
+            Err(Fallback::method_override_or_no_route(m.as_deref()))
         }
     })
     .await

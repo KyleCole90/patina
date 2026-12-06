@@ -243,7 +243,7 @@ async fn limit_user_action(
     };
     // `@context.users.find(params[:id])`
     let Some(uid) = crate::api::find::find_id(&raw_user)? else {
-        return Err(Fallback("courses#limit_user user not in course"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     };
     let pool = call.ctx.app.db.default_pool();
     if !cdb::course_has_user_enrollment(pool, course.id, uid).await? {
@@ -437,7 +437,7 @@ async fn youtube_migration_page(req: Req, raw_course: String, headers: HeaderMap
         || ctx.can("manage_course_content_edit")
         || ctx.can("manage_course_content_delete");
     if !allowed {
-        return Err(Fallback("courses#youtube_migration unauthorized"));
+        return Err(match req.ctx.login { None => Fallback::LOGIN_REQUIRED, Some(_) => Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)) });
     }
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(cid.to_string()));

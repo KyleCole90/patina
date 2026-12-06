@@ -18,7 +18,7 @@ pub async fn index(State(app): State<AppState>, Path(_course_id): Path<String>, 
 async fn index_page(req: Req, referer: bool) -> Result<Response, Fallback> {
     if req.ctx.login.is_none() {
         // `require_user`'s login redirect
-        return Err(Fallback("notebook#index logged out"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if !req.html_format {
         // `render template:` has no template for other formats

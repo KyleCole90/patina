@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::page::error_pages::ErrorAt;
 use crate::routes::courses::settings::{
     bad_request_msg, english_context_full, flag_enabled, get_yaml_val, normalize_due_time,
     param_to_bool, random_uuid, yaml_to_json,
@@ -842,13 +843,7 @@ async fn run_course_update(
             fields.default_wiki_editing_roles = next;
         }
     }
-    // `@course.wiki.update_default_wiki_page_roles(new, was || "teachers")`
-    if call.params.has("update_default_pages") {
-        let was = course.default_wiki_editing_roles.as_deref().unwrap_or("teachers");
-        if fields.default_wiki_editing_roles.as_deref() != Some(was) {
-            return Err(Fallback("course update update_default_pages"));
-        }
-    }
+    // `update_default_pages` went to Rails at the top of this function
 
     // `sis_course_id` (API only) / `sis_source_id`
     if (api_req && cm.contains_key("sis_course_id")) || cm.contains_key("sis_source_id") {
@@ -3850,13 +3845,8 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
     }
     let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
         Ok(c) => c,
-        Err(res) => {
-            // a web request renders the HTML 404 page for any format
-            if web.is_some() {
-                return Err(Fallback("courses#destroy web missing course"));
-            }
-            return Ok(res);
-        }
+        // `find_course_full` answers a missing course with `Fallback::NOT_FOUND`
+        Err(res) => return Ok(res),
     };
     english_context_full(&call, &course).await?;
 
@@ -4256,11 +4246,12 @@ pub async fn web_reset_content(
     api::serve_json(app, req, move |call| async move {
         english(&call, lang.as_deref()).await?;
         if call.ctx.login.is_none() {
-            return Err(Fallback("courses#reset_content unauthenticated html"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let course = match find_course_full(&call, &course_id, true).await? {
             Ok(c) => c,
-            Err(_) => return Err(Fallback("courses#reset_content html course lookup")),
+            // `find_course_full` answers a missing course with `Fallback::NOT_FOUND`
+            Err(res) => return Ok(res),
         };
         english_context_full(&call, &course).await?;
         let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -4276,7 +4267,7 @@ pub async fn web_reset_content(
             .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "reset_content"))
             .await?;
         if !allowed {
-            return Err(Fallback("courses#reset_content html unauthorized"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
         }
         if course.template || !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
             return Ok(bad_request_msg(&call, "cannot reset_content on a blueprint or template course"));
@@ -4623,13 +4614,14 @@ async fn web_update_action(
             })).await;
         }
         if !matches!(method_override.as_deref(), Some("put" | "patch")) {
-            return Err(Fallback("POST /courses/:id non-update _method"));
+            // `resources :courses` has no bare POST member route
+            return Err(Fallback::method_override_or_no_route(method_override.as_deref()));
         }
     }
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
         if !accept_json {
-            return Err(Fallback("courses#update unauthenticated html"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         return Ok(call.error(ApiError::Unauthenticated));
     }

@@ -315,7 +315,7 @@ async fn update_course_tab_action(
 
     let css_class = strip_json(&raw_tab);
     let Some(found_idx) = tabs.iter().position(|t| t.css_class == css_class) else {
-        return Err(Fallback("tabs update unknown tab_id"));
+        return Err(Fallback::nil_method("with_indifferent_access"));
     };
     let mut tab = tabs[found_idx].clone();
     let mut tab_pos = found_idx + 1;

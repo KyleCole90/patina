@@ -173,9 +173,11 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         }
         return crate::routes::files::web_refuse_no_store(&call, wants_json, "courses#locks unauthorized HTML");
     }
-    let Some(assets) = call.params.get("assets") else {
-        return Err(Fallback("courses#locks without assets"));
+    let assets = match call.params.value("assets") {
+        None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),
+        Some(_) => call.params.get("assets").ok_or(Fallback("courses#locks non-string assets"))?,
     };
+
     // `asset.split("_")`, the last part the id, the rest the type
     let mut types: indexmap::IndexMap<String, Vec<String>> = indexmap::IndexMap::new();
     for asset in assets.split(',').filter(|a| !a.is_empty()) {

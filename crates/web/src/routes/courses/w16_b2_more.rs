@@ -410,7 +410,7 @@ async fn move_enrollment_action(
         let raw = cdb::enrollment_row_json(pool, eid)
             .await?
             .ok_or(Fallback("move_enrollment dup row"))?;
-        let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|_| Fallback("enr json"))?;
+        let mut val: serde_json::Value = serde_json::from_str(&raw).expect("row_to_json is JSON");
         fix_pg_timestamps(&mut val);
         if let Some(obj) = val.as_object_mut() {
             obj.shift_remove("type");

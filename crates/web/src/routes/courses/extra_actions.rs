@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 use crate::page::nav::Crumb;
 use crate::page::{self, CourseShell, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
@@ -140,7 +141,8 @@ pub async fn unenroll_user_post(
         if m.as_deref() == Some("delete") {
             unenroll_user_action(call, course_id, id, lang).await
         } else {
-            Err(Fallback("POST unenroll without _method=delete"))
+            // config/routes.rb has only `delete "unenroll/:id"`
+            Err(Fallback::method_override_or_no_route(m.as_deref()))
         }
     })
     .await
@@ -178,7 +180,8 @@ pub async fn conclude_user_post(
         if m.as_deref() == Some("delete") {
             conclude_user_action(call, course_id, id, true, lang).await
         } else {
-            Err(Fallback("POST conclude_user without _method=delete"))
+            // config/routes.rb has only `delete "conclude_user/:id"`
+            Err(Fallback::method_override_or_no_route(m.as_deref()))
         }
     })
     .await
@@ -279,7 +282,8 @@ pub async fn post_reset_test_student(
         if call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
             reset_test_student_action(call, course_id, lang, headers).await
         } else {
-            Err(Fallback("POST test_student without _method=delete"))
+            // config/routes.rb has only `delete "test_student"`
+            Err(Fallback::method_override_or_no_route(call.params.get("_method")))
         }
     })
     .await
@@ -366,7 +370,7 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
     let l = shell.locale.as_str();
     let ctx = CourseShell::load(&req, &shell, cid, STATS_RIGHTS).await?;
     if !ctx.can("read_reports") {
-        return Err(Fallback("statistics not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
     }
     let pool = req.ctx.app.db.default_pool();
     let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
@@ -565,7 +569,7 @@ async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http:
     };
     let ctx = CourseShell::load_any_root(&req, &shell, cid, COPY_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
-        return Err(Fallback("courses#copy not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -621,7 +625,7 @@ async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http:
         return Err(Fallback("courses#copy mcc account missing"));
     };
     if !can_create_target {
-        return Err(Fallback("courses#copy not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
     }
 
     let site_target = FlagTarget::load(&fenv, ContextRef::Account(shell.site_admin))
@@ -868,7 +872,7 @@ async fn course_copy_post_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
-        return Err(Fallback("courses#copy_course unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
@@ -877,15 +881,14 @@ async fn course_copy_post_action(
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
 
-    let requested_acct_id: Option<i64> = call
-        .params
-        .get("course[account_id]")
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<i64>().map_err(|_| Fallback("copy_course account_id")))
-        .transpose()?;
-    let initial_acct_id = requested_acct_id.unwrap_or(course.account_id);
+    // `Account.find(params[:course][:account_id]) if params[:course][:account_id]`
+    let initial_acct_id = match call.params.get("course[account_id]") {
+        Some(raw) => crate::api::find::find_id(raw)?
+            .ok_or_else(|| Fallback::not_found_at(ErrorAt::new("Course", course.id, None)))?,
+        None => course.account_id,
+    };
     let Some(initial_acct) = estore::account_by_id(pool, initial_acct_id).await? else {
-        return Err(Fallback("copy_course account not found"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, None)));
     };
 
     let mut accounts_scope = vec![
@@ -921,7 +924,7 @@ async fn course_copy_post_action(
         })
         .await?;
     if !can_read || !can_read_admin {
-        return Err(Fallback("courses#copy_course unauthorized html"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
     }
 
     let target_acct_id = if can_initial_acct {
@@ -942,7 +945,7 @@ async fn course_copy_post_action(
         })
         .await?;
     if !can_create_courses {
-        return Err(Fallback("courses#copy_course account unauthorized html"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
     }
 
     // `@course[field] = Time.zone.parse(timestamp)`, an ArgumentError ignored
@@ -1024,19 +1027,15 @@ async fn course_copy_post_action(
         .unwrap_or(target_acct.id);
     let mut enrollment_term_id: Option<i64> = None;
     if can_manage_courses_admin {
+        // `.presence`: a blank string counts as absent
+        let present = |s: &&str| !s.chars().all(char::is_whitespace);
         let raw_term = call
             .params
             .get("course[term_id]")
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                call.params
-                    .get("course[enrollment_term_id]")
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(rt) = raw_term {
-            let tid: i64 = rt
-                .parse()
-                .map_err(|_| Fallback("copy_course term_id"))?;
+            .filter(present)
+            .or_else(|| call.params.get("course[enrollment_term_id]").filter(present));
+        // `enrollment_terms.where(id:)` casts the raw id
+        if let Some(tid) = raw_term.and_then(crate::api::find::where_id) {
             if estore::term_by_id(pool, target_root_id, tid).await?.is_some() {
                 enrollment_term_id = Some(tid);
             }
@@ -1353,14 +1352,13 @@ async fn unenroll_user_action(
         Err(res) => return Ok(res),
     };
     let clean_id = strip_json(&raw_id);
-    // `@context.enrollments.find(params[:id])`; a non-API path renders the
-    // RecordNotFound HTML page even for JSON, which stays in Rails
+    // `@context.enrollments.find(params[:id])`
     let Some(eid) = crate::api::find::find_id(clean_id)? else {
-        return Err(Fallback("enrollment RecordNotFound page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, None)));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(enr) = cdb::course_enrollment_by_id(pool, course.id, eid).await? else {
-        return Err(Fallback("enrollment RecordNotFound page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, None)));
     };
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -1448,14 +1446,13 @@ async fn conclude_user_action(
         Err(res) => return Ok(res),
     };
     let clean_id = strip_json(&raw_id);
-    // `@context.enrollments.find(params[:id])`; a non-API path renders the
-    // RecordNotFound HTML page even for JSON, which stays in Rails
+    // `@context.enrollments.find(params[:id])`
     let Some(eid) = crate::api::find::find_id(clean_id)? else {
-        return Err(Fallback("enrollment RecordNotFound page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, None)));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(enr) = cdb::course_enrollment_by_id(pool, course.id, eid).await? else {
-        return Err(Fallback("enrollment RecordNotFound page"));
+        return Err(Fallback::not_found_at(ErrorAt::new("Course", course.id, None)));
     };
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -1929,7 +1926,7 @@ async fn student_view_action(
             return Ok(res);
         }
         if !is_get {
-            return Err(Fallback("courses#student_view unauthenticated"));
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
     }
@@ -1949,7 +1946,7 @@ async fn student_view_action(
             return Ok(super::unauthorized(&call));
         }
         if !is_get {
-            return Err(Fallback("courses#student_view unauthorized html"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
         }
         return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
     }
@@ -1994,7 +1991,7 @@ async fn student_view_action(
 
 async fn leave_student_view_action(call: Call, headers: HeaderMap) -> Outcome {
     if call.ctx.login.is_none() {
-        return Err(Fallback("courses#leave_student_view unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
@@ -2202,8 +2199,9 @@ async fn group_user_services_page(mut req: Req, raw_group: String, headers: axum
     // write-safety-reset: the 404 above renders a page and writes no rows
     let ctx = crate::page::GroupShell::load(&req, &shell, gid, &["read_roster"]).await?;
     if !ctx.can("read_roster") {
-        return Err(Fallback("roster_user_services not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Group", gid, None)));
     }
+
     if canvas_db::groups_collab_store::group_has_user_services(pool, gid, shell.user.id).await? {
         return Err(Fallback("roster_user_services non-empty"));
     }

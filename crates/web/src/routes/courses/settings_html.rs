@@ -626,7 +626,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     // `@course_settings_sub_navigation_tools`: `all_tools_sorted_array(
     // exclude_admin_visibility: !read_as_admin)`, no member check
-    let read_as_admin = ctx.try_can("read_as_admin").ok_or(Fallback("courses#settings read_as_admin right"))?;
+    let read_as_admin = ctx.try_can("read_as_admin").expect("in SETTINGS_RIGHTS");
     let settings_sub_nav_tools = crate::page::rce::external_tools_display_hashes(
         pool,
         &req.base_url(),

@@ -104,7 +104,7 @@ async fn self_enrollment_action(
 ) -> Outcome {
     // get_context's `api_find`; a missing course is the 404 page, which stays in Rails
     let Some(cid) = crate::api::find::course_id(&call, &raw_course).await? else {
-        return Err(Fallback("courses#self_enrollment course not found HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some((short_code, long_code)) = cdb::course_self_enrollment_codes(pool, cid).await? else {
@@ -141,11 +141,11 @@ async fn self_unenrollment_action(
     xhr: bool,
 ) -> Outcome {
     let Some(login) = &call.ctx.login else {
-        return Err(Fallback("courses#self_unenrollment unauthenticated"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     let me = login.user.id;
     let Some(cid) = crate::api::find::course_id(&call, &raw_course).await? else {
-        return Err(Fallback("courses#self_unenrollment course not found HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(_) = cdb::course_self_enrollment_codes(pool, cid).await? else {

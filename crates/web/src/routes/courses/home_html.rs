@@ -1474,9 +1474,6 @@ async fn course_show_page(
                     let wp = cdb::course_dialog_wiki_pages(pool, cid).await?;
                     let mut fl = cdb::course_dialog_folders(pool, cid).await?;
                     if fl.is_empty() {
-                        if !req.ctx.localized && shell.locale != "en" {
-                            return Err(Fallback("page in a locale"));
-                        }
                         let _ = canvas_db::files_store::get_or_create_root_folder(
                             pool,
                             "Course",
@@ -3908,8 +3905,8 @@ async fn current_conferences_html(req: &Req, shell: &Shell, ctx: &CourseShell, c
     }
     let ids: Vec<i64> = current.iter().map(|c| c.id).collect();
     let parts = canvas_db::groups_collab_store::list_conference_participants(pool, &ids).await?;
-    let can = |r: &str| ctx.try_can(r).ok_or(Fallback("courses#show conference right"));
-    let (read, create, delete) = (can("read")?, can("create_conferences")?, can("manage_course_content_delete")?);
+    let can = |r: &str| ctx.try_can(r).expect("in SHOW_RIGHTS");
+    let (read, create, delete) = (can("read"), can("create_conferences"), can("manage_course_content_delete"));
     let mut out = String::new();
     for c in current {
         let title = crate::i18n::mt_value(c.title.as_deref().unwrap_or(""))
