@@ -8,7 +8,6 @@ use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows, Unported};
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde_json::{Value, json};
 
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -97,14 +96,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     }
 
     // Parse starts_before / ends_after (`CanvasTime.try_parse`)
-    let starts_before = match params.get("starts_before") {
-        Some(s) if !s.is_empty() => Some(parse_canvas_time(s)?),
-        _ => None,
-    };
-    let ends_after = match params.get("ends_after") {
-        Some(s) if !s.is_empty() => Some(parse_canvas_time(s)?),
-        _ => None,
-    };
+    let starts_before = crate::time_parse::param_try_parse(&call.ctx, params.get("starts_before")).await?;
+    let ends_after = crate::time_parse::param_try_parse(&call.ctx, params.get("ends_after")).await?;
 
     // States
     let mut states: Vec<String> = match ruby_array(params, "state") {
@@ -592,12 +585,3 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
-fn parse_canvas_time(raw: &str) -> Result<NaiveDateTime, Fallback> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Ok(dt.naive_utc());
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(0, 0, 0).unwrap());
-    }
-    Err(Fallback("courses_api non-ISO date param"))
-}

@@ -16,7 +16,7 @@ use canvas_jobs::queue::OnConflict;
 use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
-use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Utc};
+use chrono::{Datelike, Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -26,6 +26,7 @@ use super::{
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::ctx::Ctx;
+use crate::routes::calendar::tz::CalTz;
 
 const VALID_SERVICES: &[&str] = &["account_survey_notifications"];
 
@@ -344,8 +345,9 @@ async fn create_inner(
         .unwrap_or("warning")
         .to_string();
     let now = call.ctx.clock.now_naive();
-    let start_at = parse_datetime_opt(an_map.get("start_at").and_then(Param::text), now)?;
-    let end_at = parse_datetime_opt(an_map.get("end_at").and_then(Param::text), now)?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let start_at = parse_datetime_opt(&zone, an_map.get("start_at").and_then(Param::text), now);
+    let end_at = parse_datetime_opt(&zone, an_map.get("end_at").and_then(Param::text), now);
     let required_account_service = an_map
         .get("required_account_service")
         .and_then(Param::text)
@@ -359,7 +361,7 @@ async fn create_inner(
     let mut errors: Map<String, Value> = Map::new();
     validate_notification(
         &subject,
-        &message,
+        an_map.get("message").is_some().then_some(message.as_str()),
         start_at,
         end_at,
         required_account_service.as_deref(),
@@ -509,20 +511,23 @@ async fn update_inner(
         Some(p) => p.text().unwrap_or("").to_string(),
         None => existing.subject.clone().unwrap_or_default(),
     };
+    // `account_notification_params` always assigns `message`: nil when absent
+    let message_param = an_map.get("message").is_some();
     let message = match an_map.get("message") {
         Some(p) => sanitize_notification_message(&call, p.text().unwrap_or("")).await?,
-        None => existing.message.clone().unwrap_or_default(),
+        None => String::new(),
     };
     let icon = match an_map.get("icon") {
         Some(p) => p.text().unwrap_or("").to_string(),
         None => existing.icon.clone().unwrap_or_else(|| "warning".into()),
     };
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let start_at = match an_map.get("start_at") {
-        Some(p) => parse_datetime_opt(p.text(), now)?,
+        Some(p) => parse_datetime_opt(&zone, p.text(), now),
         None => Some(existing.start_at),
     };
     let end_at = match an_map.get("end_at") {
-        Some(p) => parse_datetime_opt(p.text(), now)?,
+        Some(p) => parse_datetime_opt(&zone, p.text(), now),
         None => Some(existing.end_at),
     };
     let required_account_service = match an_map.get("required_account_service") {
@@ -551,7 +556,7 @@ async fn update_inner(
     let mut errors: Map<String, Value> = Map::new();
     validate_notification(
         &subject,
-        &message,
+        message_param.then_some(message.as_str()),
         start_at,
         end_at,
         required_account_service.as_deref(),
@@ -898,7 +903,8 @@ async fn enqueue_notification_jobs(
     };
     let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
     if need_alert_job {
-        let pm = PerformableMethod::on_record("AccountNotification", notif_id, "create_alert");
+        let pm = PerformableMethod::on_record("AccountNotification", notif_id, "create_alert")
+            .sender(rjob::Sender::SelfObject);
         let opts = RubyOptions {
             run_at: Some(start_at),
             singleton: Some(format!("create_notification_alert:{global_id}")),
@@ -912,7 +918,8 @@ async fn enqueue_notification_jobs(
     }
     if need_broadcast_job {
         let pm =
-            PerformableMethod::on_record("AccountNotification", notif_id, "broadcast_messages");
+            PerformableMethod::on_record("AccountNotification", notif_id, "broadcast_messages")
+                .sender(rjob::Sender::SelfObject);
         let opts = RubyOptions {
             run_at: Some(start_at),
             singleton: Some(format!("account_notification_broadcast_messages:{global_id}")),
@@ -950,51 +957,9 @@ fn ar_notification_json(n: &AccountNotificationRow) -> Value {
     })
 }
 
-fn parse_datetime_opt(
-    raw: Option<&str>,
-    now: NaiveDateTime,
-) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M",
-        "%b %d, %Y at %I:%M%P",
-        "%b %d, %Y at %I%P",
-    ] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Ok(Some(dt));
-        }
-    }
-    // Same-year Canvas picker format without year: "Nov 27 at 12:00am" or "Nov 27 at 12am"
-    if let Some((date_part, time_part)) = s.split_once(" at ") {
-        let with_year = format!("{date_part}, {} at {time_part}", now.year());
-        for fmt in ["%b %d, %Y at %I:%M%P", "%b %d, %Y at %I%P"] {
-            if let Ok(dt) = NaiveDateTime::parse_from_str(&with_year, fmt) {
-                return Ok(Some(dt));
-            }
-        }
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(Some(d.and_hms_opt(0, 0, 0).unwrap()));
-    }
-    // ActiveRecord's time cast gives nil when `Date._parse` finds nothing:
-    // no digit and no month or weekday name ("asdrsldkfj", "invalid_date").
-    let lower = s.to_ascii_lowercase();
-    let names = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-        "sun", "mon", "tue", "wed", "thu", "fri", "sat",
-    ];
-    if !lower.bytes().any(|b| b.is_ascii_digit()) && !names.iter().any(|n| lower.contains(n)) {
-        return Ok(None);
-    }
-    Err(Fallback("unrecognized account_notification datetime"))
+/// `start_at=`/`end_at=` with a string: the time-zone-aware attribute cast.
+fn parse_datetime_opt(zone: &CalTz, raw: Option<&str>, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    raw.and_then(|s| crate::time_parse::ar_cast(zone, s, now))
 }
 
 fn parse_opt_i32(p: Option<&Param>) -> Result<Option<i32>, Fallback> {
@@ -1018,7 +983,7 @@ fn parse_opt_i32(p: Option<&Param>) -> Result<Option<i32>, Fallback> {
 #[allow(clippy::too_many_arguments)]
 fn validate_notification(
     subject: &str,
-    message: &str,
+    message: Option<&str>,
     start_at: Option<NaiveDateTime>,
     end_at: Option<NaiveDateTime>,
     required_service: Option<&str>,
@@ -1046,8 +1011,22 @@ fn validate_notification(
     } else if subject.chars().count() > 255 {
         add("subject", "too_long", "is too long (maximum is 255 characters)");
     }
-    if message.trim().is_empty() {
-        add("message", "blank", "can't be blank");
+    // `presence`, then `length: {maximum:, allow_blank: false}` (an implied
+    // minimum of 1; a nil value fails both bounds)
+    match message {
+        None => {
+            add("message", "blank", "can't be blank");
+            add("message", "too_short", "is too short (minimum is 1 character)");
+            add("message", "too_long", "is too long (maximum is 65,535 characters)");
+        }
+        Some(m) => {
+            if m.trim().is_empty() {
+                add("message", "blank", "can't be blank");
+            }
+            if m.is_empty() {
+                add("message", "too_short", "is too short (minimum is 1 character)");
+            }
+        }
     }
     if let (Some(s), Some(e)) = (start_at, end_at) {
         if e < s {
