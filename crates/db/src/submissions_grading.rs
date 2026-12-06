@@ -2969,7 +2969,20 @@ async fn grade_student_full(
 
     let mut result_sub_ids = Vec::with_capacity(students.len());
     for (uid, maybe_sub) in existing_subs {
-        let leading = if maybe_sub.is_some() && !grade_group_students { EXCUSE_FOUND_LEADING } else { GRADE_LEADING };
+        let base = if maybe_sub.is_some() && !grade_group_students { EXCUSE_FOUND_LEADING } else { GRADE_LEADING };
+        // `submission.attributes = opts.slice(:submission_type, :url, :body)`
+        // runs between the grade and the grader
+        let mut leading: Vec<&str> = Vec::with_capacity(base.len() + 3);
+        for name in base {
+            leading.push(name);
+            if *name == "grade" {
+                for (k, v) in [("submission_type", opts.submission_type), ("url", opts.url), ("body", opts.body)] {
+                    if v.is_some() {
+                        leading.push(k);
+                    }
+                }
+            }
+        }
         let before = match maybe_sub {
             Some(s) => s,
             None => {
@@ -3055,7 +3068,7 @@ async fn grade_student_full(
                 ignore_unposted_anonymous,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
-                loaded_version_leading: Some(leading),
+                loaded_version_leading: Some(&leading),
                 already_sent_to_stream: false,
             },
             now,
