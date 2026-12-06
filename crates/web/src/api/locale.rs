@@ -193,8 +193,8 @@ pub async fn localized(res: axum::response::Response, locale: Option<&str>) -> R
             .find(|(_, english)| text.ends_with(&format!(r#""errors":{}}}"#, message(english))))
             .ok_or(super::Fallback("course locale"))?;
         // `to_json`: ActiveSupport escapes `<`, `>` and `&`
-        let translated = serde_json::to_string(&crate::i18n::t(locale, key, english, &[]))
-            .map_err(|_| super::Fallback("course locale"))?
+        let translated = serde_json::Value::from(crate::i18n::t(locale, key, english, &[]))
+            .to_string()
             .replace('<', "\\u003c")
             .replace('>', "\\u003e")
             .replace('&', "\\u0026");

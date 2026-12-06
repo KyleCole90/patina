@@ -140,6 +140,11 @@ impl Fallback {
         Fallback::RAISED
     }
 
+    /// Ruby calling `method` on `nil` (a missing param), before any write.
+    pub fn nil_method(method: &str) -> Fallback {
+        Fallback::raised("NoMethodError", format!("undefined method '{method}' for nil"))
+    }
+
     /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
     pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
         tracing::error!(error = ?e, "error after a write");

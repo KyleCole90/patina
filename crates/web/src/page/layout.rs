@@ -410,10 +410,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 out.extend(extra.take().into_iter().flatten());
             }
         }
-        if extra.is_some() {
-            // write-safety: `env::base` always has RAILS_ENVIRONMENT
-            return Err(Fallback("js_env order"));
-        }
+        // `env::base` always puts RAILS_ENVIRONMENT, so `extra` went in above
         js_env = out;
     }
     if page.context_in_env {

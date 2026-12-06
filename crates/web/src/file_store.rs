@@ -287,10 +287,9 @@ pub async fn preflight_with_url_opts(
                     domain_root_account_id: Some(call.ctx.domain_root_account.id),
                     local: call.ctx.app.test_mode,
                 };
-                let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
+                let target = canvas_flags::Target::existing(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
                     .await
-                    .map_err(crate::api::raised::db_err)?
-                    .ok_or(Fallback("estimated_duration_attributes"))?;
+                    .map_err(crate::api::raised::db_err)?;
                 env.feature_enabled(&target, "horizon_course_setting").await.map_err(crate::api::raised::db_err)?
             };
             if horizon {
@@ -298,7 +297,8 @@ pub async fn preflight_with_url_opts(
                 if m.is_empty() || !m.bytes().all(|b| b.is_ascii_digit()) || m.len() > 6 {
                     return Err(Fallback("estimated_duration_attributes"));
                 }
-                Some(m.parse::<i64>().map_err(|_| Fallback("estimated_duration_attributes"))?)
+                // at most 6 ASCII digits (checked above)
+                Some(m.bytes().fold(0i64, |n, b| n * 10 + i64::from(b - b'0')))
             } else {
                 None
             }
