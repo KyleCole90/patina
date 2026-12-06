@@ -2,12 +2,12 @@
 //! table order except each model's `serialization_excludes`, read through
 //! the getters Rails serializes with.
 
-use canvas_core::yaml::Value as Yaml;
 use canvas_db::users_rows as db;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
+use crate::routes::calendar::tz::CalTz;
 
 /// `TimeWithZone#as_json` in UTC.
 pub(super) fn ts(t: NaiveDateTime) -> String {
@@ -21,7 +21,7 @@ fn is_pg_timestamp(s: &str) -> bool {
         && (b.len() == 19 || (b[19] == b'.' && s[20..].bytes().all(|c| c.is_ascii_digit())))
 }
 
-async fn row(pool: &canvas_db::PgPool, table: &str, id: i64, excludes: &[&str]) -> Result<Map<String, Value>, Fallback> {
+async fn row(pool: &canvas_db::PgPool, table: &str, id: i64, excludes: &[&str], zone: &CalTz) -> Result<Map<String, Value>, Fallback> {
     let raw = db::row_json(pool, table, id).await?.ok_or(Fallback("model_json missing row"))?;
     let Value::Object(mut m) = serde_json::from_str::<Value>(&raw).map_err(|_| Fallback("model_json row"))? else {
         return Err(Fallback("model_json row"));
@@ -32,44 +32,19 @@ async fn row(pool: &canvas_db::PgPool, table: &str, id: i64, excludes: &[&str]) 
     for v in m.values_mut() {
         if let Value::String(s) = v {
             if is_pg_timestamp(s) {
-                *s = format!("{}Z", &s[..19]);
+                let t = NaiveDateTime::parse_from_str(&s[..19], "%Y-%m-%dT%H:%M:%S")
+                    .map_err(|_| Fallback("model_json timestamp"))?;
+                *s = crate::time_parse::oj_time(zone, t);
             }
         }
     }
     Ok(m)
 }
 
-/// A serialized column's Ruby value as JSON.
-fn yaml_json(v: &Yaml) -> Result<Value, Fallback> {
-    Ok(match v {
-        Yaml::Nil => Value::Null,
-        Yaml::Bool(b) => json!(b),
-        Yaml::Int(i) => json!(i),
-        Yaml::Str(s) | Yaml::Symbol(s) => json!(s),
-        Yaml::Time(t) | Yaml::DateTime(t) if t.utc => json!(format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year, t.month, t.day, t.hour, t.min, t.sec
-        )),
-        Yaml::Array(a) => Value::Array(a.iter().map(yaml_json).collect::<Result<_, _>>()?),
-        Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => {
-            let mut m = Map::new();
-            for (k, v) in h {
-                let key = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    _ => return Err(Fallback("model_json non-string hash key")),
-                };
-                m.insert(key, yaml_json(v)?);
-            }
-            Value::Object(m)
-        }
-        _ => return Err(Fallback("model_json serialized value")),
-    })
-}
-
 fn serialized(m: &mut Map<String, Value>, col: &str, empty: Value) -> Result<(), Fallback> {
     let v = match m.get(col) {
         Some(Value::String(raw)) if !raw.trim().is_empty() => {
-            yaml_json(&crate::api::raised::yaml(raw)?)?
+            crate::api::raised::yaml_as_json(&crate::api::raised::yaml(raw)?)?
         }
         _ => empty,
     };
@@ -79,12 +54,13 @@ fn serialized(m: &mut Map<String, Value>, col: &str, empty: Value) -> Result<(),
 
 /// `{"user": user.as_json}`; `stuck` is the order the save marked sticky
 /// fields in. After a self-enrollment Rails holds `updated_at` second.
-pub(super) async fn user(pool: &canvas_db::PgPool, id: i64, stuck: &[&str], updated_first: bool) -> Result<Value, Fallback> {
+pub(super) async fn user(pool: &canvas_db::PgPool, zone: &CalTz, id: i64, stuck: &[&str], updated_first: bool) -> Result<Value, Fallback> {
     let mut m = row(
         pool,
         "users",
         id,
         &["uuid", "phone", "features_used", "otp_secret_key_enc", "otp_secret_key_salt", "otp_communication_channel_id"],
+        zone,
     )
     .await?;
     if m.get("short_name").is_none_or(Value::is_null) {
@@ -110,12 +86,13 @@ pub(super) async fn user(pool: &canvas_db::PgPool, id: i64, stuck: &[&str], upda
     Ok(json!({ "user": m }))
 }
 
-pub(crate) async fn pseudonym(pool: &canvas_db::PgPool, id: i64) -> Result<Value, Fallback> {
+pub(crate) async fn pseudonym(pool: &canvas_db::PgPool, zone: &CalTz, id: i64) -> Result<Value, Fallback> {
     let mut m = row(
         pool,
         "pseudonyms",
         id,
         &["crypted_password", "password_salt", "persistence_token", "single_access_token", "perishable_token", "reset_password_token", "sis_ssha"],
+        zone,
     )
     .await?;
     let stuck: Vec<String> = match m.get("stuck_sis_fields") {
@@ -130,15 +107,15 @@ pub(crate) async fn pseudonym(pool: &canvas_db::PgPool, id: i64) -> Result<Value
     Ok(json!({ "pseudonym": m }))
 }
 
-pub(super) async fn communication_channel(pool: &canvas_db::PgPool, id: i64) -> Result<Value, Fallback> {
-    let m = row(pool, "communication_channels", id, &["confirmation_code"]).await?;
+pub(super) async fn communication_channel(pool: &canvas_db::PgPool, zone: &CalTz, id: i64) -> Result<Value, Fallback> {
+    let m = row(pool, "communication_channels", id, &["confirmation_code"], zone).await?;
     Ok(json!({ "communication_channel": m }))
 }
 
 /// `{"course": course.as_json}` for a course whose quota and time zone come
 /// from a root account with the defaults.
-pub(super) async fn course(pool: &canvas_db::PgPool, id: i64, root: &canvas_db::accounts_rows::AccountRow) -> Result<Value, Fallback> {
-    let mut m = row(pool, "courses", id, &["uuid"]).await?;
+pub(super) async fn course(pool: &canvas_db::PgPool, zone: &CalTz, id: i64, root: &canvas_db::accounts_rows::AccountRow) -> Result<Value, Fallback> {
+    let mut m = row(pool, "courses", id, &["uuid"], zone).await?;
     if m.get("storage_quota").is_none_or(Value::is_null) {
         if root.default_storage_quota.is_some() || m.get("account_id").and_then(Value::as_i64) != Some(root.id) {
             return Err(Fallback("model_json course storage quota"));

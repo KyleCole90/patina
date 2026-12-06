@@ -11,9 +11,9 @@ use axum::routing::{get, put};
 use canvas_db::users_rows::{self as db, PageViewRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
-use chrono::NaiveDateTime;
 use serde_json::json;
 
+use crate::routes::calendar::tz::CalTz;
 use super::grading_content::serve_web;
 use super::ported;
 use crate::AppState;
@@ -121,29 +121,6 @@ async fn user_page_views_csv(
     api::serve(app, req, move |call| page_views_csv_action(call, user_id)).await
 }
 
-fn try_parse_time(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.naive_utc()));
-    }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d",
-        "%Y-%m-%dT%H:%M:%SZ",
-    ] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Ok(Some(dt));
-        }
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(0, 0, 0));
-    }
-    Err(Fallback("page_views_csv date format"))
-}
-
 fn csv_escape(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         let mut out = String::with_capacity(field.len() + 2);
@@ -173,12 +150,20 @@ fn csv_line(cols: &[String]) -> String {
     line
 }
 
-fn pv_row_to_csv(pv: &PageViewRow) -> String {
+fn pv_row_to_csv(pv: &PageViewRow, zone: &CalTz) -> String {
     let opt_str = |s: &Option<String>| s.as_deref().filter(|v| !v.is_empty()).unwrap_or("").to_string();
     let opt_i64 = |n: Option<i64>| n.map_or_else(String::new, |v| v.to_string());
-    let opt_f64 = |n: Option<f64>| n.map_or_else(String::new, |v| v.to_string());
+    let opt_f64 = |n: Option<f64>| n.map_or_else(String::new, crate::throttle::ruby_float);
     let opt_bool = |b: Option<bool>| if b == Some(true) { "true".to_string() } else { String::new() };
-    let created = pv.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    // `TimeWithZone#to_s` in `Time.zone`: "UTC" only for a UTC zone
+    let created = if zone.is_utc() {
+        pv.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+    } else {
+        let local = zone.utc_to_local(pv.created_at);
+        let off = (local - pv.created_at).num_minutes();
+        let sign = if off < 0 { '-' } else { '+' };
+        format!("{} {sign}{:02}{:02}", local.format("%Y-%m-%d %H:%M:%S"), off.abs() / 60, off.abs() % 60)
+    };
     let cols = [
         pv.request_id.clone(),
         pv.user_id.to_string(),
@@ -209,6 +194,15 @@ fn plain_401(body: &'static str) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    res
+}
+
+/// A `format.any` 400, raised before the csv block's `cancel_cache_buster`.
+fn plain_400(body: &'static str) -> Response {
+    let mut res = (StatusCode::BAD_REQUEST, body).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     res
 }
 
@@ -248,18 +242,19 @@ async fn page_views_csv_action(call: Call, user_id_raw: String) -> Result<Respon
         return Ok(plain_401("Unauthorized"));
     }
 
-    let start_time = try_parse_time(call.params.get("start_time"))?;
-    let end_time = try_parse_time(call.params.get("end_time"))?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let start_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("start_time")).await?;
+    let end_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("end_time")).await?;
     let now = call.ctx.clock.now_naive();
     if let Some(st) = start_time
         && st > now
     {
-        return Ok((StatusCode::BAD_REQUEST, "start_time cannot be in the future").into_response());
+        return Ok(plain_400("start_time cannot be in the future"));
     }
     if let (Some(st), Some(et)) = (start_time, end_time)
         && et < st
     {
-        return Ok((StatusCode::BAD_REQUEST, "end_time must be after start_time").into_response());
+        return Ok(plain_400("end_time must be after start_time"));
     }
 
     let allowed_accounts: Option<Vec<i64>> = if me == target_id {
@@ -322,7 +317,7 @@ async fn page_views_csv_action(call: Call, user_id_raw: String) -> Result<Respon
             "request_id,user_id,url,context_id,context_type,asset_id,asset_type,controller,action,interaction_seconds,created_at,user_request,render_time,user_agent,participated,account_id,real_user_id,http_method,remote_ip\n",
         );
         for row in &rows {
-            body.push_str(&pv_row_to_csv(row));
+            body.push_str(&pv_row_to_csv(row, &zone));
         }
     }
 

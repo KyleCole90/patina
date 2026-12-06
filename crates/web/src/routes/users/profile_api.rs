@@ -544,18 +544,6 @@ fn resolve_avatar_url(
     }
 }
 
-pub(super) fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
-    match tz {
-        "UTC" | "Etc/UTC" => Ok("Etc/UTC"),
-        "Mountain Time (US & Canada)" | "America/Denver" => Ok("America/Denver"),
-        "Pacific Time (US & Canada)" | "America/Los_Angeles" => Ok("America/Los_Angeles"),
-        "Central Time (US & Canada)" | "America/Chicago" => Ok("America/Chicago"),
-        "Eastern Time (US & Canada)" | "America/New_York" => Ok("America/New_York"),
-        "Arizona" | "America/Phoenix" => Ok("America/Phoenix"),
-        "London" | "Europe/London" => Ok("Europe/London"),
-        n => canvas_serializers::course::rails_zone_iana(n).ok_or(Fallback("non-standard timezone mapping")),
-    }
-}
 
 pub(super) fn tz_to_rails_name(tz: &str) -> Result<&str, Fallback> {
     match tz {
@@ -2021,7 +2009,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
         .as_deref()
         .or(root_tz.as_deref())
         .unwrap_or("UTC");
-    json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
+    json.insert("time_zone".into(), Value::String(crate::time_parse::tzinfo_name(raw_tz)?));
     json.insert("locale".into(), user.locale.clone().map_or(Value::Null, Value::String));
 
     if target_id == me {

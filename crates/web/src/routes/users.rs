@@ -44,7 +44,7 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Facts;
 use canvas_policy::ids::AccountId;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
 use super::ported;
@@ -464,31 +464,6 @@ pub(crate) fn fmt_time(t: NaiveDateTime) -> String {
 
 pub(crate) fn opt_time(t: Option<NaiveDateTime>) -> Value {
     t.map_or(Value::Null, |dt| Value::String(fmt_time(dt)))
-}
-
-/// `CanvasTime.try_parse`: ISO 8601 / RFC 3339 or `YYYY-MM-DD`.
-pub(crate) fn try_parse_time(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(Some(ndt));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Ok(Some(ndt));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(Some(ndt));
-    }
-    if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            return Ok(Some(d.and_hms_opt(0, 0, 0).unwrap()));
-        }
-    }
-    Err(Fallback("unrecognized timestamp format"))
 }
 
 /// One request's policy facts, with flags loaded lazily via `PolicyFlags`.

@@ -750,77 +750,6 @@ fn yget<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
     })
 }
 
-fn format_yaml_time_json(t: &yaml::Time) -> String {
-    if t.utc {
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year, t.month, t.day, t.hour, t.min, t.sec
-        )
-    } else {
-        let sign = if t.utc_offset < 0 { '-' } else { '+' };
-        let abs = t.utc_offset.unsigned_abs();
-        let oh = abs / 3600;
-        let om = (abs % 3600) / 60;
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{oh:02}:{om:02}",
-            t.year, t.month, t.day, t.hour, t.min, t.sec
-        )
-    }
-}
-
-fn yaml_to_json_simple(v: &Yaml) -> Result<Value, Fallback> {
-    Ok(match v {
-        Yaml::Nil => Value::Null,
-        Yaml::Bool(b) => Value::Bool(*b),
-        Yaml::Int(n) => (*n).into(),
-        Yaml::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
-        Yaml::Binary(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
-        Yaml::Date(d) => Value::String(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)),
-        Yaml::Time(t) | Yaml::DateTime(t) => Value::String(format_yaml_time_json(t)),
-        Yaml::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(yaml_to_json_simple(item)?);
-            }
-            Value::Array(out)
-        }
-        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
-            let mut m = Map::new();
-            for (k, val) in entries {
-                let ks = match k {
-                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
-                    Yaml::Int(n) => n.to_string(),
-                    _ => return Err(Fallback("profile#settings non-string yaml key")),
-                };
-                m.insert(ks, yaml_to_json_simple(val)?);
-            }
-            Value::Object(m)
-        }
-        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
-            if let Some(Yaml::Time(t) | Yaml::DateTime(t)) = yget(ivars, "utc").or_else(|| yget(ivars, "time")) {
-                Value::String(format_yaml_time_json(t))
-            } else {
-                return Err(Fallback("profile#settings unsupported yaml value"));
-            }
-        }
-        Yaml::Object { class, ivars } if class == "Set" => {
-            if let Some(Yaml::Hash(entries)) = yget(ivars, "hash") {
-                let mut out = Vec::with_capacity(entries.len());
-                for (k, _) in entries {
-                    out.push(yaml_to_json_simple(k)?);
-                }
-                Value::Array(out)
-            } else {
-                Value::Array(Vec::new())
-            }
-        }
-        _ => return Err(Fallback("profile#settings unsupported yaml value")),
-    })
-}
-
 /// `Account#password_policy`: `PasswordPolicy.default_policy.merge(settings[:password_policy] || {})`
 fn account_password_policy_entries(settings_yaml: Option<&str>) -> Result<Vec<(String, Value)>, Fallback> {
     let entries = parse_yaml_hash(settings_yaml);
@@ -834,7 +763,7 @@ fn account_password_policy_entries(settings_yaml: Option<&str>) -> Result<Vec<(S
                 Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
                 _ => continue,
             };
-            let jv = yaml_to_json_simple(v)?;
+            let jv = crate::api::raised::yaml_as_json(v)?;
             if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == &ks) {
                 slot.1 = jv;
             } else {
@@ -853,20 +782,6 @@ fn password_policy_json(entries: &[(String, Value)]) -> Value {
     Value::Object(m)
 }
 
-fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
-    match tz {
-        "UTC" | "Etc/UTC" => Ok("Etc/UTC"),
-        "Mountain Time (US & Canada)" | "America/Denver" => Ok("America/Denver"),
-        "Pacific Time (US & Canada)" | "America/Los_Angeles" => Ok("America/Los_Angeles"),
-        "Central Time (US & Canada)" | "America/Chicago" => Ok("America/Chicago"),
-        "Eastern Time (US & Canada)" | "America/New_York" => Ok("America/New_York"),
-        "Arizona" | "America/Phoenix" => Ok("America/Phoenix"),
-        "Alaska" | "America/Juneau" => Ok("America/Juneau"),
-        "Hawaii" | "Pacific/Honolulu" => Ok("Pacific/Honolulu"),
-        "London" | "Europe/London" => Ok("Europe/London"),
-        _ => Err(Fallback("profile#settings non-standard timezone")),
-    }
-}
 
 /// `I18nTimeZone#keyify`: `name.gsub(/(\W|\s|-)/, "").underscore`.
 fn tz_keyify(name: &str) -> String {
@@ -999,12 +914,9 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
         if tokens.iter().any(|t| t.workflow_state == "pending") {
             return Err(Fallback("profile#settings pending access_token"));
         }
-        let utc = |tz: Option<&str>| tz.is_none_or(|t| t == "UTC" || t == "Etc/UTC");
-        if !utc(shell.user.time_zone.as_deref()) || !utc(shell.root.default_time_zone.as_deref()) {
-            return Err(Fallback("profile#settings access_tokens in a non-UTC zone"));
-        }
     }
     let now_naive = req.ctx.clock.now_naive();
+    let zone = shell.zone()?;
 
     let is_registered = user.workflow_state == "registered";
     let real_user_id = req
@@ -1149,7 +1061,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
 
     let token_rows: String = tokens
         .iter()
-        .map(|t| access_token_row(t, &req.base_url(), now_naive, l, can_delete_tokens))
+        .map(|t| access_token_row(t, &req.base_url(), &zone, now_naive, l, can_delete_tokens))
         .collect();
 
     // `AccessToken` create/update permission for `logged_in_user` on `@current_user`'s temp_record
@@ -1220,7 +1132,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell, headers: axum::htt
     // `known_user` is read after the dismissal's save
     if let (Some(d), Some(user)) = (&dismissed_prefs, known_user.get_mut("user")) {
         let prefs = crate::api::raised::yaml(d)?;
-        user["preferences"] = yaml_to_json_simple(&prefs)?;
+        user["preferences"] = crate::api::raised::yaml_as_json(&prefs)?;
     }
     profile_json.insert("known_user".into(), known_user);
     profile_json.insert("common_contexts".into(), json!([]));
@@ -2483,7 +2395,7 @@ pub(crate) async fn known_user_json(
         .map(|p| crate::i18n::pronouns(locale, p));
     let prefs_val = match row.preferences.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(s) => match yaml::decode(s) {
-            Ok(v) => yaml_to_json_simple(&v)?,
+            Ok(v) => crate::api::raised::yaml_as_json(&v)?,
             Err(_) => json!({}),
         },
         None => json!({}),
@@ -2517,7 +2429,7 @@ pub(crate) async fn known_user_json(
             "workflow_state": row.workflow_state,
             // `time_zone_attribute` serializes the zone as its tzinfo name
             "time_zone": match row.time_zone.as_deref() {
-                Some(tz) => Some(super::profile_api::tz_to_iana(tz)?),
+                Some(tz) => Some(crate::time_parse::tzinfo_name(tz)?),
                 None => None,
             },
             "created_at": fmt_dt(Some(row.created_at)),
@@ -2776,7 +2688,7 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     let raw_tz = time_zone
         .or(root_tz.as_deref())
         .unwrap_or("UTC");
-    profile_json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
+    profile_json.insert("time_zone".into(), Value::String(crate::time_parse::tzinfo_name(raw_tz)?));
     profile_json.insert("locale".into(), user_locale.map_or(Value::Null, |s| Value::String(s.to_string())));
     profile_json.insert("effective_locale".into(), Value::String(locale.to_string()));
     let feed_code = uuid
@@ -2798,6 +2710,7 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
 fn access_token_row(
     t: &canvas_db::users_profile_form::SettingsToken,
     origin: &str,
+    zone: &crate::routes::calendar::tz::CalTz,
     now: chrono::NaiveDateTime,
     locale: &str,
     can_delete: bool,
@@ -2805,6 +2718,7 @@ fn access_token_row(
     let app_raw = t.app_name.as_deref().unwrap_or("No App");
     let app = html_esc(app_raw);
     let expired = t.permanent_expires_at.is_some_and(|e| e < now);
+    let local_now = zone.utc_to_local(now);
     let state_en = if expired {
         "expired"
     } else {
@@ -2826,11 +2740,11 @@ fn access_token_row(
     let purpose = t.purpose.as_deref().map_or("&nbsp;".to_string(), html_esc);
     let expires = t.permanent_expires_at.map_or_else(
         || crate::i18n::t(locale, "profile.access_token.profile.token_never_expires", "never", &[]),
-        |d| crate::i18n::datetime_string_event(locale, d, now),
+        |d| crate::i18n::datetime_string_event(locale, zone.utc_to_local(d), local_now),
     );
     let used = t.last_used_at.map_or_else(
         || "--".to_string(),
-        |d| crate::i18n::datetime_string_event(locale, d, now),
+        |d| crate::i18n::datetime_string_event(locale, zone.utc_to_local(d), local_now),
     );
     let expires_label = html_esc(&crate::i18n::before_label(
         locale,

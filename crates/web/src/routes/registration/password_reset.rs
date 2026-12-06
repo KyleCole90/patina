@@ -66,6 +66,7 @@ async fn change(call: Call, raw_id: String, nonce: String, headers: HeaderMap) -
         return Err(Fallback("change_password missing pseudonym"));
     };
     let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(cc) = db::channel_for_nonce(pool, user_id, &nonce, now).await? else {
         let body = json!({ "errors": { "nonce": "expired" } });
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, body)));
@@ -125,7 +126,7 @@ async fn change(call: Call, raw_id: String, nonce: String, headers: HeaderMap) -
     .await?;
 
     // write-safety: the rows are committed; a failure here is Rails' 500
-    let body = crate::routes::users::model_json::pseudonym(pool, id).await.map_err(Fallback::after_write)?;
+    let body = crate::routes::users::model_json::pseudonym(pool, &zone, id).await.map_err(Fallback::after_write)?;
     let mut res = call.json(saved_order(body));
     // `reset_session`; the `PseudonymSession` is built but never saved
     {

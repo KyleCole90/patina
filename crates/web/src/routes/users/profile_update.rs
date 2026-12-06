@@ -352,7 +352,7 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String], eff_locale: &
     let pool = call.ctx.app.db.default_pool();
     let user = db::find_user(pool, me).await?.ok_or(Fallback("profile#update user vanished"))?;
     let stuck: Vec<&str> = stuck_json.iter().map(String::as_str).collect();
-    let Value::Object(mut wrapped) = model_json::user(pool, me, &stuck, false).await? else {
+    let Value::Object(mut wrapped) = model_json::user(pool, &crate::routes::calendar::tz::CalTz::utc(), me, &stuck, false).await? else {
         return Err(Fallback("profile#update user json"));
     };
     let Some(Value::Object(mut m)) = wrapped.remove("user") else {
@@ -371,7 +371,7 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String], eff_locale: &
     m.insert("avatar_url".into(), json!(avatar));
     // `time_zone_attribute` serializes the zone as its tzinfo name
     if let Some(tz) = user.time_zone.as_deref() {
-        m.insert("time_zone".into(), json!(super::profile_api::tz_to_iana(tz)?));
+        m.insert("time_zone".into(), json!(crate::time_parse::tzinfo_name(tz)?));
     }
     // `User#pronouns` reads nil unless the root account allows pronouns
     let root_settings = Settings::parse(

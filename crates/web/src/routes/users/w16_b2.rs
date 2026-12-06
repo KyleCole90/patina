@@ -59,6 +59,7 @@ pub async fn close_notification(
             return Err(Fallback("users#close_notification missing user"));
         };
         let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
         let mut closed: Vec<Yaml> = match pref_hash_get(&prefs, "closed_notifications") {
             Some(Yaml::Symbol(s) | Yaml::Str(s)) if s == "external" => {
                 match canvas_db::accounts_ext_rows::get_user_preference_value(
@@ -99,7 +100,7 @@ pub async fn close_notification(
             .map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
         let stuck_refs: Vec<&str> = stuck_owned.iter().map(String::as_str).collect();
-        let body = super::model_json::user(pool, me, &stuck_refs, false).await.map_err(Fallback::after_write)?;
+        let body = super::model_json::user(pool, &zone, me, &stuck_refs, false).await.map_err(Fallback::after_write)?;
         let mut res = call.json(body);
         apply_cache_buster(&mut res, xhr);
         Ok(res)

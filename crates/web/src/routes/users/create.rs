@@ -87,6 +87,8 @@ pub(super) struct Target {
 
 pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
+    // `render json:` prints the models in the request's `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
     // `require_self_registration`: the context's root account
     let root_id = match target.account_raw.as_deref() {
@@ -254,7 +256,7 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     let time_zone = match text(user_p, "time_zone").filter(|z| !z.is_empty()) {
         None => None,
         Some(z) => {
-            super::profile_api::tz_to_iana(z)?;
+            crate::time_parse::tzinfo_name(z)?;
             Some(z.to_string())
         }
     };
@@ -622,15 +624,15 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
         Value::Object(j)
     } else {
         json!({
-            "user": model_json::user(pool, created.user_id, &stuck, self_enroll_course.is_some()).await?,
-            "pseudonym": model_json::pseudonym(pool, created.pseudonym_id).await.map_err(crate::api::Fallback::after_write)?,
+            "user": model_json::user(pool, &zone, created.user_id, &stuck, self_enroll_course.is_some()).await?,
+            "pseudonym": model_json::pseudonym(pool, &zone, created.pseudonym_id).await.map_err(crate::api::Fallback::after_write)?,
             "channel": match created.cc_id {
-                Some(id) => model_json::communication_channel(pool, id).await.map_err(Fallback::after_write)?,
+                Some(id) => model_json::communication_channel(pool, &zone, id).await.map_err(Fallback::after_write)?,
                 None => Value::Null,
             },
             "message_sent": message_sent,
             "course": match self_enroll_course {
-                Some(cid) => model_json::course(pool, cid, &root).await.map_err(Fallback::after_write)?,
+                Some(cid) => model_json::course(pool, &zone, cid, &root).await.map_err(Fallback::after_write)?,
                 None => Value::Null,
             },
         })

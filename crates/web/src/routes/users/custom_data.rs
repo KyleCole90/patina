@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Outcome, Perm, fmt_time, opt_time, parse_local_id, parse_user_param, require_user,
-    try_parse_time, unauthorized,
+    unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -382,8 +382,8 @@ async fn comm_messages_index_action(call: Call) -> Outcome {
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
-    let start_time = try_parse_time(call.params.get("start_time"))?;
-    let end_time = try_parse_time(call.params.get("end_time"))?;
+    let start_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("start_time")).await?;
+    let end_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("end_time")).await?;
 
     let root_id = call.ctx.domain_root_account.id;
     let scope = GroupScope {
@@ -515,8 +515,8 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         }
         return Ok(unauthorized(&call));
     }
-    let start_time = try_parse_time(call.params.get("start_time"))?;
-    let end_time = try_parse_time(call.params.get("end_time"))?;
+    let start_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("start_time")).await?;
+    let end_time = crate::time_parse::param_try_parse(&call.ctx, call.params.get("end_time")).await?;
     let now = call.ctx.clock.now_naive();
     if html {
         if start_time.is_some() || end_time.is_some() {
@@ -662,7 +662,20 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         })
         .collect();
 
-    let base = format!("{}/api/v1/users/{target_id}/page_views", call.origin);
+    // `api_v1_user_page_views_url(url_options)`: the raw start/end that
+    // parsed, which `Api.paginate` then repeats from the request's query
+    let mut base = format!("{}/api/v1/users/{target_id}/page_views", call.origin);
+    let url_opts: Vec<String> = [("end_time", end_time.is_some()), ("start_time", start_time.is_some())]
+        .into_iter()
+        .filter_map(|(k, parsed)| {
+            let raw = call.params.get(k).filter(|_| parsed)?;
+            Some(format!("{k}={}", crate::api::params::cgi_escape(raw)))
+        })
+        .collect();
+    if !url_opts.is_empty() {
+        base.push('?');
+        base.push_str(&url_opts.join("&"));
+    }
     let link = link_header_no_total(&base, &call.params, current, per_page, has_next, !out.is_empty());
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
@@ -675,7 +688,7 @@ fn link_header_no_total(
     has_next: bool,
     has_rows: bool,
 ) -> String {
-    let mut prefix = format!("{base_url}?");
+    let mut prefix = format!("{base_url}{}", if base_url.contains('?') { '&' } else { '?' });
     let q = params.to_query(&["page", "per_page", "access_token", "api_key"]);
     if !q.is_empty() {
         prefix.push_str(&q);
