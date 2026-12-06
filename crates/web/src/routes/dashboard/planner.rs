@@ -221,21 +221,29 @@ pub(super) fn encode_planner_bookmark(label: &str, dt: Option<NaiveDateTime>, id
     format!("bookmark:{}", URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
 }
 
-pub(super) fn decode_planner_bookmark(page_param: &str) -> Result<Option<PlannerBookmark>, Fallback> {
+/// `page_to_bookmark` for `BookmarkedCollection.merge`: `Err` is its
+/// `InvalidPage`, and a bookmark `CompositeCollection#validate` refuses is
+/// the first page.
+pub(super) fn decode_planner_bookmark(
+    page_param: &str,
+) -> Result<Result<Option<PlannerBookmark>, crate::api::ApiError>, Fallback> {
     if page_param == "first" || page_param == "1" {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     if let Some(tok) = page_param.strip_prefix("bookmark:") {
         let trimmed = tok.trim_end_matches('=');
+        // Ruby's `Base64.decode64` skips characters a strict decoder refuses
         let bytes = URL_SAFE_NO_PAD
             .decode(trimmed)
             .map_err(|_| Fallback("planner invalid bookmark base64"))?;
-        let val: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| Fallback("planner invalid bookmark json"))?;
-        let arr = val
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or(Fallback("planner bookmark shape"))?;
+        // `JSONToken.decode` raising is rescued into no bookmark
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return Ok(Ok(None));
+        };
+        // `validate`: `[label, leaf]` with a leaf
+        let Some(arr) = val.as_array().filter(|a| a.len() == 2 && !a[1].is_null()) else {
+            return Ok(Ok(None));
+        };
         let label = arr[0]
             .as_str()
             .ok_or(Fallback("planner bookmark label"))?
@@ -252,9 +260,12 @@ pub(super) fn decode_planner_bookmark(page_param: &str) -> Result<Option<Planner
         let id = leaf[1]
             .as_i64()
             .ok_or(Fallback("planner bookmark id"))?;
-        return Ok(Some(PlannerBookmark { label, dt, id }));
+        return Ok(Ok(Some(PlannerBookmark { label, dt, id })));
     }
-    Err(Fallback("planner bookmark pagination page"))
+    if crate::api::paginate::bookmark_page_invalid(page_param) {
+        return Ok(Err(crate::api::paginate::invalid_page()));
+    }
+    Ok(Ok(None))
 }
 
 pub(super) fn build_planner_link(
@@ -330,7 +341,18 @@ async fn planner_items_action(
     }
     let current_bm = match call.params.get("page") {
         None => None,
-        Some(p) => decode_planner_bookmark(p)?,
+        Some(p) => match decode_planner_bookmark(p)? {
+            Ok(b) => b,
+            Err(e) => {
+                // `stale?(etag:)` set the cache headers before `paginate` raised
+                let mut res = call.error(e);
+                res.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("max-age=0, private, must-revalidate"),
+                );
+                return Ok(res);
+            }
+        },
     };
     let tz = resolve_planner_tz(&call, me_opt).await?;
 
@@ -434,8 +456,9 @@ async fn planner_items_action(
         .clamp(1, 100) as usize;
     let descending = call.params.get("order") == Some("desc");
 
-    let base_url = match (path_user_id, target_user_opt) {
-        (Some(_), Some(tu)) => format!("{}/api/v1/users/{tu}/planner/items", call.origin),
+    // `api_v1_user_planner_items_url` reuses the path's `user_id` (`self`)
+    let base_url = match (&path_user_id, target_user_opt) {
+        (Some(raw), Some(_)) => format!("{}/api/v1/users/{raw}/planner/items", call.origin),
         _ => format!("{}/api/v1/planner/items", call.origin),
     };
 

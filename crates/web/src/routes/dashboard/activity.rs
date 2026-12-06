@@ -1170,7 +1170,10 @@ async fn render_todo_items_with(
     // `BookmarkedCollection.merge` pages by a `bookmark:` naming a collection and its leaf
     let current_bm = match call.params.get("page") {
         None => None,
-        Some(p) => super::planner::decode_planner_bookmark(p)?,
+        Some(p) => match super::planner::decode_planner_bookmark(p)? {
+            Ok(b) => b,
+            Err(e) => return Ok(call.error(e)),
+        },
     };
 
     let includes = ruby_array(&call.params, "include");

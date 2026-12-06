@@ -100,9 +100,8 @@ fn parse_bookmark_page(call: &Call) -> Result<Result<ParsedPage, Response>, Fall
         }
         return Ok(Ok(ParsedPage::First));
     }
-    // Numeric page > 1 raises `BookmarkedCollection::InvalidPage` -> 400/404 in Rails; fall back.
-    if raw.chars().all(|c| c.is_ascii_digit()) && api::paginate::ruby_to_i(raw) > 1 {
-        return Err(Fallback("bookmarked collection numeric page > 1"));
+    if api::paginate::bookmark_page_invalid(raw) {
+        return Ok(Err(call.error(api::paginate::invalid_page())));
     }
     Ok(Ok(ParsedPage::First))
 }
@@ -1155,8 +1154,8 @@ async fn run_user_index(
                         None => return Err(Fallback("temporary enrollment bookmark anchor missing")),
                     }
                 }
-                Some(raw) if raw.chars().all(|c| c.is_ascii_digit()) && api::paginate::ruby_to_i(raw) > 1 => {
-                    return Err(Fallback("bookmarked collection numeric page > 1"));
+                Some(raw) if api::paginate::bookmark_page_invalid(raw) => {
+                    return Ok(call.error(api::paginate::invalid_page()));
                 }
                 Some(_) => (0usize, "first".to_string()),
             };
