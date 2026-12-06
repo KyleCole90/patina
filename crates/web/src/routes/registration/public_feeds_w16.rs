@@ -18,7 +18,8 @@ use chrono::NaiveDateTime;
 
 use crate::AppState;
 use crate::routes::calendar::tz::CalTz;
-use crate::api::{self, Call, Fallback};
+use crate::api::{Call, Fallback};
+use crate::page::feed_problem::{self, Problem, Refused};
 
 pub(crate) struct AtomEntry {
     pub title: String,
@@ -96,26 +97,26 @@ async fn english_zone(call: &Call, lang: Option<&str>) -> Result<CalTz, Fallback
 async fn resolve_feed_ctx(
     pool: &canvas_db::PgPool,
     code: &str,
-) -> Result<(&'static str, i64, i64, String), Fallback> {
+) -> Result<Result<(&'static str, i64, i64, String), Refused>, Fallback> {
     if let Some(uuid) = code.strip_prefix("enrollment_").filter(|u| !u.is_empty()) {
         let Some(e) = fdb::enrollment_by_uuid(pool, uuid).await? else {
-            return Err(Fallback("public_feed unknown enrollment"));
+            return Ok(Err(Problem::MismatchedCode.into()));
         };
         if e.course_workflow_state != "available" {
-            return Err(Fallback("public_feed unpublished course"));
+            return Ok(Err(Problem::UnpublishedCourse.into()));
         }
         let name = e.course_name.ok_or(Fallback("public_feed course name"))?;
-        return Ok(("Course", e.course_id, e.user_id, name));
+        return Ok(Ok(("Course", e.course_id, e.user_id, name)));
     }
     if let Some(uuid) = code.strip_prefix("group_membership_").filter(|u| !u.is_empty()) {
         let Some(gm) = fdb::group_membership_by_uuid(pool, uuid).await? else {
-            return Err(Fallback("public_feed unknown group_membership"));
+            return Ok(Err(Problem::MismatchedCode.into()));
         };
         if gm.group_workflow_state != "available" {
-            return Err(Fallback("public_feed unpublished group"));
+            return Ok(Err(Problem::UnpublishedGroup.into()));
         }
         let name = gm.group_name.ok_or(Fallback("public_feed group name"))?;
-        return Ok(("Group", gm.group_id, gm.user_id, name));
+        return Ok(Ok(("Group", gm.group_id, gm.user_id, name)));
     }
     Err(Fallback("public_feed non-enrollment/membership feed_code"))
 }
@@ -179,7 +180,7 @@ pub async fn forums_feed(
         .filter(|_| app.test_mode)
         .map(str::to_string);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| forums_feed_action(call, feed_code, test_host, lang)).await
+    feed_problem::serve(app, req, None, move |call| forums_feed_action(call, feed_code, test_host, lang)).await
 }
 
 async fn forums_feed_action(
@@ -187,13 +188,16 @@ async fn forums_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("forums feed non-atom format"));
     };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    let (ctx_type, ctx_id, user_id, ctx_name) = resolve_feed_ctx(pool, code).await?;
+    let (ctx_type, ctx_id, user_id, ctx_name) = match resolve_feed_ctx(pool, code).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
+    };
     let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
     if !can_read || !can_read_forum {
         return Err(Fallback("forums feed unauthorized"));
@@ -256,7 +260,7 @@ async fn forums_feed_action(
     items.sort_by_key(|it| it.updated);
     let _ = user_id;
     let link = format!("{}/{prefix}/discussion_topics", call.origin);
-    render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &items, &zone)
+    render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &items, &zone).map(Ok)
 }
 
 /// `GET /feeds/topics/{discussion_topic_id}/{feed_code}` (`discussion_entries#public_feed`).
@@ -272,7 +276,7 @@ pub async fn topic_entries_feed(
         .filter(|_| app.test_mode)
         .map(str::to_string);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| {
+    feed_problem::serve(app, req, None, move |call| {
         topic_entries_feed_action(call, topic_raw, feed_code, test_host, lang)
     })
     .await
@@ -284,7 +288,7 @@ async fn topic_entries_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("topic_entries feed non-atom format"));
     };
@@ -294,7 +298,10 @@ async fn topic_entries_feed_action(
     };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    let (ctx_type, ctx_id, user_id, _ctx_name) = resolve_feed_ctx(pool, code).await?;
+    let (ctx_type, ctx_id, user_id, _ctx_name) = match resolve_feed_ctx(pool, code).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
+    };
     let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
     if !can_read || !can_read_forum {
         return Err(Fallback("topic_entries feed unauthorized"));
@@ -361,7 +368,7 @@ async fn topic_entries_feed_action(
     items.extend(reply_items);
     let _ = user_id;
     let link = format!("{}/{prefix}/discussion_topics/{}", call.origin, t.id);
-    render_atom_xml(&format!("{} Posts Feed", t.title.as_deref().unwrap_or("")), &link, None, now, &items, &zone)
+    render_atom_xml(&format!("{} Posts Feed", t.title.as_deref().unwrap_or("")), &link, None, now, &items, &zone).map(Ok)
 }
 
 /// `GET /feeds/courses/{feed_code}` & `/feeds/enrollments/{feed_code}` (`courses#public_feed`).
@@ -377,7 +384,7 @@ pub async fn courses_feed(
         .filter(|_| app.test_mode)
         .map(str::to_string);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| courses_feed_action(call, feed_code, test_host, lang)).await
+    feed_problem::serve(app, req, None, move |call| courses_feed_action(call, feed_code, test_host, lang)).await
 }
 
 async fn courses_feed_action(
@@ -385,13 +392,18 @@ async fn courses_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("courses feed non-atom format"));
     };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
-    let (ctx_type, course_id, user_id, course_name) = resolve_feed_ctx(pool, code).await?;
+    let (ctx_type, course_id, user_id, course_name) = match resolve_feed_ctx(pool, code).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(Err(r)),
+    };
+    // `get_feed_context(only: [:course])` refuses with the group as
+    // `@context`, so the page carries the group's navigation
     if ctx_type != "Course" {
         return Err(Fallback("courses feed non-course context"));
     }
@@ -434,7 +446,7 @@ async fn courses_feed_action(
     items.sort_by_key(|it| it.updated);
     let _ = user_id;
     let link = format!("{}/courses/{course_id}", call.origin);
-    render_atom_xml(&format!("{course_name} Feed"), &link, None, now, &items, &zone)
+    render_atom_xml(&format!("{course_name} Feed"), &link, None, now, &items, &zone).map(Ok)
 }
 
 /// `GET /feeds/users/{feed_code}` (`users#public_feed`).
@@ -450,7 +462,7 @@ pub async fn users_feed(
         .filter(|_| app.test_mode)
         .map(str::to_string);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| users_feed_action(call, feed_code, test_host, lang)).await
+    feed_problem::serve(app, req, None, move |call| users_feed_action(call, feed_code, test_host, lang)).await
 }
 
 async fn users_feed_action(
@@ -458,7 +470,7 @@ async fn users_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("users feed non-atom format"));
     };
@@ -467,8 +479,12 @@ async fn users_feed_action(
     };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
+    // `find_user_from_uuid`: nobody leaves `@current_user` nil
+    if canvas_db::calendar_feed_rows::user_id_for_feed_uuid(pool, uuid).await?.is_none() {
+        return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
+    }
     let Some(user) = fdb::user_by_feed_uuid(pool, uuid).await? else {
-        return Err(Fallback("users feed unknown user"));
+        return Err(Fallback("users feed merged user"));
     };
     let user_name = user.name.ok_or(Fallback("users feed missing name"))?;
     let courses = fdb::user_feed_courses(pool, user.id).await?;
@@ -513,6 +529,6 @@ async fn users_feed_action(
     }
     let link = format!("{}/", call.origin);
     let id = format!("{}/about/{}", call.origin, user.id);
-    render_atom_xml(&format!("{user_name} Feed"), &link, Some(&id), now, &items, &zone)
+    render_atom_xml(&format!("{user_name} Feed"), &link, Some(&id), now, &items, &zone).map(Ok)
 }
 

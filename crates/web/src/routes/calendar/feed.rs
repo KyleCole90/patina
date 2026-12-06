@@ -38,128 +38,17 @@ pub async fn public_feed(
         .and_then(|v| v.to_str().ok())
         .filter(|_| app.test_mode)
         .map(str::to_string);
+    // `find_user_from_uuid` found no user: `@current_user` is nil
+    let anonymous = feed_code.starts_with("user_");
     let (parts, body) = req.into_parts();
     let (again, app2) = (parts.clone(), app.clone());
     api::serve(app, Request::from_parts(parts, body), move |call| async move {
         match feed_action(call, feed_code, lang, test_host).await {
-            Err(Fallback("unauthorized feed page")) => Ok(invalid_feed_page(app2, again).await),
+            Err(Fallback("unauthorized feed page")) => Ok(
+                crate::page::feed_problem::render(app2, again, crate::page::feed_problem::Problem::InvalidCode, anonymous, None).await,
+            ),
             other => other,
         }
-    })
-    .await
-}
-
-/// `shared/unauthorized_feed` (400): `get_feed_context` found no user or
-/// context for the code ("The verification code is invalid.").
-async fn invalid_feed_page(app: AppState, parts: axum::http::request::Parts) -> Response {
-    let req = Request::from_parts(parts, axum::body::Body::empty());
-    crate::page::serve(app, req, |mut req| async move {
-        // the request's format is ics or atom: nothing calls js_env
-        req.html_format = false;
-        req.ctx.localized = true;
-        let shell = match req.ctx.login {
-            Some(_) => crate::page::Shell::load(&req).await?,
-            None => crate::page::Shell::load_anonymous(&req).await?,
-        };
-        let l = shell.locale.as_str();
-        let user = req.ctx.login.as_ref();
-        let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
-        let esc = crate::redirect::html_escape;
-        let (email_label, roles) = match user {
-            Some(_) => (
-                esc(&crate::i18n::before_label(
-                    l,
-                    &crate::i18n::t(l, "shared.errors.error_form.labels.email_optional", "Email (optional)", &[]),
-                )),
-                format!(
-                    "\n      <input value=\"{}\" autocomplete=\"off\" type=\"hidden\" name=\"error[user_roles]\" id=\"error_user_roles\" />",
-                    esc(&shell.roles().join(","))
-                ),
-            ),
-            None => (
-                esc(&crate::i18n::before_label(
-                    l,
-                    &crate::i18n::t(l, "shared.errors.error_form.labels.email_required", "Email (required)", &[]),
-                )),
-                String::new(),
-            ),
-        };
-        let email = match user {
-            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?.unwrap_or_default(),
-            None => String::new(),
-        };
-        let title = crate::i18n::t(l, "shared.unauthorized_feed.title", "Invalid Feed", &[]);
-        let bad_params = esc(&crate::i18n::t(
-            l,
-            "shared.unauthorized_feed.bad_params",
-            "The parameters for the feed you were trying to access are invalid.",
-            &[],
-        ));
-        let problem = esc(&crate::i18n::t(
-            l,
-            "application.errors.invalid_verification_code",
-            "The verification code is invalid.",
-            &[],
-        ));
-        let feedback = esc(&crate::i18n::t(
-            l,
-            "shared.unauthorized_feed.feedback",
-            "If you're pretty sure this url was supposed to work, please tell us how you got here by clicking the link below, and we'll look into it.",
-            &[],
-        ));
-        let tell_us = esc(&crate::i18n::t(
-            l,
-            "shared.unauthorized_feed.links.feedback",
-            "Tell us what you were looking for",
-            &[],
-        ));
-        let send_btn = esc(&crate::i18n::t(
-            l,
-            "shared.errors.error_form.buttons.submit",
-            "Send Comments",
-            &[],
-        ));
-        let content = format!(
-            r##"<div style="width: 410px; margin-left: auto; margin-right: auto; margin-top: 10px;">
-  <h2>{title_esc}</h2>
-  <p>{bad_params}
-  {problem}
-  </p>
-  <p>{feedback}</p>
-  <a href="#" style="font-size: 1.2em;" class="submit_error_link discussion-topic">{tell_us}</a>
-  <form id="submit_error_form" style="display: none;" action="/error_reports" method="POST">
-  <input value="404" autocomplete="off" type="hidden" name="error[category]" id="error_category" />
-  <input autocomplete="off" type="hidden" name="error[id]" id="error_id" />
-  <input value="{url}" autocomplete="off" type="hidden" name="error[url]" id="error_url" />
-  <div style="width: 100%; margin: 0px auto;">
-    <input value="" type="text" name="error[username]" id="error_username" />
-    <textarea style="width: 100%; height: 100px; border: 1px solid #888;" name="error[comments]" id="error_comments">
-</textarea>
-      {email_label}{roles}
-    <input value="{email}" style="border: 1px solid #888;" type="text" name="error[email]" id="error_email" />
-  </div>
-  <div class="button-container">
-    <button type="submit" class="btn">{send_btn}</button>
-  </div>
-</form>
-
-</div>
-"##,
-            title_esc = esc(&title),
-            url = esc(&url),
-            email = esc(&email),
-        );
-        let page = crate::page::Page {
-            title: Some(title),
-            js_bundles: vec!["error_form"],
-            content,
-            // unauthorized_feed renders before anything calls js_env
-            js_env_from_view: true,
-            ..crate::page::Page::default()
-        };
-        let mut res = crate::page::render(&req, &shell, page).await?;
-        *res.status_mut() = axum::http::StatusCode::BAD_REQUEST;
-        Ok(res)
     })
     .await
 }

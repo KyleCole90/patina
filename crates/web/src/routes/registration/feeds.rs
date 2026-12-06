@@ -6,7 +6,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::AppState;
 use crate::routes::calendar::tz::CalTz;
-use crate::api::{self, Call, Fallback};
+use crate::api::{Call, Fallback};
+use crate::page::feed_problem::{self, Problem, Refused};
 
 /// `announcements#public_feed` for an `enrollment_<uuid>.atom` code: the
 /// course's latest 15 published announcements the enrolled user may see.
@@ -18,7 +19,7 @@ pub(super) async fn announcements_feed(State(app): State<AppState>, Path(feed_co
         .filter(|_| app.test_mode)
         .map(str::to_string);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| announcements_feed_action(call, feed_code, test_host, lang)).await
+    feed_problem::serve(app, req, Some("announcements"), move |call| announcements_feed_action(call, feed_code, test_host, lang)).await
 }
 
 async fn announcements_feed_action(
@@ -26,7 +27,7 @@ async fn announcements_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     use canvas_db::public_feeds_rows as fdb;
     use canvas_policy::Policy;
     use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -45,10 +46,10 @@ async fn announcements_feed_action(
     // `get_feed_context`: a missing enrollment or unpublished course renders
     // `shared/unauthorized_feed` with its own message
     let Some(e) = fdb::enrollment_by_uuid(pool, uuid).await? else {
-        return Err(Fallback("announcements feed unknown enrollment"));
+        return Ok(Err(Problem::MismatchedCode.into()));
     };
     if e.course_workflow_state != "available" {
-        return Err(Fallback("announcements feed unpublished course"));
+        return Ok(Err(Problem::UnpublishedCourse.into()));
     }
     let items = fdb::latest_announcements(pool, e.course_id).await?;
     if items.iter().any(|a| a.is_section_specific == Some(true)) {
@@ -114,7 +115,7 @@ async fn announcements_feed_action(
     let mut res = out.into_response();
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/atom+xml; charset=utf-8"));
     // AnnouncementsController runs `cache_buster`.
-    Ok(crate::routes::auth::login_redirect::no_cache(res))
+    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
 }
 
 /// libxml's text escaping; control characters it writes as references are refused.
@@ -166,7 +167,7 @@ pub(super) async fn groups_feed(
 ) -> Response {
     let test_host = test_host_from(&app, &req);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| {
+    feed_problem::serve(app, req, None, move |call| {
         groups_feed_action(call, feed_code, test_host, lang)
     })
     .await
@@ -177,7 +178,7 @@ async fn groups_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     use canvas_db::public_feeds_rows as fdb;
     use chrono::NaiveDateTime;
 
@@ -191,15 +192,15 @@ async fn groups_feed_action(
 
     let group = if let Some(uuid) = code.strip_prefix("group_membership_").filter(|u| !u.is_empty()) {
         let Some((g, _uid)) = fdb::group_by_membership_uuid(pool, uuid).await? else {
-            return Err(Fallback("groups feed unknown membership"));
+            return Ok(Err(Problem::MismatchedCode.into()));
         };
         if g.workflow_state != "available" {
-            return Err(Fallback("groups feed unavailable group"));
+            return Ok(Err(Problem::UnpublishedGroup.into()));
         }
         g
     } else if let Some(uuid) = code.strip_prefix("group_").filter(|u| !u.is_empty()) {
         let Some(g) = fdb::group_by_uuid(pool, uuid).await? else {
-            return Err(Fallback("groups feed unknown group"));
+            return Ok(Err(Problem::InvalidCode.into()));
         };
         g
     } else {
@@ -354,7 +355,7 @@ async fn groups_feed_action(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/atom+xml; charset=utf-8"),
     );
-    Ok(crate::routes::auth::login_redirect::no_cache(res))
+    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
 }
 
 /// `conversations#public_feed` (`GET /feeds/conversations/:feed_code[.:format]`).
@@ -365,7 +366,7 @@ pub(super) async fn conversations_feed(
 ) -> Response {
     let test_host = test_host_from(&app, &req);
     let lang = crate::routes::courses::accept_language(&req);
-    api::serve(app, req, move |call| {
+    feed_problem::serve(app, req, None, move |call| {
         conversations_feed_action(call, feed_code, test_host, lang)
     })
     .await
@@ -376,7 +377,7 @@ async fn conversations_feed_action(
     feed_code: String,
     test_host: Option<String>,
     lang: Option<String>,
-) -> Result<Response, Fallback> {
+) -> Result<Result<Response, Refused>, Fallback> {
     use std::collections::{BTreeSet, HashMap};
 
     use canvas_db::public_feeds_rows as fdb;
@@ -395,7 +396,11 @@ async fn conversations_feed_action(
     // `set_time_zone` ran before the action: the session's user, else the root's
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(user) = fdb::user_by_uuid(pool, uuid).await? else {
-        return Err(Fallback("conversations feed unknown user"));
+        // `find_user_from_uuid` found nobody: `@current_user` is nil
+        if canvas_db::calendar_feed_rows::user_id_for_feed_uuid(pool, uuid).await?.is_none() {
+            return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
+        }
+        return Err(Fallback("conversations feed deleted or merged user"));
     };
 
     let cps = fdb::user_feed_conversations(pool, user.id).await?;
@@ -537,5 +542,5 @@ async fn conversations_feed_action(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/atom+xml; charset=utf-8"),
     );
-    Ok(crate::routes::auth::login_redirect::no_cache(res))
+    Ok(Ok(crate::routes::auth::login_redirect::no_cache(res)))
 }
