@@ -88,13 +88,9 @@ impl<'a> Policy<'a> {
 
     /// `obj.grants_right?(user, right)`, without a session.
     pub fn grants<M: Model>(&self, obj: &M, user: Option<UserId>, right: &str) -> bool {
+        // Ruby's check_right? fails a right with no conditions, and callers
+        // rely on that (UserSearch asks a Group for :manage_sis).
         let Some(right) = M::right(right) else {
-            // Ruby answers false; in tests a miss is a typo in a rule table.
-            debug_assert!(
-                false,
-                "no {} rule names {right}",
-                std::any::type_name::<M>()
-            );
             return false;
         };
         let key = (obj.key(), user, right);
