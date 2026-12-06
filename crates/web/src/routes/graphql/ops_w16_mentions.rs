@@ -56,10 +56,7 @@ async fn mentionable(req: &GqlRequest) -> Outcome {
     let topic_id = parse_relay_or_legacy_id(&raw, "Discussion").map_err(|_| Fallback("graphql: GetMentionableUsers id"))?;
     // `GraphQLNodeLoader` for a Discussion: the readable topic, as
     // `GetDiscussionQuery` loads it
-    let mut vars = Map::new();
-    vars.insert("discussionID".into(), json!(topic_id.to_string()));
-    vars.insert("perPage".into(), json!(1));
-    let Some(_) = discussion_node(req, &vars, true, false).await? else {
+    let Some(_) = discussion_node(req, &Map::new(), &topic_id.to_string(), 1, true, false).await? else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));

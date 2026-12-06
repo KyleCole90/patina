@@ -1004,7 +1004,8 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
         .map_err(super::raised::db_err)?;
     modules_facts::load_into(pool, &mut facts, &[cm.id], &[])
         .await
-        .map_err(|_| Fallback("graphql: modules policy load error"))?;
+        .map_err(super::raised::db_err)?;
+
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();

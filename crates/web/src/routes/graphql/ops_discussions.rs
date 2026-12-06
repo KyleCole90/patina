@@ -2308,7 +2308,13 @@ async fn get_discussion_query(
     with_typename: bool,
     include_pinned_entries: bool,
 ) -> Outcome {
-    match discussion_node(req, &req.variables, with_typename, include_pinned_entries).await? {
+    let Some(raw_id) = var_id(&req.variables, "discussionID") else {
+        return required_variable(req, "discussionID");
+    };
+    let Some(per_page) = var_i64(&req.variables, "perPage") else {
+        return required_variable(req, "perPage");
+    };
+    match discussion_node(req, &req.variables, &raw_id, per_page, with_typename, include_pinned_entries).await? {
         Some(dm) => {
             let mut data = Map::new();
             data.insert("legacyNode".into(), Value::Object(dm));
@@ -2318,20 +2324,17 @@ async fn get_discussion_query(
     }
 }
 
-/// `GetDiscussionQuery`'s `legacyNode(type: Discussion)` for `vars`, or
-/// `None` where Rails returns a null node (unreadable or deleted).
+/// `GetDiscussionQuery`'s `legacyNode(_id: raw_id, type: Discussion)` with
+/// `$perPage` and the other variables in `vars`, or `None` where Rails
+/// returns a null node (unreadable or deleted).
 pub(super) async fn discussion_node(
     req: &GqlRequest,
     vars: &Map<String, Value>,
+    raw_id: &str,
+    per_page: i64,
     with_typename: bool,
     include_pinned_entries: bool,
 ) -> Result<Option<Map<String, Value>>, Fallback> {
-    let Some(raw_id) = var_id(vars, "discussionID") else {
-        return Err(Fallback("graphql: missing discussionID variable"));
-    };
-    let Some(per_page) = var_i64(vars, "perPage") else {
-        return Err(Fallback("graphql: missing perPage variable"));
-    };
     // `(entries.count.to_f / per_page).ceil` raises FloatDomainError
     if per_page == 0 {
         return Err(Fallback("graphql: zero perPage"));
@@ -2354,7 +2357,7 @@ pub(super) async fn discussion_node(
         return Err(Fallback("graphql: GetDiscussionQuery drafts filter"));
     }
 
-    let Some(topic_id) = parse_legacy_id(&raw_id) else {
+    let Some(topic_id) = parse_legacy_id(raw_id) else {
         return Ok(None);
     };
 

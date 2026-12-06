@@ -2760,7 +2760,7 @@ impl<'a> GqlPerm<'a> {
             .map_err(super::raised::db_err)?;
         load_or_facts(pool, &mut facts, or_scope)
             .await
-            .map_err(|_| Fallback("graphql: policy or_facts load error"))?;
+            .map_err(super::raised::db_err)?;
         Ok(GqlPerm {
             facts,
             flags: PolicyFlags::new(&app.flags),
@@ -2780,7 +2780,7 @@ impl<'a> GqlPerm<'a> {
         self.flags
             .settle(&self.env, |features| f(&Policy::new(facts, features, now)))
             .await
-            .map_err(|_| Fallback("graphql: policy settle error"))
+            .map_err(super::raised::db_err)
     }
 
     async fn account_grants(&mut self, account_id: i64, user: UserId, right: &str) -> Result<bool, Fallback> {
@@ -3172,14 +3172,16 @@ pub(super) async fn build_message_nodes(
 
 async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_conv_id) = var_id(&req.variables, "conversationID") else {
-        return Err(Fallback(
-            "graphql: GetConversationMessagesQuery missing conversationID",
-        ));
+        return required_variable(req, "conversationID");
     };
-    let Some(conv_id) = parse_legacy_id(&raw_conv_id) else {
-        return Err(Fallback(
-            "graphql: GetConversationMessagesQuery non-numeric conversationID",
-        ));
+    // variables are coerced before `legacyNode` resolves: a non-String
+    // `afterMessage` is graphql-ruby's variable error, which stays in Rails
+    if !matches!(req.variables.get("afterMessage"), None | Some(Value::Null | Value::String(_))) {
+        return Err(Fallback("graphql: non-String afterMessage"));
+    }
+    let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id) {
+        Ok(id) => id,
+        Err(out) => return out,
     };
     ensure_utc_request(req).await?;
 
@@ -3303,27 +3305,6 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_conv_id) = var_id(&req.variables, "conversationID") else {
         return required_variable(req, "conversationID");
     };
-    let Some(conv_id) = parse_legacy_id(&raw_conv_id) else {
-        return Err(Fallback(
-            "graphql: ReplyConversationQuery non-numeric conversationID",
-        ));
-    };
-    ensure_utc_request(req).await?;
-
-    let pool = req.call.ctx.app.db.default_pool();
-    let Some(conv) = inbox_store::find_conversation(pool, conv_id)
-        .await
-        .map_err(super::raised::db_err)?
-    else {
-        return null_field(req, "legacyNode");
-    };
-    let Some(_) = inbox_store::find_participant(pool, req.user_id, conv_id, false)
-        .await
-        .map_err(super::raised::db_err)?
-    else {
-        return null_field(req, "legacyNode");
-    };
-
     // `[ID!]`, already coerced
     let filter_participants: Option<Vec<i64>> = match req.variables.get("participants") {
         Some(v) if !v.is_null() => {
@@ -3348,6 +3329,27 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
                 .naive_utc(),
         ),
         None => None,
+    };
+
+    // variables are coerced before `legacyNode` resolves
+    let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id) {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    ensure_utc_request(req).await?;
+
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(conv) = inbox_store::find_conversation(pool, conv_id)
+        .await
+        .map_err(super::raised::db_err)?
+    else {
+        return null_field(req, "legacyNode");
+    };
+    let Some(_) = inbox_store::find_participant(pool, req.user_id, conv_id, false)
+        .await
+        .map_err(super::raised::db_err)?
+    else {
+        return null_field(req, "legacyNode");
     };
 
     let first = var_i64(&req.variables, "first");
@@ -3787,10 +3789,12 @@ async fn learning_outcomes_child_groups(req: &GqlRequest, apollo: bool) -> Outco
     let Some(node_type) = var_str(&req.variables, "type") else {
         return required_variable(req, "type");
     };
-    let Some(id) = parse_legacy_id(&raw_id) else {
-        return Err(Fallback(
-            "graphql: LearningOutcomesGroupQuery non-numeric id",
-        ));
+    let Some(id) = super::helpers::loader_id(&raw_id)? else {
+        // `GraphQLNodeLoader` loads nil for the types this handler serves
+        return match node_type {
+            "Account" | "Course" | "LearningOutcomeGroup" => null_field(req, "context"),
+            _ => Err(Fallback("graphql: LearningOutcomesGroupQuery node type")),
+        };
     };
     let cursor = var_str(&req.variables, "childGroupsCursor");
     let pool = req.call.ctx.app.db.default_pool();
@@ -3968,22 +3972,23 @@ async fn parent_accounts_conn_json(
 /// Variant B: `ui/shared/outcomes/graphql/Outcomes.js` `FIND_GROUPS_QUERY`.
 async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
-        return Err(Fallback("graphql: LearningOutcomesGroupQuery(find) missing id"));
+        return required_variable(req, "id");
     };
     let Some(node_type) = var_str(&req.variables, "type") else {
-        return Err(Fallback(
-            "graphql: LearningOutcomesGroupQuery(find) missing type",
-        ));
-    };
-    let Some(id) = parse_legacy_id(&raw_id) else {
-        return Err(Fallback(
-            "graphql: LearningOutcomesGroupQuery(find) non-numeric id",
-        ));
+        return required_variable(req, "type");
     };
     let Some(include_global) = var_bool(&req.variables, "includeGlobalRootGroup") else {
-        return Err(Fallback(
-            "graphql: LearningOutcomesGroupQuery(find) missing includeGlobalRootGroup",
-        ));
+        return required_variable(req, "includeGlobalRootGroup");
+    };
+    // `$rootGroupId: ID!` is required even when the global root group is skipped
+    let Some(raw_rg_id) = var_id(&req.variables, "rootGroupId") else {
+        return required_variable(req, "rootGroupId");
+    };
+    let Some(id) = super::helpers::loader_id(&raw_id)? else {
+        return match node_type {
+            "Account" | "Course" => null_field(req, "context"),
+            _ => Err(Fallback("graphql: LearningOutcomesGroupQuery(find) node type")),
+        };
     };
     let cursor = var_str(&req.variables, "parentAccountsCursor");
     let pool = req.call.ctx.app.db.default_pool();
@@ -4083,11 +4088,6 @@ async fn learning_outcomes_find_groups(req: &GqlRequest, apollo: bool) -> Outcom
     data.insert("context".into(), ctx_val);
 
     if include_global {
-        let Some(raw_rg_id) = var_id(&req.variables, "rootGroupId") else {
-            return Err(Fallback(
-                "graphql: LearningOutcomesGroupQuery(find) missing rootGroupId",
-            ));
-        };
         let rg_id = parse_relay_or_legacy_id(&raw_rg_id, "LearningOutcomeGroup").map_err(|_| {
             Fallback("graphql: LearningOutcomesGroupQuery(find) invalid rootGroupId")
         })?;
@@ -4178,20 +4178,14 @@ async fn search_group_outcomes(req: &GqlRequest, apollo: bool, is_detail_query: 
     let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
     };
-    let Some(group_id) = parse_legacy_id(&raw_id) else {
-        return Err(Fallback(
-            "graphql: SearchGroupOutcomesQuery non-numeric id",
-        ));
-    };
     let Some(outcomes_ctx_id_raw) = var_id(&req.variables, "outcomesContextId") else {
-        return Err(Fallback(
-            "graphql: SearchGroupOutcomesQuery missing outcomesContextId",
-        ));
+        return required_variable(req, "outcomesContextId");
     };
     let Some(outcomes_ctx_type) = var_str(&req.variables, "outcomesContextType") else {
-        return Err(Fallback(
-            "graphql: SearchGroupOutcomesQuery missing outcomesContextType",
-        ));
+        return required_variable(req, "outcomesContextType");
+    };
+    let Some(group_id) = super::helpers::loader_id(&raw_id)? else {
+        return null_field(req, "group");
     };
     let outcomes_ctx_id = outcomes_ctx_id_raw.parse::<i64>().unwrap_or(0);
     let search_query = var_str(&req.variables, "searchQuery");
@@ -4931,9 +4925,9 @@ fn rubric_criterion_json(
     Value::Object(cm)
 }
 
-async fn load_course_if_readable(req: &GqlRequest, raw_course_id: &str) -> Result<Option<or_db::CourseRow>, Fallback> {
-    let cid = parse_relay_or_legacy_id(raw_course_id, "Course")
-        .map_err(|_| Fallback("graphql: invalid courseId"))?;
+/// `course(id:)`'s course when the user may read it. The id comes from
+/// [`super::helpers::root_id_arg`], which answers an id naming nothing.
+async fn load_course_if_readable(req: &GqlRequest, cid: i64) -> Result<Option<or_db::CourseRow>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = or_db::find_course(pool, cid)
         .await
@@ -4966,7 +4960,11 @@ async fn course_rubrics(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
-    let Some(course) = load_course_if_readable(req, &raw_cid).await? else {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let Some(course) = load_course_if_readable(req, cid).await? else {
         return null_field(req, "course");
     };
     let after = var_str(&req.variables, "after");
@@ -5097,7 +5095,11 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let rid = parse_relay_or_legacy_id(&raw_rid, "Rubric")
         .map_err(|_| Fallback("graphql: SharedCourseRubricQuery invalid rubricId"))?;
-    let Some(course) = load_course_if_readable(req, &raw_cid).await? else {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let Some(course) = load_course_if_readable(req, cid).await? else {
         return null_field(req, "course");
     };
     let pool = req.call.ctx.app.db.default_pool();
@@ -5230,8 +5232,10 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "id") else {
         return required_variable(req, "id");
     };
-    let rid = parse_relay_or_legacy_id(&raw_id, "Rubric")
-        .map_err(|_| Fallback("graphql: RubricQuery invalid id"))?;
+    let rid = match super::helpers::root_id_arg(req, &raw_id, "Rubric", "rubric") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
     let pool = req.call.ctx.app.db.default_pool();
     let Some(r) = or_writes::find_rubric_full(pool, rid)
         .await
@@ -5320,11 +5324,13 @@ async fn rubric_preview(req: &GqlRequest, apollo: bool) -> Outcome {
 
 async fn get_course_proficiency_ratings(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseID") else {
-        return Err(Fallback(
-            "graphql: GetCourseProficiencyRatings missing courseID",
-        ));
+        return required_variable(req, "courseID");
     };
-    let Some(course) = load_course_if_readable(req, &raw_cid).await? else {
+    let cid = match super::helpers::root_id_arg(req, &raw_cid, "Course", "course") {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let Some(course) = load_course_if_readable(req, cid).await? else {
         return null_field(req, "course");
     };
     let cursor = var_str(&req.variables, "cursor");
@@ -5379,7 +5385,7 @@ async fn get_course_proficiency_ratings(req: &GqlRequest, apollo: bool) -> Outco
                         req.call.ctx.clock.now_naive(),
                     )
                     .await
-                    .map_err(|_| Fallback("graphql: create default proficiency error"))?;
+                    .map_err(super::raised::db_err)?;
                     resolved = Some(ratings);
                 }
             }
@@ -5443,7 +5449,10 @@ async fn get_address_book_recipients(
     apollo: bool,
 ) -> Outcome {
     let Some(raw_user_id) = var_id(&req.variables, "userID") else {
-        return Err(Fallback("graphql: address book missing userID"));
+        return required_variable(req, "userID");
+    };
+    let Some(course_context_code) = var_str(&req.variables, "courseContextCode") else {
+        return required_variable(req, "courseContextCode");
     };
     let target_user_id = match super::helpers::legacy_node_id(req, &raw_user_id) {
         Ok(id) => id,
@@ -5461,9 +5470,6 @@ async fn get_address_book_recipients(
 
     let raw_context = var_str(&req.variables, "context");
     let raw_search = var_str(&req.variables, "search");
-    let Some(course_context_code) = var_str(&req.variables, "courseContextCode") else {
-        return Err(Fallback("graphql: address book missing courseContextCode"));
-    };
 
     let Some(res) = crate::routes::inbox::address_book::search_for_graphql(
         &req.call,

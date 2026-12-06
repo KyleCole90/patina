@@ -3051,19 +3051,8 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     let Some(raw_uid) = var_id(&req.variables, "userId") else {
         return required_variable(req, "userId");
     };
-    let Some(target_uid) = parse_legacy_id(&raw_uid) else {
-        return Err(Fallback(
-            "graphql: GetUserCourseStatistics non-numeric userId",
-        ));
-    };
-    if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetUserCourseStatistics non-self user"));
-    }
-
     let Some(start_str) = var_str(&req.variables, "startDate") else {
-        return Err(Fallback(
-            "graphql: GetUserCourseStatistics missing startDate",
-        ));
+        return required_variable(req, "startDate");
     };
     let Some(end_str) = var_str(&req.variables, "endDate") else {
         return required_variable(req, "endDate");
@@ -3072,6 +3061,14 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     let (Some(start_date), Some(end_date)) = (parse_iso8601_utc(start_str), parse_iso8601_utc(end_str)) else {
         return Err(Fallback("graphql: GetUserCourseStatistics date form"));
     };
+    // variables are coerced before `legacyNode` resolves
+    let target_uid = match super::helpers::legacy_node_id(req, &raw_uid) {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    if target_uid != req.user_id {
+        return Err(Fallback("graphql: GetUserCourseStatistics non-self user"));
+    }
 
     // `observed_user_id.present?`, then `student.id.to_s == observed_user_id.to_s`:
     // only the canonical digits match (an id no row has otherwise). A blank
@@ -3341,9 +3338,7 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
 
 async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(widget_id) = req.variables.get("widgetId").and_then(Value::as_str) else {
-        return Err(Fallback(
-            "graphql: UpdateWidgetDashboardConfig missing widgetId",
-        ));
+        return required_variable(req, "widgetId");
     };
     let filters_val = req.variables.get("filters");
 
@@ -3594,15 +3589,12 @@ fn json_to_yaml(v: &Value) -> Result<YVal, Fallback> {
     match v {
         Value::Null => Ok(YVal::Nil),
         Value::Bool(b) => Ok(YVal::Bool(*b)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(YVal::Int(i))
-            } else if let Some(f) = n.as_f64() {
-                Ok(YVal::Float(f))
-            } else {
-                Err(Fallback("graphql: unsupported json number"))
-            }
-        }
+        // no crate enables serde_json's `arbitrary_precision`, so `as_f64`
+        // is `Some` for every number
+        Value::Number(n) => Ok(match n.as_i64() {
+            Some(i) => YVal::Int(i),
+            None => YVal::Float(n.as_f64().unwrap_or(f64::NAN)),
+        }),
         Value::String(s) => Ok(YVal::Str(s.clone())),
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());

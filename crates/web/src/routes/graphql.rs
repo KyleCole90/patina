@@ -80,13 +80,17 @@ async fn subject_context(call: &Call, variables: &Map<String, Value>, slot: Opti
     if call.params.get("operationName") != Some("CreateDiscussionEntry") {
         return Ok(());
     }
-    // `DiscussionTopic.where(id:)` casts the raw variable
+    // `DiscussionTopic.where(id:)` casts the raw variable; an id no row can
+    // have (nil, "abc") picks nothing, so there is no context
     let id = match variables.get("discussionTopicId") {
-        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<i64>().ok(),
-        Some(Value::Number(n)) => n.as_i64(),
-        _ => None,
-    }
-    .ok_or(Fallback("graphql: CreateDiscussionEntry subject id"))?;
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => api::find::where_id(s),
+        Some(Value::Number(n)) => Some(n.as_i64().ok_or(Fallback("graphql: CreateDiscussionEntry subject id"))?),
+        _ => return Err(Fallback("graphql: CreateDiscussionEntry subject id")),
+    };
+    let Some(id) = id else {
+        return Ok(());
+    };
     let pool = call.ctx.app.db.default_pool();
     let Some((context_type, context_id)) =
         canvas_db::graphql_w17_discussions::topic_context(pool, id).await.map_err(raised::db_err)?
@@ -195,7 +199,8 @@ async fn execute_action(
         let env = flag_env(&call).await?;
         let root_target = Target::account(&env, call.ctx.domain_root_account.id)
             .await
-            .map_err(|_| Fallback("graphql: flag eval error"))?;
+            .map_err(raised::db_err)?;
+
         if env
             .feature_enabled(&root_target, "graphql_persisted_queries")
             .await

@@ -7608,9 +7608,8 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(sub_attempt) = var_i64(&req.variables, "submissionAttempt") else {
         return super::variables::required_variable(req, "submissionAttempt");
     };
-    let Some(asgn_id) = parse_legacy_id(&raw_aid) else {
-        return Err(Fallback("graphql: invalid assignmentLid"));
-    };
+    // `assignment: legacyNode(...)` is null for an id `IDLoader` loads nil for
+    let asgn_id = super::helpers::loader_id(&raw_aid)?;
     let Ok(sub_id) = parse_relay_or_legacy_id(&raw_sid, "Submission") else {
         return Err(Fallback("graphql: invalid submissionID"));
     };
@@ -7619,9 +7618,12 @@ async fn get_rubric(req: &GqlRequest, with_typename: bool) -> Outcome {
     };
 
     let pool = req.call.ctx.app.db.default_pool();
-    let asgn = ggdb::find_assignment_for_peer_review_config(pool, asgn_id)
-        .await
-        .map_err(super::raised::db_err)?;
+    let asgn = match asgn_id {
+        Some(id) => ggdb::find_assignment_for_peer_review_config(pool, id)
+            .await
+            .map_err(super::raised::db_err)?,
+        None => None,
+    };
     let sub = ggdb::find_submission_for_comments(pool, sub_id)
         .await
         .map_err(super::raised::db_err)?;

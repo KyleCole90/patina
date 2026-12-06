@@ -46,10 +46,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 /// The `Discussion` fragment of a `GetDiscussionQuery` node: the query adds
 /// `anonymousAuthor`, its entry fields, and `groupSet.groups`.
 async fn discussion_fragment(req: &GqlRequest, topic_id: i64) -> Result<Option<Map<String, Value>>, Fallback> {
-    let mut vars = Map::new();
-    vars.insert("discussionID".into(), json!(topic_id.to_string()));
-    vars.insert("perPage".into(), json!(1));
-    let Some(mut node) = discussion_node(req, &vars, true, false).await? else {
+    let Some(mut node) = discussion_node(req, &Map::new(), &topic_id.to_string(), 1, true, false).await? else {
         return Ok(None);
     };
     for k in ["anonymousAuthor", "discussionEntriesConnection", "entriesTotalPages", "searchEntryCount"] {
