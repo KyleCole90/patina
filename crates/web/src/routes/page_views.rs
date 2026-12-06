@@ -99,7 +99,11 @@ async fn user_page_views(
     if wants_csv(&req) {
         return user_page_views_csv(State(app), Path(user_id), req).await;
     }
-    if wants_html_only(&req) || browser_html(&req) {
+    // no Accept at all is HTML too
+    let no_accept = !crate::routes::inbox::is_xhr(&req)
+        && !req.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("format=")))
+        && req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_none_or(|a| a.trim().is_empty());
+    if wants_html_only(&req) || browser_html(&req) || no_accept {
         return crate::routes::users::custom_data::page_views_index_html(State(app), Path(user_id), req).await;
     }
     crate::routes::users::custom_data::page_views_index(State(app), Path(user_id), req).await

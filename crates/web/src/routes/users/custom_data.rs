@@ -522,7 +522,7 @@ async fn page_views_index_action(call: Call, user_id_raw: String, html: bool) ->
         if start_time.is_some() || end_time.is_some() {
             return Err(Fallback("page_views HTML with times"));
         }
-        return Err(Fallback("page_views HTML UnknownFormat"));
+        return Err(Fallback::UNKNOWN_FORMAT);
     }
     if let Some(st) = start_time {
         if st > now {
