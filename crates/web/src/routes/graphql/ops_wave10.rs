@@ -2019,8 +2019,7 @@ fn clean_entry_message_for_update(raw: &str) -> Result<String, Fallback> {
     {
         return Err(Fallback("graphql: UpdateDiscussionEntry complex html"));
     }
-    canvas_a11y::sanitize::clean_canvas(raw)
-        .map_err(|_| Fallback("graphql: UpdateDiscussionEntry sanitize"))
+    crate::user_content::sanitize(raw)
 }
 
 async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {

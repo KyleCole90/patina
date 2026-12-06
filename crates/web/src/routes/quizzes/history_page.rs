@@ -839,8 +839,7 @@ pub(super) fn render_quiz_submission_results_html(
                         if let Some(m) = matched {
                             // `comment_get`: `comments_html` when the key is there, even empty
                             let comment = match m.get("comments_html") {
-                                Some(h) if !h.is_null() => canvas_a11y::sanitize::clean_canvas(val_str(Some(h)))
-                                    .map_err(|_| Fallback("quiz results answer comment html"))?,
+                                Some(h) if !h.is_null() => crate::user_content::sanitize(val_str(Some(h)))?,
                                 _ => html_escape(val_str(m.get("comments"))),
                             };
                             if !comment.trim().is_empty() {

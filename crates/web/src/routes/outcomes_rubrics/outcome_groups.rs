@@ -653,11 +653,8 @@ async fn create(
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
     let description_owned: Option<String> = match call.params.get("description") {
-        Some(d) if d.contains('<') || d.contains('&') => Some(
-            canvas_a11y::sanitize::clean_canvas(d)
-                .map_err(|_| Fallback("CanvasSanitize outcome group description"))?,
-        ),
-        other => other.map(str::to_string),
+        Some(d) => Some(crate::user_content::sanitize(d)?),
+        None => None,
     };
     let description = description_owned.as_deref();
     if description.is_some_and(|d| d.chars().count() > 65535) {
@@ -749,11 +746,8 @@ async fn update(
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
     let sanitized_desc: Option<String> = match call.params.get("description") {
-        Some(d) if d.contains('<') || d.contains('&') => Some(
-            canvas_a11y::sanitize::clean_canvas(d)
-                .map_err(|_| Fallback("CanvasSanitize outcome group description"))?,
-        ),
-        other => other.map(str::to_string),
+        Some(d) => Some(crate::user_content::sanitize(d)?),
+        None => None,
     };
 
     let new_title = if call.params.has("title") {
@@ -1074,11 +1068,8 @@ async fn link(
         Some(d) if ctx.context_pair().is_none() && (d.contains("/files/") || d.contains("instructure_file_link")) => {
             return Err(Fallback("new global outcome description attachment associations"));
         }
-        Some(d) if d.contains('<') || d.contains('&') => Some(
-            canvas_a11y::sanitize::clean_canvas(d)
-                .map_err(|_| Fallback("CanvasSanitize new outcome description"))?,
-        ),
-        other => other.map(str::to_string),
+        Some(d) => Some(crate::user_content::sanitize(d)?),
+        None => None,
     };
 
     let title = call.params.get("title").unwrap_or("");

@@ -63,10 +63,6 @@ fn add_web_no_store(mut resp: Response, is_xhr: bool) -> Response {
     resp
 }
 
-fn is_safe_plain_description(s: &str) -> bool {
-    !s.contains('<') && !s.contains('>') && !s.contains('&') && !s.contains("/files/")
-}
-
 fn param_bool_opt(h: &indexmap::IndexMap<String, Param>, key: &str) -> Option<bool> {
     h.get(key).and_then(|p| match p {
         Param::Bool(b) => Some(*b),
@@ -805,13 +801,7 @@ async fn classic_quizzes_create_action(
     };
     let description = match param_str_opt(qhash, "description") {
         Some(d) => {
-            let clean = if is_safe_plain_description(&d) {
-                d
-            } else {
-                canvas_a11y::sanitize::clean_canvas(&d)
-                    .map_err(|_| Fallback("classic quizzes#create description html"))?
-            };
-            Some(clean)
+            Some(crate::user_content::sanitize(&d)?)
         }
         None => None,
     };
@@ -1562,13 +1552,7 @@ async fn classic_quizzes_update_action(
     };
     let new_desc = match param_str_opt(qhash, "description") {
         Some(d) => {
-            let clean = if is_safe_plain_description(&d) {
-                d
-            } else {
-                canvas_a11y::sanitize::clean_canvas(&d)
-                    .map_err(|_| Fallback("classic quizzes#update description html"))?
-            };
-            Some(clean)
+            Some(crate::user_content::sanitize(&d)?)
         }
         None => quiz.description.clone(),
     };

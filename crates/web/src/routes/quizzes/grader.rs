@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 
 use serde_json::{Map, Number, Value};
 
+use crate::api::Fallback;
 use crate::file_store::md5_hex;
 
 /// Result of grading a single question (`Quizzes::SubmissionGrader.score_question`).
@@ -137,13 +138,6 @@ impl GradedAnswer {
     }
 }
 
-/// Errors when a question contains constructs that require Rails (e.g. non-trivial
-/// HTML sanitization in an essay answer).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GradeError {
-    NeedsHtmlSanitize,
-}
-
 /// `AssessmentQuestion.variable_id(variable)`
 pub fn variable_id(variable: &str) -> String {
     let input = format!("dropdown,{variable},instructure-key");
@@ -164,7 +158,7 @@ pub fn grade_questions(
     is_survey: bool,
     is_graded_survey: bool,
     quiz_points_possible: Option<f64>,
-) -> Result<SubmissionGrade, GradeError> {
+) -> Result<SubmissionGrade, Fallback> {
     let mut answers = Vec::with_capacity(questions.len());
     let mut tally = Decimal::zero();
     let mut pending_review = false;
@@ -206,7 +200,7 @@ pub fn grade_questions(
 pub fn score_question(
     question: &Value,
     params: &Map<String, Value>,
-) -> Result<GradedAnswer, GradeError> {
+) -> Result<GradedAnswer, Fallback> {
     let qmap = question.as_object();
     let qid = qmap
         .and_then(|m| m.get("id"))
@@ -621,11 +615,7 @@ pub fn score_question(
                 Some(v) => value_to_ruby_str(v),
             };
             // `Sanitize.clean(answer, CanvasSanitize::SANITIZE)`
-            let clean = if raw.contains('<') || raw.contains('>') || raw.contains('&') {
-                canvas_a11y::sanitize::clean_canvas(&raw).map_err(|_| GradeError::NeedsHtmlSanitize)?
-            } else {
-                raw
-            };
+            let clean = crate::user_content::sanitize(&raw)?;
             details.insert("text".into(), Value::String(clean));
             correct_parts_opt = None;
         }

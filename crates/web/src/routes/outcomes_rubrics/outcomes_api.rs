@@ -274,13 +274,7 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
         if outcome.context_type.is_none() && (links(desc) || outcome.description.as_deref().is_some_and(links)) {
             return Err(Fallback("global outcome description attachment associations"));
         }
-        let cleaned = if desc.contains('<') || desc.contains('&') {
-            canvas_a11y::sanitize::clean_canvas(desc)
-                .map_err(|_| Fallback("CanvasSanitize outcome description"))?
-        } else {
-            desc.to_string()
-        };
-        sanitized_desc = Some(cleaned);
+        sanitized_desc = Some(crate::user_content::sanitize(desc)?);
     }
 
     // Check side-effect callbacks: propagate_changes_to_rubrics / rollup_calculation

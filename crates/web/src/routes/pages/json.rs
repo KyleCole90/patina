@@ -377,11 +377,7 @@ pub(crate) async fn safe_incoming_html(
         return Err(Fallback("process_incoming_html_content rewrite"));
     }
     let s = crate::user_content::process_incoming(req, s).await?;
-    if !s.contains(['<', '>', '&']) {
-        return Ok(Some(s));
-    }
-    let cleaned = canvas_a11y::sanitize::clean_canvas(&s)
-        .map_err(|_| Fallback("CanvasSanitize html sanitization"))?;
+    let cleaned = crate::user_content::sanitize(&s)?;
     Ok(Some(cleaned))
 }
 

@@ -323,12 +323,7 @@ fn sanitize_description(d: &str, old: Option<&str>) -> Result<String, Fallback> 
     if links_files(d) || old.is_some_and(links_files) {
         return Err(Fallback("graphql: outcome description attachment associations"));
     }
-    if d.contains('<') || d.contains('&') {
-        canvas_a11y::sanitize::clean_canvas(d)
-            .map_err(|_| Fallback("graphql: outcome description sanitize"))
-    } else {
-        Ok(d.to_string())
-    }
+    crate::user_content::sanitize(d)
 }
 
 fn too_long(s: Option<&str>, max: usize) -> bool {

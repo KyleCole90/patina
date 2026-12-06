@@ -1727,8 +1727,7 @@ fn sanitize_entry_html(s: &str, req_host: &str) -> Result<String, Fallback> {
     {
         return Err(Fallback("graphql: CreateDiscussionEntry html sanitize"));
     }
-    canvas_a11y::sanitize::clean_canvas(s)
-        .map_err(|_| Fallback("graphql: CreateDiscussionEntry html sanitize"))
+    crate::user_content::sanitize(s)
 }
 
 /// Extracts `data-mention="<user_id>"` values from `clean_canvas` output

@@ -3706,11 +3706,8 @@ async fn create_extensions_action(
 
 /// `process_incoming_html_content(description)`, then `sanitize_field :description`.
 async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fallback> {
-    if !raw.contains(['<', '>', '&']) && !raw.contains("http") {
-        return Ok(raw.to_string());
-    }
     let html = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
-    canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("assignment description HTML sanitization"))
+    crate::user_content::sanitize(&html)
 }
 
 /// `AssignmentUtil.in_date_range?` failing for `due_date_ok?`: dates compare

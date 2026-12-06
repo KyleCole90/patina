@@ -429,11 +429,7 @@ async fn run_course_update(
 
             let ucreq = crate::user_content::Req::from(&call);
             let processed = crate::user_content::process_incoming(&ucreq, &sb).await?;
-            let html = if processed.contains(['<', '>', '&']) {
-                canvas_a11y::sanitize::clean_canvas(&processed).map_err(|_| Fallback("CanvasSanitize html sanitization"))?
-            } else {
-                processed.clone()
-            };
+            let html = crate::user_content::sanitize(&processed)?;
             // `changes` is read before `sanitize_field` runs in before_save
             syllabus_audit_value = Some(processed);
             new_syllabus = Some(html);
@@ -2582,11 +2578,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     let new_syllabus: Option<(String, String)> = match &raw_syllabus {
         Some(sb) => {
             let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(&call), sb).await?;
-            let html = if processed.contains(['<', '>', '&']) {
-                canvas_a11y::sanitize::clean_canvas(&processed).map_err(|_| Fallback("CanvasSanitize html sanitization"))?
-            } else {
-                processed.clone()
-            };
+            let html = crate::user_content::sanitize(&processed)?;
             Some((processed, html))
         }
         None => None,

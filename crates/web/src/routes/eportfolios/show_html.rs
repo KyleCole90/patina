@@ -1329,7 +1329,7 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                             _ => return Err(Fallback("eportfolio page section HTML")),
                         };
                         let body = match get("content") {
-                            Some(c) => Some(canvas_a11y::sanitize::clean_canvas(&c).map_err(|_| Fallback("eportfolio page section HTML"))?),
+                            Some(c) => Some(crate::user_content::sanitize(&c)?),
                             None => None,
                         };
                         sections.push(Section::Rich(RichSection {

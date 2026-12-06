@@ -438,8 +438,7 @@ async fn complete(
         survey,
         graded_survey,
         quiz.points_possible,
-    )
-    .map_err(|_| Fallback("quiz submit grade html sanitize"))?;
+    )?;
 
     let for_assignment = quiz.assignment_id.is_some()
         && qdb::assignment_is_online_quiz(pool, quiz.assignment_id.unwrap_or(0)).await?;

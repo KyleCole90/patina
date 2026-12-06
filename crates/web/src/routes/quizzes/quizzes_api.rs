@@ -2163,16 +2163,13 @@ async fn description_associations(
 /// model's `sanitize_field :description`. File and `$CANVAS_` links (which
 /// also need attachment associations on the versioned quiz) go to Rails.
 async fn incoming_description(call: &Call, course_id: i64, raw: &str, reason: &'static str) -> Result<String, Fallback> {
-    if !raw.contains('<') {
-        return Ok(raw.to_string());
-    }
     // (file links are kept: the save's `LinkedAttachmentHandler` associations
     // come from `description_associations`)
     if raw.contains("$CANVAS_") || raw.contains("/media_attachments") {
         return Err(Fallback(reason));
     }
     let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
-    let clean = canvas_a11y::sanitize::clean_canvas(&processed).map_err(|_| Fallback(reason))?;
+    let clean = crate::user_content::sanitize(&processed)?;
     // the response renders it with `api_user_content`; a case that can't be
     // rendered must go to Rails before anything is written
     let c = crate::user_content::Content {

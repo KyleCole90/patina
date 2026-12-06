@@ -153,22 +153,6 @@ pub async fn questions_post_item(
 // HTML sanitization & Param conversion helpers
 // ============================================================================
 
-/// Returns `true` when `s` is guaranteed unchanged by both
-/// `process_incoming_html_content` and `Sanitize.clean(s, CanvasSanitize::SANITIZE)`
-/// AND contains no Canvas file links that `AssessmentQuestion#translate_links` would rewrite.
-fn is_safe_question_html(s: &str) -> bool {
-    if s.is_empty() {
-        return true;
-    }
-    if needs_rails_link_processing(s) || s.contains('&') {
-        return false;
-    }
-    if !s.contains('<') && !s.contains('>') {
-        return true;
-    }
-    is_plain_paragraphs(s)
-}
-
 /// Text Rails' `process_incoming_html_content` would rewrite (file links,
 /// context paths, `$CANVAS_` tokens). clean_canvas alone can't match it.
 fn needs_rails_link_processing(s: &str) -> bool {
@@ -178,40 +162,6 @@ fn needs_rails_link_processing(s: &str) -> bool {
         || s.contains("/files/")
         || s.contains("$CANVAS_")
         || s.contains("instructure_file_link")
-}
-
-fn is_plain_paragraphs(s: &str) -> bool {
-    // Allow strictly plain text wrapped in bare `<p>...</p>` tags (the common TinyMCE output).
-    let mut rest = s;
-    let mut in_p = false;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("<p>") {
-            if in_p {
-                return false;
-            }
-            in_p = true;
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("</p>") {
-            if !in_p {
-                return false;
-            }
-            in_p = false;
-            rest = after;
-        } else {
-            let next_tag = rest.find(['<', '>']);
-            match next_tag {
-                None => break,
-                Some(0) => return false,
-                Some(idx) => {
-                    if rest.as_bytes()[idx] == b'>' {
-                        return false;
-                    }
-                    rest = &rest[idx..];
-                }
-            }
-        }
-    }
-    !in_p
 }
 
 #[allow(dead_code)]
@@ -395,14 +345,10 @@ fn fetch_sanitized_enforced(
     allow_files: bool,
 ) -> Result<String, Fallback> {
     let s = fetch_str_enforced(map, keys, default, max_len)?;
-    if is_safe_question_html(&s) {
-        return Ok(s);
-    }
     if if links_processed { !allow_files && has_file_links(&s) } else { needs_rails_link_processing(&s) } {
         return Err(Fallback("quiz_questions html link processing"));
     }
-    canvas_a11y::sanitize::clean_canvas(&s)
-        .map_err(|_| Fallback("quiz_questions html sanitization"))
+    crate::user_content::sanitize(&s)
 }
 
 fn extract_answers_list(raw: Option<&Value>) -> Result<Vec<Map<String, Value>>, Fallback> {
@@ -791,17 +737,14 @@ fn build_question_data(
                 m.insert("weight".into(), f64_val(weight));
                 let raw_html = fetch_str(ans, &["answer_html"], "");
                 if !raw_html.trim().is_empty() {
-                    let clean_html = if is_safe_question_html(&raw_html) {
-                        raw_html
-                    } else if if processed && ans.contains_key("answer_html") {
+                    let clean_html = if if processed && ans.contains_key("answer_html") {
                         !allow_files && has_file_links(&raw_html)
                     } else {
                         needs_rails_link_processing(&raw_html)
                     } {
                         return Err(Fallback("quiz_questions html link processing"));
                     } else {
-                        canvas_a11y::sanitize::clean_canvas(&raw_html)
-                            .map_err(|_| Fallback("quiz_questions multiple_answers html sanitize"))?
+                        crate::user_content::sanitize(&raw_html)?
                     };
                     m.insert("html".into(), Value::String(clean_html));
                 }

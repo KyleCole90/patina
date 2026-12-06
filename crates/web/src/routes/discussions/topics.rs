@@ -2389,11 +2389,7 @@ pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str) -> Result<
         return Err(Fallback("discussion_topic message rewrite"));
     }
     let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
-    if !s.contains(['<', '>', '&']) {
-        return Ok(s);
-    }
-    canvas_a11y::sanitize::clean_canvas(&s)
-        .map_err(|_| Fallback("discussion_topic message sanitize"))
+    crate::user_content::sanitize(&s)
 }
 
 /// `DiscussionTopicsController#destroy` (`DELETE /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).

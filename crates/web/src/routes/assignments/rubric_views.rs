@@ -331,8 +331,7 @@ pub(super) async fn render_active_rubric_html(
         let lo_id = c.get("learning_outcome_id").and_then(Value::as_i64);
         // `long_description_text = Sanitize.clean(long_description_text) if learning_outcome_criterion`
         let long_desc = if lo_id.is_some() {
-            canvas_a11y::sanitize::clean_default(long_desc)
-                .map_err(|_| Fallback("legacy rubric outcome long_description sanitize"))?
+            crate::user_content::sanitize_default(long_desc)?
         } else {
             long_desc.to_string()
         };

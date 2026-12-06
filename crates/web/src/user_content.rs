@@ -964,13 +964,25 @@ async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str
     Ok(allowed.into_iter().collect())
 }
 
+/// `Sanitize.clean(html, CanvasSanitize::SANITIZE)`. The port matches Rails
+/// on everything except what html5ever parses unlike Gumbo (`<select>`) and
+/// what Ruby raises on (over 400 attributes, a tree over 10,000 deep).
+pub fn sanitize(html: &str) -> Result<String, Fallback> {
+    canvas_a11y::sanitize::clean_canvas(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+}
+
+/// `Sanitize.clean(html)` with `Sanitize::Config::DEFAULT` (text only).
+pub fn sanitize_default(html: &str) -> Result<String, Fallback> {
+    canvas_a11y::sanitize::clean_default(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+}
+
 /// `Api::V1::PreviewHtml#render_preview_html`: `process_incoming_html_content`,
 /// `Sanitize.clean(html, CanvasSanitize::SANITIZE)`, then `api_user_content`
 /// in the request's context.
 pub async fn preview_html(call: &Call, ctx_type: &str, ctx_id: i64, html: &str) -> Result<String, Fallback> {
     let req = Req::from(call);
     let html = process_incoming(&req, html).await?;
-    let html = canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))?;
+    let html = sanitize(&html)?;
     let table = if ctx_type == "Group" { "groups" } else { "courses" };
     let c = Content {
         ctx_type,

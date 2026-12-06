@@ -2556,10 +2556,7 @@ async fn create_submission_action(
                 return Err(Fallback("submissions#create html rewrite"));
             }
             let raw = crate::user_content::process_incoming(&ucreq, raw).await?;
-            match canvas_a11y::sanitize::clean_canvas(&raw) {
-                Ok(sanitized) => Some(sanitized),
-                Err(_) => return Err(Fallback("submissions#create html sanitize unsupported")),
-            }
+            Some(crate::user_content::sanitize(&raw)?)
         }
         None => None,
     };

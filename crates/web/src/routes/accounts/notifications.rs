@@ -854,12 +854,8 @@ fn redirect_with_flash(
 
 /// `process_incoming_html_content(message)`, then `sanitize_field :message`.
 async fn sanitize_notification_message(call: &Call, msg: &str) -> Result<String, Fallback> {
-    if !msg.contains('<') && !msg.contains('&') {
-        return Ok(msg.to_string());
-    }
     let html = crate::user_content::process_incoming(&crate::user_content::Req::from(call), msg).await?;
-    canvas_a11y::sanitize::clean_canvas(&html)
-        .map_err(|_| Fallback("account_notification html sanitization unsupported"))
+    crate::user_content::sanitize(&html)
 }
 
 /// `LinkedAttachmentHandler` for the notification's `message`.

@@ -1715,10 +1715,8 @@ async fn restore_version_action(
     }
     .ok_or(Fallback("restore_version version yaml"))?;
     let body = match body {
-        Some(b) if b.contains(['<', '>', '&']) => {
-            Some(canvas_a11y::sanitize::clean_canvas(&b).map_err(|_| Fallback("CanvasSanitize html sanitization"))?)
-        }
-        other => other,
+        Some(b) => Some(crate::user_content::sanitize(&b)?),
+        None => None,
     };
     if body != course.syllabus_body {
         save_restored_syllabus(&call, &course, body.as_deref(), me).await?;

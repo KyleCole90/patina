@@ -1255,8 +1255,7 @@ fn render_legacy_rubric_criterion(
         .unwrap_or("");
     // `long_description_text = Sanitize.clean(long_description_text) if learning_outcome_criterion`
     let long_desc = if learning_outcome_id.is_some() {
-        canvas_a11y::sanitize::clean_default(long_desc)
-            .map_err(|_| Fallback("legacy rubric outcome long_description sanitize"))?
+        crate::user_content::sanitize_default(long_desc)?
     } else {
         long_desc.to_string()
     };

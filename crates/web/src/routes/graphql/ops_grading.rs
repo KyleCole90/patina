@@ -6826,14 +6826,8 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
             })
             .unwrap_or(Value::Null);
 
-        let html_comment = match c.comment.as_deref() {
-            Some(raw) if raw.contains('<') || raw.contains('&') => {
-                canvas_a11y::sanitize::clean_canvas(raw)
-                    .map_err(|_| Fallback("graphql: student comment needs html sanitization"))?
-            }
-            Some(raw) => raw.to_string(),
-            None => String::new(),
-        };
+        // `Sanitize.clean((object.comment || "").to_s, CanvasSanitize::SANITIZE)`
+        let html_comment = crate::user_content::sanitize(c.comment.as_deref().unwrap_or(""))?;
 
         let mut cm = Map::new();
         cm.insert("_id".into(), Value::String(c.id.to_string()));

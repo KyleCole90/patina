@@ -1429,7 +1429,7 @@ pub(crate) async fn sanitize_incoming_html(call: &Call, raw: &str) -> Result<Str
     }
     let req = crate::user_content::Req::from(call);
     let html = crate::user_content::process_incoming(&req, raw).await?;
-    canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+    crate::user_content::sanitize(&html)
 }
 
 /// The response's `api_user_content(description)`, run before an event write

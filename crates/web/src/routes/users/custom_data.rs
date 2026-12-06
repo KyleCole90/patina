@@ -732,8 +732,7 @@ async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: St
             if html.contains("<%") {
                 return Err(Fallback("html_message erb template"));
             }
-            canvas_a11y::sanitize::clean_canvas(&html)
-                .map_err(|_| Fallback("html_message needs CanvasSanitize"))?
+            crate::user_content::sanitize(&html)?
         }
         _ => return Err(Fallback("html_message empty template")),
     };
