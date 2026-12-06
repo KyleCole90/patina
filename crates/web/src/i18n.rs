@@ -483,6 +483,29 @@ pub fn wrap_html_first(raw: &str, open: &str, close: &str) -> String {
 
 /// Renders a subset of Canvas's `mt` (Markdown-translated string):
 /// `**bold**`, `[text](url)`, `  \n` -> `<br />\n`, and multi-paragraph `<p>` blocks.
+/// An `mt` value as Rails renders it: i18nliner's `markdown_escape` makes it
+/// literal, so it is `h` of the value with ASCII whitespace runs squished and
+/// the ends stripped. `None` where Redcarpet still reads it (a backslash) or
+/// for a blank value (an empty `**%{x}**` stays as asterisks).
+pub fn mt_value(v: &str) -> Option<String> {
+    let squished = v.split(|c: char| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let squished = squished.trim_matches('\0');
+    (!squished.is_empty() && !squished.contains('\\')).then(|| crate::redirect::html_escape(squished))
+}
+
+/// [`mt`] with user-supplied values, each rendered by [`mt_value`]; `None`
+/// when one of them can't be.
+pub fn mt_literal(locale: &str, key: &str, default: &str, vars: &[(&str, &str)]) -> Option<String> {
+    let values = vars.iter().map(|(_, v)| mt_value(v)).collect::<Option<Vec<_>>>()?;
+    let marks: Vec<String> = (0..vars.len()).map(|i| char::from_u32(0xE200 + i as u32).unwrap().to_string()).collect();
+    let placeholders: Vec<(&str, &str)> = vars.iter().zip(&marks).map(|((k, _), m)| (*k, m.as_str())).collect();
+    let mut out = mt(locale, key, default, &placeholders);
+    for (m, v) in marks.iter().zip(&values) {
+        out = out.replace(m.as_str(), v);
+    }
+    Some(out)
+}
+
 pub fn mt(locale: &str, key: &str, default: &str, vars: &[(&str, &str)]) -> String {
     let raw = t(locale, key, default, vars).replace("\\*", "*");
     let render_inline = |s: &str| -> String {
