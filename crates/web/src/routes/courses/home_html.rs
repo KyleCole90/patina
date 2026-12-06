@@ -2735,8 +2735,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
         };
         // `shared/_current_enrollment` renders `shared/_invitation` for these
         if e.workflow_state == "invited" && state != "inactive" {
-            let markdown = |t: &str| t.chars().any(|c| matches!(c, '*' | '_' | '`' | '[' | ']' | '\\'));
-            if markdown(e.course_name.as_deref().unwrap_or("")) || st.section_name.as_deref().is_some_and(markdown) {
+            if crate::i18n::mt_value(&long_name(e, st)).is_none() {
                 return Err(Fallback("courses#index invitation markdown name"));
             }
         }
@@ -2838,9 +2837,9 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     sort_bucket(&mut future, "fc", false);
 
     // `invitation.user.email` and `allow_invitation_previews?` for `shared/_invitation`
-    let invite_email = if enrolls.iter().any(|e| e.workflow_state == "invited") {
+    let invite_email = if enrolls.iter().any(|e| e.workflow_state == "invited" && eff[&e.id] != "inactive") {
         let email = cdb::user_primary_email(pool, me).await?;
-        if email.as_deref().is_some_and(|m| m.chars().any(|c| matches!(c, '*' | '_' | '`' | '[' | ']' | '\\'))) {
+        if email.as_deref().and_then(crate::i18n::mt_value).is_none() {
             return Err(Fallback("courses#index invitation markdown email"));
         }
         email
@@ -3913,10 +3912,8 @@ async fn current_conferences_html(req: &Req, shell: &Shell, ctx: &CourseShell, c
     let (read, create, delete) = (can("read")?, can("create_conferences")?, can("manage_course_content_delete")?);
     let mut out = String::new();
     for c in current {
-        let title = c.title.clone().unwrap_or_default();
-        if title.chars().any(|ch| matches!(ch, '*' | '_' | '`' | '[' | ']' | '\\' | '<' | '>' | '&')) {
-            return Err(Fallback("courses#show conference markdown title"));
-        }
+        let title = crate::i18n::mt_value(c.title.as_deref().unwrap_or(""))
+            .ok_or(Fallback("courses#show conference markdown title"))?;
         // `can :join`: a listed user who can read the course
         if !read {
             continue;
@@ -3985,6 +3982,15 @@ pub(super) fn user_services_page(prefix: &str) -> Page {
     }
 }
 
+/// `Enrollment#long_name`.
+fn long_name(e: &cdb::CourseIndexEnrollmentRow, st: &canvas_db::courses_self_enroll::IndexEnrollmentState) -> String {
+    let course = e.course_name.clone().unwrap_or_default();
+    match st.section_name.as_deref() {
+        Some(sec) if sec != course => format!("{course}, {sec}"),
+        _ => course,
+    }
+}
+
 /// `shared/_current_enrollment` for an invitation: the reminder with
 /// `shared/_invitation` (accept or reject).
 fn invitation_row(
@@ -3996,12 +4002,7 @@ fn invitation_row(
     previews: bool,
     csrf: &crate::ctx::Csrf,
 ) -> String {
-    let course = e.course_name.clone().unwrap_or_default();
-    // `Enrollment#long_name`
-    let long_name = match st.section_name.as_deref() {
-        Some(sec) if sec != course => format!("{course}, {sec}"),
-        _ => course,
-    };
+    let long_name = long_name(e, st);
     let name = html_escape(&long_name);
     let uuid = html_escape(&e.uuid);
     let cid = e.course_id;
@@ -4028,7 +4029,9 @@ fn invitation_row(
         ),
     };
     let email_str = email.unwrap_or("");
-    let body_html = crate::i18n::mt(l, body_key, body_def, &[("course", long_name.as_str()), ("email_address", email_str)]);
+    // the caller checked both values with `mt_value`
+    let body_html = crate::i18n::mt_literal(l, body_key, body_def, &[("course", long_name.as_str()), ("email_address", email_str)])
+        .unwrap_or_default();
     let preview = if previews {
         let link = format!("/courses/{cid}?invitation={uuid}");
         let p = crate::i18n::mt(
