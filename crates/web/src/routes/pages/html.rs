@@ -16,7 +16,7 @@ use canvas_serializers::{Need, Rows};
 use serde_json::{Map, Value, json};
 
 use super::json::{PageJsonOpts, build_wiki_page_json_raw, escape_url_segment};
-use super::{PageContext, find_wiki_page, iso8601, titleize_ascii, url_for_title, value_to_bool};
+use super::{PageContext, find_wiki_page, iso8601, value_to_bool};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::env_helpers::{
@@ -931,16 +931,14 @@ async fn course_edit_inner(
             // `ApplicationController#get_wiki_page` + `Wiki#build_wiki_page` + `WikiPage#initialize_wiki_page`
             let (title, url) = match req.params.get("titleize") {
                 Some(t) if !t.is_empty() && !value_to_bool(t) => {
-                    let decoded = percent_decode_str(&raw_id);
-                    let slug = url_for_title(&decoded)
-                        .ok_or(Fallback("wiki_pages#edit non-ascii titleize=0"))?;
+                    let decoded = cgi_unescape(&raw_id)?;
+                    let slug = crate::stringex::url_for(&decoded);
                     (decoded, slug)
                 }
                 _ => {
-                    let t = titleize_for_url(&raw_id)
-                        .ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+                    let t = crate::inflector::titleize(&raw_id);
                     // `opts[:url] = WikiPage.url_for(opts[:title])`
-                    let u = url_for_title(&t).ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+                    let u = crate::stringex::url_for(&t);
                     (t, u)
                 }
             };
@@ -1624,13 +1622,6 @@ async fn handle_missing_page_redirect(
     raw_id: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<Response, Fallback> {
-    if raw_id.is_empty()
-        || !raw_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(Fallback("wiki_pages#show non-existent complex slug"));
-    }
     let shell = Shell::load(req).await?;
     let cid = course.id;
     let wid = wiki.id;
@@ -1692,18 +1683,17 @@ pub(super) async fn missing_page_redirect(
     let wid = wiki.id;
     let pool = req.ctx.app.db.default_pool();
     let me = UserId(shell.user.id);
-    let (title, url) = match req.params.get("titleize") {
+    // `@page_name`: `CGI.unescape`d again when `titleize` is false
+    let (page_name, title, url) = match req.params.get("titleize") {
         Some(t) if !t.is_empty() && !value_to_bool(t) => {
-            let decoded = percent_decode_str(raw_id);
-            let slug = url_for_title(&decoded)
-                .ok_or(Fallback("wiki_pages#show non-ascii titleize=0"))?;
-            (decoded, slug)
+            let decoded = cgi_unescape(raw_id)?;
+            let slug = crate::stringex::url_for(&decoded);
+            (decoded.clone(), decoded, slug)
         }
         _ => {
-            let t = titleize_for_url(raw_id)
-                .ok_or(Fallback("wiki_pages#show complex titleize"))?;
-            let u = url_for_title(&t).unwrap_or_else(|| raw_id.to_string());
-            (t, u)
+            let t = crate::inflector::titleize(raw_id);
+            let u = crate::stringex::url_for(&t);
+            (raw_id.to_string(), t, u)
         }
     };
 
@@ -1743,7 +1733,7 @@ pub(super) async fn missing_page_redirect(
         .any(|&(k, v)| (k == "update" || k == "update_content") && v);
 
     // `deleted_last.where(url: @page.url)`: the built page's url is its title's slug
-    let deleted_url = url_for_title(&title).unwrap_or_else(|| url.clone());
+    let deleted_url = crate::stringex::url_for(&title);
     let existing_deleted = db::find_page_by_urls(pool, wid, &[deleted_url], true)
         .await?
         .is_some_and(|p| p.workflow_state == "deleted");
@@ -1756,7 +1746,10 @@ pub(super) async fn missing_page_redirect(
             "The page \"%{title}\" does not exist, but you can create it below",
             &[("title", &title)],
         );
-        let mut loc = format!("{}/{}/pages/{raw_id}/edit", shell.base_url, m.context_path);
+        // `CGI.escape(@page_name).tr("+", " ")`, then the route escapes the segment
+        let encoded_name = api::params::cgi_escape(&page_name).replace('+', " ");
+        let seg = super::json::escape_url_segment(&encoded_name);
+        let mut loc = format!("{}/{}/pages/{seg}/edit", shell.base_url, m.context_path);
         if let Some(t) = req.params.get("titleize") {
             loc.push_str(&format!("?titleize={}", api::params::cgi_escape(t)));
         }
@@ -1836,28 +1829,18 @@ async fn check_page_da_visible(
     Ok(true)
 }
 
-/// ActiveSupport `String#titleize` for simple ASCII URL slugs (including `"Page1"`).
-pub(super) fn titleize_for_url(s: &str) -> Option<String> {
-    if let Some(t) = titleize_ascii(s) {
-        return Some(t);
-    }
-    let bytes = s.as_bytes();
-    if !bytes.is_empty()
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        return Some(s.to_string());
-    }
-    None
-}
-
-fn percent_decode_str(s: &str) -> String {
+/// `CGI.unescape`: `+` is a space and `%XX` a byte. Bytes that are not
+/// UTF-8 make Ruby's `WikiPage.url_for` raise, so those go to Rails.
+fn cgi_unescape(s: &str) -> Result<String, Fallback> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
@@ -1868,7 +1851,7 @@ fn percent_decode_str(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    String::from_utf8(out).map_err(|_| Fallback("CGI.unescape invalid UTF-8"))
 }
 
 fn hex_val(b: u8) -> Option<u8> {

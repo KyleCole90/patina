@@ -93,7 +93,7 @@ pub fn routes() -> Router<AppState> {
 
 type Outcome = Result<Response, Fallback>;
 
-/// True when the request prefers plain JSON (`respond_to { format.json }` wins over `format.html`).
+/// True when Rails picks `format.json` over `format.html` for the request.
 /// Rejects bare `application/json+canvas-string-ids` on non-API routes (Rails returns 406).
 fn wants_json(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
@@ -104,6 +104,10 @@ fn wants_json(req: &Request) -> bool {
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    // Rails reads a browser-like `Accept` (`BROWSER_LIKE_ACCEPTS`) as HTML unless XHR
+    if !is_xhr(req) && crate::routes::files::browser_like_accept(accept) {
+        return false;
+    }
     let json_pos = accept.match_indices("application/json").find_map(|(i, m)| {
         let next = accept.as_bytes().get(i + m.len()).copied();
         (next != Some(b'+')).then_some(i)
@@ -1559,7 +1563,7 @@ async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     if name.chars().count() > 255 {
         return Err(Fallback("category validation error"));
     }
-    let base_slug = to_url_ascii(&name).ok_or(Fallback("non-ASCII or special char slug"))?;
+    let base_slug = slug_for(&name);
     let match_cnt = store::count_category_slug(e.pool, ep.id, &base_slug, None).await?;
     let slug = if match_cnt > 0 {
         format!("{base_slug}_{}", match_cnt + 1)
@@ -1611,7 +1615,7 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         return Err(Fallback("category validation error"));
     }
     let slug = if cat.slug.as_deref().unwrap_or("").is_empty() || cat.name.as_deref() != Some(&new_name) {
-        let base_slug = to_url_ascii(&new_name).ok_or(Fallback("non-ASCII or special char slug"))?;
+        let base_slug = slug_for(&new_name);
         let match_cnt = store::count_category_slug(e.pool, ep.id, &base_slug, Some(cat.id)).await?;
         if match_cnt > 0 {
             format!("{base_slug}_{}", match_cnt + 1)
@@ -1717,7 +1721,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         Some(false)
     };
     let content_yaml = parse_content(e, &ep).await?;
-    let base_slug = to_url_ascii(&name).ok_or(Fallback("non-ASCII or special char slug"))?;
+    let base_slug = slug_for(&name);
     let match_cnt = store::count_entry_slug(e.pool, cat.id, &base_slug, None).await?;
     let slug = if match_cnt > 0 {
         format!("{base_slug}_{}", match_cnt + 1)
@@ -1809,7 +1813,7 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     let slug = if entry.slug.as_deref().unwrap_or("").is_empty()
         || entry.name.as_deref() != Some(&new_name)
     {
-        let base_slug = to_url_ascii(&new_name).ok_or(Fallback("non-ASCII or special char slug"))?;
+        let base_slug = slug_for(&new_name);
         let match_cnt =
             store::count_entry_slug(e.pool, target_cat_id, &base_slug, Some(entry.id)).await?;
         if match_cnt > 0 {
@@ -1875,8 +1879,7 @@ async fn parse_content(e: &Env<'_>, ep: &EportfolioRow) -> Result<String, Fallba
             "rich_text" | "html" => {
                 // `Sanitize.clean(obj[:content] || "", CanvasSanitize::SANITIZE).strip`
                 let raw = e.nested_param(&prefix, "content").unwrap_or_default();
-                let clean = canvas_a11y::sanitize::clean_canvas(&raw)
-                    .map_err(|_| Fallback("CanvasSanitize HTML sanitization"))?;
+                let clean = crate::user_content::sanitize(&raw)?;
                 let content = clean.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0' || c == '\u{b}');
                 if !content.is_empty() {
                     use canvas_core::yaml::{RubyValue as R, encode_ruby};
@@ -2068,34 +2071,10 @@ fn yaml_to_json(y: Yaml) -> Result<Value, Fallback> {
     }
 }
 
-/// Subset of Stringex `String#to_url` for plain ASCII names (`[a-zA-Z0-9 _#-]`).
-/// Returns `None` for characters where Stringex has special transliterations,
-/// so the caller falls back to Rails.
-fn to_url_ascii(s: &str) -> Option<String> {
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'#'))
-    {
-        return None;
-    }
-    let expanded = s.replace('#', " number ");
-    let mut out = String::new();
-    let mut prev_dash = true;
-    for b in expanded.bytes() {
-        if b.is_ascii_alphanumeric() {
-            out.push((b as char).to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_end_matches('-').to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
+/// `name.to_url.presence || CanvasSlug.generate` (`infer_unique_slug`).
+fn slug_for(name: &str) -> String {
+    let slug = crate::stringex::to_url(name);
+    if slug.is_empty() { crate::routes::auth::crypto::canvas_slug(None, 4) } else { slug }
 }
 
 /// `CanvasSlug.generate_securish_uuid`: 40-char base62 random token.
@@ -2111,17 +2090,6 @@ fn generate_securish_uuid() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn to_url_matches_stringex_examples() {
-        assert_eq!(to_url_ascii("Home").as_deref(), Some("home"));
-        assert_eq!(to_url_ascii("test page name").as_deref(), Some("test-page-name"));
-        assert_eq!(to_url_ascii("page #1").as_deref(), Some("page-number-1"));
-        assert_eq!(to_url_ascii("section #1").as_deref(), Some("section-number-1"));
-        assert_eq!(to_url_ascii("Der Section").as_deref(), Some("der-section"));
-        assert_eq!(to_url_ascii(""), None);
-        assert_eq!(to_url_ascii("a & b"), None);
-    }
 
     #[test]
     fn decodes_entry_content_yaml() {

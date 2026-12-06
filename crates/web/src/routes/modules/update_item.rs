@@ -16,7 +16,6 @@ use super::{
 };
 use crate::api::params::Param;
 use crate::api::{Call, Fallback};
-use crate::routes::pages::url_for_title;
 
 const MAX_ASSET_TITLE_LEN: usize = 255;
 
@@ -520,7 +519,7 @@ pub(super) async fn plan_asset_rename(
             if front.is_some() && front == page.url {
                 return Err(Fallback("context_modules#update_item wiki_page front_page"));
             }
-            let base_url = url_for_title(&safe)
+            let base_url = Some(crate::stringex::url_for(&safe))
                 .filter(|u| !u.trim().is_empty())
                 .ok_or(Fallback("context_modules#update_item wiki_page complex url"))?;
             let permanent_links = match perm.env.site_admin_id {

@@ -696,24 +696,20 @@ pub(crate) async fn find_wiki_page(
             return Ok(db::find_page_by_explicit_id(pool, wiki_id, id).await?);
         }
     }
-    let url_form = to_url_slug(param);
+    let slug = crate::stringex::to_url(param);
     if permanent_page_links {
         if let Some(p) = db::find_page_by_lookup_slug(pool, wiki_id, param, false).await? {
             return Ok(Some(p));
         }
-        if let Some(ref slug) = url_form {
-            if slug != param {
-                if let Some(p) = db::find_page_by_lookup_slug(pool, wiki_id, slug, false).await? {
-                    return Ok(Some(p));
-                }
+        if slug != param {
+            if let Some(p) = db::find_page_by_lookup_slug(pool, wiki_id, &slug, false).await? {
+                return Ok(Some(p));
             }
         }
     }
     let mut urls = vec![param.to_string()];
-    if let Some(slug) = url_form {
-        if slug != param {
-            urls.push(slug);
-        }
+    if slug != param {
+        urls.push(slug);
     }
     if let Some(p) = db::find_page_by_urls(pool, wiki_id, &urls, false).await? {
         return Ok(Some(p));
@@ -726,89 +722,6 @@ pub(crate) async fn find_wiki_page(
         }
     }
     Ok(None)
-}
-
-/// `WikiPage.url_for(title)` for ASCII + Katakana titles we can match 100%.
-/// Returns `None` for strings where Stringex has non-trivial transliterations.
-pub(crate) fn url_for_title(title: &str) -> Option<String> {
-    if title.trim().is_empty() {
-        return Some(title.to_string());
-    }
-    let has_katakana = title.chars().any(|c| ('\u{30A0}'..='\u{30FF}').contains(&c));
-    if has_katakana {
-        // convert_misc_characters.collapse: only handle safe unicode without misc ASCII symbols
-        let has_misc = title.chars().any(|c| {
-            matches!(
-                c,
-                '&' | '@' | '$' | '%' | '#' | '+' | '=' | '?' | '/' | '\\' | '<' | '>' | '"' | '\'' | '*'
-            ) || c.is_whitespace()
-        });
-        if has_misc {
-            return None;
-        }
-        return Some(title.to_string());
-    }
-    to_url_slug(title)
-}
-
-/// Exact Stringex `String#to_url` for common ASCII strings.
-/// Returns `None` if the input contains characters with non-trivial Stringex rules.
-pub(crate) fn to_url_slug(s: &str) -> Option<String> {
-    if !s.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b' ' | b'-' | b'_' | b'!' | b'?' | b'.' | b',' | b':' | b';' | b'(' | b')' | b'#' | b'\'' | b'"'
-            )
-    }) {
-        return None;
-    }
-    // Stringex removes quotes/apostrophes before replacing punctuation with dashes,
-    // and turns `#` into ` number `.
-    let mut expanded = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '\'' | '"' => {}
-            '#' => expanded.push_str(" number "),
-            c => expanded.push(c),
-        }
-    }
-    let mut out = String::new();
-    let mut prev_dash = true;
-    for b in expanded.bytes() {
-        if b.is_ascii_alphanumeric() {
-            out.push((b as char).to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_end_matches('-').to_string();
-    Some(trimmed)
-}
-
-/// Rails ActiveSupport `String#titleize` for simple ASCII slugs (`nonexistent-url` -> `Nonexistent Url`).
-pub(crate) fn titleize_ascii(s: &str) -> Option<String> {
-    if !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b' ')) {
-        return None;
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut new_word = true;
-    for ch in s.chars() {
-        if matches!(ch, '-' | '_' | ' ') {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            new_word = true;
-        } else if new_word {
-            out.push(ch.to_ascii_uppercase());
-            new_word = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out.trim_end().to_string())
 }
 
 /// `Time.zone.parse` / ISO-8601 UTC timestamp parser.
@@ -864,22 +777,3 @@ pub(crate) fn errors_json(entries: &[(&str, &str)]) -> Value {
     json!({ "errors": Value::Object(map) })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slugs_match_stringex() {
-        assert_eq!(url_for_title("New Wiki Page!").as_deref(), Some("new-wiki-page"));
-        assert_eq!(url_for_title("Hidden Page").as_deref(), Some("hidden-page"));
-        assert_eq!(url_for_title("Front Page").as_deref(), Some("front-page"));
-        assert_eq!(url_for_title("New Wiki Front Page!").as_deref(), Some("new-wiki-front-page"));
-        assert_eq!(
-            url_for_title("グループ映画プロジェクトの概要hi").as_deref(),
-            Some("グループ映画プロジェクトの概要hi")
-        );
-        assert_eq!(url_for_title("!!!").as_deref(), Some(""));
-        assert_eq!(titleize_ascii("nonexistent-url").as_deref(), Some("Nonexistent Url"));
-        assert_eq!(titleize_ascii("front-page").as_deref(), Some("Front Page"));
-    }
-}

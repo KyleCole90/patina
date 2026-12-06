@@ -18,7 +18,7 @@ use super::json::{
 use super::{
     ContextKind, PageContext, WikiPerm, ensure_wiki, errors_json, find_wiki_page,
     is_pages_tab_enabled, iso8601, load_context, parse_iso8601_utc, tab_disabled_response,
-    titleize_ascii, unauthorized, url_for_title, value_to_bool,
+    unauthorized, value_to_bool,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::routes::courses::ruby_array;
@@ -654,8 +654,7 @@ pub(crate) async fn update(
             let init_url = url_or_id.clone();
             let init_title = init_url
                 .as_deref()
-                .map(|u| titleize_ascii(u).ok_or(Fallback("non-ascii titleize")))
-                .transpose()?;
+                .map(crate::inflector::titleize);
             let mut state = if can_publish { "unpublished" } else { "active" }.to_string();
             let mut set_fp = false;
             let mut set_as_fp = false;
@@ -1006,7 +1005,7 @@ async fn perform_save(
             errors_json(&[("title", "Title can't exceed 255 characters")]),
         )));
     }
-    let base_url = url_for_title(&final_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    let base_url = crate::stringex::url_for(&final_title);
     if base_url.trim().is_empty() {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -1096,7 +1095,7 @@ async fn perform_save(
     }
 
     // `ensure_unique_url`
-    let base_url = url_for_title(&final_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    let base_url = crate::stringex::url_for(&final_title);
     let exclude = existing.map(|p| p.id);
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, exclude)
@@ -1572,7 +1571,7 @@ pub(crate) async fn duplicate_page_rows(
     let pool = call.ctx.app.db.default_pool();
     let orig_title = page.title.as_deref().unwrap_or("");
     let copy_title = compute_copy_title(pool, wiki.id, orig_title).await?;
-    let base_url = url_for_title(&copy_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    let base_url = crate::stringex::url_for(&copy_title);
 
     // `result.assignment = assignment.duplicate(duplicate_wiki_page: false, copy_title:)`,
     // before the page is written so a fallback there leaves nothing behind
@@ -1925,7 +1924,7 @@ pub(crate) async fn revert(
     let raw = ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
     let rev_model = decode_version_yaml(raw)?;
     let rev_title = rev_model.title.as_deref().unwrap_or("");
-    let rev_url = url_for_title(rev_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    let rev_url = crate::stringex::url_for(rev_title);
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
 
     let title_changed = page.title.as_deref() != Some(rev_title);

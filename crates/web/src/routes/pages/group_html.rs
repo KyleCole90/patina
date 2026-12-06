@@ -288,12 +288,6 @@ async fn group_page_inner(
         wiki_pages: pages,
     };
     let found = super::find_wiki_page(pool, wiki.id, &raw_id, perm_links).await?;
-    if found.is_none()
-        && (raw_id.is_empty()
-            || !raw_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
-    {
-        return Err(Fallback("wiki_pages#show group missing page"));
-    }
     if found.is_none() && !edit {
         let facts = load_wiki(pool, &scope(vec![])).await?;
         let missing = super::html::MissingPage {
@@ -1156,9 +1150,9 @@ async fn new_group_page(
     now: chrono::NaiveDateTime,
 ) -> Result<canvas_db::pages_store::WikiPageRow, Fallback> {
     let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
-    let title = super::html::titleize_for_url(raw_id).ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+    let title = crate::inflector::titleize(raw_id);
     // `opts[:url] = WikiPage.url_for(opts[:title])`
-    let url = super::url_for_title(&title).ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+    let url = crate::stringex::url_for(&title);
     let wid = wiki.id;
     let can_publish = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
         .settle(fenv, |fl| {
