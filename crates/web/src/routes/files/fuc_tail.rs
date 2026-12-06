@@ -35,9 +35,6 @@ pub(super) async fn reorder(
     let Some(login) = &call.ctx.login else {
         return super::web_refuse(&call, true, "files#reorder unauthenticated");
     };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("files#reorder bearer token"));
-    }
     let me = login.user.id;
     let cid = parse_numeric_id(&raw_cid)?;
     let pool = call.ctx.app.db.default_pool();

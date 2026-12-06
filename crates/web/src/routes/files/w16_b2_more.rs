@@ -187,8 +187,7 @@ pub(super) async fn web_file_destroy(
     xhr: bool,
 ) -> Result<Response, Fallback> {
     let me = match &call.ctx.login {
-        Some(l) if matches!(l.source, crate::Source::Session) => l.user.id,
-        Some(_) => return Err(Fallback("files#destroy bearer token")),
+        Some(l) => l.user.id,
         None => return super::web_refuse(&call, wants_json, "files#destroy unauthenticated HTML"),
     };
     if call.params.boolean("replace") {
@@ -290,8 +289,7 @@ pub(super) async fn web_file_update(
     xhr: bool,
 ) -> Result<Response, Fallback> {
     let me = match &call.ctx.login {
-        Some(l) if matches!(l.source, crate::Source::Session) => l.user.id,
-        Some(_) => return Err(Fallback("files#update bearer token")),
+        Some(l) => l.user.id,
         None => return super::web_refuse(&call, wants_json, "files#update unauthenticated HTML"),
     };
     let id = parse_numeric_id(&raw_id)?;

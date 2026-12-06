@@ -38,16 +38,6 @@ pub(super) fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
-    };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
-    }
-    Ok(Some(login.user.id))
-}
-
 /// `GET /courses/:course_id/details/sis_publish` (`courses#sis_publish_status`).
 pub async fn sis_publish_status(
     State(app): State<AppState>,
@@ -122,7 +112,7 @@ async fn sis_publish_action(
     publish: Option<(axum::http::request::Parts, crate::rescue::RequestFacts)>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
@@ -244,7 +234,7 @@ async fn limit_user_action(
     wants_json: bool,
     facts: crate::rescue::RequestFacts,
 ) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let course = match find_course_full(&call, &raw_course, false).await? {

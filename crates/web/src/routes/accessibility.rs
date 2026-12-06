@@ -118,9 +118,6 @@ struct Checked<'a> {
 async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
     let ctx = &call.ctx;
     let login = ctx.login.as_ref().ok_or(Fallback("no user"))?;
-    if matches!(login.source, crate::Source::Token(_)) {
-        return Err(Fallback("token auth on a page route"));
-    }
     let me = login.user.id;
     let pool = ctx.app.db.default_pool();
     // set_locale and set_time_zone: the port writes English and UTC only

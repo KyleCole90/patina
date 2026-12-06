@@ -23,16 +23,6 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
-    };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
-    }
-    Ok(Some(login.user.id))
-}
-
 /// `RecordNotFound` after `get_context` found the course.
 fn course_nf(course_id: i64) -> Fallback {
     Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None))
@@ -83,7 +73,7 @@ async fn observer_pairing_codes_csv_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let me = require_session_user(&call)?;
+    let me = call.ctx.user_id();
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback::NOT_FOUND),
@@ -200,7 +190,7 @@ async fn unconclude_action(
     wants_json: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
@@ -289,7 +279,7 @@ pub async fn link_enrollment(
 }
 
 async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants_json: bool) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
@@ -374,7 +364,7 @@ async fn move_enrollment_action(
     xhr: bool,
     wants_json: bool,
 ) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let course = match find_course_full(&call, &raw_course, false).await? {

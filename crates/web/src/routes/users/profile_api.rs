@@ -2107,9 +2107,6 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
         let Some(login) = &call.ctx.login else {
             return Err(Fallback("profile#profile_pics unauthenticated"));
         };
-        if !matches!(login.source, crate::Source::Session) {
-            return Err(Fallback("profile#profile_pics non-session"));
-        }
         let me = login.user.id;
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {

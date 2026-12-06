@@ -17,7 +17,6 @@ use canvas_policy::load::{Scope, load};
 
 use super::Req;
 use crate::api::Fallback;
-use crate::auth::Source;
 
 pub struct Shell {
     pub user: Profile,
@@ -333,9 +332,6 @@ impl Shell {
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
-        if !matches!(login.source, Source::Session) {
-            return Err(Fallback("page with token auth"));
-        }
         // a flash is rendered by `layout::render` and swept by `serve`
         if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
             return Err(Fallback("session state"));

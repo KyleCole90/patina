@@ -366,9 +366,6 @@ async fn masquerade_action(
     let Some(login) = &call.ctx.login else {
         return Err(Fallback("non-api route unauthenticated"));
     };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
-    }
     if login.pseudonym.is_none()
         && login
             .real

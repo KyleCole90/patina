@@ -3206,11 +3206,8 @@ async fn files_web_quota(
     xhr: bool,
     wants_json: bool,
 ) -> Outcome {
-    let Some(login) = &call.ctx.login else {
+    if call.ctx.login.is_none() {
         return web_refuse(&call, wants_json, "files#quota unauthenticated");
-    };
-    if !matches!(login.source, Source::Session) {
-        return Err(Fallback("files#quota non-session"));
     }
     let rctx = match resolve_context(&call, kind, &raw_cid).await? {
         Ok(c) => c,
@@ -4734,15 +4731,6 @@ fn public_url_nf() -> Fallback {
 }
 
 async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: bool, wants_json: bool) -> Outcome {
-    if !is_api
-        && call
-            .ctx
-            .login
-            .as_ref()
-            .is_some_and(|l| !matches!(l.source, Source::Session))
-    {
-        return Err(Fallback("files#public_url non-session"));
-    }
     let id = parse_numeric_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(att) = fdb::attachment_by_id(pool, id).await? else {
@@ -5595,8 +5583,8 @@ async fn preview_checks<'a>(
     let Some(login) = &call.ctx.login else {
         return Err(Fallback("file_preview anonymous"));
     };
-    if !matches!(login.source, Source::Session) || login.pseudonym.is_none() {
-        return Err(Fallback("file_preview non-session login"));
+    if login.pseudonym.is_none() {
+        return Err(Fallback("file_preview login without a pseudonym"));
     }
     let user_id = login.user.id;
     let pool = call.ctx.app.db.default_pool();

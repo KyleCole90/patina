@@ -385,8 +385,9 @@ pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Err(Fallback("non-api route unauthenticated"));
     };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
+    // a web route's login is the session's ([`crate::ctx::Ctx::user_id`])
+    if call.ctx.api && !matches!(login.source, crate::Source::Session) {
+        return Err(Fallback("API token on a session-user action"));
     }
     if login.pseudonym.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);

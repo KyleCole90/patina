@@ -257,11 +257,6 @@ async fn entry_attachment_action(
     xhr: bool,
     headers: axum::http::HeaderMap,
 ) -> Outcome {
-    if call.ctx.login.is_some()
-        && !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::Session))
-    {
-        return Err(Fallback("eportfolio_entries#attachment non-session auth"));
-    }
     let mut e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(&raw_ep)?;
     let entry_id = e.local_id(&raw_entry)?;

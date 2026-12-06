@@ -37,16 +37,6 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
-    };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
-    }
-    Ok(Some(login.user.id))
-}
-
 /// `DELETE /dashboard/account_notifications/:id` (`users#close_notification`).
 pub async fn close_notification(
     State(app): State<AppState>,
@@ -56,7 +46,7 @@ pub async fn close_notification(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         // `AccountNotification.find(params[:id])`
@@ -126,7 +116,7 @@ pub async fn delete_user_service(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();
@@ -164,7 +154,7 @@ pub async fn create_user_service(State(app): State<AppState>, req: Request) -> R
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();
@@ -207,7 +197,7 @@ pub async fn communication_update(State(app): State<AppState>, req: Request) -> 
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();

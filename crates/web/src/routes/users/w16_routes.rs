@@ -20,7 +20,7 @@ use super::{
     Perm, decode_prefs_hash, extra_actions, param_to_bool, pref_hash_get, pref_hash_set, yaml_truthy,
 };
 use crate::AppState;
-use crate::api::{self, Call, Fallback};
+use crate::api::{self, Fallback};
 use crate::page::error_pages::ErrorAt;
 use crate::page::{self, Crumb, Page, Req, Shell, nav};
 
@@ -31,16 +31,6 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
         res.headers_mut()
             .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     }
-}
-
-fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
-    };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
-    }
-    Ok(Some(login.user.id))
 }
 
 /// `GET /profile/observees` (`profile#observees`).
@@ -83,7 +73,7 @@ pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) 
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();
@@ -115,7 +105,7 @@ pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Requ
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();
@@ -161,7 +151,7 @@ pub async fn toggle_hide_dashcard_color_overlays(
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();
@@ -185,7 +175,7 @@ pub async fn bookmark_search(State(app): State<AppState>, req: Request) -> Respo
     let xhr = crate::routes::inbox::is_xhr(&req);
     let wants_json = crate::routes::inbox::wants_json(&req);
     api::serve(app, req, move |call| async move {
-        let Some(me) = require_session_user(&call)? else {
+        let Some(me) = call.ctx.user_id() else {
             return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
         };
         let pool = call.ctx.app.db.default_pool();

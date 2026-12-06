@@ -31,16 +31,6 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
-    };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api discussion route bearer token"));
-    }
-    Ok(Some(login.user.id))
-}
-
 /// `require_context` missing: the hoisted `require_user` sends a logged-out
 /// request to login first.
 fn context_nf(me: Option<i64>) -> Fallback {
@@ -90,7 +80,7 @@ pub(crate) async fn web_entry_show(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let me = call.ctx.user_id();
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(context_nf(me)),
@@ -183,7 +173,7 @@ pub(crate) async fn web_entry_destroy(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return refuse(&call, wants_json);
     };
     let ctx = match resolve_context(&call, &ctx_param).await? {
@@ -261,7 +251,7 @@ pub(crate) async fn web_topic_destroy(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return refuse(&call, wants_json);
     };
     let ctx = match resolve_context(&call, &ctx_param).await? {
@@ -367,7 +357,7 @@ pub(crate) async fn web_entry_update(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let me = require_session_user(&call)?;
+    let me = call.ctx.user_id();
     if call.params.has("topic_id") || call.params.has("attachment") {
         return Err(Fallback("discussion_entries#update topic_id or attachment"));
     }
@@ -424,7 +414,7 @@ pub(crate) async fn web_entry_update(
 /// JSON refusals only (an HTML refusal goes to Rails with its body). A viewer the entry's `:create` policy may grant goes to
 /// Rails, which creates the entry.
 pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_json: bool, headers: axum::http::HeaderMap) -> Outcome {
-    let me = require_session_user(&call)?;
+    let me = call.ctx.user_id();
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(context_nf(me)),

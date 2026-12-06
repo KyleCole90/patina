@@ -250,8 +250,8 @@ pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, la
 
 /// `GET /courses/:course_id/sections/user_count` (`SectionsController#user_count`).
 pub async fn user_count(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
-    if call.ctx.login.is_none() || matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::Token(_))) {
-        return Err(Fallback("non-API unauthenticated/token request"));
+    if call.ctx.login.is_none() {
+        return Err(Fallback("non-API unauthenticated request"));
     }
     check_english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -862,8 +862,8 @@ pub async fn crosslist_check(
     raw_new_course: String,
     lang: Option<String>,
 ) -> Outcome {
-    if call.ctx.login.is_none() || matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::Token(_))) {
-        return Err(Fallback("non-API unauthenticated/token request"));
+    if call.ctx.login.is_none() {
+        return Err(Fallback("non-API unauthenticated request"));
     }
     check_english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {

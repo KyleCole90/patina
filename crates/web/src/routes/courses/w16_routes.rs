@@ -143,9 +143,6 @@ async fn self_unenrollment_action(
     let Some(login) = &call.ctx.login else {
         return Err(Fallback("courses#self_unenrollment unauthenticated"));
     };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("courses#self_unenrollment non-session"));
-    }
     let me = login.user.id;
     let Some(cid) = crate::api::find::course_id(&call, &raw_course).await? else {
         return Err(Fallback("courses#self_unenrollment course not found HTML"));
@@ -220,9 +217,6 @@ async fn re_send_invitations_action(
     let Some(login) = &call.ctx.login else {
         return crate::routes::files::web_refuse(&call, wants_json, "courses#re_send_invitations unauthenticated");
     };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("courses#re_send_invitations non-session"));
-    }
     let me = login.user.id;
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,

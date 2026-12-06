@@ -23,17 +23,6 @@ fn apply_cache_buster(res: &mut Response, xhr: bool) {
     }
 }
 
-/// The session's user; `None` with nobody logged in.
-fn require_session_user(call: &Call) -> Result<Option<i64>, Fallback> {
-    let Some(login) = &call.ctx.login else {
-        return Ok(None);
-    };
-    if !matches!(login.source, crate::Source::Session) {
-        return Err(Fallback("non-api route bearer token"));
-    }
-    Ok(Some(login.user.id))
-}
-
 /// `RecordNotFound` after `require_context`.
 fn in_context_nf(ctx_type: &'static str, cid: i64) -> Fallback {
     Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx_type, cid, None))
@@ -174,7 +163,7 @@ pub(super) async fn web_folder_destroy(
     wants_json: bool,
     xhr: bool,
 ) -> Result<Response, Fallback> {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return super::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let cid = parse_numeric_id(&raw_cid)?;
@@ -251,7 +240,7 @@ pub(super) async fn web_folder_create(
     wants_json: bool,
     xhr: bool,
 ) -> Result<Response, Fallback> {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return super::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let cid = parse_numeric_id(&raw_cid)?;
@@ -354,7 +343,7 @@ pub(super) async fn web_folder_update(
     wants_json: bool,
     xhr: bool,
 ) -> Result<Response, Fallback> {
-    let Some(me) = require_session_user(&call)? else {
+    let Some(me) = call.ctx.user_id() else {
         return super::web_refuse(&call, wants_json, "non-api route unauthenticated");
     };
     let cid = parse_numeric_id(&raw_cid)?;
