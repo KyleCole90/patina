@@ -20,6 +20,7 @@ pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptanc
 pub(crate) mod login_redirect;
 mod login_pages;
 mod oauth2;
+mod oidc;
 mod otp;
 mod provider_debugging;
 mod providers;
@@ -230,6 +231,9 @@ pub fn routes() -> Router<AppState> {
         .route("/login/canvas/register/teacher", ported(get(login_pages::canvas_new)))
         .route("/login/canvas.json", ported(post(login::canvas_create)))
         .route("/login/{id}", ported(get(login::login_new_with_id).post(login::saml_create)))
+        // ---- Login::OpenidConnectController#new, Login::OAuth2Controller#create ----
+        .route("/login/openid_connect/{id}", ported(get(login::oidc_new_with_id)))
+        .route("/login/oauth2/callback", ported(get(login::oauth2_callback).post(login::oauth2_callback)))
         .route(
             "/logout",
             ported(

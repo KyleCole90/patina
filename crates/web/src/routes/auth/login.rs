@@ -113,6 +113,12 @@ pub async fn login_new_with_id(
     if id == "cas" {
         return run_web(app, req, crate::routes::auth::cas::new_action).await;
     }
+    if id == "openid_connect" {
+        return run_web(app, req, |ctx, parts, params, origin| {
+            crate::routes::auth::oidc::new_action(ctx, parts, params, origin, None)
+        })
+        .await;
+    }
     if RESERVED_LOGIN_SUBROUTES.contains(&id.as_str()) {
         let (parts, body) = req.into_parts();
         return proxy::forward_parts(&app, parts, body, "external/specialized login provider").await;
@@ -138,6 +144,12 @@ pub async fn logout_destroy(State(app): State<AppState>, req: Request) -> Respon
 /// `rescue_from SAML2::InvalidMessage` does. A message that may be XML (an
 /// IdP's real response) goes to Rails.
 pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    if id == "openid_connect" {
+        return run_web(app, req, |ctx, parts, params, origin| {
+            crate::routes::auth::oidc::new_action(ctx, parts, params, origin, None)
+        })
+        .await;
+    }
     if id != "saml" {
         let (parts, body) = req.into_parts();
         return proxy::forward_parts(&app, parts, body, "POST /login/:id").await;
@@ -216,6 +228,19 @@ fn ruby_decode64(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// `GET /login/openid_connect/:id` (`Login::OpenidConnectController#new`).
+pub async fn oidc_new_with_id(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    run_web(app, req, move |ctx, parts, params, origin| {
+        crate::routes::auth::oidc::new_action(ctx, parts, params, origin, Some(id))
+    })
+    .await
+}
+
+/// `GET`/`POST /login/oauth2/callback` (`Login::OAuth2Controller#create`).
+pub async fn oauth2_callback(State(app): State<AppState>, req: Request) -> Response {
+    run_web(app, req, crate::routes::auth::oidc::callback_action).await
 }
 
 pub async fn logout_post(State(app): State<AppState>, req: Request) -> Response {
@@ -346,7 +371,15 @@ async fn login_new_action(
             .as_ref()
             .is_some_and(|s| s.unported_page_state)
     {
-        return Ok(redirect::found(&format!("{origin}/")));
+        let cookie = match ctx.app.cookie_key.as_ref() {
+            Some(key) => {
+                let now_ts = ctx.clock.now().timestamp();
+                SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after)
+                    .to_set_cookie(key, now_ts)
+            }
+            None => return Err(Fallback("no session cookie key")),
+        };
+        return cache_busted_redirect(&ctx, &format!("{origin}/"), Some(cookie));
     }
 
     if params.get("needs_cookies") == Some("1") {
@@ -367,13 +400,13 @@ async fn login_new_action(
         (SessionHash::from_headers_with_expiry(cookie_key, &parts.headers, now_ts, ctx.session_expire_after), false)
     };
 
-    // Check flash[:delegated_message]
-    if let Some(flash) = sess.get("flash")
-        && let Some(flashes) = hash_get(flash, "flashes")
-        && hash_get_str(flashes, "delegated_message").is_some()
-    {
-        return Err(Fallback("login flash delegated_message"));
-    }
+    // a loaded session (a cookie, or a login) is written back with its expiry
+    let has_session = ctx.session.is_some() || ctx.login.is_some();
+    let delegated_message = sess
+        .get("flash")
+        .and_then(|flash| hash_get(flash, "flashes"))
+        .and_then(|flashes| hash_get_str(flashes, "delegated_message"))
+        .is_some();
 
     if let Some(exp) = params.get("expected_user_id") {
         let n: i64 = api::paginate::ruby_to_i(exp);
@@ -407,6 +440,7 @@ async fn login_new_action(
             .get("authentication_provider")
             .map(str::to_string)
             .or(path_id)
+            .or_else(|| params.get("id").map(str::to_string))
     };
 
     let pool = ctx.app.db.default_pool();
@@ -414,15 +448,32 @@ async fn login_new_action(
         .await
         .map_err(crate::api::raised::db_err)?;
 
-    // Check discovery page / auth_discovery_url when no explicit provider requested
+    // `redirect_to_discovery_url` (`discovery_page_allowed?` is false, so
+    // only `auth_discovery_url` counts) without an explicit provider
     if requested_provider.is_none()
         && let Some(ref root) = root_row
+        && let Some(setting) = auth_discovery_url(root.settings.as_deref())?
     {
-        if account_setting_str(root.settings.as_deref(), "auth_discovery_url").is_some()
-            || account_setting_bool(root.settings.as_deref(), "discovery_page_active", false)
+        // a relative URL gets the request's host; a delegated message is
+        // appended as `message=`
+        let url = setting.ok_or(Fallback("login discovery redirect"))?;
+        let absolute = url.starts_with("http://") || url.starts_with("https://");
+        if !absolute || delegated_message || url.bytes().any(|b| b.is_ascii_control() || b == b' ')
         {
             return Err(Fallback("login discovery redirect"));
         }
+        let cookie = (sess_dirty || has_session).then(|| sess.to_set_cookie(cookie_key, now_ts));
+        if cookie.is_none()
+            && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+        {
+            rc.forget_session_id();
+        }
+        return cache_busted_redirect(&ctx, &url, cookie);
+    }
+
+    // `flash[:delegated_message]`: the SSO error page
+    if delegated_message {
+        return Err(Fallback("login flash delegated_message"));
     }
 
     let mut redirect_id: Option<String> = None;
@@ -477,12 +528,56 @@ async fn login_new_action(
         url.push_str(&format!("{sep}login_hint={enc}"));
     }
 
-    let mut res = redirect::found(&url);
-    if sess_dirty {
-        res.headers_mut()
-            .append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+    let cookie = (sess_dirty || has_session).then(|| sess.to_set_cookie(cookie_key, now_ts));
+    if cookie.is_none()
+        && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+    {
+        rc.forget_session_id();
     }
+    cache_busted_redirect(&ctx, &url, cookie)
+}
+
+/// A login redirect as Rails sends it: the cache buster's `no-store`, the
+/// session cookie when there is a session, and a masked `_csrf_token`.
+pub(super) fn cache_busted_redirect(ctx: &Ctx, url: &str, session_cookie: Option<axum::http::HeaderValue>) -> Outcome {
+    let mut res = redirect::found(url);
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+    if let Some(cookie) = session_cookie {
+        h.append(header::SET_COOKIE, cookie);
+    }
+    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
+    let masked: String = form_urlencoded::byte_serialize(canvas_core::csrf::mask(&ctx.csrf.token, pad).as_bytes()).collect();
+    h.append(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_str(&format!("_csrf_token={masked}; path=/"))
+            .map_err(|_| Fallback("csrf cookie"))?,
+    );
     Ok(res)
+}
+
+/// `settings[:auth_discovery_url]`: `None` when unset or nil; `Some(None)`
+/// for a value other than a plain string (Rails would still redirect).
+fn auth_discovery_url(settings: Option<&str>) -> Result<Option<Option<String>>, Fallback> {
+    let Some(raw) = settings else {
+        return Ok(None);
+    };
+    let entries = match yaml::decode(raw) {
+        Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
+        _ => return Err(Fallback("account settings YAML")),
+    };
+    for (k, v) in entries {
+        if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "auth_discovery_url") {
+            return Ok(match v {
+                Yaml::Nil => None,
+                Yaml::Str(s) => Some(Some(s)),
+                _ => Some(None),
+            });
+        }
+    }
+    Ok(None)
 }
 
 // ============================================================================
@@ -891,7 +986,9 @@ async fn canvas_create_action(
         let enc: String = form_urlencoded::byte_serialize(value.as_bytes()).collect();
         // `secure` is Authlogic's default (`session_options[:secure]` is nil),
         // and ActionDispatch writes a secure cookie only on an SSL request
-        origin.starts_with("https://").then(|| format!("pseudonym_credentials={enc}; path=/; expires={expires}; secure; httponly"))
+        origin.starts_with("https://").then(|| {
+            format!("pseudonym_credentials={enc}; path=/; expires={expires}; secure; httponly")
+        })
     } else {
         None
     };
@@ -1034,7 +1131,10 @@ async fn mfa_required_at_login(
         settings
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .and_then(|v| v.get(key).cloned())
-            .is_some_and(|v| matches!(v, Value::Bool(true)) || v.as_str().is_some_and(|s| matches!(s, "1" | "true")))
+            .is_some_and(|v| {
+                matches!(v, Value::Bool(true))
+                    || v.as_str().is_some_and(|s| matches!(s, "1" | "true"))
+            })
     };
     if flag(provider_settings.as_deref(), "skip_internal_mfa") {
         return Ok(false);
@@ -1103,7 +1203,9 @@ pub(crate) async fn check_require_acceptance_of_terms(
                 .map(|s| s == "true")
                 .unwrap_or(true);
             let acct_req = root_row
-                .map(|r| account_setting_bool(r.settings.as_deref(), "account_terms_required", true))
+                .map(|r| {
+                    account_setting_bool(r.settings.as_deref(), "account_terms_required", true)
+                })
                 .unwrap_or(true);
             (global_req && acct_req, None)
         }
@@ -1319,8 +1421,13 @@ pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts)
     // `send_broken_content!` notifies a context's admins when the referer is
     // one of its assets linking here; other referers find no record
     if let Some(referer) = header_str(&parts.headers, "referer") {
-        let path = referer.split_once("://").map_or(referer, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
-        if ["/courses/", "/groups/", "/users/", "/accounts/", "/api/"].iter().any(|p| path.starts_with(p)) {
+        let path = referer.split_once("://").map_or(referer, |(_, rest)| {
+            rest.find('/').map_or("", |i| &rest[i..])
+        });
+        if ["/courses/", "/groups/", "/users/", "/accounts/", "/api/"]
+            .iter()
+            .any(|p| path.starts_with(p))
+        {
             return Err(Fallback("404 page with a context referer"));
         }
     }
@@ -1372,8 +1479,20 @@ pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts)
     // the layout rendered the flash; `last_error_id` is nil, which
     // `session[]=` doesn't store
     sess.delete("flash");
-    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
-    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    let key = req
+        .ctx
+        .app
+        .cookie_key
+        .as_ref()
+        .ok_or(Fallback("404 page without a cookie key"))?;
+    res.headers_mut()
+        .append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    // the rescue renders on a fresh response: `no-cache`, no `Pragma`
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    res.headers_mut().remove(header::PRAGMA);
     Ok(res)
 }
 
@@ -1484,8 +1603,9 @@ pub(crate) async fn audit_login_registry(
         return None;
     };
 
-    let allow_suspension = account
-        .is_some_and(|a| account_setting_bool(a.settings.as_deref(), "allow_login_suspension", false));
+    let allow_suspension = account.is_some_and(|a| {
+        account_setting_bool(a.settings.as_deref(), "allow_login_suspension", false)
+    });
 
     let max_attempts = account
         .and_then(|a| password_policy_max_attempts(a.settings.as_deref()))

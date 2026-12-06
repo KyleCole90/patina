@@ -1623,6 +1623,26 @@ pub async fn find_active_auth_provider_by_type(
     .await
 }
 
+/// `account.authentication_providers.active.where(auth_type:, idp_entity_id:).take!`
+/// (the association's `ordered` scope: by position).
+pub async fn find_active_auth_provider_by_type_and_issuer(
+    pool: &PgPool,
+    account_id: i64,
+    auth_type: &str,
+    issuer: &str,
+) -> Result<Option<AuthProviderRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {AP_COLS} FROM public.authentication_providers
+         WHERE account_id = $1 AND auth_type = $2 AND idp_entity_id = $3 AND workflow_state <> 'deleted'
+         ORDER BY position ASC NULLS LAST, id ASC LIMIT 1"
+    ))
+    .bind(account_id)
+    .bind(auth_type)
+    .bind(issuer)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn find_auth_provider_by_id_any(
     pool: &PgPool,
     id: i64,
