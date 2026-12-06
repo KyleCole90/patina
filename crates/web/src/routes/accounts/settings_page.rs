@@ -485,7 +485,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     ];
     let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
-        return Err(Fallback("accounts#settings unauthorized"));
+        return Err(match req.ctx.login { None => Fallback::LOGIN_REQUIRED, Some(_) => Fallback("accounts#settings unauthorized") });
     }
 
     let pool = req.ctx.app.db.default_pool();

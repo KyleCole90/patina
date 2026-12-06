@@ -139,7 +139,7 @@ pub async fn web_post_member(
         match method.as_deref() {
             Some("put" | "patch") => update_inner(call, account_id, id, al, Some(headers)).await,
             Some("delete") => web_destroy_inner(call, account_id, id, al, headers).await,
-            _ => Err(Fallback("POST /accounts/:id/account_notifications/:id non-override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -308,7 +308,7 @@ async fn create_inner(
         if is_json {
             return Ok(r);
         }
-        return Err(Fallback("account_notifications#create unauth HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
@@ -324,7 +324,7 @@ async fn create_inner(
         if is_json {
             return Ok(unauthorized(&call));
         }
-        return Err(Fallback("account_notifications#create unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Account", account.id, None) }));
     }
 
     let an_map = match call.params.require("account_notification") {
@@ -467,7 +467,7 @@ async fn update_inner(
         if is_json {
             return Ok(r);
         }
-        return Err(Fallback("account_notifications#update unauth HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
@@ -483,21 +483,15 @@ async fn update_inner(
         if is_json {
             return Ok(unauthorized(&call));
         }
-        return Err(Fallback("account_notifications#update unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Account", account.id, None) }));
     }
 
     let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
-        if is_json {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        return Err(Fallback("account_notifications#update invalid id HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None)));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = edb::find_account_notification(pool, account.id, nid).await? else {
-        if is_json {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        return Err(Fallback("account_notifications#update missing HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None)));
     };
     let an_map = match call.params.require("account_notification") {
         Ok(Param::Hash(h)) => h,
@@ -669,7 +663,7 @@ async fn web_destroy_inner(
         if is_json {
             return Ok(r);
         }
-        return Err(Fallback("account_notifications#destroy unauth HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
@@ -685,20 +679,14 @@ async fn web_destroy_inner(
         if is_json {
             return Ok(unauthorized(&call));
         }
-        return Err(Fallback("account_notifications#destroy unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Account", account.id, None) }));
     }
     let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
-        if is_json {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        return Err(Fallback("account_notifications#destroy invalid id HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None)));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(mut notif) = edb::find_active_notification(pool, nid).await? else {
-        if is_json {
-            return Ok(call.error(ApiError::NotFound));
-        }
-        return Err(Fallback("account_notifications#destroy missing HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None)));
     };
     let now = call.ctx.clock.now_naive();
     edb::soft_delete_notification(pool, notif.id, notif.account_id, now).await?;

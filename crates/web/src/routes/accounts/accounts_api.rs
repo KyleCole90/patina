@@ -183,9 +183,13 @@ pub async fn sub_account_show_web(
 }
 
 async fn sub_account_show_action(call: Call, raw_account: String, raw_id: String, json: bool, lang: Option<String>) -> Outcome {
-    if call.ctx.login.is_none() || !json {
-        return Err(Fallback("sub_accounts#show login redirect or HTML error page"));
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
     }
+    if !json {
+        return Err(Fallback("sub_accounts#show HTML error page"));
+    }
+
     english(&call, lang.as_deref()).await?;
     let account = match resolve_account(&call, &raw_account).await? {
         Ok(a) => a,

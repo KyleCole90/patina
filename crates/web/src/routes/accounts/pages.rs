@@ -172,7 +172,7 @@ async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http
         .iter()
         .any(|t| t.id == page::nav::TabId::Builtin(18))
     {
-        return Err(Fallback("not authorized for admin_tools"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -321,7 +321,7 @@ async fn calendar_settings_page(mut req: Req, account_raw: String, headers: axum
         AccountShell::load(&req, &shell, account_id, &["manage_account_calendar_visibility"])
             .await?;
     if !ctx.can("manage_account_calendar_visibility") {
-        return Err(Fallback("not authorized for account_calendar_settings"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     // `add_to_visited_tabs("account_calendars")`: persist in `user_preference_values`
     // and mark `users.preferences[:visited_tabs] = :external` (matching `User#set_preference`).
@@ -752,7 +752,7 @@ async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::htt
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
-        return Err(Fallback("not authorized for sub_accounts"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     let l = shell.locale.as_str();
     let title = crate::i18n::t(l, "sub_accounts.index.titles.sub_accounts", "Sub-Accounts", &[]);
@@ -823,7 +823,7 @@ async fn avatars_page(mut req: Req, account_raw: String, headers: axum::http::He
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["allow_course_admin_actions"]).await?;
     if !ctx.can("allow_course_admin_actions") {
-        return Err(Fallback("not authorized for avatars"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -1062,7 +1062,7 @@ async fn statistics_page(mut req: Req, account_raw: String, headers: axum::http:
     let ctx = AccountShell::load(&req, &shell, account_id, &["view_statistics", "read_course_list", "read_roster"])
         .await?;
     if !ctx.can("view_statistics") {
-        return Err(Fallback("not authorized for statistics"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     let pool = req.ctx.app.db.default_pool();
     if xdb::account_has_detailed_snapshot(pool, account_id).await? {
@@ -1302,7 +1302,7 @@ async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::H
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
-        return Err(Fallback("theme_editor unauthorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account_id, None) }));
     }
     let pool = req.ctx.app.db.default_pool();
     let account = canvas_db::accounts_rows::find_account(pool, account_id)
@@ -1412,7 +1412,7 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
-        return Err(Fallback("reports_tab unauthorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     let pool = req.ctx.app.db.default_pool();
     let account = canvas_db::accounts_rows::find_account(pool, account_id)
@@ -1645,7 +1645,7 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["import_sis", "manage_sis"]).await?;
     if !ctx.can("import_sis") && !ctx.can("manage_sis") {
-        return Err(Fallback("not authorized for sis_import"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     if !ctx.account.allow_sis_import || ctx.account.root_account_id.is_some_and(|r| r != 0) {
         return Err(Fallback("sis_import redirect to settings"));
@@ -1731,7 +1731,7 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
 async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<Response, Fallback> {
     use canvas_db::sis_jobs_rows as sdb;
     let Some(login) = call.ctx.login.as_ref() else {
-        return Err(Fallback("sis_import json without a login"));
+        return Err(Fallback::LOGIN_REQUIRED);
     };
     let me = login.user.id;
     // `get_context`: `api_find(Account.active, ...)`
@@ -1751,7 +1751,7 @@ async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<
         })
         .await?;
     if !allowed {
-        return Err(Fallback("sis_import json unauthorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     if account.allow_sis_import != Some(true) || account.root_account_id != 0 {
         return Err(Fallback("sis_import json redirect to settings"));

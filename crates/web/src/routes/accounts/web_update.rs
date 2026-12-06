@@ -292,7 +292,7 @@ async fn web_update_action(
             .get("_method")
             .map(str::to_ascii_lowercase);
         if !matches!(method_override.as_deref(), Some("put" | "patch")) {
-            return Err(Fallback("POST /accounts/:id non-update _method"));
+            return Err(Fallback::method_override_or_no_route(method_override.as_deref()));
         }
     }
 
@@ -305,7 +305,7 @@ async fn web_update_action(
         if is_json {
             return Ok(call.error(ApiError::Unauthenticated));
         }
-        return Err(Fallback("accounts#update unauthenticated HTML"));
+        return Err(Fallback::LOGIN_REQUIRED);
     }
     if call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_none()) {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -384,7 +384,7 @@ async fn web_update_action(
         if is_json {
             return Ok(unauthorized(&call));
         }
-        return Err(Fallback("accounts#update unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account.id, None)));
     }
 
     let Some(Param::Hash(orig_acct_map)) = call.params.value("account") else {

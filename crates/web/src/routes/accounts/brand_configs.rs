@@ -166,9 +166,8 @@ fn variables_map() -> &'static Value {
 
 /// `BrandConfig#as_json(include_root: false)` from `row_to_json`.
 pub(super) fn config_json(raw: &str) -> Result<Value, Fallback> {
-    let Value::Object(mut row) = serde_json::from_str::<Value>(raw).map_err(|_| Fallback("brand config row"))? else {
-        return Err(Fallback("brand config row"));
-    };
+    // `row_to_json` of a table with no json columns: always a flat object
+    let mut row: Map<String, Value> = serde_json::from_str(raw).expect("row_to_json(brand_configs) is a JSON object");
     let vars = match row.get("variables").and_then(Value::as_str) {
         // `serialize :variables, type: Hash` loads nil as `{}`
         None => Value::Object(Map::new()),
@@ -262,11 +261,11 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
 
 /// The account, after `require_account_management` and (unless `destroy`)
 /// `require_account_branding`.
-async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<canvas_db::accounts_rows::AccountRow, Fallback> {
+async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<(canvas_db::accounts_rows::AccountRow, i64), Fallback> {
     // `require_user` answers before `require_account_context`
-    if call.ctx.login.is_none() {
-        return Err(Fallback("brand_configs without a login"));
-    }
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Err(Fallback::LOGIN_REQUIRED);
+    };
     let account = match resolve_account(call, raw).await? {
         Ok(a) => a,
         Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
@@ -276,20 +275,20 @@ async fn call_gate(call: &Call, raw: &str, branding: bool) -> Result<canvas_db::
     if site_admin == Some(account.id) {
         return Err(Fallback("brand_configs on site_admin"));
     }
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = login.user.id;
     let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
+        users: vec![UserId(me)],
         accounts: vec![AccountId(account.id), AccountId(account.resolved_root_account_id())],
         ..Default::default()
     };
     let mut perm = Perm::load(call, &scope).await?;
-    if !perm.ask(|p| p.grants(p.account(AccountId(account.id)), me.map(UserId), "manage_account_settings")).await? {
+    if !perm.ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings")).await? {
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account.id, None) }));
     }
     if branding {
         branding_allowed(pool, &account).await?;
     }
-    Ok(account)
+    Ok((account, me))
 }
 
 /// Ruby's `String#inspect` for the strings it leaves unescaped; `None` otherwise.
@@ -308,10 +307,10 @@ fn inspect(s: &str) -> Option<String> {
 /// row, a `Progress` and the `save_and_sync_to_s3!` job.
 async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let account = call_gate(&call, &raw, true).await?;
+    let (account, me) = call_gate(&call, &raw, true).await?;
     let pool = call.ctx.app.db.default_pool();
     no_parent_config(pool, account.id).await?;
-    let map = variables_map().as_object().ok_or(Fallback("brand variables map"))?;
+    let map = variables_map().as_object().expect("brand_variable_defaults.json is an object");
     let mut vars: Vec<(String, String)> = vec![];
     match call.params.value("brand_config").and_then(|b| b.get("variables")) {
         None | Some(Param::Null) => {}
@@ -381,7 +380,6 @@ async fn create_action(call: Call, raw: String, lang: Option<String>) -> Outcome
         // `BrandConfig.for` takes `attrs.with_indifferent_access`
         yaml::encode(&Yaml::HashWithIndifferentAccess(v.iter().map(|(k, val)| (Yaml::Str(k.clone()), Yaml::Str(val.clone()))).collect()))
     });
-    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("brand_configs without a user"))?;
     let now = call.ctx.clock.now_naive();
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     bdb::insert_config(&mut conn, &md5, yaml_vars.as_deref(), &overrides, now).await?;
@@ -429,7 +427,7 @@ enum Action {
 /// The `session[:brand_config]` actions.
 async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Action) -> Outcome {
     let lang = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let account = call_gate(&call, &raw, !matches!(action, Action::Destroy)).await?;
+    let (account, me) = call_gate(&call, &raw, !matches!(action, Action::Destroy)).await?;
     let pool = call.ctx.app.db.default_pool();
     let (mut session, before) = load_session(&call).await?;
     let old = session.delete("brand_config");
@@ -501,7 +499,6 @@ async fn session_action(call: Call, raw: String, headers: HeaderMap, action: Act
             {
                 return Err(Fallback("brand_configs unknown md5"));
             }
-            let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("brand_configs without a user"))?;
             let now = call.ctx.clock.now_naive();
             let shard = canvas_db::default_shard_id(pool).await?;
             let root_gid = shard * IDS_PER_SHARD + account.resolved_root_account_id();

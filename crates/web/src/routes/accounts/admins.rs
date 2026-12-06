@@ -97,7 +97,8 @@ pub async fn post_account_user(
         if method.as_deref() == Some("delete") {
             remove_account_user_action(call, account_id, id, lang, json_fmt).await
         } else {
-            Err(Fallback("unsupported _method on account_users member"))
+            // config/routes.rb has only `delete "account_users/:id"`
+            Err(Fallback::method_override_or_no_route(method.as_deref()))
         }
     })
     .await

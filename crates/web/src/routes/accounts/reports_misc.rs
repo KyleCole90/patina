@@ -659,7 +659,8 @@ fn account_report_json(
 ) -> Result<Map<String, Value>, Fallback> {
     // `report.attachment`: loaded by `load_report_attachments`
     let att = match r.attachment_id {
-        Some(aid) => Some((aid, atts.get(&aid).ok_or(Fallback("account_report attachment not loaded"))?)),
+        // every caller loads its rows' attachments (or none for a new report)
+        Some(aid) => atts.get(&aid).map(|v| (aid, v)),
         None => None,
     };
     let params_val = match r.parameters.as_deref() {
@@ -1129,22 +1130,12 @@ async fn remove_user_inner(
     }
     let pool = call.ctx.app.db.default_pool();
     // `api_find(User, params[:user_id])`
-    let raw = strip_json(&user_id_raw).trim();
-    let target_uid = if let Some(sis) = raw.strip_prefix("sis_user_id:") {
-        let ids = edb::user_ids_by_sis_user_id(pool, call.ctx.domain_root_account.id, sis).await?;
-        match ids.as_slice() {
-            [] => return Ok(call.error(ApiError::NotFound)),
-            [one] => *one,
-            _ => return Err(Fallback("accounts#remove_user ambiguous sis_user_id")),
-        }
-    } else {
-        let me = call.ctx.login.as_ref().map(|l| l.user.id);
-        let root = call.ctx.domain_root_account.id;
-        match crate::api::find::user_id(pool, root, me, strip_json(&user_id_raw)).await? {
-            Some(id) => id,
-            // Rails' 404 in `@context`: the page (or XHR body) outside /api
-            None => return Err(Fallback::not_found_at(ErrorAt::new("Account", account.id, None))),
-        }
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let root = call.ctx.domain_root_account.id;
+    let target_uid = match crate::api::find::user_id(pool, root, me, strip_json(&user_id_raw)).await? {
+        Some(id) => id,
+        // Rails' 404 in `@context`: the page (or XHR body) outside /api
+        None => return Err(Fallback::not_found_at(ErrorAt::new("Account", account.id, None))),
     };
     if canvas_db::users::profile(pool, target_uid).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
