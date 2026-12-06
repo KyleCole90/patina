@@ -133,22 +133,26 @@ fn xml_escape(s: &str) -> String {
 }
 
 async fn public_feed_action(call: Call, raw: String, xhr: bool) -> Outcome {
-    let Some((id_str, fmt)) = raw.rsplit_once('.') else {
-        return Err(Fallback("eportfolios#public_feed missing format"));
+    // `eportfolios/:eportfolio_id.:format`: the format is required
+    let (id_str, atom) = match crate::api::format::split(&raw)? {
+        (_, crate::api::format::Format::None) => return Err(Fallback::NO_ROUTE),
+        (id, fmt) => (id, fmt == crate::api::format::Format::Other("atom")),
     };
-    if fmt != "atom" {
-        return Err(Fallback("eportfolios#public_feed non-atom format"));
-    }
     let e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(id_str)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback::NOT_FOUND);
+        // the 404 page under a non-HTML format leaves `js_env` empty
+        return Err(if atom { Fallback::NOT_FOUND } else { Fallback("eportfolios#public_feed non-atom 404") });
     };
     let verifier_ok = call.params.get("verifier").is_some()
         && call.params.get("verifier") == ep.uuid.as_deref();
     if !ep.public.unwrap_or(false) && !verifier_ok {
         // Rails calls `authorized_action(nil, nil, :bad_permission)` -> NoMethodError/500 + ErrorReport
         return Err(Fallback("eportfolios#public_feed private unauthorized"));
+    }
+    // `respond_to { format.atom }`
+    if !atom {
+        return Err(Fallback::UNKNOWN_FORMAT);
     }
 
     let cats = store::list_categories(e.pool, ep.id).await?;
