@@ -50,8 +50,8 @@ pub async fn for_login(call: Call, raw_login_id: String, lang: Option<String>) -
         return Ok(unauthorized(&call));
     }
 
-    let oldest = parse_query_time(&call.params, "start_time")?;
-    let newest = parse_query_time(&call.params, "end_time")?;
+    let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
+    let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
     let page = match SimplePage::from_params(&call.params) {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
@@ -109,8 +109,8 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
         return Ok(unauthorized(&call));
     }
 
-    let oldest = parse_query_time(&call.params, "start_time")?;
-    let newest = parse_query_time(&call.params, "end_time")?;
+    let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
+    let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
     let page = match SimplePage::from_params(&call.params) {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
@@ -184,8 +184,8 @@ pub async fn for_user(call: Call, raw_user_id: String, lang: Option<String>) -> 
         return Ok(unauthorized(&call));
     }
 
-    let oldest = parse_query_time(&call.params, "start_time")?;
-    let newest = parse_query_time(&call.params, "end_time")?;
+    let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
+    let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
     let page = match MergedPage::from_params(&call.params) {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),

@@ -1939,8 +1939,13 @@ pub async fn deleted_index(call: Call, lang: Option<String>) -> Outcome {
         _ => None,
     };
 
-    let deleted_before = parse_optional_timestamp(call.params.get("deleted_before"))?;
-    let deleted_after = parse_optional_timestamp(call.params.get("deleted_after"))?;
+    // `where(deleted_at: ...params["deleted_before"])` casts with the column
+    // type, in UTC; a nil bound matches nothing
+    let deleted_before = match call.params.get("deleted_before") {
+        Some(s) => Some(crate::time_parse::db_cast(s)?),
+        None => None,
+    };
+    let deleted_after = call.params.get("deleted_after");
 
     let all = inbox_store::query_deleted_messages(
         pool,
@@ -3087,29 +3092,6 @@ async fn recalculate_cached_data(
         cp.visible_last_authored_at = None;
     }
     Ok(())
-}
-
-/// Parse an ISO-8601 or Ruby `Time.to_s` (`2026-11-23 15:00:00 UTC` / `2026-11-23 15:00:00 +0000`) timestamp.
-fn parse_optional_timestamp(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(Some(dt.naive_utc()));
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z") {
-        return Ok(Some(dt.naive_utc()));
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S UTC") {
-        return Ok(Some(dt));
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(Some(dt));
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(Some(dt));
-    }
-    Err(Fallback("unrecognized timestamp format in deleted_index"))
 }
 
 #[allow(dead_code)]

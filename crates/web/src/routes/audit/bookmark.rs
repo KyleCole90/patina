@@ -20,20 +20,9 @@ pub fn per_page(params: &Params) -> i64 {
         .clamp(1, MAX_PER_PAGE)
 }
 
-/// `CanvasTime.try_parse(params[name])` in UTC.
-/// Empty/missing -> `Ok(None)`. Recognized timestamp -> `Ok(Some(naive_utc))`.
-/// Anything else -> `Err(Fallback)` so Rails parses exotic formats.
-pub fn parse_query_time(params: &Params, name: &str) -> Result<Option<NaiveDateTime>, Fallback> {
-    let Some(raw) = params.get(name) else {
-        return Ok(None);
-    };
-    let s = raw.trim();
-    if s.is_empty() {
-        return Ok(None);
-    }
-    parse_utc_time(s)
-        .map(Some)
-        .ok_or(Fallback("unparsed start_time/end_time"))
+/// `CanvasTime.try_parse(params[name])` in the request's `Time.zone`.
+pub async fn parse_query_time(ctx: &crate::ctx::Ctx, params: &Params, name: &str) -> Result<Option<NaiveDateTime>, Fallback> {
+    crate::time_parse::param_try_parse(ctx, params.get(name)).await
 }
 
 /// Parses ISO-8601 / RFC3339 / Ruby `Time#to_s` / `YYYY-MM-DD` timestamps into UTC.

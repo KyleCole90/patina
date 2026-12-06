@@ -753,7 +753,8 @@ pub async fn find_messages_by_ids(
     .await
 }
 
-/// `message.conversation_message_participants.pluck(:user_id)` batched across messages.
+/// `message.conversation_message_participants.pluck(:user_id)` batched across
+/// messages. The pluck has no order: heap order, which an update moves.
 pub async fn message_participating_user_ids(
     pool: &PgPool,
     message_ids: &[i64],
@@ -765,7 +766,7 @@ pub async fn message_participating_user_ids(
         "SELECT conversation_message_id, user_id \
          FROM public.conversation_message_participants \
          WHERE conversation_message_id = ANY($1) AND user_id IS NOT NULL \
-         ORDER BY id",
+         ORDER BY ctid",
     )
     .bind(message_ids)
     .fetch_all(pool)
@@ -1152,12 +1153,15 @@ pub async fn delete_conversation_for_all(pool: &PgPool, conversation_id: i64) ->
 }
 
 /// `ConversationMessageParticipant.query_deleted(user_id, options)`.
+/// `deleted_before` is the cast param (`Some(None)`, a param that casts to
+/// nil, matches no row); `deleted_after` is bound as the raw string, which
+/// Postgres parses as Rails' quoted `?` is.
 pub async fn query_deleted_messages(
     pool: &PgPool,
     user_ids: &[i64],
     conversation_id: Option<i64>,
-    deleted_before: Option<NaiveDateTime>,
-    deleted_after: Option<NaiveDateTime>,
+    deleted_before: Option<Option<NaiveDateTime>>,
+    deleted_after: Option<&str>,
 ) -> Result<Vec<DeletedMessageRow>, Error> {
     sqlx::query_as(
         "SELECT cmp.id AS cmp_id, cmp.user_id, cmp.deleted_at, \
@@ -1170,13 +1174,14 @@ pub async fn query_deleted_messages(
          WHERE cmp.workflow_state = 'deleted' \
            AND cmp.user_id = ANY($1) \
            AND ($2::int8 IS NULL OR cm.conversation_id = $2) \
-           AND ($3::timestamp IS NULL OR cmp.deleted_at < $3) \
-           AND ($4::timestamp IS NULL OR cmp.deleted_at > $4) \
+           AND (NOT $3 OR cmp.deleted_at < $4) \
+           AND ($5::text IS NULL OR cmp.deleted_at > $5::text::timestamp) \
          ORDER BY cmp.deleted_at DESC, cmp.id DESC",
     )
     .bind(user_ids)
     .bind(conversation_id)
-    .bind(deleted_before)
+    .bind(deleted_before.is_some())
+    .bind(deleted_before.flatten())
     .bind(deleted_after)
     .fetch_all(pool)
     .await

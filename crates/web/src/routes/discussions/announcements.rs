@@ -98,13 +98,6 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
     };
 
     let available_after_raw = call.params.get("available_after");
-    let available_after_dt = match available_after_raw {
-        Some(s) if !s.is_empty() => parse_date_or_iso(s, false),
-        _ => None,
-    };
-    if available_after_raw.is_some() && available_after_dt.is_none() {
-        return Err(Fallback("announcements unparsed available_after"));
-    }
 
     // 3. api_find_all(Course, @course_ids)
     let unique_cids: Vec<i64> = course_ids
@@ -163,7 +156,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
     let active_only = call.params.boolean("active_only");
     let latest_only = call.params.boolean("latest_only");
     let effective_available_after = if available_after_raw.is_some() && !show_expired {
-        available_after_dt
+        available_after_raw
     } else {
         None
     };

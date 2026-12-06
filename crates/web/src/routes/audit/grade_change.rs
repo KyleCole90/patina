@@ -466,8 +466,8 @@ async fn render_events(
     remove_anonymous: bool,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    let oldest = parse_query_time(&call.params, "start_time")?;
-    let newest = parse_query_time(&call.params, "end_time")?;
+    let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
+    let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
     let page = match SimplePage::from_params(&call.params) {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),

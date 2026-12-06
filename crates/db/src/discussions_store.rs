@@ -939,7 +939,9 @@ pub struct AnnouncementsQuery<'a> {
     pub latest_only: bool,
     pub start_date: NaiveDateTime,
     pub end_date: NaiveDateTime,
-    pub available_after: Option<NaiveDateTime>,
+    /// `available_after(params[:available_after])`: the raw param, which
+    /// Postgres parses as it does Rails' quoted `?`.
+    pub available_after: Option<&'a str>,
     pub now: NaiveDateTime,
     pub skip_section_filtering: bool,
     pub viewer_id: i64,
@@ -969,7 +971,7 @@ pub async fn list_announcements(
     };
 
     let avail_cond = if q.available_after.is_some() {
-        "AND (dt.lock_at IS NULL OR dt.lock_at > $5)"
+        "AND (dt.lock_at IS NULL OR dt.lock_at > $5::text::timestamp)"
     } else {
         ""
     };
