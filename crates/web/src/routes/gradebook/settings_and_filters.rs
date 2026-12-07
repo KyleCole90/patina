@@ -618,11 +618,83 @@ pub async fn late_policy_create(
     .await
 }
 
-fn parse_f64_param(p: &Param) -> Option<f64> {
-    match p {
-        Param::Str(s) | Param::Num(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
+/// A `late_policy` percentage as `LatePolicy`'s validations judge it:
+/// `presence`, then `numericality: { greater_than_or_equal_to: 0,
+/// less_than_or_equal_to: 100 }` on a `numeric(5,2)` column.
+#[derive(Clone, Copy)]
+enum Pct {
+    Ok(f64),
+    /// `""`: `can't be blank`, then `is not a number`
+    Blank,
+    NotNumber,
+    Low,
+    High,
+}
+
+/// [`Pct`] for `param` (`default` when absent). Only forms whose Rails
+/// answer is certain are judged: a plain decimal with at most two places
+/// (the column's scale truncates nothing), or ASCII letters; anything else
+/// in range is taken as before, and out of range goes to Rails.
+fn late_policy_pct(param: Option<&Param>, default: f64) -> Result<Pct, Fallback> {
+    let text = match param {
+        None => return Ok(Pct::Ok(default)),
+        Some(Param::Str(s)) if s.is_empty() => return Ok(Pct::Blank),
+        Some(Param::Str(s)) if s.bytes().all(|b| b.is_ascii_alphabetic()) => return Ok(Pct::NotNumber),
+        Some(Param::Str(s) | Param::Num(s)) => s.as_str(),
+        Some(_) => return Err(Fallback("late_policy percentage param type")),
+    };
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (int, frac) = digits.split_once('.').map_or((digits, None), |(i, f)| (i, Some(f)));
+    let plain = !int.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && frac.is_none_or(|f| (1..=2).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()));
+    let value = text.trim().parse::<f64>().ok();
+    match value {
+        Some(v) if plain && v < 0.0 => Ok(Pct::Low),
+        Some(v) if plain && v > 100.0 => Ok(Pct::High),
+        Some(v) if (0.0..=100.0).contains(&v) => Ok(Pct::Ok(v)),
+        _ => Err(Fallback("late_policy percentage Rails judges")),
     }
+}
+
+/// `LatePolicy`'s validations in Rails' order (every `presence`, every
+/// `numericality`, then the interval's `presence` and `inclusion`), as
+/// `render json: late_policy.errors, status: :unprocessable_content`.
+/// `None` when they pass.
+fn late_policy_errors(pcts: [(&'static str, Pct); 3], interval: Option<&Param>) -> Result<Option<Value>, Fallback> {
+    let mut errors: Vec<api::error::RecordError> = Vec::new();
+    for (name, p) in pcts {
+        if matches!(p, Pct::Blank) {
+            errors.push((name, "can't be blank", "blank"));
+        }
+    }
+    for (name, p) in pcts {
+        match p {
+            Pct::Ok(_) => {}
+            Pct::Blank | Pct::NotNumber => errors.push((name, "is not a number", "not_a_number")),
+            Pct::Low => errors.push((name, "must be greater than or equal to 0", "greater_than_or_equal_to")),
+            Pct::High => errors.push((name, "must be less than or equal to 100", "less_than_or_equal_to")),
+        }
+    }
+    match interval {
+        None => {}
+        Some(Param::Str(s)) if s == "day" || s == "hour" => {}
+        Some(Param::Str(s)) if s.is_empty() => {
+            errors.push(("late_submission_interval", "can't be blank", "blank"));
+            errors.push(("late_submission_interval", "is not included in the list", "inclusion"));
+        }
+        Some(Param::Str(s)) if !s.chars().any(char::is_whitespace) => {
+            errors.push(("late_submission_interval", "is not included in the list", "inclusion"));
+        }
+        Some(_) => return Err(Fallback("invalid late_submission_interval")),
+    }
+    Ok((!errors.is_empty()).then(|| api::error::record_errors(&errors)))
+}
+
+/// The 422 for [`late_policy_errors`]'s messages, which `set_locale` translates.
+async fn late_policy_invalid(call: &Call, errors: Value) -> Outcome {
+    api::locale::english(&call.ctx, api::locale::Context::None).await?;
+    Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, errors))
 }
 
 async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome {
@@ -673,31 +745,19 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
         return Err(Fallback("late_policy create triggers LatePolicyApplicator"));
     }
 
-    let missing_deduction = match lp.get("missing_submission_deduction") {
-        None => 100.0,
-        Some(v) => match parse_f64_param(v) {
-            Some(f) if (0.0..=100.0).contains(&f) => f,
-            _ => return Err(Fallback("invalid missing_submission_deduction")),
-        },
-    };
-    let late_deduction = match lp.get("late_submission_deduction") {
-        None => 0.0,
-        Some(v) => match parse_f64_param(v) {
-            Some(f) if (0.0..=100.0).contains(&f) => f,
-            _ => return Err(Fallback("invalid late_submission_deduction")),
-        },
-    };
-    let min_percent = match lp.get("late_submission_minimum_percent") {
-        None => 0.0,
-        Some(v) => match parse_f64_param(v) {
-            Some(f) if (0.0..=100.0).contains(&f) => f,
-            _ => return Err(Fallback("invalid late_submission_minimum_percent")),
-        },
+    let missing = late_policy_pct(lp.get("missing_submission_deduction"), 100.0)?;
+    let late = late_policy_pct(lp.get("late_submission_deduction"), 0.0)?;
+    let min = late_policy_pct(lp.get("late_submission_minimum_percent"), 0.0)?;
+    let pcts = [("late_submission_minimum_percent", min), ("missing_submission_deduction", missing), ("late_submission_deduction", late)];
+    if let Some(errors) = late_policy_errors(pcts, lp.get("late_submission_interval"))? {
+        return late_policy_invalid(&call, errors).await;
+    }
+    let [(_, Pct::Ok(min_percent)), (_, Pct::Ok(missing_deduction)), (_, Pct::Ok(late_deduction))] = pcts else {
+        unreachable!("late_policy_errors passed every percentage")
     };
     let late_interval = match lp.get("late_submission_interval") {
-        None => "day",
-        Some(Param::Str(s)) if s == "day" || s == "hour" => s.as_str(),
-        _ => return Err(Fallback("invalid late_submission_interval")),
+        Some(Param::Str(s)) => s.as_str(),
+        _ => "day",
     };
 
     let created = db::create_late_policy(
@@ -758,31 +818,19 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
         .get("late_submission_minimum_percent_enabled")
         .map(param_to_bool)
         .unwrap_or(existing.late_submission_minimum_percent_enabled);
-    let missing_deduction = match lp.get("missing_submission_deduction") {
-        None => existing.missing_submission_deduction,
-        Some(v) => match parse_f64_param(v) {
-            Some(f) if (0.0..=100.0).contains(&f) => f,
-            _ => return Err(Fallback("invalid missing_submission_deduction")),
-        },
-    };
-    let late_deduction = match lp.get("late_submission_deduction") {
-        None => existing.late_submission_deduction,
-        Some(v) => match parse_f64_param(v) {
-            Some(f) if (0.0..=100.0).contains(&f) => f,
-            _ => return Err(Fallback("invalid late_submission_deduction")),
-        },
-    };
-    let min_percent = match lp.get("late_submission_minimum_percent") {
-        None => existing.late_submission_minimum_percent,
-        Some(v) => match parse_f64_param(v) {
-            Some(f) if (0.0..=100.0).contains(&f) => f,
-            _ => return Err(Fallback("invalid late_submission_minimum_percent")),
-        },
+    let missing = late_policy_pct(lp.get("missing_submission_deduction"), existing.missing_submission_deduction)?;
+    let late = late_policy_pct(lp.get("late_submission_deduction"), existing.late_submission_deduction)?;
+    let min = late_policy_pct(lp.get("late_submission_minimum_percent"), existing.late_submission_minimum_percent)?;
+    let pcts = [("late_submission_minimum_percent", min), ("missing_submission_deduction", missing), ("late_submission_deduction", late)];
+    if let Some(errors) = late_policy_errors(pcts, lp.get("late_submission_interval"))? {
+        return late_policy_invalid(&call, errors).await;
+    }
+    let [(_, Pct::Ok(min_percent)), (_, Pct::Ok(missing_deduction)), (_, Pct::Ok(late_deduction))] = pcts else {
+        unreachable!("late_policy_errors passed every percentage")
     };
     let late_interval = match lp.get("late_submission_interval") {
-        None => existing.late_submission_interval.as_str(),
-        Some(Param::Str(s)) if s == "day" || s == "hour" => s.as_str(),
-        _ => return Err(Fallback("invalid late_submission_interval")),
+        Some(Param::Str(s)) => s.as_str(),
+        _ => existing.late_submission_interval.as_str(),
     };
 
     let attrs_changed = late_enabled != existing.late_submission_deduction_enabled
