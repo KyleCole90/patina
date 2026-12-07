@@ -191,6 +191,35 @@ impl<'a> Policy<'a> {
         }
     }
 
+    /// The modules whose progression [`Self::item_locked_by_module`] reads for
+    /// `user` and finds missing, in tag order: Rails' `available_for?` creates
+    /// each with `find_or_create_progression` on the way.
+    pub fn item_lock_missing_progressions(
+        &self,
+        lock_facts: &ModuleLockFacts,
+        content_type: &str,
+        content_id: i64,
+        user: Option<UserId>,
+    ) -> Vec<i64> {
+        let mut out = Vec::new();
+        let tags = lock_facts.item_tags.get(&(content_type.to_string(), content_id));
+        for tag in tags.map(Vec::as_slice).unwrap_or(&[]) {
+            let Some(cm) = lock_facts.modules.get(&tag.module_id).filter(|cm| cm.workflow_state != "deleted") else {
+                break;
+            };
+            if let Ok(uid) = self.module_lock_before_progression(lock_facts, cm, user) {
+                if !lock_facts.progressions.contains_key(&(cm.id, uid)) {
+                    out.push(cm.id);
+                }
+            }
+            // `all?` stops at the first open tag
+            if self.module_locked_for(lock_facts, cm, Some(tag), user, false) == ModuleLockOutcome::Unlocked {
+                break;
+            }
+        }
+        out
+    }
+
     /// `ContentTag#locked_for?(user, opts)` -> `ContextModule#low_level_locked_for?`.
     pub fn tag_locked_by_module(
         &self,
@@ -208,17 +237,16 @@ impl<'a> Policy<'a> {
         self.module_locked_for(lock_facts, cm, Some(tag), user, deep_check_if_needed)
     }
 
-    /// `ContextModule#low_level_locked_for?(user, tag:, deep_check_if_needed:)`.
-    pub fn module_locked_for(
+    /// `available_for?` up to its `find_or_create_progression`: `Err` holds
+    /// the answer when it returns first, `Ok` the user whose progression it reads.
+    fn module_lock_before_progression(
         &self,
         lock_facts: &ModuleLockFacts,
         cm: &ModuleLockMeta,
-        tag: Option<&ModuleItemTag>,
         user: Option<UserId>,
-        deep_check_if_needed: bool,
-    ) -> ModuleLockOutcome {
+    ) -> Result<UserId, ModuleLockOutcome> {
         if self.module_read_as_admin(cm, user) {
-            return ModuleLockOutcome::Unlocked;
+            return Err(ModuleLockOutcome::Unlocked);
         }
 
         let now = self.now();
@@ -236,26 +264,44 @@ impl<'a> Policy<'a> {
             && !has_non_deleted_prereqs
             && (cm.completion_requirements.is_empty() || !cm.require_sequential_progress)
         {
-            return ModuleLockOutcome::Unlocked;
+            return Err(ModuleLockOutcome::Unlocked);
         }
 
         if !active {
-            return ModuleLockOutcome::Locked(cm.info());
+            return Err(ModuleLockOutcome::Locked(cm.info()));
         }
 
         if cm.context_type == "Course"
             && self.module_user_has_been_observer(CourseId(cm.context_id), user)
         {
-            return if to_be_unlocked {
+            return Err(if to_be_unlocked {
                 ModuleLockOutcome::Locked(cm.info())
             } else {
                 ModuleLockOutcome::Unlocked
-            };
+            });
         }
 
         let Some(uid) = user else {
-            return ModuleLockOutcome::Locked(cm.info());
+            return Err(ModuleLockOutcome::Locked(cm.info()));
         };
+        Ok(uid)
+    }
+
+    /// `ContextModule#low_level_locked_for?(user, tag:, deep_check_if_needed:)`.
+    pub fn module_locked_for(
+        &self,
+        lock_facts: &ModuleLockFacts,
+        cm: &ModuleLockMeta,
+        tag: Option<&ModuleItemTag>,
+        user: Option<UserId>,
+        deep_check_if_needed: bool,
+    ) -> ModuleLockOutcome {
+        let uid = match self.module_lock_before_progression(lock_facts, cm, user) {
+            Ok(uid) => uid,
+            Err(outcome) => return outcome,
+        };
+        let now = self.now();
+        let to_be_unlocked = cm.unlock_at.is_some_and(|u| u > now);
 
         let prog = lock_facts.progressions.get(&(cm.id, uid));
         let avail = match prog {
