@@ -1,197 +1,324 @@
-//! `Canvas::ICU.collation_key`: ICU 70's sort key bytes (root collation,
-//! numeric ordering, tertiary strength, non-ignorable), which Rails puts in
-//! name bookmarks. ICU4X builds the same key structure, and its secondary and
-//! tertiary sections match ICU 70's, but its newer CLDR data moved primary
-//! weights. So the primary section comes from ICU 70 weights captured from
-//! Rails, which covers printable ASCII; other input gets `None`.
+//! `Canvas::ICU.collation_key`: the sort key bytes ICU 70 (the Rails image's
+//! libicu) gives for Canvas's collator: root rules, numeric ordering,
+//! tertiary strength, non-ignorable, normalization off.
+//!
+//! `icu70_ces.bin` holds ICU 70's own collation elements for every assigned
+//! code point, dumped with `ucol_next` (rust/scripts/params-b/icu70). Keys
+//! are written by a port of `CollationKeys::writeSortKeyUpToQuaternary` for
+//! these settings, and numeric digit runs by `appendNumericSegmentCEs`.
+//! Unassigned and private-use code points, and a contraction starter
+//! followed by its continuation or by a combining mark, give `None`.
 
-use icu_collator::options::{AlternateHandling, CollatorOptions, Strength};
-use icu_collator::preferences::CollationNumericOrdering;
-use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-fn collator() -> &'static CollatorBorrowed<'static> {
-    static C: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
-    C.get_or_init(|| {
-        let mut prefs = CollatorPreferences::default();
-        prefs.numeric_ordering = Some(CollationNumericOrdering::True);
-        let mut o = CollatorOptions::default();
-        o.strength = Some(Strength::Tertiary);
-        o.alternate_handling = Some(AlternateHandling::NonIgnorable);
-        Collator::try_new(prefs, o).expect("compiled collation data")
+const NUMERIC_LEAD: u32 = 0x0f;
+const COMMON: u32 = 0x0500_0500;
+const NO_CE: (u32, u32) = (1, 0x0100_0100);
+const SEC_COMMON: [u8; 4] = [5, 5 + 0x20, 5 + 0x40, 0x21];
+const TER_COMMON: [u8; 4] = [5, 5 + 0x60, 5 + 0xc0, 0x61];
+
+struct Table {
+    compressible: [u32; 8],
+    // (start, n, step, first primary), sorted by start
+    runs: Vec<(u32, u32, u32, u32)>,
+    singles: HashMap<u32, Vec<(u32, u32)>>,
+    contractions: HashSet<(u32, u32)>,
+    starters: HashSet<u32>,
+    ccc: HashSet<u32>,
+    digits: HashMap<u32, u8>,
+}
+
+struct Reader(&'static [u8], usize);
+
+impl Reader {
+    fn take<const N: usize>(&mut self) -> [u8; N] {
+        let v = self.0[self.1..self.1 + N].try_into().unwrap();
+        self.1 += N;
+        v
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take())
+    }
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.take())
+    }
+}
+
+fn table() -> &'static Table {
+    static T: OnceLock<Table> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut r = Reader(include_bytes!("icu70_ces.bin"), 0);
+        assert_eq!(&r.take::<8>(), b"ICU70CE1");
+        let [nruns, nsingles, nces, npal, ncon, nccc, ndig] = [(); 7].map(|_| r.u32());
+        let compressible = [(); 8].map(|_| r.u32());
+        let runs = (0..nruns)
+            .map(|_| {
+                let (start, packed, p) = (r.u32(), r.u32(), r.u32());
+                (start, packed & 0xf_ffff, packed >> 20, p)
+            })
+            .collect();
+        let heads: Vec<u32> = (0..nsingles).map(|_| r.u32()).collect();
+        let ces: Vec<(u32, u16)> = (0..nces).map(|_| (r.u32(), r.u16())).collect();
+        let palette: Vec<u32> = (0..npal).map(|_| r.u32()).collect();
+        let contractions: HashSet<(u32, u32)> = (0..ncon).map(|_| (r.u32(), r.u32())).collect();
+        let ccc = (0..nccc).map(|_| r.u32()).collect();
+        let digits = (0..ndig).map(|_| r.u32()).map(|v| (v & 0xff_ffff, (v >> 24) as u8)).collect();
+        assert_eq!(r.1, r.0.len());
+        let mut singles = HashMap::with_capacity(heads.len());
+        let mut k = 0;
+        for head in heads {
+            let n = (head >> 24) as usize;
+            singles.insert(head & 0xff_ffff, ces[k..k + n].iter().map(|&(p, i)| (p, palette[i as usize])).collect());
+            k += n;
+        }
+        let starters = contractions.iter().map(|&(a, _)| a).collect();
+        Table { compressible, runs, singles, contractions, starters, ccc, digits }
     })
 }
 
-fn icu4x_key(s: &str) -> Vec<u8> {
-    let mut k = Vec::new();
-    let _ = collator().write_sort_key_to(s, &mut k);
-    k
+// `Collation::incThreeBytePrimaryByOffset`
+fn inc3(base: u32, compressible: bool, offset: u32) -> u32 {
+    let mut off = offset + ((base >> 8) & 0xff) - 2;
+    let mut p = ((off % 254) + 2) << 8;
+    off /= 254;
+    if compressible {
+        off += ((base >> 16) & 0xff) - 4;
+        p |= ((off % 251) + 4) << 16;
+        off /= 251;
+    } else {
+        off += ((base >> 16) & 0xff) - 2;
+        p |= ((off % 254) + 2) << 16;
+        off /= 254;
+    }
+    p | ((base & 0xff00_0000) + (off << 24))
 }
 
-// The primary section ends at the first level separator, 0x01.
-fn primary(k: &[u8]) -> &[u8] {
-    &k[..k.iter().position(|&b| b == 1).unwrap_or(k.len())]
-}
+impl Table {
+    fn compressible(&self, lead: u32) -> bool {
+        self.compressible[(lead >> 5) as usize] & (1 << (lead & 31)) != 0
+    }
 
-const NUMERIC_LEAD_ICU4X: u8 = 0x10;
-const NUMERIC_LEAD_ICU70: u8 = 0x0f;
+    fn push_char(&self, c: u32, out: &mut Vec<(u32, u32)>) -> Option<()> {
+        if (0xac00..=0xd7a3).contains(&c) {
+            let i = c - 0xac00;
+            self.push_char(0x1100 + i / 588, out)?;
+            self.push_char(0x1161 + (i % 588) / 28, out)?;
+            if i % 28 != 0 {
+                self.push_char(0x11a7 + i % 28, out)?;
+            }
+            return Some(());
+        }
+        if let Some(list) = self.singles.get(&c) {
+            out.extend_from_slice(list);
+            return Some(());
+        }
+        let k = self.runs.partition_point(|r| r.0 <= c).checked_sub(1)?;
+        let (start, n, step, p) = self.runs[k];
+        if c >= start + n {
+            return None;
+        }
+        out.push((inc3(p, self.compressible(p >> 24), step * (c - start)), COMMON));
+        Some(())
+    }
 
-/// `Canvas::ICU.collation_key(s)` as bytes, or `None` outside printable ASCII
-/// or with a digit run whose number needs more than one collation element.
-pub fn collation_key(s: &str) -> Option<Vec<u8>> {
-    let key = icu4x_key(s);
-    let mut p70 = Vec::new();
-    let mut p4x = Vec::new();
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_digit() {
-            let j = b[i..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |n| i + n);
-            let run = icu4x_key(&s[i..j]);
-            let run = primary(&run);
-            // one numeric CE (numbers below about a million): the lead
-            // byte, then up to three bytes the two versions share
-            if !(2..=4).contains(&run.len()) || run[0] != NUMERIC_LEAD_ICU4X {
+    fn elements(&self, s: &str) -> Option<Vec<(u32, u32)>> {
+        let cps: Vec<u32> = s.chars().map(u32::from).collect();
+        let mut out = Vec::with_capacity(cps.len() + 1);
+        let mut i = 0;
+        while i < cps.len() {
+            let c = cps[i];
+            if self.starters.contains(&c)
+                && cps.get(i + 1).is_some_and(|&n| self.contractions.contains(&(c, n)) || self.ccc.contains(&n))
+            {
                 return None;
             }
-            p4x.extend_from_slice(run);
-            p70.push(NUMERIC_LEAD_ICU70);
-            p70.extend_from_slice(&run[1..]);
-            i = j;
-        } else {
-            let w = ICU70_PRIMARY.iter().find(|(c, _)| *c == b[i])?.1;
-            p4x.extend_from_slice(primary(&icu4x_key(&s[i..i + 1])));
-            p70.extend_from_slice(w);
+            if self.digits.contains_key(&c) {
+                let run: Vec<u8> = cps[i..].iter().map_while(|d| self.digits.get(d).copied()).collect();
+                i += run.len();
+                numeric_ces(&run, &mut out);
+                continue;
+            }
+            self.push_char(c, &mut out)?;
             i += 1;
         }
+        Some(out)
     }
-    // ICU4X's whole-string primary must be the concatenation of its parts,
-    // so ICU 70's is too
-    if primary(&key) != p4x.as_slice() {
-        return None;
-    }
-    let primary_len = p70.len();
-    p70.extend_from_slice(&key[p4x.len()..]);
-    if s.contains('W') {
-        w_tertiary(s, &mut p70[primary_len..])?;
-    }
-    Some(p70)
 }
 
-// ICU 70 gives `W` tertiary 0xe0 where ICU4X gives 0xdc. In printable ASCII
-// only the uppercase letters have a non-common tertiary weight (0xdc), one
-// byte each, so the k-th 0xdc of the tertiary level is the k-th uppercase
-// letter.
-fn w_tertiary(s: &str, rest: &mut [u8]) -> Option<()> {
-    // `rest` is [0x01, secondary.., 0x01, tertiary..]
-    let second = rest.iter().skip(1).position(|&b| b == 1)? + 1;
-    let mut upper = s.bytes().filter(u8::is_ascii_uppercase);
-    for b in &mut rest[second + 1..] {
-        if *b == 0xdc && upper.next()? == b'W' {
-            *b = 0xe0;
+// `CollationIterator::appendNumericCEs` for one digit run
+fn numeric_ces(digits: &[u8], out: &mut Vec<(u32, u32)>) {
+    let np = NUMERIC_LEAD << 24;
+    let mut push = |p: u32| out.push((p, COMMON));
+    let mut rest = digits;
+    while !rest.is_empty() {
+        let nz = rest.iter().position(|&d| d != 0);
+        rest = match nz {
+            Some(k) => &rest[k..],
+            None => &[0],
+        };
+        let (head, tail) = rest.split_at(rest.len().min(254));
+        rest = tail;
+        if head.len() <= 7 {
+            let mut v = head.iter().fold(0u32, |v, &d| v * 10 + u32::from(d));
+            if v < 74 {
+                push(np | ((2 + v) << 16));
+                continue;
+            }
+            v -= 74;
+            if v < 40 * 254 {
+                push(np | ((76 + v / 254) << 16) | ((2 + v % 254) << 8));
+                continue;
+            }
+            v -= 40 * 254;
+            if v < 16 * 254 * 254 {
+                let mut p = np | (2 + v % 254);
+                v /= 254;
+                p |= (2 + v % 254) << 8;
+                v /= 254;
+                p |= (116 + v % 254) << 16;
+                push(p);
+                continue;
+            }
+        }
+        let mut len = head.len();
+        let pairs = len.div_ceil(2) as u32;
+        let mut p = np | ((132 - 4 + pairs) << 16);
+        while head[len - 1] == 0 && head[len - 2] == 0 {
+            len -= 2;
+        }
+        let mut it = head[..len].iter().map(|&d| u32::from(d));
+        let mut pair = if len & 1 == 1 { it.next().unwrap() } else { it.next().unwrap() * 10 + it.next().unwrap() };
+        pair = 11 + 2 * pair;
+        let mut shift = 8;
+        while let (Some(l), Some(r)) = (it.next(), it.next()) {
+            if shift == 0 {
+                push(p | pair);
+                p = np;
+                shift = 16;
+            } else {
+                p |= pair << shift;
+                shift -= 8;
+            }
+            pair = 11 + 2 * (l * 10 + r);
+        }
+        push(p | ((pair - 1) << shift));
+    }
+}
+
+fn push16(buf: &mut Vec<u8>, w: u32) {
+    buf.push((w >> 8) as u8);
+    if w & 0xff != 0 {
+        buf.push(w as u8);
+    }
+}
+
+// flush a run of common weights before weight `w`
+fn flush(buf: &mut Vec<u8>, common: &mut u32, w: u32, weights: [u8; 4]) {
+    if *common == 0 {
+        return;
+    }
+    let mut n = *common - 1;
+    while n >= u32::from(weights[3]) {
+        buf.push(weights[1]);
+        n -= u32::from(weights[3]);
+    }
+    buf.push(if w < 0x500 { weights[0] + n as u8 } else { weights[2] - n as u8 });
+    *common = 0;
+}
+
+/// `Canvas::ICU.collation_key(s)` as bytes (without the trailing NUL), or
+/// `None` for input outside the table (see the module doc).
+pub fn collation_key(s: &str) -> Option<Vec<u8>> {
+    let t = table();
+    let mut els = t.elements(s)?;
+    els.push(NO_CE);
+    let (mut out, mut secs, mut ters) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut prev, mut common_s, mut common_t) = (0u32, 0u32, 0u32);
+    for (p, lo) in els {
+        if p > 1 {
+            let lead = p >> 24;
+            let comp = t.compressible(lead);
+            if !comp || lead != prev >> 24 {
+                if prev != 0 {
+                    if p < prev {
+                        if lead > 2 {
+                            out.push(3);
+                        }
+                    } else {
+                        out.push(0xff);
+                    }
+                }
+                out.push(lead as u8);
+                prev = if comp { p } else { 0 };
+            }
+            for shift in [16, 8, 0] {
+                let b = (p >> shift) as u8;
+                if b == 0 {
+                    break;
+                }
+                out.push(b);
+            }
+        }
+        if lo == 0 {
+            continue;
+        }
+        let sec = lo >> 16;
+        if sec == 0x500 {
+            common_s += 1;
+        } else if sec != 0 {
+            flush(&mut secs, &mut common_s, sec, SEC_COMMON);
+            push16(&mut secs, sec);
+        }
+        let mut ter = lo & 0x3f3f;
+        if ter == 0x500 {
+            common_t += 1;
+        } else {
+            flush(&mut ters, &mut common_t, ter, TER_COMMON);
+            if ter > 0x500 {
+                ter += 0xc000;
+            }
+            push16(&mut ters, ter);
         }
     }
-    upper.next().is_none().then_some(())
+    // each level ends with NO_CE's separator byte, which ICU drops
+    secs.pop();
+    ters.pop();
+    out.push(1);
+    out.extend_from_slice(&secs);
+    out.push(1);
+    out.extend_from_slice(&ters);
+    Some(out)
 }
 
-// `Canvas::ICU.collation_key(c)`'s primary section for each printable ASCII
-// character but digits, from Ruby 3.4 with ICU 70.1.
-const ICU70_PRIMARY: &[(u8, &[u8])] = &[
-    (0x20, &[0x04]),
-    (0x21, &[0x07, 0x5a]),
-    (0x22, &[0x09, 0x7c]),
-    (0x23, &[0x0a, 0xaa]),
-    (0x24, &[0x0d, 0x8f]),
-    (0x25, &[0x0a, 0xac]),
-    (0x26, &[0x0a, 0xa4]),
-    (0x27, &[0x09, 0x6e]),
-    (0x28, &[0x09, 0x92]),
-    (0x29, &[0x09, 0x94]),
-    (0x2a, &[0x0a, 0x94]),
-    (0x2b, &[0x0c, 0x7a]),
-    (0x2c, &[0x06]),
-    (0x2d, &[0x05, 0x0e]),
-    (0x2e, &[0x08]),
-    (0x2f, &[0x0a, 0x9e]),
-    (0x3a, &[0x07, 0x36]),
-    (0x3b, &[0x07, 0x2a]),
-    (0x3c, &[0x0c, 0x82]),
-    (0x3d, &[0x0c, 0x84]),
-    (0x3e, &[0x0c, 0x86]),
-    (0x3f, &[0x07, 0x64]),
-    (0x40, &[0x0a, 0x92]),
-    (0x41, &[0x2a]),
-    (0x42, &[0x2c]),
-    (0x43, &[0x2e]),
-    (0x44, &[0x30]),
-    (0x45, &[0x32]),
-    (0x46, &[0x34]),
-    (0x47, &[0x36]),
-    (0x48, &[0x38]),
-    (0x49, &[0x3a]),
-    (0x4a, &[0x3c]),
-    (0x4b, &[0x3e]),
-    (0x4c, &[0x40]),
-    (0x4d, &[0x42]),
-    (0x4e, &[0x44]),
-    (0x4f, &[0x46]),
-    (0x50, &[0x48]),
-    (0x51, &[0x4a]),
-    (0x52, &[0x4c]),
-    (0x53, &[0x4e]),
-    (0x54, &[0x50]),
-    (0x55, &[0x52]),
-    (0x56, &[0x54]),
-    (0x57, &[0x56]),
-    (0x58, &[0x58]),
-    (0x59, &[0x5a]),
-    (0x5a, &[0x5c]),
-    (0x5b, &[0x09, 0x96]),
-    (0x5c, &[0x0a, 0xa0]),
-    (0x5d, &[0x09, 0x98]),
-    (0x5e, &[0x0c, 0x0a]),
-    (0x5f, &[0x05, 0x0a]),
-    (0x60, &[0x0c, 0x04]),
-    (0x61, &[0x2a]),
-    (0x62, &[0x2c]),
-    (0x63, &[0x2e]),
-    (0x64, &[0x30]),
-    (0x65, &[0x32]),
-    (0x66, &[0x34]),
-    (0x67, &[0x36]),
-    (0x68, &[0x38]),
-    (0x69, &[0x3a]),
-    (0x6a, &[0x3c]),
-    (0x6b, &[0x3e]),
-    (0x6c, &[0x40]),
-    (0x6d, &[0x42]),
-    (0x6e, &[0x44]),
-    (0x6f, &[0x46]),
-    (0x70, &[0x48]),
-    (0x71, &[0x4a]),
-    (0x72, &[0x4c]),
-    (0x73, &[0x4e]),
-    (0x74, &[0x50]),
-    (0x75, &[0x52]),
-    (0x76, &[0x54]),
-    (0x77, &[0x56]),
-    (0x78, &[0x58]),
-    (0x79, &[0x5a]),
-    (0x7a, &[0x5c]),
-    (0x7b, &[0x09, 0x9a]),
-    (0x7c, &[0x0c, 0x8a]),
-    (0x7d, &[0x09, 0x9c]),
-    (0x7e, &[0x0c, 0x8e]),
-];
+/// Whether `Canvas::ICU.collator(locale)` uses the root rules this module
+/// implements: ICU 70 has no tailoring for these Canvas locales.
+pub fn root_rules(locale: &str) -> bool {
+    let base = locale.split("-x-").next().unwrap_or(locale);
+    matches!(
+        base,
+        "en" | "en-AU" | "en-CA" | "en-GB" | "ca" | "de" | "fr" | "ga" | "ht" | "id" | "it" | "mi" | "ms" | "nl"
+            | "pt" | "pt-BR"
+    )
+}
+
+/// `Canvas::ICU.compare(a, b)` (`ucol_strcoll`), or `None` where either side
+/// has no key.
+pub fn compare(a: &str, b: &str) -> Option<Ordering> {
+    Some(collation_key(a)?.cmp(&collation_key(b)?))
+}
 
 #[cfg(test)]
 mod tests {
-    // `hex(s) hex(Canvas::ICU.collation_key(s))` from Rails, for random
-    // printable ASCII strings with digit runs
+    // `hex(s) hex(ucol_getSortKey(s))` from ICU 70.1 in the Rails image, for
+    // random strings mixing scripts, combining marks, Hangul, Han and digits
+    // (rust/scripts/params-b/icu70/corpus.py), plus the older ASCII corpus
     #[test]
     fn matches_icu70() {
         let mut checked = 0;
-        for line in include_str!("icu_collation_corpus.txt").lines() {
+        let corpora = [include_str!("icu_collation_corpus.txt"), include_str!("icu70_corpus.txt")];
+        for line in corpora.iter().flat_map(|c| c.lines()) {
             let (s, want) = line.split_once(' ').unwrap();
             let s = String::from_utf8(hex(s)).unwrap();
             if let Some(got) = super::collation_key(&s) {
@@ -199,7 +326,35 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked > 2000, "{checked}");
+        assert!(checked > 5000, "{checked}");
+    }
+
+    // ICU70_CORPUS=path runs a larger corpus in the same format
+    #[test]
+    fn matches_icu70_external() {
+        let Ok(path) = std::env::var("ICU70_CORPUS") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let (mut ok, mut none) = (0, 0);
+        for line in text.lines() {
+            let (s, want) = line.split_once(' ').unwrap();
+            let s = String::from_utf8(hex(s)).unwrap();
+            match super::collation_key(&s) {
+                Some(got) => {
+                    assert_eq!(got, hex(want), "{s:?}");
+                    ok += 1;
+                }
+                None => none += 1,
+            }
+        }
+        eprintln!("icu70 external corpus: {ok} identical, {none} refused");
+    }
+
+    #[test]
+    fn refuses_contractions_and_unassigned() {
+        assert_eq!(super::collation_key("l\u{b7}"), None);
+        assert_eq!(super::collation_key("\u{438}\u{306}"), None);
+        assert_eq!(super::collation_key("\u{e000}"), None);
+        assert!(super::collation_key("Lola \u{439}").is_some());
     }
 
     fn hex(h: &str) -> Vec<u8> {
