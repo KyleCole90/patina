@@ -501,9 +501,6 @@ pub(crate) async fn load_context(
                 return Ok(Err(call.error(ApiError::NotFound)));
             }
             crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(c.locale.as_deref(), c.account_id)).await?;
-            if c.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
-                return Err(Fallback("course time zone"));
-            }
             Ok(Ok(PageContext::Course(c)))
         }
         ContextKind::Group => {

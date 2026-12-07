@@ -397,8 +397,9 @@ async fn group_page_inner(
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let pctx = super::PageContext::Group(group_row);
+    let zone = shell.zone()?;
     let page_json = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&fenv, |fl| {
+        .settle(&fenv, |fl| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let p = canvas_policy::Policy::new(&facts, fl, now);
             super::json::build_wiki_page_json_raw(
                 Some(me.0),
@@ -414,7 +415,7 @@ async fn group_page_inner(
                 &rows,
                 opts.clone(),
             )
-        })
+        }))
         .await??;
     let latest_revision =
         if pg.id == 0 { None } else { pedb::wiki_page_max_version(pool, pg.id).await? };
@@ -842,8 +843,9 @@ async fn group_front_page_inner(
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let pctx = super::PageContext::Group(group_row);
+    let zone = shell.zone()?;
     let page_json = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&fenv, |fl| {
+        .settle(&fenv, |fl| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let p = canvas_policy::Policy::new(&facts, fl, now);
             super::json::build_wiki_page_json_raw(
                 Some(me.0),
@@ -859,7 +861,7 @@ async fn group_front_page_inner(
                 &rows,
                 opts.clone(),
             )
-        })
+        }))
         .await??;
     let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
@@ -1068,8 +1070,9 @@ async fn group_revisions_inner(
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let pctx = super::PageContext::Group(group_row);
+    let zone = shell.zone()?;
     let page_json = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&fenv, |fl| {
+        .settle(&fenv, |fl| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let p = canvas_policy::Policy::new(&facts, fl, now);
             super::json::build_wiki_page_json_raw(
                 Some(me.0),
@@ -1085,7 +1088,7 @@ async fn group_revisions_inner(
                 &rows,
                 opts.clone(),
             )
-        })
+        }))
         .await??;
     let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
     let esc = super::json::escape_url_segment(&effective_url);

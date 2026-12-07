@@ -60,8 +60,9 @@ pub(super) async fn page_assignments_json(
     let mut perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let list = perm
-        .ask(|p| {
+        .ask(|p| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let v = View {
                 p,
                 rows: &rows.base,
@@ -94,7 +95,7 @@ pub(super) async fn page_assignments_json(
                     Ok((aid, Value::Object(aj)))
                 })
                 .collect::<Result<Vec<_>, Unported>>()
-        })
+        }))
         .await?
         .map_err(Fallback::from)?;
     out.extend(list);
@@ -157,8 +158,9 @@ pub(super) async fn page_assignments_json_for_req(
     let jwt_key = jwt_encryption_key()?;
     let _ = FlagTarget::load;
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let zone = shell.zone()?;
     let list = pflags
-        .settle(&fenv, |fl| {
+        .settle(&fenv, |fl| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let p = Policy::new(&facts, fl, now);
             let v = View {
                 p: &p,
@@ -192,7 +194,7 @@ pub(super) async fn page_assignments_json_for_req(
                     Ok((aid, Value::Object(aj)))
                 })
                 .collect::<Result<Vec<_>, Unported>>()
-        })
+        }))
         .await?
         .map_err(Fallback::from)?;
     out.extend(list);

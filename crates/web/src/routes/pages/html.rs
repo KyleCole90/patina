@@ -750,15 +750,7 @@ async fn course_show_inner(
     }
 
     let page_is_locked = eval_page_locked_deep_for(&req, &fenv, &facts, pg.id, me, now).await?;
-    // the lock explanation formats its dates in `Time.zone`
-    // and an embedded assignment's JSON its own; both before any write below
     let zone = shell.zone()?;
-    if !zone.is_utc() && page_is_locked {
-        return Err(Fallback("user time zone lock explanation"));
-    }
-    if !zone.is_utc() && pg.assignment_id.is_some() {
-        return Err(Fallback("user time zone page assignment"));
-    }
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
     if editor_feature == EditorFeature::BlockEditor {
@@ -2181,8 +2173,9 @@ async fn build_html_wiki_page_json(
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let ctx_wrap = PageContext::Course(course.clone());
+    let zone = shell.zone()?;
     let mut page_json = PolicyFlags::new(&req.ctx.app.flags)
-        .settle(fenv, |fl| {
+        .settle(fenv, |fl| canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
             let p = Policy::new(facts, fl, now);
             build_wiki_page_json_raw(
                 Some(shell.user.id),
@@ -2198,7 +2191,7 @@ async fn build_html_wiki_page_json(
                 &rows,
                 opts.clone(),
             )
-        })
+        }))
         .await??;
     if let Some(aid) = pg.assignment_id {
         let asg_json =

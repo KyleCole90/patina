@@ -382,9 +382,11 @@ pub(crate) async fn index(
         master_course_data: None,
     };
 
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let items = perm
         .ask(|p| {
-            pages
+            let to_local = crate::time_parse::to_local(&zone);
+            canvas_serializers::locked_for::in_zone(to_local, || pages
                 .iter()
                 .map(|pg| {
                     let slug = pg
@@ -412,7 +414,7 @@ pub(crate) async fn index(
                         v
                     })
                 })
-                .collect::<Result<Vec<_>, Fallback>>()
+                .collect::<Result<Vec<_>, Fallback>>())
         })
         .await??;
     let mut items = items;
@@ -2718,19 +2720,22 @@ async fn render_single_page(
         rewritten_body,
         master_course_data: None,
     };
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let body = perm
         .ask(|p| {
-            build_wiki_page_json(
-                call,
-                ctx,
-                wiki,
-                page,
-                lookup_slug.as_deref(),
-                be.as_ref(),
-                p,
-                &rows,
-                opts.clone(),
-            )
+            canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
+                build_wiki_page_json(
+                    call,
+                    ctx,
+                    wiki,
+                    page,
+                    lookup_slug.as_deref(),
+                    be.as_ref(),
+                    p,
+                    &rows,
+                    opts.clone(),
+                )
+            })
         })
         .await??;
     let mut body = body;
