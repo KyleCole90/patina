@@ -27,7 +27,8 @@ use crate::routes::outcomes_rubrics::common::{
 };
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, parse_relay_or_legacy_id};
+use super::helpers::{data_response, parse_relay_or_legacy_id, root_field_error_t};
+use crate::api::find::where_id;
 use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
 
@@ -281,38 +282,52 @@ fn parse_ids(raw: Option<&Value>, ty: &str) -> Result<Vec<i64>, Fallback> {
     Ok(out)
 }
 
+/// `input[key]` (an `ID!`, already coerced) through
+/// `relay_or_legacy_id_prepare_func(ty)`: the id text, `None` for the
+/// prepare's error value, or Rails' `Invalid input` on mutation `field`.
+fn prepared(
+    req: &GqlRequest,
+    input: &Map<String, Value>,
+    key: &str,
+    ty: &str,
+    field: &str,
+) -> Result<Option<String>, Outcome> {
+    let Some(raw) = input.get(key).filter(|v| !v.is_null()).map(super::helpers::id_text) else {
+        return Err(Err(Fallback("graphql: outcome mutation without id")));
+    };
+    super::helpers::prepared_root_id(req, &raw, ty, field)
+}
+
 async fn load_ctx(
     req: &GqlRequest,
     context_type: Option<&str>,
     context_id: Option<i64>,
 ) -> Result<ContextObj, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
     match (context_type, context_id) {
-        (Some("Account"), Some(id)) => Ok(ContextObj::Account(
-            ordb::find_account(pool, id)
-                .await
-                .map_err(db_err)?
-                .ok_or(Fallback("graphql: outcome context not found"))?,
-        )),
-        (Some("Course"), Some(id)) => Ok(ContextObj::Course(
-            ordb::find_course(pool, id)
-                .await
-                .map_err(db_err)?
-                .ok_or(Fallback("graphql: outcome context not found"))?,
-        )),
+        (Some(ty @ ("Account" | "Course")), Some(id)) => {
+            find_ctx(req, ty, id).await?.ok_or(Fallback("graphql: outcome context not found"))
+        }
         _ => Err(Fallback("graphql: global outcome context")),
     }
 }
 
-/// `context.grants_right?(current_user, session, :manage_outcomes)`.
-async fn require_manage<'a>(req: &'a GqlRequest, ctx: &ContextObj) -> Result<Perm<'a>, Fallback> {
+/// `Account` or `Course` `.find_by(id:)`.
+async fn find_ctx(req: &GqlRequest, context_type: &str, id: i64) -> Result<Option<ContextObj>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    Ok(match context_type {
+        "Account" => ordb::find_account(pool, id).await.map_err(db_err)?.map(ContextObj::Account),
+        _ => ordb::find_course(pool, id).await.map_err(db_err)?.map(ContextObj::Course),
+    })
+}
+
+/// `context.grants_right?(current_user, session, :manage_outcomes)`, and
+/// the loaded permissions.
+async fn manage<'a>(req: &'a GqlRequest, ctx: &ContextObj) -> Result<(Perm<'a>, bool), Fallback> {
     let me = Some(UserId(req.user_id));
     let mut perm =
         Perm::load(&req.call, scope_for_context(ctx, me), &OutcomesRubricsScope::default()).await?;
-    if !perm.context_grants(ctx, me, "manage_outcomes").await? {
-        return Err(Fallback("graphql: outcome mutation insufficient permission"));
-    }
-    Ok(perm)
+    let can = perm.context_grants(ctx, me, "manage_outcomes").await?;
+    Ok((perm, can))
 }
 
 fn root_id(req: &GqlRequest, ctx: &ContextObj) -> i64 {
@@ -492,15 +507,29 @@ async fn update_outcome(req: &GqlRequest) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let id = parse_id(input.get("id"), "LearningOutcome")?;
-    let outcome = ordb::outcomes_by_ids(pool, &[id])
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .find(|o| o.workflow_state == "active")
-        .ok_or(Fallback("graphql: UpdateLearningOutcome not found"))?;
+    const FIELD: &str = "updateLearningOutcome";
+    let id = match prepared(req, input, "id", "LearningOutcome", FIELD) {
+        Ok(id) => id,
+        Err(out) => return out,
+    };
+    let found = match id.as_deref().and_then(where_id) {
+        Some(n) => ordb::outcomes_by_ids(pool, &[n])
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .find(|o| o.workflow_state == "active"),
+        None => None,
+    };
+    let Some(outcome) = found else {
+        // the prepare's error value interpolates as its message
+        let id = id.unwrap_or_else(|| "expected an id for LearningOutcome".into());
+        return root_field_error_t(req, FIELD, "unable to find LearningOutcome for id %{id}", &[("id", id.as_str())]).await;
+    };
     let ctx = load_ctx(req, outcome.context_type.as_deref(), outcome.context_id).await?;
-    let perm = require_manage(req, &ctx).await?;
+    let (perm, can) = manage(req, &ctx).await?;
+    if !can {
+        return root_field_error_t(req, FIELD, "insufficient permissions", &[]).await;
+    }
     if outcome.root_account_ids.as_ref().is_none_or(Vec::is_empty) {
         return Err(Fallback("graphql: UpdateLearningOutcome infer root_account_ids"));
     }
@@ -630,12 +659,23 @@ async fn update_outcome(req: &GqlRequest) -> Outcome {
 
 // ---- CreateLearningOutcome ----
 
-async fn active_group(req: &GqlRequest, id: i64) -> Result<LearningOutcomeGroupRow, Fallback> {
+/// `LearningOutcomeGroup.active.find_by(id:)` of a [`prepared`] id, or
+/// `raise GraphQL::ExecutionError, I18n.t(missing)` on mutation `field`.
+async fn active_group(
+    req: &GqlRequest,
+    id: Option<String>,
+    field: &str,
+    missing: &str,
+) -> Result<LearningOutcomeGroupRow, Outcome> {
     let pool = req.call.ctx.app.db.default_pool();
-    ordb::find_active_outcome_group_any(pool, id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: outcome group not found"))
+    let row = match id.as_deref().and_then(where_id) {
+        Some(n) => ordb::find_active_outcome_group_any(pool, n).await.map_err(|e| Err(db_err(e)))?,
+        None => None,
+    };
+    match row {
+        Some(g) => Ok(g),
+        None => Err(root_field_error_t(req, field, missing, &[]).await),
+    }
 }
 
 async fn touch_group_chain(req: &GqlRequest, group_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
@@ -649,10 +689,17 @@ async fn create_outcome(req: &GqlRequest) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let group = active_group(req, parse_id(input.get("groupId"), "LearningOutcomeGroup")?).await?;
+    const FIELD: &str = "createLearningOutcome";
+    let group = match prepared(req, input, "groupId", "LearningOutcomeGroup", FIELD) {
+        Ok(id) => match active_group(req, id, FIELD, "group not found").await {
+            Ok(g) => g,
+            Err(out) => return out,
+        },
+        Err(out) => return out,
+    };
     let ctx = load_ctx(req, group.context_type.as_deref(), group.context_id).await?;
     let ri = ratings_input(input)?;
-    let perm = require_manage(req, &ctx).await?;
+    let (perm, can) = manage(req, &ctx).await?;
     if ri.any_key {
         // `ratings_attrs(input, outcome_group)`: the group's root account.
         let groot = group
@@ -661,6 +708,10 @@ async fn create_outcome(req: &GqlRequest) -> Outcome {
         if perm.account_feature_enabled(groot, "account_level_mastery_scales").await? {
             return Err(Fallback("graphql: CreateLearningOutcome ratings with mastery scales"));
         }
+    }
+    // `check_permission` runs after `attrs` (the ratings check above)
+    if !can {
+        return root_field_error_t(req, FIELD, "insufficient permission", &[]).await;
     }
     let root = root_id(req, &ctx);
     let alms = perm.account_feature_enabled(root, "account_level_mastery_scales").await?;
@@ -752,9 +803,18 @@ async fn create_group(req: &GqlRequest) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let parent = active_group(req, parse_id(input.get("id"), "LearningOutcomeGroup")?).await?;
+    const FIELD: &str = "createLearningOutcomeGroup";
+    let parent = match prepared(req, input, "id", "LearningOutcomeGroup", FIELD) {
+        Ok(id) => match active_group(req, id, FIELD, "Group not found").await {
+            Ok(g) => g,
+            Err(out) => return out,
+        },
+        Err(out) => return out,
+    };
     let ctx = load_ctx(req, parent.context_type.as_deref(), parent.context_id).await?;
-    require_manage(req, &ctx).await?;
+    if !manage(req, &ctx).await?.1 {
+        return root_field_error_t(req, FIELD, "Insufficient permissions", &[]).await;
+    }
     // `title: String!`
     let Some(title) = input.get("title").and_then(Value::as_str).map(str::to_string) else {
         return super::variables::required_variable(req, "input");
@@ -810,10 +870,20 @@ async fn move_links(req: &GqlRequest) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let group = active_group(req, parse_id(input.get("groupId"), "LearningOutcomeGroup")?).await?;
-    let ctx = load_ctx(req, group.context_type.as_deref(), group.context_id).await?;
-    require_manage(req, &ctx).await?;
+    const FIELD: &str = "moveOutcomeLinks";
+    // both arguments' prepares run before `resolve`
     let ids = parse_ids(input.get("outcomeLinkIds"), "ContentTag")?;
+    let group = match prepared(req, input, "groupId", "LearningOutcomeGroup", FIELD) {
+        Ok(id) => match active_group(req, id, FIELD, "Group not found").await {
+            Ok(g) => g,
+            Err(out) => return out,
+        },
+        Err(out) => return out,
+    };
+    let ctx = load_ctx(req, group.context_type.as_deref(), group.context_id).await?;
+    if !manage(req, &ctx).await?.1 {
+        return root_field_error_t(req, FIELD, "Insufficient permission", &[]).await;
+    }
     let links = wdb::active_links(pool, &ids, ctx.context_pair()).await.map_err(db_err)?;
     let errors: Vec<(i64, String)> = ids
         .iter()
@@ -1002,22 +1072,50 @@ async fn set_friendly(req: &GqlRequest) -> Outcome {
     };
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let context_type = match input.get("contextType") {
-        Some(Value::String(s)) if s == "Account" || s == "Course" => s.clone(),
-        _ => return Err(Fallback("graphql: SetFriendlyDescription context type")),
+    const FIELD: &str = "setFriendlyDescription";
+    let outcome_text = match prepared(req, input, "outcomeId", "LearningOutcome", FIELD) {
+        Ok(t) => t,
+        Err(out) => return out,
     };
-    let context_id = match input.get("contextId") {
-        Some(Value::String(s)) => s.parse::<i64>().ok(),
-        Some(Value::Number(n)) => n.as_i64(),
-        _ => None,
+    // `contextType: String!` and `contextId: ID!`, already coerced
+    let (Some(context_type), Some(raw_context_id)) = (
+        input.get("contextType").and_then(Value::as_str).map(str::to_string),
+        input.get("contextId").filter(|v| !v.is_null()).map(super::helpers::id_text),
+    ) else {
+        return required_variable(req, "input");
+    };
+    if context_type != "Account" && context_type != "Course" {
+        return root_field_error_t(req, FIELD, "Invalid context type", &[]).await;
     }
-    .ok_or(Fallback("graphql: SetFriendlyDescription context id"))?;
-    let ctx = load_ctx(req, Some(&context_type), Some(context_id)).await?;
-    let outcome_id = parse_id(input.get("outcomeId"), "LearningOutcome")?;
-    if !wdb::active_outcome_exists(pool, outcome_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: SetFriendlyDescription outcome not found"));
+    let found = match where_id(&raw_context_id) {
+        Some(n) => find_ctx(req, &context_type, n).await?,
+        None => None,
+    };
+    let Some(ctx) = found else {
+        return root_field_error_t(
+            req,
+            FIELD,
+            "No such context for %{context_type}#%{context_id}",
+            &[("context_type", context_type.as_str()), ("context_id", raw_context_id.as_str())],
+        )
+        .await;
+    };
+    let context_id = context_pair(&ctx).1;
+    let mut outcome_id = None;
+    if let Some(n) = outcome_text.as_deref().and_then(where_id) {
+        if wdb::active_outcome_exists(pool, n).await.map_err(db_err)? {
+            outcome_id = Some(n);
+        }
     }
-    require_manage(req, &ctx).await?;
+    let Some(outcome_id) = outcome_id else {
+        // the prepare's error value interpolates as its message
+        let id = outcome_text.unwrap_or_else(|| "expected an id for LearningOutcome".into());
+        return root_field_error_t(req, FIELD, "No such outcome for id %{id}", &[("id", id.as_str())]).await;
+    };
+    // `verify_authorized_action!`: a literal, not translated
+    if !manage(req, &ctx).await?.1 {
+        return super::helpers::root_field_error(req, FIELD, "not found");
+    }
     let assoc = match &ctx {
         ContextObj::Account(a) => ordb::account_chain_ids(pool, a.id).await,
         ContextObj::Course(c) => ordb::course_associated_account_ids(pool, c.id).await,
@@ -1029,7 +1127,17 @@ async fn set_friendly(req: &GqlRequest) -> Outcome {
         .map_err(db_err)?
         .is_none()
     {
-        return Err(Fallback("graphql: SetFriendlyDescription outcome not available"));
+        return root_field_error_t(
+            req,
+            FIELD,
+            "Outcome %{outcome_id} is not available in context %{context_type}#%{context_id}",
+            &[
+                ("outcome_id", outcome_id.to_string().as_str()),
+                ("context_id", context_id.to_string().as_str()),
+                ("context_type", context_type.as_str()),
+            ],
+        )
+        .await;
     }
     let description = match input.get("description") {
         Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
@@ -1073,25 +1181,14 @@ async fn set_friendly(req: &GqlRequest) -> Outcome {
 
 // ---- ImportOutcomes ----
 
-fn context_arg(input: &Map<String, Value>, ty: &str, id: &str) -> Result<Option<(String, i64)>, Fallback> {
-    let t = match input.get(ty) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.is_empty() => None,
-        // a `String`, already coerced
-        v => v.and_then(Value::as_str).map(str::to_string),
-    };
-    let i = match input.get(id) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.is_empty() => None,
-        Some(Value::String(s)) => Some(s.parse::<i64>().map_err(|_| Fallback("graphql: ImportOutcomes context id"))?),
-        // an `ID`, already coerced: an integer
-        Some(v) => v.as_i64(),
-    };
-    match (t, i) {
-        (None, None) => Ok(None),
-        (Some(t), Some(i)) if t == "Account" || t == "Course" => Ok(Some((t, i))),
-        _ => Err(Fallback("graphql: ImportOutcomes context validation")),
-    }
+/// `input[key].presence`: a value that isn't nil or blank (Ruby's
+/// `String#blank?` is whitespace only), as text.
+fn present(input: &Map<String, Value>, key: &str) -> Option<String> {
+    input
+        .get(key)
+        .filter(|v| !v.is_null())
+        .map(super::helpers::id_text)
+        .filter(|s| !s.chars().all(char::is_whitespace))
 }
 
 /// `Mutations::ImportOutcomes` for the `outcomeId` + target context path:
@@ -1107,31 +1204,84 @@ async fn import_outcomes(req: &GqlRequest) -> Outcome {
             return Err(Fallback("graphql: ImportOutcomes group import"));
         }
     }
-    let source = context_arg(input, "sourceContextType", "sourceContextId")?;
-    if let Some((t, i)) = &source {
-        load_ctx(req, Some(t), Some(*i)).await?;
-    }
-    let (tt, ti) = context_arg(input, "targetContextType", "targetContextId")?
-        .ok_or(Fallback("graphql: ImportOutcomes missing target"))?;
-    let ctx = load_ctx(req, Some(&tt), Some(ti)).await?;
-    require_manage(req, &ctx).await?;
-    let outcome_id = match input.get("outcomeId") {
-        Some(Value::String(s)) if !s.is_empty() => parse_relay_or_legacy_id(s, "LearningOutcome")
-            .map_err(|_| Fallback("graphql: ImportOutcomes bad id"))?,
-        _ => return Err(Fallback("graphql: ImportOutcomes missing outcomeId")),
+    const FIELD: &str = "importOutcomes";
+    let outcome_text = match input.get("outcomeId") {
+        None | Some(Value::Null) => None,
+        Some(_) => match prepared(req, input, "outcomeId", "LearningOutcome", FIELD) {
+            Ok(Some(t)) => Some(t),
+            Ok(None) => return Err(Fallback("graphql: ImportOutcomes outcomeId of another type")),
+            Err(out) => return out,
+        },
     };
-    let assoc = match &ctx {
-        ContextObj::Account(a) => ordb::account_chain_ids(pool, a.id).await,
-        ContextObj::Course(c) => ordb::course_associated_account_ids(pool, c.id).await,
-        ContextObj::Global => Ok(vec![]),
+    let source = match (present(input, "sourceContextType"), present(input, "sourceContextId")) {
+        (None, None) => None,
+        (Some(t), Some(i)) if t == "Account" || t == "Course" => {
+            let found = match where_id(&i) {
+                Some(n) => find_ctx(req, &t, n).await?,
+                None => None,
+            };
+            let Some(c) = found else {
+                return root_field_error_t(req, FIELD, "no such source context", &[]).await;
+            };
+            Some((t, context_pair(&c).1))
+        }
+        // `validation_error`s
+        _ => return Err(Fallback("graphql: ImportOutcomes context validation")),
+    };
+    let missing = match (present(input, "targetContextType"), present(input, "targetContextId")) {
+        (Some(t), Some(i)) => Ok((t, i)),
+        (None, None) => Err("You must provide targetGroupId or targetContextId and targetContextType"),
+        (None, Some(_)) => Err("targetContextType required if targetContextId provided"),
+        (Some(_), None) => Err("targetContextId required if targetContextType provided"),
+    };
+    let (tt, raw_ti) = match missing {
+        Ok(pair) => pair,
+        Err(message) => return root_field_error_t(req, FIELD, message, &[]).await,
+    };
+    if tt != "Account" && tt != "Course" {
+        return root_field_error_t(req, FIELD, "Invalid targetContextType", &[]).await;
     }
-    .map_err(db_err)?;
-    if ordb::available_outcome_for_context(pool, outcome_id, ctx.context_pair(), &assoc)
-        .await
-        .map_err(db_err)?
-        .is_none()
-    {
-        return Err(Fallback("graphql: ImportOutcomes outcome not available"));
+    let found = match where_id(&raw_ti) {
+        Some(n) => find_ctx(req, &tt, n).await?,
+        None => None,
+    };
+    let Some(ctx) = found else {
+        return root_field_error_t(req, FIELD, "no such target context", &[]).await;
+    };
+    let ti = context_pair(&ctx).1;
+    // `verify_authorized_action!`: a literal, not translated
+    if !manage(req, &ctx).await?.1 {
+        return super::helpers::root_field_error(req, FIELD, "not found");
+    }
+    let Some(outcome_text) = outcome_text else {
+        return Err(Fallback("graphql: ImportOutcomes missing outcomeId"));
+    };
+    // `target_context.available_outcome(outcome_id, allow_global: true)`
+    let mut available = false;
+    if let Some(n) = where_id(&outcome_text) {
+        let assoc = match &ctx {
+            ContextObj::Account(a) => ordb::account_chain_ids(pool, a.id).await,
+            ContextObj::Course(c) => ordb::course_associated_account_ids(pool, c.id).await,
+            ContextObj::Global => Ok(vec![]),
+        }
+        .map_err(db_err)?;
+        if ordb::available_outcome_for_context(pool, n, ctx.context_pair(), &assoc)
+            .await
+            .map_err(db_err)?
+            .is_some()
+        {
+            available = true;
+        }
+    }
+    if !available {
+        let ti = ti.to_string();
+        return root_field_error_t(
+            req,
+            FIELD,
+            "Outcome %{outcome_id} is not available in context %{context_type}#%{context_id}",
+            &[("outcome_id", outcome_text.as_str()), ("context_id", ti.as_str()), ("context_type", tt.as_str())],
+        )
+        .await;
     }
     let target_group = ordb::find_root_outcome_group(pool, ctx.context_pair())
         .await
@@ -1148,7 +1298,8 @@ async fn import_outcomes(req: &GqlRequest) -> Outcome {
     let args = vec![
         source.as_ref().map_or(RubyValue::Nil, |(t, i)| ar(t, *i)),
         RubyValue::Nil,
-        RubyValue::Str(outcome_id.to_string()),
+        // the prepared text (`"012"` stays as given)
+        RubyValue::Str(outcome_text.clone()),
         ar("LearningOutcomeGroup", target_group.id),
     ];
     let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
