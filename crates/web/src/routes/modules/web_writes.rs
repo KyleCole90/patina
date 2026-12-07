@@ -592,21 +592,6 @@ fn is_default_module_param(key: &str, v: &Param) -> bool {
     }
 }
 
-/// ActiveRecord's boolean cast for a column write: `""`/nil is nil,
-/// the false strings are false, anything else true.
-fn ar_bool(v: &Param) -> Result<Option<bool>, Fallback> {
-    match v {
-        Param::Null => Ok(None),
-        Param::Bool(b) => Ok(Some(*b)),
-        Param::Str(s) | Param::Num(s) => Ok(match s.as_str() {
-            "" => None,
-            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
-            _ => Some(true),
-        }),
-        _ => Err(Fallback("context_modules#update non-scalar boolean")),
-    }
-}
-
 /// Ruby `String#to_f` for the plain decimals the module tray sends.
 fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
     let s = v.text().ok_or(Fallback("context_modules#update min_score shape"))?;
@@ -690,7 +675,10 @@ pub(crate) async fn update_module_action(
     };
     let require_seq = match p("require_sequential_progress") {
         None => cm.require_sequential_progress,
-        Some(v) => ar_bool(v)?,
+        Some(v) => match v {
+            Param::List(_) | Param::Hash(_) => return Err(Fallback("context_modules#update non-scalar boolean")),
+            v => v.ar_bool(),
+        },
     };
     let completion_events: Option<String> = match p("publish_final_grade") {
         None => cm.completion_events.clone(),

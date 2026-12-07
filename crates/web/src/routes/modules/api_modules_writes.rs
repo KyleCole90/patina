@@ -43,19 +43,6 @@ fn value_to_bool(v: &Param) -> bool {
     }
 }
 
-fn ar_bool(v: &Param) -> Result<Option<bool>, Fallback> {
-    match v {
-        Param::Null => Ok(None),
-        Param::Bool(b) => Ok(Some(*b)),
-        Param::Str(s) | Param::Num(s) => Ok(match s.as_str() {
-            "" => None,
-            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
-            _ => Some(true),
-        }),
-        _ => Err(Fallback("context_modules_api non-scalar boolean")),
-    }
-}
-
 /// `unlock_at=` with a param: the attribute cast in `Time.zone`.
 async fn parse_unlock_at(call: &Call, v: &Param) -> Result<Option<NaiveDateTime>, Fallback> {
     match v {
@@ -150,7 +137,10 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
     };
     let req_seq = match m.get("require_sequential_progress") {
         None => None,
-        Some(v) => ar_bool(v)?,
+        Some(v) => match v {
+            Param::List(_) | Param::Hash(_) => return Err(Fallback("context_modules_api non-scalar boolean")),
+            v => v.ar_bool(),
+        },
     };
     let pub_final = m.get("publish_final_grade").is_some_and(value_to_bool);
     let comp_events = pub_final.then_some("publish_final_grade");
@@ -323,7 +313,10 @@ pub(super) async fn update_action(
     };
     let require_seq = match m.get("require_sequential_progress") {
         None => cm.require_sequential_progress,
-        Some(v) => ar_bool(v)?,
+        Some(v) => match v {
+            Param::List(_) | Param::Hash(_) => return Err(Fallback("context_modules_api non-scalar boolean")),
+            v => v.ar_bool(),
+        },
     };
     let completion_events = match m.get("publish_final_grade") {
         None => cm.completion_events.clone(),

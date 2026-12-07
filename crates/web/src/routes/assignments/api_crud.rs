@@ -516,15 +516,6 @@ struct ToolTagInput {
     content_id: Option<i64>,
 }
 
-fn ar_boolean(p: &Param) -> Option<bool> {
-    match p {
-        Param::Bool(b) => Some(*b),
-        Param::Null => None,
-        Param::Str(s) if s.is_empty() => None,
-        _ => Some(!matches!(p.text(), Some("0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"))),
-    }
-}
-
 /// `CanvasHttp.validate_url` leaves the value as is: http(s), a host, nothing
 /// `URI.parse` rejects or strips.
 fn plain_tool_url(u: &str) -> bool {
@@ -550,7 +541,7 @@ fn parse_tool_tag(v: &Param) -> Result<Option<ToolTagInput>, Fallback> {
     for (k, v) in map {
         match k.as_str() {
             "url" => url = v.text().map(str::to_string),
-            "new_tab" => new_tab = Some(ar_boolean(v)),
+            "new_tab" => new_tab = Some(v.ar_bool()),
             "content_type" => match v.text() {
                 None | Some("") => {}
                 Some("ContextExternalTool" | "context_external_tool") => cet = true,

@@ -83,16 +83,6 @@ fn parse_timestamp(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback>
     }
 }
 
-/// `ActiveRecord::Type::Boolean.new.cast`
-fn ar_bool(p: Option<&Param>) -> Option<bool> {
-    match p? {
-        Param::Null => None,
-        Param::Bool(b) => Some(*b),
-        Param::Str(s) if s.is_empty() => None,
-        p => Some(!matches!(p.text(), Some("0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"))),
-    }
-}
-
 /// The extension hash `scores_params` keeps (`EXTENSION_PARAMS`), as JSON.
 fn extension(call: &ServiceCall) -> Result<Option<Map<String, Value>>, Fallback> {
     let Some(p) = call.params.value(AGS_EXT_SUBMISSION) else {
@@ -306,7 +296,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if submission_type == "online_upload" {
         return Ok(bad(StatusCode::UNPROCESSABLE_ENTITY, "Content items must be provided with submission type 'online_upload'"));
     }
-    let new_flag = ar_bool(ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[new_submission]"))));
+    let new_flag = ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[new_submission]"))).and_then(Param::ar_bool);
     let new_submission = new_flag != Some(false) && submission_type != "none";
     let is_assignment_li = rows::first_line_item_id(pool, li.assignment_id).await? == Some(li.id);
     // `verify_attempts_for_online_upload`: `find_or_create_submission`
@@ -319,7 +309,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             return Err(Fallback("AGS scores allowed attempts"));
         }
     }
-    let ext_flag = |k: &str| ar_bool(ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[{k}]"))));
+    let ext_flag = |k: &str| ext.as_ref().and_then(|_| call.params.value(&format!("{AGS_EXT_SUBMISSION}[{k}]"))).and_then(Param::ar_bool);
     let preserve = ext_flag("preserve_score") == Some(true);
     let prioritize = ext_flag("prioritize_non_tool_grade") == Some(true);
     let comment = match call.params.value("comment") {

@@ -95,19 +95,6 @@ fn value_to_bool(v: &Param) -> bool {
     }
 }
 
-fn ar_bool_opt(v: &Param) -> Result<Option<bool>, Fallback> {
-    match v {
-        Param::Null => Ok(None),
-        Param::Bool(b) => Ok(Some(*b)),
-        Param::Str(s) | Param::Num(s) => Ok(match s.as_str() {
-            "" => None,
-            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
-            _ => Some(true),
-        }),
-        _ => Err(Fallback("module_items_api non-scalar boolean")),
-    }
-}
-
 fn param_blank(v: &Param) -> bool {
     match v {
         Param::Null | Param::Bool(false) => true,
@@ -403,7 +390,10 @@ pub(super) async fn create_action(
             };
             let nt = match item.get("new_tab") {
                 None => None,
-                Some(v) => ar_bool_opt(v)?,
+                Some(v) => match v {
+            Param::List(_) | Param::Hash(_) => return Err(Fallback("module_items_api non-scalar boolean")),
+            v => v.ar_bool(),
+        },
             };
             (u, nt)
         } else {
