@@ -652,6 +652,7 @@ async fn external_tool_show_html_action(
             &format!("context_external_tool_{}", tool.id),
             "external_tools",
             "external_tools",
+            Some(tool.name.as_str()),
             req.ctx.clock.now_naive(),
         )
         .await;
@@ -913,14 +914,14 @@ async fn resource_selection_action(
         .app
         .encryption_keys.current();
     let global_course_id = shard * IDS_PER_SHARD + course.id;
-    let link_code = match course.lti_context_id.clone() {
-        Some(id) => id,
-        None => {
-            let computed = hmac_sha1_hex(&format!("course_{global_course_id}"), key);
-            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
-            computed
-        }
-    };
+    // `opaque_identifier_for(@context)` saves a missing id. Rails gets there
+    // after `assignment_from_assignment_id`, whose refusals Rust hands to
+    // Rails below, so the save waits until nothing can fall back.
+    let unsaved_link_code = course.lti_context_id.is_none();
+    let link_code = course
+        .lti_context_id
+        .clone()
+        .unwrap_or_else(|| hmac_sha1_hex(&format!("course_{global_course_id}"), key));
 
     // `assignment_from_assignment_id`: `api_find(@context.assignments.active, ...)`,
     // then `UnauthorizedError` unless the user can read it.
@@ -1051,6 +1052,9 @@ async fn resource_selection_action(
         effective_url.clone()
     };
 
+    if unsaved_link_code {
+        db::set_course_lti_context_id(pool, course.id, &link_code, req.ctx.clock.now_naive()).await?;
+    }
     if let Some(ref login) = req.ctx.login {
         let _ = db::log_asset_user_access(
             pool,
@@ -1060,6 +1064,7 @@ async fn resource_selection_action(
             &format!("context_external_tool_{}", tool.id),
             "external_tools",
             "external_tools",
+            Some(tool.name.as_str()),
             req.ctx.clock.now_naive(),
         )
         .await;
@@ -1180,6 +1185,7 @@ async fn lti13_resource_selection(
             &format!("context_external_tool_{}", tool.id),
             "external_tools",
             "external_tools",
+            Some(tool.name.as_str()),
             req.ctx.clock.now_naive(),
         )
         .await;
@@ -2814,6 +2820,7 @@ async fn sessionless_launch_page(
             &format!("context_external_tool_{}", tool.id),
             "external_tools",
             "external_tools",
+            Some(tool.name.as_str()),
             req.ctx.clock.now_naive(),
         )
         .await;

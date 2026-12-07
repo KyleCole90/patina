@@ -315,6 +315,7 @@ async fn log_analytics_page_view(
         &asset_code,
         "external_tools",
         "external_tools",
+        Some(tool.name.as_str()),
         now,
     )
     .await?;

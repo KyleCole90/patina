@@ -1691,17 +1691,23 @@ pub async fn log_asset_user_access(
     asset_code: &str,
     asset_group_code: &str,
     asset_category: &str,
+    display_name: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let pool = pool.clone();
     let asset_code = asset_code.to_owned();
     let asset_group_code = asset_group_code.to_owned();
     let asset_category = asset_category.to_owned();
+    let display_name = display_name.map(str::to_owned);
     crate::asset_access::after_answer(async move {
         let pool = &pool;
         let asset_code = asset_code.as_str();
         let asset_group_code = asset_group_code.as_str();
         let asset_category = asset_category.as_str();
+        let display_name = display_name.as_deref();
+        // `AssetUserAccess#log`'s `membership_type ||=` from `@context_membership`
+        let membership_type =
+            crate::calendar_web_rows::context_membership_type(pool, "Course", course_id, user_id).await?;
         let existing: Option<(i64,)> = sqlx::query_as(
             "SELECT id FROM public.asset_user_accesses
              WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2
@@ -1716,11 +1722,15 @@ pub async fn log_asset_user_access(
         if let Some((id,)) = existing {
             sqlx::query(
                 "UPDATE public.asset_user_accesses
-                 SET view_score = COALESCE(view_score, 0) + 1, updated_at = $2, last_access = $2
+                 SET view_score = COALESCE(view_score, 0) + 1, updated_at = $2, last_access = $2,
+                     action_level = COALESCE(action_level, 'view'),
+                     membership_type = COALESCE(membership_type, $3), display_name = $4
                  WHERE id = $1",
             )
             .bind(id)
             .bind(now)
+            .bind(membership_type.as_deref())
+            .bind(display_name)
             .execute(pool)
             .await?;
             crate::asset_access::record(id, false);
@@ -1729,8 +1739,8 @@ pub async fn log_asset_user_access(
                 "INSERT INTO public.asset_user_accesses
                  (user_id, context_type, context_id, root_account_id, asset_code,
                   asset_group_code, asset_category, view_score, participate_score,
-                  last_access, created_at, updated_at)
-                 VALUES ($1, 'Course', $2, $3, $4, $5, $6, 1, 0, $7, $7, $7) RETURNING id",
+                  last_access, created_at, updated_at, action_level, membership_type, display_name)
+                 VALUES ($1, 'Course', $2, $3, $4, $5, $6, 1, NULL, $7, $7, $7, 'view', $8, $9) RETURNING id",
             )
             .bind(user_id)
             .bind(course_id)
@@ -1739,6 +1749,8 @@ pub async fn log_asset_user_access(
             .bind(asset_group_code)
             .bind(asset_category)
             .bind(now)
+            .bind(membership_type.as_deref())
+            .bind(display_name)
             .fetch_one(pool)
             .await
             .map(|id| crate::asset_access::record(id, false))?;
