@@ -75,6 +75,12 @@ pub fn yaml_as_json(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, F
     v.as_json().map_err(|_| Fallback(YAML_FALLBACK))
 }
 
+/// `value.as_json` where `render json:` encodes the loaded value: Canvas's
+/// `JsonTimeInUTC` prints a `TimeWithZone` in UTC.
+pub fn yaml_json_utc(v: &canvas_core::yaml::Value) -> Result<serde_json::Value, Fallback> {
+    v.as_json_utc().map_err(|_| Fallback(YAML_FALLBACK))
+}
+
 /// `key.to_s` for a loaded hash key (`stringify_keys`, `Hash#as_json`).
 pub fn yaml_key(k: &canvas_core::yaml::Value) -> Result<String, Fallback> {
     k.key_to_s().map_err(|_| Fallback(YAML_FALLBACK))

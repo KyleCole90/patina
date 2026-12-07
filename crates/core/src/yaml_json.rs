@@ -13,8 +13,17 @@ use crate::yaml::{self, Date, Time, Value};
 pub struct Unmodeled(pub &'static str);
 
 impl Value {
-    /// `value.as_json` in Rails.
+    /// `value.as_json` in Rails, a `TimeWithZone` in the zone it was stored with.
     pub fn as_json(&self) -> Result<Json, Unmodeled> {
+        self.to_json(Zone::Stored)
+    }
+
+    /// `value.as_json` with Canvas's `JsonTimeInUTC`: a `TimeWithZone` in UTC.
+    pub fn as_json_utc(&self) -> Result<Json, Unmodeled> {
+        self.to_json(Zone::Utc)
+    }
+
+    fn to_json(&self, zone: Zone) -> Result<Json, Unmodeled> {
         Ok(match self {
             Value::Nil => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
@@ -29,12 +38,12 @@ impl Value {
             Value::Time(t) => Json::String(xmlschema(t, "Z")),
             Value::DateTime(t) => Json::String(xmlschema(t, "+00:00")),
             Value::Array(items) => {
-                Json::Array(items.iter().map(Value::as_json).collect::<Result<_, _>>()?)
+                Json::Array(items.iter().map(|v| v.to_json(zone)).collect::<Result<_, _>>()?)
             }
             Value::Hash(entries) | Value::HashWithIndifferentAccess(entries) => {
-                hash(entries)?
+                hash(entries, zone)?
             }
-            Value::Object { class, ivars } => object(class, ivars)?,
+            Value::Object { class, ivars } => object(class, ivars, zone)?,
         })
     }
 
@@ -83,10 +92,17 @@ fn xmlschema(t: &Time, utc: &str) -> String {
     format!("{base}{sign}{:02}:{:02}", off / 3600, off % 3600 / 60)
 }
 
-fn hash(entries: &[(Value, Value)]) -> Result<Json, Unmodeled> {
+/// Where a `TimeWithZone` prints.
+#[derive(Clone, Copy)]
+enum Zone {
+    Stored,
+    Utc,
+}
+
+fn hash(entries: &[(Value, Value)], zone: Zone) -> Result<Json, Unmodeled> {
     let mut map = Map::new();
     for (k, v) in entries {
-        map.insert(k.key_to_s()?, v.as_json()?);
+        map.insert(k.key_to_s()?, v.to_json(zone)?);
     }
     Ok(Json::Object(map))
 }
@@ -95,7 +111,7 @@ fn ivar<'a>(ivars: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
     ivars.iter().find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v))
 }
 
-fn object(class: &str, ivars: &[(Value, Value)]) -> Result<Json, Unmodeled> {
+fn object(class: &str, ivars: &[(Value, Value)], zone: Zone) -> Result<Json, Unmodeled> {
     match class {
         "ActiveSupport::TimeWithZone" => {
             let (Some(Value::Time(utc)), Some(Value::Time(local))) =
@@ -103,6 +119,9 @@ fn object(class: &str, ivars: &[(Value, Value)]) -> Result<Json, Unmodeled> {
             else {
                 return Err(Unmodeled("TimeWithZone"));
             };
+            if let Zone::Utc = zone {
+                return Ok(Json::String(xmlschema(utc, "Z")));
+            }
             let offset = seconds(local) - seconds(utc);
             let t = Time {
                 utc: false,
@@ -116,16 +135,16 @@ fn object(class: &str, ivars: &[(Value, Value)]) -> Result<Json, Unmodeled> {
             _ => Err(Unmodeled("TimeZone")),
         },
         "URI::HTTP" | "URI::HTTPS" => uri(class, ivars).map(Json::String),
-        "OpenStruct" | "OpenObject" => hash(ivars),
+        "OpenStruct" | "OpenObject" => hash(ivars, zone),
         "Set" => match ivar(ivars, "hash") {
             Some(Value::Hash(members)) => Ok(Json::Array(
-                members.iter().map(|(k, _)| k.as_json()).collect::<Result<_, _>>()?,
+                members.iter().map(|(k, _)| k.to_json(zone)).collect::<Result<_, _>>()?,
             )),
             _ => Err(Unmodeled("Set")),
         },
         _ => {
             // Object#as_json: instance_values
-            hash(ivars)
+            hash(ivars, zone)
         }
     }
 }
