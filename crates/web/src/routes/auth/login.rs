@@ -170,7 +170,7 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
         if b64.len() > 65536 {
             return Err(Fallback("saml create large message"));
         }
-        let xml = ruby_decode64(b64);
+        let xml = canvas_core::security::ruby_decode64(b64);
         // strict `Nokogiri::XML` fails on a document that can't start with `<`
         // (allowing whitespace or a byte order mark first)
         if xml.first().is_none_or(|b| matches!(b, b'<' | b' ' | b'\t' | b'\n' | b'\r' | 0xEF | 0xFE | 0xFF)) {
@@ -199,32 +199,6 @@ pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, re
         Ok(res)
     })
     .await
-}
-
-/// Ruby's `Base64.decode64` (`unpack1("m")`): skips characters outside the
-/// alphabet, stops at `=`, and drops a trailing partial byte.
-fn ruby_decode64(s: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    out
 }
 
 /// `GET /login/openid_connect/:id` (`Login::OpenidConnectController#new`).

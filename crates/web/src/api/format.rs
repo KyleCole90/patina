@@ -9,6 +9,7 @@
 //! [`api_id`]).
 
 use axum::extract::Request;
+use axum::http::HeaderMap;
 use axum::response::Response;
 
 use super::Fallback;
@@ -168,4 +169,28 @@ mod tests {
             assert_eq!(api_segment(bad).unwrap_err().0, Fallback::NO_ROUTE.0, "{bad}");
         }
     }
+}
+
+/// `BROWSER_LIKE_ACCEPTS = /,\s*\*\/\*|\*\/\*\s*,/`: `*/*` beside
+/// another type.
+pub fn browser_like_accept(accept: &str) -> bool {
+    let b = accept.as_bytes();
+    accept.match_indices("*/*").any(|(i, _)| {
+        let before = b[..i].iter().rev().find(|c| !c.is_ascii_whitespace());
+        let after = b[i + 3..].iter().find(|c| !c.is_ascii_whitespace());
+        before == Some(&b',') || after == Some(&b',')
+    })
+}
+
+/// The `Accept` Rails negotiates a format with (`MimeNegotiation#formats`,
+/// `valid_accept_header`): an XHR's, or one that isn't browser-like. A
+/// browser's `Accept` is ignored, so the format comes from the path's
+/// extension, else HTML.
+pub fn negotiated_accept(headers: &HeaderMap) -> Option<&str> {
+    let accept = headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok())?;
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    (xhr || !browser_like_accept(accept)).then_some(accept)
 }

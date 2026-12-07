@@ -87,6 +87,18 @@ impl Fallback {
     /// like [`Fallback::NOT_FOUND`].
     pub const UNKNOWN_FORMAT: Fallback = Fallback("ActionController::UnknownFormat");
 
+    /// `params.require` on a missing or blank param
+    /// (`ActionController::ParameterMissing`) before any write: no
+    /// `ErrorReport`, and Rails' 400 page, rendered like
+    /// [`Fallback::UNKNOWN_FORMAT`] (`render_xhr_exception` for an XHR).
+    pub const PARAMETER_MISSING: Fallback = Fallback("ActionController::ParameterMissing");
+
+    /// [`Fallback::PARAMETER_MISSING`] in `at`'s context.
+    pub fn parameter_missing_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
+        crate::after_write::note_error_at(at);
+        Fallback::PARAMETER_MISSING
+    }
+
     /// [`Fallback::UNKNOWN_FORMAT`] in `at`'s context.
     pub fn unknown_format_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
         crate::after_write::note_error_at(at);

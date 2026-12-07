@@ -124,6 +124,61 @@ pub fn invalid_page() -> super::ApiError {
     )
 }
 
+/// `JSONToken.decode(token)`, or `None` where it raises (Rails rescues that
+/// into no bookmark). `{"_binary": ..}` objects stay as they are.
+pub fn json_token_decode(token: &str) -> Option<serde_json::Value> {
+    let b64 = token.replace('-', "+").replace('_', "/");
+    let bytes = canvas_core::security::ruby_decode64(&b64);
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// `JSONToken.encode(value)` for a value without binary strings: Rails'
+/// JSON, then URL-safe base64 without padding.
+pub fn json_token_encode(value: &serde_json::Value) -> String {
+    use base64::Engine as _;
+    let json = super::json::escape_html_entities(&value.to_string());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+}
+
+/// `Api.paginate`'s `Link` header for a bookmarked collection: `current`
+/// (the page token, `first` on the first page), `next` while there are more
+/// rows, `first`, and `last` = current when there is no next page.
+/// `current` and `next` are `bookmark:..` page tokens.
+pub fn bookmark_link_header(
+    params: &Params,
+    base_url: &str,
+    per_page: i64,
+    current: Option<&str>,
+    next: Option<&str>,
+) -> String {
+    let current = current.unwrap_or("first");
+    let mut base = format!("{base_url}?");
+    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    // `LINK_PRIORITY`: next, last, prev, current, first
+    let rels = [("next", next), ("last", next.is_none().then_some(current)), ("current", Some(current)), ("first", Some("first"))];
+    let mut kept = Vec::new();
+    let mut size = 0;
+    for (rel, tok) in rels {
+        let Some(tok) = tok else { continue };
+        let link = format!("{base}page={tok}&per_page={per_page}");
+        if size + link.len() > 6 * 1024 {
+            break;
+        }
+        size += link.len();
+        kept.push((rel, link));
+    }
+    ["current", "next", "prev", "first", "last"]
+        .iter()
+        .filter_map(|r| kept.iter().find(|(k, _)| k == r))
+        .map(|(r, l)| format!("<{l}>; rel=\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// `String#to_i`: leading digits after optional whitespace and sign, else 0.
 /// Saturates where Ruby would grow a Bignum.
 pub fn ruby_to_i(s: &str) -> i64 {

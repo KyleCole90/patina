@@ -6375,11 +6375,7 @@ async fn image_jpg_not_found(state: axum::extract::State<AppState>, mut req: axu
     super::chrome::routing_not_found_route(state, req).await
 }
 
-/// `BROWSER_LIKE_ACCEPTS = /,\s*\*\/\*|\*\/\*\s*,/`.
-pub(crate) fn browser_like_accept(accept: &str) -> bool {
-    let compact: String = accept.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains(",*/*") || compact.contains("*/*,")
-}
+pub(crate) use crate::api::format::browser_like_accept;
 
 // ---- Wave 16 Batch 2 thin wrappers (files & folders web routes) ----
 async fn web_course_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {

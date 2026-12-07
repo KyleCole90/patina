@@ -169,7 +169,7 @@ pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body) -> Response
     let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
         return crate::after_write::respond(app, &parts, body).await;
     };
-    if raise.in_context {
+    if raise.in_context && !is_xhr(&parts.headers) {
         // the page carries the context's `js_env`, which this one lacks
         return crate::proxy::forward_parts(app, parts, body, "500 page in a context").await;
     }
@@ -285,6 +285,11 @@ async fn raised_page(
 /// `shared/errors/500_message` with its `_error_form` partial (category 500),
 /// as `render_rescue_action` renders it for any status but 404.
 async fn page_error_content(req: &crate::page::Req, shell: &crate::page::Shell) -> Result<String, Fallback> {
+    error_message_content(req, shell, false).await
+}
+
+/// `shared/errors/400_message` (`bad_request`) or `500_message`.
+async fn error_message_content(req: &crate::page::Req, shell: &crate::page::Shell, bad_request: bool) -> Result<String, Fallback> {
     let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
     let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
     let email = match req.ctx.login.as_ref() {
@@ -296,7 +301,7 @@ async fn page_error_content(req: &crate::page::Req, shell: &crate::page::Shell) 
   <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
   <h1>Page Error</h1>
   <p>Something broke unexpectedly.
-  <br>If you have a moment, <a href="#" class="submit_error_link">click here to tell us what happened</a>.</p>
+  {}<br>If you have a moment, <a href="#" class="submit_error_link">click here to tell us what happened</a>.</p>
   <div class="ic-Error-form">
     
 {}
@@ -304,7 +309,8 @@ async fn page_error_content(req: &crate::page::Req, shell: &crate::page::Shell) 
   </div>
 </div>
 "##,
-        error_form("500", &url, roles.as_deref(), email.as_deref())
+        if bad_request { "  " } else { "" },
+        error_form(if bad_request { "400" } else { "500" }, &url, roles.as_deref(), email.as_deref())
     ))
 }
 
@@ -514,6 +520,18 @@ pub async fn render_not_acceptable(
     headers: &axum::http::HeaderMap,
     nf: NotFound<'_>,
 ) -> Result<Response, Fallback> {
+    render_unreported(req, shell, headers, nf, StatusCode::NOT_ACCEPTABLE).await
+}
+
+/// [`render_not_acceptable`] for `status`: 406 renders `500_message`, 400
+/// (`ActionController::ParameterMissing`) `400_message`.
+async fn render_unreported(
+    req: &mut crate::page::Req,
+    shell: Option<&crate::page::Shell>,
+    headers: &axum::http::HeaderMap,
+    nf: NotFound<'_>,
+    status: StatusCode,
+) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     not_acceptable_unported(req, headers, shell)?;
     let html = html_request(req, headers);
@@ -524,9 +542,10 @@ pub async fn render_not_acceptable(
         None => SessionHash::default(),
     };
     let mut res = if is_xhr(headers) {
+        let line = format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default());
         crate::api::Encoding::default().render(
-            StatusCode::NOT_ACCEPTABLE,
-            serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "406 Not Acceptable" }),
+            status,
+            serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": line }),
         )
     } else {
         req.html_format = true;
@@ -548,7 +567,7 @@ pub async fn render_not_acceptable(
             js_bundles: vec!["error_form"],
             active_tab: nf.active_tab,
             env: nf.env,
-            content: page_error_content(req, shell).await?,
+            content: error_message_content(req, shell, status == StatusCode::BAD_REQUEST).await?,
             ..Default::default()
         };
         if let Some(layout) = nf.layout {
@@ -571,7 +590,7 @@ pub async fn render_not_acceptable(
         p.crumb_ids.clear();
         p.context_crumbs = 0;
         let mut res = crate::page::render(req, shell, p).await?;
-        *res.status_mut() = StatusCode::NOT_ACCEPTABLE;
+        *res.status_mut() = status;
         let h = res.headers_mut();
         // the rescue renders outside the action's caching headers
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -758,6 +777,19 @@ async fn render_not_acceptable_at(
     render_not_acceptable(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
 }
 
+/// The 400 page (`ActionController::ParameterMissing`) in `at`'s context.
+async fn render_bad_request_at(
+    req: &mut crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    req.html_format = html_request(req, headers);
+    let shell = load_shell(req).await?;
+    let layout = context_layout(req, &shell, headers, at).await?;
+    let nf = NotFound { layout, active_tab: at.tab, ..NotFound::default() };
+    render_unreported(req, Some(&shell), headers, nf, StatusCode::BAD_REQUEST).await
+}
+
 async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallback> {
     match req.ctx.login {
         Some(_) => crate::page::Shell::load(req).await,
@@ -803,6 +835,7 @@ pub(crate) fn rescued(why: &str) -> Option<&'static str> {
         Fallback::NO_ROUTE.0,
         Fallback::UNKNOWN_FORMAT.0,
         Fallback::NOT_FOUND_MESSAGE.0,
+        Fallback::PARAMETER_MISSING.0,
     ]
         .into_iter()
         .find(|s| *s == why)
@@ -831,13 +864,18 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
         return crate::routes::chrome::routing_not_found_route(axum::extract::State(app.clone()), req).await;
     }
-    if why == Fallback::UNKNOWN_FORMAT.0 {
+    if why == Fallback::UNKNOWN_FORMAT.0 || why == Fallback::PARAMETER_MISSING.0 {
+        let bad_request = why == Fallback::PARAMETER_MISSING.0;
         if api {
-            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API UnknownFormat").await;
+            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API UnknownFormat or ParameterMissing").await;
         }
         let headers = parts.headers.clone();
         return crate::page::serve_error_page(app.clone(), parts, bytes, move |mut req| async move {
-            render_not_acceptable_at(&mut req, &headers, at).await
+            if bad_request {
+                render_bad_request_at(&mut req, &headers, at).await
+            } else {
+                render_not_acceptable_at(&mut req, &headers, at).await
+            }
         })
         .await;
     }

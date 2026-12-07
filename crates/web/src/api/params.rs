@@ -39,6 +39,23 @@ impl Param {
         }
     }
 
+    /// `ActiveModel::Type::Boolean#cast`: nil and `""` are nil, the
+    /// `FALSE_VALUES` (`false`, `0`, `"0"`, `"f"`, `"F"`, `"false"`,
+    /// `"FALSE"`, `"off"`, `"OFF"`) false, anything else, a list or hash
+    /// included, true. A JSON `0.0` is true (`FALSE_VALUES` is a Set).
+    pub fn ar_bool(&self) -> Option<bool> {
+        match self {
+            Param::Null => None,
+            Param::Bool(b) => Some(*b),
+            Param::Str(s) | Param::Num(s) => match s.as_str() {
+                "" => None,
+                "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
+                _ => Some(true),
+            },
+            Param::List(_) | Param::Hash(_) => Some(true),
+        }
+    }
+
     /// `value.blank?`: nil, a whitespace-only string, an empty list or hash
     /// (`false.blank?` is true, but `require` lets `false` through).
     pub fn blank(&self) -> bool {
