@@ -5085,8 +5085,11 @@ pub async fn insert_course_version(conn: &mut PgConnection, course_id: i64, yaml
     .await?;
     let next = max.unwrap_or(0) + 1;
     sqlx::query(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at)
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'Course', $2, $3, $4)",
+        table = crate::assignment_versions::versions_table(course_id),
+    ),
     )
     .bind(course_id)
     .bind(next)

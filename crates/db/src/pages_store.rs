@@ -1546,9 +1546,12 @@ pub async fn insert_version(
     .await?;
     let next = max_num.unwrap_or(0) + 1;
     sqlx::query_as(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at)
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'WikiPage', $2, $3, $4)
          RETURNING id, versionable_id, versionable_type, number, yaml, created_at",
+        table = crate::assignment_versions::versions_table(page_id),
+    ),
     )
     .bind(page_id)
     .bind(next)

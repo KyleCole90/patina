@@ -13,6 +13,14 @@ use canvas_core::yaml::{self, Date as YamlDate, RubyValue as R, Time as YamlTime
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use sqlx::{PgPool, Postgres, Transaction};
 
+/// The `versions` partition Rails inserts into: canvas_partman's
+/// `infer_partition_table_name` with `partitioning_field = versionable_id`
+/// and `partition_size = 5_000_000` (config/initializers/simply_versioned.rb).
+/// Reads may keep using `versions`, which the partitions inherit.
+pub fn versions_table(versionable_id: i64) -> String {
+    format!("versions_{}", versionable_id / 5_000_000)
+}
+
 /// `simply_versioned_options[:keep]` for assignments.
 pub const KEEP: i32 = 5;
 
@@ -491,11 +499,14 @@ pub async fn insert_typed_version(
 ) -> Result<i32, sqlx::Error> {
     let assignment_id = id;
     let number: i32 = sqlx::query_scalar(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at) \
          VALUES ($1, $4, \
                  COALESCE((SELECT MAX(number) FROM public.versions \
                            WHERE versionable_type = $4 AND versionable_id = $1), 0) + 1, $2, $3) \
          RETURNING number",
+        table = crate::assignment_versions::versions_table(assignment_id),
+    ),
     )
     .bind(assignment_id)
     .bind(yaml_body)

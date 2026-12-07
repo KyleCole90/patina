@@ -1463,12 +1463,15 @@ async fn insert_submission_version_and_index(
     now: NaiveDateTime,
 ) -> Result<i32, sqlx::Error> {
     let (ver_id, ver_num): (i64, i32) = sqlx::query_as(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at)
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'Submission',
                  COALESCE((SELECT MAX(number) FROM public.versions
                            WHERE versionable_id = $1 AND versionable_type = 'Submission'), 0) + 1,
                  $2, $3)
          RETURNING id, number",
+        table = crate::assignment_versions::versions_table(sub.id),
+    ),
     )
     .bind(sub.id)
     .bind(&yaml_body)
