@@ -152,12 +152,11 @@ async fn log_exception(
     request_context_id: &str,
     html_xhr: bool,
 ) -> Result<i64, Fallback> {
-    // `request.request_parameters`: a form body's params
+    // `request.request_parameters`: a form or JSON body's params
     let request_parameters = match (&f.body, f.has_body) {
         (_, false) => "{}".to_string(),
-        (Some(b), true) if f.header("content-type").is_some_and(|c| c.starts_with("application/x-www-form-urlencoded")) => {
-            crate::api::error_report::inspect_form(b)
-        }
+        (Some(b), true) => crate::api::error_report::inspect_body(f.header("content-type").as_deref(), b)
+            .ok_or(Fallback("rescue request_parameters"))?,
         _ => return Err(Fallback("rescue request_parameters")),
     };
     if f.header("authorization").is_some_and(|a| a.starts_with("OAuth")) {

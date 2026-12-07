@@ -143,6 +143,62 @@ pub fn inspect_form(body: &[u8]) -> String {
     render(&root)
 }
 
+/// `request.request_parameters`, inspected, for a form or JSON body by its
+/// content type; `None` for another body type.
+pub fn inspect_body(content_type: Option<&str>, body: &[u8]) -> Option<String> {
+    let ct = content_type.unwrap_or("");
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        Some(inspect_form(body))
+    } else if ct.starts_with("application/json") {
+        Some(inspect_json(body))
+    } else {
+        None
+    }
+}
+
+/// `LoggingFilter.filter_params(params).inspect` for a JSON body: Rails'
+/// JSON params parser, which puts a non-object body under `_json`.
+pub fn inspect_json(body: &[u8]) -> String {
+    use serde_json::Value;
+    fn float(f: f64) -> String {
+        let sci = format!("{f:e}");
+        let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+        let exp: i32 = exp.parse().unwrap_or(0);
+        if (-4..16).contains(&exp) {
+            let plain = format!("{f}");
+            if plain.contains('.') { plain } else { format!("{plain}.0") }
+        } else {
+            let mant = if mant.contains('.') { mant.to_string() } else { format!("{mant}.0") };
+            format!("{mant}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+        }
+    }
+    fn render(v: &Value) -> String {
+        match v {
+            Value::Null => "nil".into(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) if n.is_f64() => float(n.as_f64().unwrap_or_default()),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => ruby_str(s),
+            Value::Array(a) => format!("[{}]", a.iter().map(render).collect::<Vec<_>>().join(", ")),
+            Value::Object(o) => {
+                let items: Vec<String> = o
+                    .iter()
+                    .map(|(k, v)| {
+                        let v = if FILTERED.contains(&k.to_ascii_lowercase().as_str()) { ruby_str("[FILTERED]") } else { render(v) };
+                        format!("{} => {v}", ruby_str(k))
+                    })
+                    .collect();
+                format!("{{{}}}", items.join(", "))
+            }
+        }
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v @ Value::Object(_)) => render(&v),
+        Ok(v) => render(&serde_json::json!({ "_json": v })),
+        Err(_) => "{}".into(),
+    }
+}
+
 fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -519,6 +575,12 @@ mod tests {
         assert_eq!(inspect_form(b"role[]=garbage&role[]=x"), r#"{"role" => ["garbage", "x"]}"#);
         assert_eq!(inspect_form(b"password=x&a=1"), r#"{"password" => "[FILTERED]", "a" => "1"}"#);
         assert_eq!(filter_query_string("?access_token=abc&x=1"), "?access_token=[FILTERED]&x=1");
+        assert_eq!(
+            inspect_json(br#"{"plannable_type":"bogus","plannable_id":1,"x":{"a":[true,null,1.5,100.0,1e20]},"password":"p"}"#),
+            r#"{"plannable_type" => "bogus", "plannable_id" => 1, "x" => {"a" => [true, nil, 1.5, 100.0, 1.0e+20]}, "password" => "[FILTERED]"}"#
+        );
+        assert_eq!(inspect_json(b"[1]"), r#"{"_json" => [1]}"#);
+        assert_eq!(inspect_json(b"{}"), "{}");
     }
 }
 

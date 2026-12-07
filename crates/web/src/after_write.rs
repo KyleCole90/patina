@@ -294,17 +294,9 @@ async fn report(
         .get::<crate::request_context::RequestContext>();
     let path_params = error_report::route_path_parameters(parts);
     let (meta, team) = meta_and_team(parts, &path_params, no_context);
-    let form = parts
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
+    let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
-    let request_parameters = if form {
-        error_report::inspect_form(&bytes)
-    } else {
-        "{}".to_string()
-    };
+    let request_parameters = error_report::inspect_body(content_type, &bytes).unwrap_or_else(|| "{}".into());
     let pp: Vec<(&str, &str)> = path_params
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
