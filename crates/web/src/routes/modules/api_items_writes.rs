@@ -281,6 +281,7 @@ pub(super) async fn create_action(
     };
 
     let has_overrides = mdb::module_has_active_overrides(pool, cm.id).await?;
+    let mut slm_ids = Vec::new();
     let mut plans = Vec::with_capacity(raw_items.len());
     let mut clear_topics: Vec<i64> = Vec::new();
 
@@ -363,8 +364,17 @@ pub(super) async fn create_action(
             if a.workflow_state == "deleted" {
                 return Err(Fallback("module_items_api create deleted content"));
             }
-            if matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic") && has_overrides {
-                return Err(Fallback("module_items_api create SLM with overrides"));
+            // `update_module_item_submissions`: the tag joins a module with overrides
+            if has_overrides {
+                let content_type = match kind.as_str() {
+                    "assignment" => Some("Assignment"),
+                    "quiz" => Some("Quizzes::Quiz"),
+                    "discussion_topic" => Some("DiscussionTopic"),
+                    _ => None,
+                };
+                if let Some(ct) = content_type {
+                    slm_ids.extend(mdb::item_assignment_id(pool, ct, a.id).await?);
+                }
             }
         }
 
@@ -522,6 +532,7 @@ pub(super) async fn create_action(
     let mut invalid_url = false;
     let mut pace_saves = Vec::new();
 
+    let recompute = super::slm::Recompute::plan(&call, course.id, slm_ids).await?;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     for plan in plans {
         match plan {
@@ -613,6 +624,9 @@ pub(super) async fn create_action(
     super::course_paces::after_tag_saves(pool, &course, &pace_saves, now).await?;
     for topic_id in clear_topics {
         canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;
+    }
+    if let Some(r) = recompute {
+        r.run(&call, course.id, course.root_account_id).await?;
     }
     if invalid_req && !is_bulk {
         // `render json: @tag.errors, status: :bad_request`
@@ -791,6 +805,7 @@ pub(super) async fn update_action(
     };
 
     // Target module move check
+    let mut recompute = None;
     let target_cm_id = match mi.get("module_id") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => old_cm_id,
         Some(v) => {
@@ -808,10 +823,11 @@ pub(super) async fn update_action(
                 {
                     return Ok(bad_request_msg(&call, "invalid module_id"));
                 }
-                if matches!(ct, "Assignment" | "Quizzes::Quiz" | "DiscussionTopic")
-                    && mdb::modules_have_active_overrides(pool, &[old_cm_id, parsed]).await?
-                {
-                    return Err(Fallback("module_items_api update move SLM with overrides"));
+                // `update_module_item_submissions`: either module has overrides
+                if let Some(cid) = tag.content_id.filter(|_| matches!(ct, "Assignment" | "Quizzes::Quiz" | "DiscussionTopic")) {
+                    if mdb::modules_have_active_overrides(pool, &[old_cm_id, parsed]).await? {
+                        recompute = super::slm::plan_item(&call, course.id, ct, cid).await?;
+                    }
                 }
                 parsed
             }
@@ -1034,6 +1050,9 @@ pub(super) async fn update_action(
 
     tx.commit().await?;
     super::course_paces::after_tag_saves(pool, &course, &pace_saves, now).await?;
+    if let Some(r) = recompute {
+        r.run(&call, course.id, course.root_account_id).await?;
+    }
 
     crate::master_courses::mark_downstream_if_child(
         pool,

@@ -637,12 +637,13 @@ pub(crate) async fn destroy_module_db(
 ) -> Result<mdb::ContextModuleRow, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let (asg_ids, auditable_ids, has_subs) = mdb::module_assignment_ids_for_slm(pool, cm.id).await?;
-    if call.ctx.app.test_mode
-        && !asg_ids.is_empty()
-        && mdb::module_has_active_overrides(pool, cm.id).await?
-    {
-        return Err(Fallback("context_module destroy test_mode SLM with overrides"));
-    }
+    // test mode runs `update_assignment_submissions` inline; it changes
+    // something only when the module has overrides
+    let recompute = if call.ctx.app.test_mode && mdb::module_has_active_overrides(pool, cm.id).await? {
+        super::slm::Recompute::plan(call, course.id, asg_ids.clone()).await?
+    } else {
+        None
+    };
 
     // `ContentTag.where(context_module_id:).where.not(workflow_state: "deleted").update(...)`
     // saves each tag in the order it loads them.
@@ -719,6 +720,9 @@ pub(crate) async fn destroy_module_db(
     }
 
     tx.commit().await?;
+    if let Some(r) = recompute {
+        r.run(call, course.id, course.root_account_id).await?;
+    }
     Ok(deleted)
 }
 
@@ -1080,10 +1084,6 @@ async fn duplicate_module_rows(
             _ => return Err(fb()),
         }
     }
-    if super::course_has_course_paces_setting(course) && mdb::course_has_published_paces(pool, course.id).await? {
-        return Err(Fallback("context_modules_api duplicate with course_paces"));
-    }
-
     let now = call.ctx.clock.now_naive();
     // each copy is saved before the next title is picked
     let mut contents = Vec::with_capacity(sources.len());
@@ -1120,6 +1120,7 @@ async fn duplicate_module_rows(
     )
     .await?;
     let mut locked: Vec<(&'static str, i64)> = Vec::new();
+    let mut saved = Vec::with_capacity(living.len());
     for (t, content) in living.iter().zip(&contents) {
         let (content_id, title) = match content {
             Some(d) => {
@@ -1128,7 +1129,7 @@ async fn duplicate_module_rows(
             }
             None => (t.content_id.unwrap_or(0), t.title.as_deref().unwrap_or("")),
         };
-        mdb::insert_module_tag(
+        let id = mdb::insert_module_tag(
             pool,
             &mdb::NewModuleTag {
                 course_id: course.id,
@@ -1146,10 +1147,13 @@ async fn duplicate_module_rows(
             now,
         )
         .await?;
+        saved.push(super::course_paces::SavedTag { id, deleted: false, position_changed: true });
     }
     for (table, id) in &locked {
         mdb::mark_could_be_locked(pool, table, &[*id]).await?;
     }
+    // `new_module.save!` saves each copied tag: `update_course_pace_module_items`
+    super::course_paces::after_tag_saves(pool, course, &saved, now).await?;
     super::api_modules_writes::move_module_position(
         pool,
         course.id,

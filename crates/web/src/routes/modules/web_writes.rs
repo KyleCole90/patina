@@ -422,16 +422,18 @@ pub(crate) async fn reorder_items_action(
 
     // `update_module_item_submissions` recomputes submissions when a graded
     // item moves out of a module with active overrides.
+    let mut slm_ids = Vec::new();
     for t in &items {
-        if t.context_module_id != Some(cm.id)
-            && matches!(t.content_type_str(), "Assignment" | "Quizzes::Quiz" | "DiscussionTopic")
-        {
+        if t.context_module_id != Some(cm.id) {
             let old = t.context_module_id.into_iter().chain([cm.id]).collect::<Vec<_>>();
-            if mdb::modules_have_active_overrides(pool, &old).await? {
-                return Err(Fallback("reorder_items cross-module move with overrides"));
+            if let Some(cid) = t.content_id {
+                if mdb::modules_have_active_overrides(pool, &old).await? {
+                    slm_ids.extend(mdb::item_assignment_id(pool, t.content_type_str(), cid).await?);
+                }
             }
         }
     }
+    let recompute = super::slm::Recompute::plan(&call, course.id, slm_ids).await?;
 
     let now = call.ctx.clock.now_naive();
     let mut changed: Vec<&ContentTagRow> = Vec::new();
@@ -450,6 +452,9 @@ pub(crate) async fn reorder_items_action(
     mdb::touch_context_modules(pool, &affected_mod_ids, now).await?;
     mark_could_be_locked(pool, &changed).await?;
     mdb::touch_course(pool, course.id, now).await?;
+    if let Some(r) = recompute {
+        r.run(&call, course.id, course.root_account_id).await?;
+    }
 
     let body = module_with_tags_and_perms(&call, &course, &cm, me).await.map_err(Fallback::after_write)?;
     Ok(web_json(&call, body))

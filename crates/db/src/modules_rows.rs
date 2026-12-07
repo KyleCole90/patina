@@ -3251,6 +3251,18 @@ pub async fn update_module_completion_requirements(
     }
 }
 
+/// `content.assignment` for a graded module item: the assignment itself, or
+/// a live quiz's or topic's.
+pub async fn item_assignment_id(pool: &PgPool, content_type: &str, content_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match content_type {
+        "Assignment" => return Ok(Some(content_id)),
+        "DiscussionTopic" => "SELECT assignment_id FROM public.discussion_topics WHERE id = $1 AND workflow_state <> 'deleted'",
+        "Quizzes::Quiz" => "SELECT assignment_id FROM public.quizzes WHERE id = $1 AND workflow_state <> 'deleted'",
+        _ => return Ok(None),
+    };
+    Ok(sqlx::query_scalar::<_, Option<i64>>(sql).bind(content_id).fetch_optional(pool).await?.flatten())
+}
+
 /// Returns `(assignment_id, auditable, checkpoints_parent)` for a tag's assignment if any.
 pub async fn tag_assignment_info_for_slm(
     pool: &PgPool,
@@ -3259,25 +3271,7 @@ pub async fn tag_assignment_info_for_slm(
     let Some(cid) = tag.content_id else {
         return Ok(None);
     };
-    let aid: Option<i64> = match tag.content_type_str() {
-        "Assignment" => Some(cid),
-        "DiscussionTopic" => sqlx::query_scalar(
-            "SELECT assignment_id FROM public.discussion_topics WHERE id = $1 AND workflow_state <> 'deleted'",
-        )
-        .bind(cid)
-        .fetch_optional(pool)
-        .await?
-        .flatten(),
-        "Quizzes::Quiz" => sqlx::query_scalar(
-            "SELECT assignment_id FROM public.quizzes WHERE id = $1 AND workflow_state <> 'deleted'",
-        )
-        .bind(cid)
-        .fetch_optional(pool)
-        .await?
-        .flatten(),
-        _ => None,
-    };
-    let Some(aid) = aid else {
+    let Some(aid) = item_assignment_id(pool, tag.content_type_str(), cid).await? else {
         return Ok(None);
     };
     let row: Option<(String, Option<String>, bool)> = sqlx::query_as(

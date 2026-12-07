@@ -1073,12 +1073,14 @@ pub(crate) async fn destroy_tag_db(
     }
     let pool = call.ctx.app.db.default_pool();
     let slm_info = mdb::tag_assignment_info_for_slm(pool, tag).await?;
-    if call.ctx.app.test_mode
-        && slm_info.is_some()
-        && mdb::module_has_active_overrides(pool, cm_id).await?
-    {
-        return Err(Fallback("content_tag destroy test_mode SLM with overrides"));
-    }
+    // test mode runs the recompute inline; it changes something only when
+    // the tag leaves a module with overrides
+    let recompute = match slm_info {
+        Some((aid, _, _)) if call.ctx.app.test_mode && mdb::module_has_active_overrides(pool, cm_id).await? => {
+            super::slm::Recompute::plan(call, course.id, vec![aid]).await?
+        }
+        _ => None,
+    };
 
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
     let cm = mods.into_iter().next().ok_or(Fallback::NOT_FOUND)?;
@@ -1132,6 +1134,9 @@ pub(crate) async fn destroy_tag_db(
     }
 
     tx.commit().await?;
+    if let Some(r) = recompute {
+        r.run(call, course.id, course.root_account_id).await?;
+    }
     Ok(deleted)
 }
 
@@ -1588,13 +1593,12 @@ async fn duplicate_action(
     let plan = super::duplicate_content::plan(&call, &course, &mut perm, tag.content_type_str(), src_id, me, lang.as_deref())
         .await
         .map_err(|_| Fallback("context_module_items_api duplicate deep copy"))?;
-    // the new tag's `update_course_pace_module_items` and `update_module_item_submissions`
-    if super::course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await? {
-        return Err(Fallback("context_module_items_api duplicate with course_paces"));
-    }
-    if mdb::module_has_active_overrides(pool, cm_id).await? {
-        return Err(Fallback("context_module_items_api duplicate SubmissionLifecycleManager recompute"));
-    }
+    // the new tag's `update_module_item_submissions`
+    let recompute = if mdb::module_has_active_overrides(pool, cm_id).await? {
+        super::slm::plan_item(&call, course.id, tag.content_type_str(), src_id).await?
+    } else {
+        None
+    };
     let cm = mdb::context_modules_by_ids(pool, &[cm_id])
         .await?
         .into_iter()
@@ -1629,8 +1633,19 @@ async fn duplicate_action(
     let mut conn = pool.acquire().await?;
     mdb::tag_insert_at(&mut conn, cm.id, new_tag, Some(position), tag.position.unwrap_or(0) + 1, now).await?;
     drop(conn);
+    // `add_item`'s save, then `insert_at`'s when the position moves:
+    // `update_course_pace_module_items`
+    let mut saved = vec![super::course_paces::SavedTag { id: new_tag, deleted: false, position_changed: true }];
+    if tag.position.unwrap_or(0) + 1 != position {
+        saved.push(super::course_paces::SavedTag { id: new_tag, deleted: false, position_changed: true });
+    }
+    super::course_paces::after_tag_saves(pool, &course, &saved, now).await?;
     mdb::touch_context_modules(pool, &[cm.id], now).await?;
     mdb::touch_course(pool, course.id, now).await?;
+    if let Some(r) = recompute {
+        let copied = mdb::item_assignment_id(pool, dup.content_type, new_id).await.map_err(Fallback::after_write)?;
+        r.retarget(copied.into_iter().collect()).run(&call, course.id, course.root_account_id).await?;
+    }
 
     // Past this point the rows exist: a fallback would make Rails copy again.
     let body = async {

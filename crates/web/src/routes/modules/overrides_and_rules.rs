@@ -431,21 +431,11 @@ async fn overrides_bulk_update_action(
 
     let (asg_ids, auditable_ids, has_subs) =
         mdb::module_assignment_ids_for_slm(pool, module_id).await?;
-    let deprioritize_nonactive = if call.ctx.app.test_mode && !asg_ids.is_empty() {
-        if mdb::module_slm_blockers(pool, course.id, &asg_ids).await? {
-            return Err(Fallback(
-                "module_assignment_overrides bulk_update test_mode sync SLM edge case",
-            ));
-        }
-        perm.ask(|p| {
-            p.feature_enabled(
-                p.site_admin(),
-                "deprioritize_section_overrides_for_nonactive_enrollments",
-            )
-        })
-        .await?
+    // test mode recomputes inline; otherwise a job is enqueued below
+    let recompute = if call.ctx.app.test_mode {
+        super::slm::Recompute::plan(&call, course.id, asg_ids.clone()).await?
     } else {
-        false
+        None
     };
 
     let now = call.ctx.clock.now_naive();
@@ -623,7 +613,6 @@ async fn overrides_bulk_update_action(
     }
 
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
-    let slm_asg_ids = asg_ids.clone();
     if !asg_ids.is_empty() && !call.ctx.app.test_mode {
         let (slm_job, slm_opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
             course.id,
@@ -641,16 +630,8 @@ async fn overrides_bulk_update_action(
             .map_err(Fallback::after_write)?;
     }
     tx.commit().await?;
-    if call.ctx.app.test_mode && !slm_asg_ids.is_empty() {
-        mdb::recompute_slm_for_module_assignments(
-            pool,
-            course.id,
-            course.root_account_id,
-            &slm_asg_ids,
-            deprioritize_nonactive,
-            now,
-        )
-        .await?;
+    if let Some(r) = recompute {
+        r.run(&call, course.id, course.root_account_id).await?;
     }
     Ok(no_content())
 }

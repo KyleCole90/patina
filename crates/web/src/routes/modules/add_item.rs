@@ -186,12 +186,19 @@ pub(crate) async fn add_item_action(
         if a.workflow_state == "deleted" {
             return Err(Fallback("add_item deleted content"));
         }
-        if matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic")
-            && mdb::module_has_active_overrides(pool, cm.id).await?
-        {
-            return Err(Fallback("add_item SubmissionLifecycleManager recompute"));
-        }
     }
+    // `update_module_item_submissions`: the new tag joins a module with overrides
+    let recompute = match (&asset, kind.as_str()) {
+        (Some(a), "assignment" | "quiz" | "discussion_topic") if mdb::module_has_active_overrides(pool, cm.id).await? => {
+            let content_type = match kind.as_str() {
+                "assignment" => "Assignment",
+                "quiz" => "Quizzes::Quiz",
+                _ => "DiscussionTopic",
+            };
+            super::slm::plan_item(&call, course.id, content_type, a.id).await?
+        }
+        _ => None,
+    };
 
     let (content_type, table) = match kind.as_str() {
         "wiki_page" => ("WikiPage", "wiki_pages"),
@@ -313,6 +320,9 @@ pub(crate) async fn add_item_action(
     }
     mdb::touch_context_modules(pool, &[cm.id], now).await?;
     mdb::touch_course(pool, course.id, now).await?;
+    if let Some(r) = recompute {
+        r.run(&call, course.id, course.root_account_id).await?;
+    }
 
     // Past this point the row exists: a fallback would make Rails add it again.
     // write-safety: every error arm below answers the 500 itself

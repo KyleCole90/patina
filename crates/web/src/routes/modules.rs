@@ -25,6 +25,7 @@ pub(crate) mod progression;
 mod update_item;
 mod redirect_lock;
 mod web_actions;
+mod slm;
 mod web_writes;
 
 use std::collections::HashSet;
