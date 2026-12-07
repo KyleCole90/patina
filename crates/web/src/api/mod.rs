@@ -105,6 +105,16 @@ impl Fallback {
         }
     }
 
+    /// `render status: :not_found, template: "shared/errors/404_message"`
+    /// before any write: the 404 page in the action's layout, crumbs kept.
+    pub const NOT_FOUND_MESSAGE: Fallback = Fallback("render 404_message");
+
+    /// [`Fallback::NOT_FOUND_MESSAGE`] in `at`'s context, under its tab and crumb.
+    pub fn not_found_message_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
+        crate::after_write::note_error_at(at);
+        Fallback::NOT_FOUND_MESSAGE
+    }
+
     /// [`Fallback::NOT_FOUND`] in `at`'s context: `.ok_or_else(|| Fallback::not_found_at(..))`.
     pub fn not_found_at(at: crate::page::error_pages::ErrorAt) -> Fallback {
         crate::after_write::note_error_at(at);

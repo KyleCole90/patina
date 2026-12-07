@@ -5052,12 +5052,12 @@ pub(super) fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Op
 use crate::page::error_pages::ErrorAt as UnauthorizedPage;
 
 fn unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false })
+    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false, crumb: None })
 }
 
 /// [`unauthorized_page_marker`] for `folders#show` (no active tab).
 fn folder_unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false })
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false, crumb: None })
 }
 
 /// [`unauthorized_page_marker`] for an action outside `files` that refuses
@@ -5070,12 +5070,12 @@ pub(crate) fn unauthorized_page_marker_tab(
     tab: Option<&'static str>,
     login_no_store: bool,
 ) -> Response {
-    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, page_no_cache: false, no_context: false })
+    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, page_no_cache: false, no_context: false, crumb: None })
 }
 
 /// [`unauthorized_page_marker_tab`] whose page is cached as `no-cache`.
 pub(crate) fn unauthorized_page_marker_no_cache(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true, no_context: false })
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true, no_context: false, crumb: None })
 }
 
 fn marker(page: UnauthorizedPage) -> Response {

@@ -198,7 +198,8 @@ async fn raised_page(
         return crate::proxy::forward_parts(&app, parts, Body::from(body), "exception page for format text").await;
     }
     let parts2 = parts.clone();
-    let request_parameters = crate::api::error_report::inspect_form(&body);
+    let request_parameters =
+        crate::api::error_report::inspect_body(h("content-type").as_deref(), &body).unwrap_or_else(|| "{}".into());
     crate::page::serve_exception_page(app, parts, body, move |mut req| async move {
         let json_request = !req.html_format;
         if xhr {
@@ -434,6 +435,72 @@ pub async fn not_found_in_context(
     render_not_found(req, Some(shell), headers, NotFound { layout: Some(Box::new(layout)), ..NotFound::default() }).await
 }
 
+/// `render status: :not_found, template: "shared/errors/404_message"` from
+/// inside an action. Unlike the rescue page ([`render_not_found`]) it keeps
+/// the action's crumbs, caching headers and flash: `p` is the page as the
+/// action left it (the context's layout, crumbs, active tab, `js_env`).
+pub async fn render_404_message(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    headers: &axum::http::HeaderMap,
+    p: crate::page::Page,
+) -> Result<Response, Fallback> {
+    // `send_broken_content!` reads the referer
+    if headers.contains_key(header::REFERER) {
+        return Err(Fallback("404_message referer send_broken_content"));
+    }
+    let l = shell.locale.as_str();
+    let heading = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
+    let p = crate::page::Page {
+        title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n</div>\n</div>"),
+        ..p
+    };
+    let mut res = crate::page::render(req, shell, p).await?;
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    if is_xhr(headers) {
+        // `cache_buster` skips an XHR
+        fresh_cache_headers(&mut res);
+    }
+    Ok(res)
+}
+
+/// The response as Rails leaves it when `cache_buster` never ran: `no-cache`
+/// and no `Pragma`.
+fn fresh_cache_headers(res: &mut Response) {
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.remove(header::PRAGMA);
+}
+
+/// [`render_404_message`] at the [`ErrorAt`] a handler noted with
+/// [`Fallback::not_found_message_at`].
+async fn render_404_message_at(req: &crate::page::Req, headers: &axum::http::HeaderMap, at: ErrorAt) -> Result<Response, Fallback> {
+    let shell = load_shell(req).await?;
+    let l = shell.locale.as_str();
+    let mut crumbs = Vec::new();
+    if let (Some(c), Some((kind, id))) = (at.crumb, at.ctx) {
+        let base = match kind {
+            "Course" => "courses",
+            "Group" => "groups",
+            "Account" => "accounts",
+            _ => return Err(Fallback("404_message crumb outside a known context")),
+        };
+        crumbs.push(crate::page::Crumb::link(crate::i18n::t(l, c.key, c.default, &[]), format!("/{base}/{id}/{}", c.path)));
+    }
+    let mut p = crate::page::Page { active_tab: at.tab, crumbs, js_env_from_view: at.js_env_from_view, ..Default::default() };
+    if let Some(layout) = context_layout(req, &shell, headers, at).await? {
+        p = layout(p);
+    }
+    let mut res = render_404_message(req, &shell, headers, p).await?;
+    if at.page_no_cache {
+        fresh_cache_headers(&mut res);
+    }
+    Ok(res)
+}
+
 /// `rescue_action_in_public` for `ActionController::UnknownFormat` (406):
 /// no `ErrorReport` (the rescue logs it at `:info`),
 /// `session[:last_error_id] = nil`, `clear_crumbs`, and
@@ -572,11 +639,30 @@ pub struct ErrorAt {
     pub js_env_from_view: bool,
     /// The login redirect keeps the controller's `no-store` (files).
     pub login_no_store: bool,
-    /// The 401 page itself is cached as `no-cache` (`discussion_entries#show`).
+    /// The 401 page itself is cached as `no-cache` (`discussion_entries#show`),
+    /// or the explicit 404 page renders in a `before_action`, which halts
+    /// before `cache_buster`.
     pub page_no_cache: bool,
     /// `@context` is nil (an action whose `get_context` found no context
     /// param): the 401 page has no context, rather than the viewer's.
     pub no_context: bool,
+    /// The controller's `add_crumb` under the context's crumb, which an
+    /// explicit `404_message` render keeps ([`Fallback::not_found_message_at`]).
+    pub crumb: Option<ErrorCrumb>,
+}
+
+/// A controller's `add_crumb { named_context_url(@context, ...) }`: its
+/// label's i18n key and default, and the path under the context's URL.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorCrumb {
+    pub key: &'static str,
+    pub default: &'static str,
+    pub path: &'static str,
+}
+
+impl ErrorCrumb {
+    /// `ContextModulesController`'s "Modules" crumb.
+    pub const MODULES: ErrorCrumb = ErrorCrumb { key: "crumbs.modules", default: "Modules", path: "modules" };
 }
 
 impl ErrorAt {
@@ -599,7 +685,7 @@ pub(crate) async fn render_unauthorized(
     use crate::routes::auth::login_redirect;
     use crate::routes::groups_collab::pages as gp;
     use axum::http::HeaderValue;
-    let ErrorAt { ctx, tab, js_env_from_view, login_no_store, page_no_cache, no_context } = at;
+    let ErrorAt { ctx, tab, js_env_from_view, login_no_store, page_no_cache, no_context, .. } = at;
     if req.ctx.login.is_none() {
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
         let res = login_redirect::unauthorized_to_login(&req, cookie);
@@ -716,6 +802,7 @@ pub(crate) fn rescued(why: &str) -> Option<&'static str> {
         Fallback::LOGIN_REQUIRED.0,
         Fallback::NO_ROUTE.0,
         Fallback::UNKNOWN_FORMAT.0,
+        Fallback::NOT_FOUND_MESSAGE.0,
     ]
         .into_iter()
         .find(|s| *s == why)
@@ -751,6 +838,16 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         let headers = parts.headers.clone();
         return crate::page::serve_error_page(app.clone(), parts, bytes, move |mut req| async move {
             render_not_acceptable_at(&mut req, &headers, at).await
+        })
+        .await;
+    }
+    if why == Fallback::NOT_FOUND_MESSAGE.0 {
+        if api {
+            return crate::proxy::forward_parts(app, parts, Body::from(bytes), "API 404_message template").await;
+        }
+        let headers = parts.headers.clone();
+        return crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
+            render_404_message_at(&req, &headers, at).await
         })
         .await;
     }
