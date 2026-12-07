@@ -976,7 +976,7 @@ pub(crate) async fn apply_entry_update(
             if m.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
                 return Err(Fallback("discussion_entry#update html sanitize or mentions"));
             }
-            Some(super::topics::sanitize_topic_message_html(&call, m).await?)
+            Some(super::topics::sanitize_topic_message_html(&call, m, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?)
         }
         None => None,
     };

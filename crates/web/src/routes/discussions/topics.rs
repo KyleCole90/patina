@@ -726,7 +726,7 @@ pub(crate) async fn create(
     };
 
     let message: Option<String> = match call.params.get("message") {
-        Some(m) => Some(sanitize_topic_message_html(&call, m).await?),
+        Some(m) => Some(sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?),
         None => None,
     };
 
@@ -1550,7 +1550,7 @@ pub(crate) async fn update(
 
     // Message
     let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
-        let clean_m = sanitize_topic_message_html(&call, m).await?;
+        let clean_m = sanitize_topic_message_html(&call, m, TOPIC_MESSAGE_MAX_CHARS).await?;
         if is_ann && (m.trim().is_empty() || clean_m.trim().is_empty()) {
             return Err(Fallback("discussion_topic#update blank announcement message"));
         }
@@ -2378,17 +2378,24 @@ fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {
     dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0
 }
 
+/// `DiscussionTopic.maximum_long_text_length`, the topic message's length limit.
+pub(crate) const TOPIC_MESSAGE_MAX_CHARS: usize = 511_999;
+/// `DiscussionEntry.maximum_text_length`, the entry message's length limit.
+pub(crate) const ENTRY_MESSAGE_MAX_CHARS: usize = 65_535;
+
 /// `params[:message] = process_incoming_html_content(params[:message])`, then
-/// the model's `CanvasSanitize` on save.
-pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str) -> Result<String, Fallback> {
-    if s.len() > 65_535 || s.contains('\0') {
-        return Err(Fallback("discussion_topic message sanitize"));
-    }
+/// the model's `CanvasSanitize` on save. A NUL is dropped (or becomes U+FFFD
+/// in an attribute) as Gumbo and Sanitize do. A message over the model's
+/// `validates :message, length:` limit fails validation, which isn't ported.
+pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str, max_chars: usize) -> Result<String, Fallback> {
     let lower = s.to_ascii_lowercase();
     if lower.contains("media_attachments_iframe") {
         return Err(Fallback("discussion_topic message rewrite"));
     }
     let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
+    if s.chars().count() > max_chars {
+        return Err(Fallback("discussion message too long"));
+    }
     crate::user_content::sanitize(&s)
 }
 

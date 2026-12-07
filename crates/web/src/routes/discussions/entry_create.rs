@@ -146,7 +146,7 @@ pub(crate) async fn save_entry(
     if raw.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
         return Err(Fallback("discussion_entry#add_entry html sanitize or mentions"));
     }
-    let message = super::topics::sanitize_topic_message_html(call, raw).await?;
+    let message = super::topics::sanitize_topic_message_html(call, raw, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?;
     let ucreq = crate::user_content::Req::from(call);
     let (ctx_type, ctx_id) = match ctx {
         ResolvedContext::Course(c) => ("Course", c.id),
