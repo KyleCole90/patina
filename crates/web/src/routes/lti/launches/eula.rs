@@ -303,9 +303,7 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     // `cache_launch` then the `lti_message_hint` JWT
     let verifier = random_hex(64);
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
-    if !redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", c.kind), CACHE_TTL, &cached.to_string()) {
-        return Err(Fallback("redis setex failed"));
-    }
+    redis.setex(&format!("{}:{ID_TOKEN_PREFIX}{verifier}", c.kind), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(req.ctx.app.test_mode))?;
     let jwt_key = crate::security_yml::jwt_encryption_key()?;
     let hint = sign_jwt_hs256(
         &json!({

@@ -94,6 +94,46 @@ pub(crate) fn unreachable(test_mode: bool) -> crate::api::Fallback {
     }
 }
 
+/// A command that failed after connecting: Redis' error reply, or the
+/// connection failing mid-command.
+#[derive(Debug)]
+pub(crate) enum CmdError {
+    Reply(String),
+    Io(String),
+}
+
+impl CmdError {
+    /// What the Rails call without `failsafe:` raises: see [`reply_error`].
+    /// A connection lost mid-command isn't modeled.
+    pub(crate) fn raised(self, test_mode: bool) -> crate::api::Fallback {
+        match self {
+            CmdError::Reply(reply) => reply_error(&reply, test_mode),
+            CmdError::Io(_) => crate::api::Fallback("redis connection lost mid-command"),
+        }
+    }
+}
+
+/// The exception redis-rb raises for an error reply: the class
+/// `RedisClient::CommandError.parse` picks by the reply's first word, through
+/// redis-rb's `ERROR_MAPPING`, and the message with the server URL
+/// `HasConfig#message` appends. Canvas reports the redis-client cause too,
+/// whose message has no URL.
+pub(crate) fn reply_error(reply: &str, test_mode: bool) -> crate::api::Fallback {
+    let class = match reply.split(' ').next().unwrap_or("") {
+        "WRONGPASS" => "Redis::CannotConnectError",
+        "NOPERM" => "Redis::PermissionError",
+        "READONLY" => "Redis::ReadOnlyError",
+        "MASTERDOWN" => "Redis::ConnectionError",
+        "WRONGTYPE" => "Redis::WrongTypeError",
+        "OOM" => "Redis::OutOfMemoryError",
+        "NOSCRIPT" => "Redis::NoScriptError",
+        _ => "Redis::CommandError",
+    };
+    let (host, port, db) = target(test_mode);
+    let reply = reply.trim();
+    crate::api::Fallback::raised(class, format!("{reply} (redis://{host}:{port}/{db}) caused by {reply}"))
+}
+
 impl RedisClient {
     /// Connect to Canvas's Redis instance and `SELECT` the active DB.
     pub fn connect(test_mode: bool) -> Result<Self, String> {
@@ -209,16 +249,27 @@ impl RedisClient {
         Ok(self.cmd(&["GET", key])?.into_string())
     }
 
-    pub fn setex(&mut self, key: &str, ttl_secs: i64, val: &str) -> Result<(), String> {
-        let ttl = ttl_secs.to_string();
-        match self.cmd(&["SETEX", key, &ttl, val])? {
-            Resp::Error(e) => Err(e),
-            _ => Ok(()),
+    /// A command whose error reply is an error.
+    fn checked(&mut self, args: &[&str]) -> Result<Resp, CmdError> {
+        match self.cmd(args).map_err(CmdError::Io)? {
+            Resp::Error(e) => Err(CmdError::Reply(e)),
+            r => Ok(r),
         }
     }
 
-    pub fn del(&mut self, key: &str) -> Result<i64, String> {
-        Ok(self.cmd(&["DEL", key])?.into_i64().unwrap_or(0))
+    pub fn setex(&mut self, key: &str, ttl_secs: i64, val: &str) -> Result<(), CmdError> {
+        let ttl = ttl_secs.to_string();
+        self.checked(&["SETEX", key, &ttl, val]).map(drop)
+    }
+
+    /// `redis.set(key, val, ex: ttl)`: `SET key val EX ttl`.
+    pub fn set_ex(&mut self, key: &str, ttl_secs: i64, val: &str) -> Result<(), CmdError> {
+        let ttl = ttl_secs.to_string();
+        self.checked(&["SET", key, val, "EX", &ttl]).map(drop)
+    }
+
+    pub fn del(&mut self, key: &str) -> Result<i64, CmdError> {
+        Ok(self.checked(&["DEL", key])?.into_i64().unwrap_or(0))
     }
 
     pub fn hget(&mut self, key: &str, field: &str) -> Result<Option<String>, String> {

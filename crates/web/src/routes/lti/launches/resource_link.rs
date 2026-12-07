@@ -367,9 +367,7 @@ pub(super) async fn assignment_login(
 
     let verifier = random_hex(64);
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(req.ctx.app.test_mode))?;
-    if !redis.setex(&format!("Course:{ID_TOKEN_PREFIX}{verifier}"), CACHE_TTL, &cached.to_string()) {
-        return Err(Fallback("redis setex failed"));
-    }
+    redis.setex(&format!("Course:{ID_TOKEN_PREFIX}{verifier}"), CACHE_TTL, &cached.to_string()).map_err(|err| err.raised(req.ctx.app.test_mode))?;
     let hint = sign_jwt_hs256(
         &json!({
             "verifier": verifier,

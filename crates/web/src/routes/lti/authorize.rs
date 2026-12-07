@@ -182,7 +182,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
         return Err(Fallback("authorize cached launch shape"));
     }
     // `fetch_and_delete_launch`: the launch is consumed before signing
-    redis.del(&redis_key);
+    let _ = redis.del(&redis_key);
     // `JwtMessage.generate_id_token` → `create_jws(body, nil)`
     let path_parameters = [("format", "json"), ("controller", "lti/ims/authentication"), ("action", "authorize")];
     // `context` loaded the launch context, which tags the request

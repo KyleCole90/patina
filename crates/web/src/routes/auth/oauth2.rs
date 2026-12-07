@@ -280,14 +280,14 @@ fn generate_code_in_redis(
             CODE_TTL_SECS,
             &payload.to_string(),
         )
-        .map_err(|_| Fallback("redis setex oauth2 code failed"))?;
+        .map_err(|e| e.raised(test_mode))?;
     if let (Some(ch), Some(method)) = (code_challenge, code_challenge_method)
         && method == "S256"
         && !ch.is_empty()
     {
         redis
             .setex(&format!("{PKCE_REDIS_PREFIX}{code}"), CODE_TTL_SECS, ch)
-            .map_err(|_| Fallback("redis setex pkce failed"))?;
+            .map_err(|e| e.raised(test_mode))?;
     }
     Ok(code)
 }

@@ -10,6 +10,7 @@
 //! - `Lti::ToolDefaultIconController` MD5 hash
 //! - `Lti::RedisMessageClient` raw RESP Redis client
 
+use crate::routes::auth::redis_client::CmdError;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -849,6 +850,7 @@ pub struct RedisClient {
     reader: BufReader<TcpStream>,
 }
 
+
 impl RedisClient {
     /// Connect to Redis using Canvas test/dev config (`redis:6379`, DB `PARALLEL_INDEX` or `1`).
     pub fn connect() -> Option<RedisClient> {
@@ -895,7 +897,7 @@ impl RedisClient {
         let (prefix, rest) = trimmed.split_at(1);
         match prefix {
             "+" => Some(RespValue::Simple(rest.to_string())),
-            "-" => None,
+            "-" => Some(RespValue::Error(rest.to_string())),
             ":" => Some(RespValue::Int(rest.parse().ok()?)),
             "$" => {
                 let len: isize = rest.parse().ok()?;
@@ -912,9 +914,13 @@ impl RedisClient {
         }
     }
 
-    pub fn setex(&mut self, key: &str, ttl_secs: i64, val: &str) -> bool {
+    pub fn setex(&mut self, key: &str, ttl_secs: i64, val: &str) -> Result<(), CmdError> {
         let ttl = ttl_secs.to_string();
-        matches!(self.cmd(&["SETEX", key, &ttl, val]), Some(RespValue::Simple(_)))
+        match self.cmd(&["SETEX", key, &ttl, val]) {
+            Some(RespValue::Simple(_)) => Ok(()),
+            Some(RespValue::Error(e)) => Err(CmdError::Reply(e)),
+            _ => Err(CmdError::Io("redis setex".into())),
+        }
     }
 
     /// Atomic `SET key val NX EX ttl`.
@@ -936,9 +942,12 @@ impl RedisClient {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn del(&mut self, key: &str) -> bool {
-        self.cmd(&["DEL", key]).is_some()
+    pub fn del(&mut self, key: &str) -> Result<(), CmdError> {
+        match self.cmd(&["DEL", key]) {
+            Some(RespValue::Int(_)) => Ok(()),
+            Some(RespValue::Error(e)) => Err(CmdError::Reply(e)),
+            _ => Err(CmdError::Io("redis del".into())),
+        }
     }
 
     #[allow(dead_code)]
@@ -966,6 +975,7 @@ pub fn encode_rails_cache_ok_entry(expires_at_secs: f64) -> Vec<u8> {
 #[allow(dead_code)]
 enum RespValue {
     Simple(String),
+    Error(String),
     Int(i64),
     Bulk(Vec<u8>),
     Null,

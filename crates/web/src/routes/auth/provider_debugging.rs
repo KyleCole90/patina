@@ -171,10 +171,11 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
         }
         (Err(_), _) => return Err(crate::routes::auth::redis_client::unreachable(call.ctx.app.test_mode)),
     };
+    let test_mode = call.ctx.app.test_mode;
     let clear = |redis: &mut RedisClient| -> Result<(), Fallback> {
         for (_, keys) in secs {
             for (k, _) in *keys {
-                redis.del(&key(ap.id, k)).map_err(|_| Fallback("redis del"))?;
+                redis.del(&key(ap.id, k)).map_err(|e| e.raised(test_mode))?;
             }
         }
         Ok(())
@@ -186,7 +187,9 @@ async fn run(call: Call, account_raw: String, id_raw: String, action: Action, js
         }
         Action::Start => {
             clear(&mut redis)?;
-            redis.setex(&key(ap.id, "debugging"), DEBUG_EXPIRE_SECS, "Waiting for attempted login").map_err(|_| Fallback("redis set"))?;
+            redis
+                .set_ex(&key(ap.id, "debugging"), DEBUG_EXPIRE_SECS, "Waiting for attempted login")
+                .map_err(|e| e.raised(test_mode))?;
             render(&call, &mut redis, ap.id, secs, json_format)
         }
         Action::Show => {

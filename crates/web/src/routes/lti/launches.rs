@@ -423,9 +423,7 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
     let redis_key = format!("{}:{SESSIONLESS_LAUNCH_PREFIX}{verifier}", ctx.db_type());
     let mut redis = RedisClient::connect().ok_or_else(|| crate::routes::auth::redis_client::unreachable(e.call.ctx.app.test_mode))?;
     let payload_str = serde_json::to_string(&launch_settings).expect("a serde_json Value serializes");
-    if !redis.setex(&redis_key, 300, &payload_str) {
-        return Err(Fallback("redis setex failed"));
-    }
+    redis.setex(&redis_key, 300, &payload_str).map_err(|err| err.raised(e.call.ctx.app.test_mode))?;
 
     // 6. Optional session_token if authenticated via unscoped API access token
     let session_token = maybe_session_token(e).await?;
@@ -2636,10 +2634,16 @@ async fn sessionless_launch_html(
         return sessionless_not_found();
     }
     let redis_key = format!("{context_type}:{SESSIONLESS_LAUNCH_PREFIX}{verifier}");
-    // an unreachable Redis raises in the page, as `fetch_and_delete_launch` does
-    let cached = RedisClient::connect().map(|mut r| r.get(&redis_key));
-    if matches!(cached, Some(None)) {
-        return sessionless_not_found();
+    // an unreachable Redis raises in the page, as `fetch_and_delete_launch`
+    // does; that DELs a missing key too, which raises where DEL is refused
+    let missing = RedisClient::connect().and_then(|mut r| r.get(&redis_key).is_none().then(|| r.del(&redis_key)));
+    match missing {
+        Some(Ok(())) => return sessionless_not_found(),
+        Some(Err(err)) => {
+            let test_mode = app.test_mode;
+            return page::serve(app, req, move |_| async move { Err(err.raised(test_mode)) }).await;
+        }
+        None => {}
     }
     page::serve(app, req, move |req| async move {
         sessionless_launch_page(req, context_type, raw_context_id, redis_key).await
@@ -2808,7 +2812,7 @@ async fn sessionless_launch_page(
 
     let res = page::render(&req, &shell, page).await?;
     // Only consume the single-use verifier once Rust is definitely serving the response.
-    redis.del(&redis_key);
+    let _ = redis.del(&redis_key);
     if let (Some(tool), Some((cid, raid)), Some(login)) =
         (found_tool, course_root_for_log, req.ctx.login.as_ref())
     {
