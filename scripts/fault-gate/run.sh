@@ -6,6 +6,9 @@
 #   none   both servers as usual
 #   redis  Redis configured but refusing connections (port 6390): Rails
 #          mounts redis-down.yml, Rust gets CANVAS_REDIS_PORT/REDIS_PORT
+#   noperm Redis up, but its default user may not run SETEX, SET or DEL:
+#          those commands raise Redis::PermissionError (NOPERM) mid-request.
+#          Both servers use their own Redis, canvas-fault-redis-SLOT
 #   jwt    config/security.yml without jwt_encryption_keys, in both
 # `boot.sh` covers the missing encryption_key (both refuse to start).
 set -euo pipefail
@@ -22,6 +25,14 @@ case $fault in
   redis)
     rails_extra="-v $script_dir/redis-down.yml:/usr/src/app/config/redis.yml:ro"
     rust_extra="-e CANVAS_REDIS_PORT=6390 -e REDIS_PORT=6390" ;;
+  noperm)
+    fr=canvas-fault-redis-$SLOT
+    docker rm -f "$fr" >/dev/null 2>&1 || true
+    docker run -d --rm --name "$fr" --network canvas-lms_default redis:alpine redis-server --save '' \
+      --user default on nopass '~*' '&*' +@all -setex -set -del >/dev/null
+    printf 'test:\n  url: redis://%s/<%%= ENV.fetch("PARALLEL_INDEX", "1") %%>\n  connect_timeout: 0.5\n' "$fr" >"$tmp/redis-noperm.yml"
+    rails_extra="-v $tmp/redis-noperm.yml:/usr/src/app/config/redis.yml:ro"
+    rust_extra="-e CANVAS_REDIS_HOST=$fr -e REDIS_HOST=$fr" ;;
   jwt)
     python3 -I "$script_dir/strip_security.py" jwt_encryption_keys <config/security.yml >"$tmp/security.yml"
     rails_extra="-v $tmp/security.yml:/usr/src/app/config/security.yml:ro"
