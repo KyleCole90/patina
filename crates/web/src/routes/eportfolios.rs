@@ -1284,6 +1284,14 @@ async fn web_show_action(e: &mut Env<'_>, params: Vec<(String, String)>) -> Outc
     Ok(with_session(e, sess, e.call.json(val)))
 }
 
+/// `render json: record.errors` (`status`) when `validates :name, length:
+/// { maximum: maximum_string_length }` fails, as `set_locale` left it.
+async fn name_too_long(e: &Env<'_>, status: StatusCode) -> Outcome {
+    crate::api::locale::english(&e.call.ctx, crate::api::locale::Context::None).await?;
+    let errors = crate::api::error::record_errors(&[("name", "is too long (maximum is 255 characters)", "too_long")]);
+    Ok(e.call.enc.render(status, errors))
+}
+
 async fn web_create_action(e: &Env<'_>) -> Outcome {
     let me = e.me().expect("require_user");
     let facts = e.load_facts(&[me]).await?;
@@ -1292,7 +1300,7 @@ async fn web_create_action(e: &Env<'_>) -> Outcome {
     }
     let name = e.nested_param("eportfolio", "name");
     if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
-        return Err(Fallback("eportfolio validation error"));
+        return name_too_long(e, StatusCode::BAD_REQUEST).await;
     }
     let public = e.nested_param("eportfolio", "public").map(|v| parse_bool(&v));
     e.check_spam_settings_empty(true).await?;
@@ -1326,7 +1334,7 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     let (new_name, new_public, new_spam) = if e.ep_grants(&facts, &ep, "update").await? {
         let name = e.nested_param("eportfolio", "name").or_else(|| ep.name.clone());
         if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
-            return Err(Fallback("eportfolio validation error"));
+            return name_too_long(e, StatusCode::BAD_REQUEST).await;
         }
         let public = match e.nested_param("eportfolio", "public") {
             Some(v) => Some(parse_bool(&v)),
@@ -1592,7 +1600,7 @@ async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         .nested_param("eportfolio_category", "name")
         .unwrap_or_else(|| "Section Name".into());
     if name.chars().count() > 255 {
-        return Err(Fallback("category validation error"));
+        return name_too_long(e, StatusCode::OK).await;
     }
     let base_slug = slug_for(&name);
     let match_cnt = store::count_category_slug(e.pool, ep.id, &base_slug, None).await?;
@@ -1643,7 +1651,7 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         .or_else(|| cat.name.clone())
         .unwrap_or_else(|| "Section Name".into());
     if new_name.chars().count() > 255 {
-        return Err(Fallback("category validation error"));
+        return name_too_long(e, StatusCode::OK).await;
     }
     let slug = if cat.slug.as_deref().unwrap_or("").is_empty() || cat.name.as_deref() != Some(&new_name) {
         let base_slug = slug_for(&new_name);
@@ -1740,7 +1748,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         .nested_param("eportfolio_entry", "name")
         .unwrap_or_else(|| "Page Name".into());
     if name.chars().count() > 255 {
-        return Err(Fallback("entry validation error"));
+        return name_too_long(e, StatusCode::OK).await;
     }
     let allow_comments = e
         .nested_param("eportfolio_entry", "allow_comments")
