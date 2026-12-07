@@ -40,6 +40,7 @@ mod speedgrader;
 mod submissions;
 mod users;
 mod quizzes;
+mod respondus;
 mod registration;
 mod security;
 mod release_notes;
@@ -112,6 +113,7 @@ pub fn table() -> Router<AppState> {
         .merge(lti::routes())
         .merge(gradebook::routes())
         .merge(microfrontends::routes())
+        .merge(respondus::routes())
 }
 
 pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
