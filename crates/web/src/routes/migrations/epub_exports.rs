@@ -30,7 +30,7 @@ use super::{
     uniq_i64,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback};
+use crate::api::{self, Call, Fallback};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::ported;
 
@@ -60,7 +60,18 @@ async fn show(
     api::serve(app, req, move |call| show_action(call, course_id, id)).await
 }
 
-async fn check_epub_feature(call: &Call, perm: &Perm<'_>) -> Result<bool, Fallback> {
+/// `check_feature_enabled`: its `format.json { render status: :not_found }`
+/// has no template, so Rails answers a MissingTemplate 500 (and it runs before
+/// `require_user` and the course lookup).
+async fn check_epub_feature(call: &Call, perm: &Perm<'_>) -> Result<(), Fallback> {
+    if epub_feature_on(call, perm).await? {
+        Ok(())
+    } else {
+        Err(Fallback("epub_exports json feature off MissingTemplate"))
+    }
+}
+
+async fn epub_feature_on(call: &Call, perm: &Perm<'_>) -> Result<bool, Fallback> {
     let root_id = call.ctx.domain_root_account.id;
     let allowed = perm
         .feature_allowed(ContextRef::Account(root_id), "epub_export")
@@ -211,9 +222,7 @@ async fn index_action(call: Call) -> Outcome {
         scope.accounts.push(AccountId(c.root_account_id));
     }
     let mut perm = Perm::load(&call, &scope).await?;
-    if !check_epub_feature(&call, &perm).await? {
-        return Ok(call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({}))));
-    }
+    check_epub_feature(&call, &perm).await?;
 
     let mut courses = Vec::new();
     for c in raw_courses {
@@ -283,9 +292,7 @@ async fn create_action(call: Call, course_id_raw: String) -> Outcome {
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    if !check_epub_feature(&call, &perm).await? {
-        return Ok(call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({}))));
-    }
+    check_epub_feature(&call, &perm).await?;
 
     let (can_create, read_as_admin) = perm
         .ask(|p| {
@@ -388,9 +395,7 @@ async fn show_action(call: Call, course_id_raw: String, id_raw: String) -> Outco
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    if !check_epub_feature(&call, &perm).await? {
-        return Ok(call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({}))));
-    }
+    check_epub_feature(&call, &perm).await?;
 
     let id = parse_id(&id_raw)?;
     let pool = call.ctx.app.db.default_pool();
@@ -449,7 +454,10 @@ async fn index_html_page(mut req: crate::page::Req) -> Result<Response, Fallback
         .await
         .map_err(crate::api::raised::db_err)?;
     if !allowed || shell.root_settings.truthy("enable_offline_web_export") {
-        return Err(Fallback("epub_exports feature off 404 page"));
+        // `check_feature_enabled`'s `format.html { render status: :not_found,
+        // template: "shared/errors/404_message" }`, in a before_action
+        let at = crate::page::error_pages::ErrorAt { js_env_from_view: true, page_no_cache: true, ..Default::default() };
+        return Err(Fallback::not_found_message_at(at));
     }
     let l = shell.locale.as_str();
     let title = crate::i18n::t_inferred(l, "Download Course Content", &[]);
