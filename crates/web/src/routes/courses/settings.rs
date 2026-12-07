@@ -837,7 +837,7 @@ fn resolve_inherited_str(
     Ok((val, locked))
 }
 
-fn course_inherited_bool(
+pub(crate) fn course_inherited_bool(
     s: &Settings,
     chain: &[AccountChainRow],
     key: &str,

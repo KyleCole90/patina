@@ -2701,7 +2701,7 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     // `load_enrollments_for_index`: one enrollment per course and type, by
     // `state_based_on_date` (the enrollment state, kept current by Rails)
     let ids: Vec<i64> = enrolls.iter().map(|e| e.id).collect();
-    let states: HashMap<i64, canvas_db::courses_self_enroll::IndexEnrollmentState> =
+    let mut states: HashMap<i64, canvas_db::courses_self_enroll::IndexEnrollmentState> =
         canvas_db::courses_self_enroll::index_enrollment_states(pool, &ids, now)
             .await?
             .into_iter()
@@ -2715,11 +2715,13 @@ async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     }
     let mut eff: HashMap<i64, String> = HashMap::new();
     for e in &enrolls {
-        let st = states.get(&e.id).ok_or(Fallback("courses#index enrollment state"))?;
+        let st = states.get_mut(&e.id).ok_or(Fallback("courses#index enrollment state"))?;
         let state = if matches!(e.workflow_state.as_str(), "invited" | "active" | "completed") {
             if st.current != Some(true) {
-                return Err(Fallback("courses#index stale enrollment state"));
+                let cur = crate::routes::enrollments::current_state::ensure_current(pool, e.id, now).await?;
+                (st.state, st.restricted_access, st.current) = (Some(cur.state), Some(cur.restricted_access), Some(true));
             }
+            let st = &*st;
             match (st.restricted_access, st.state.as_deref()) {
                 (Some(true), _) => "inactive".to_string(),
                 (_, Some("pending_invited")) => "invited".to_string(),

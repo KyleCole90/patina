@@ -54,6 +54,7 @@ pub mod discussions_anon;
 pub mod discussions_store;
 pub mod discussions_dup_rows;
 pub mod discussions_uploads;
+pub mod enrollment_state_rows;
 pub mod enrollments_store;
 pub mod eportfolios;
 pub mod feature_flag_writes;

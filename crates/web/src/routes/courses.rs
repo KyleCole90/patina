@@ -12,6 +12,7 @@ mod misc;
 mod roster_user;
 mod self_enroll;
 mod settings;
+pub(crate) use settings::course_inherited_bool;
 mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;
 mod show_index;

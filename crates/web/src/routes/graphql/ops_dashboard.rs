@@ -28,6 +28,7 @@ use chrono::{DateTime, NaiveDateTime, TimeDelta};
 use serde_json::{Map, Value};
 
 use crate::api::Fallback;
+use crate::routes::enrollments::current_state::{BasedOnDate, Stored, state_based_on_date};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::dashboard;
 
@@ -753,38 +754,26 @@ fn request_origin(req: &GqlRequest) -> &str {
     req.call.origin.as_str()
 }
 
-/// Computes `Enrollment#state_based_on_date` when `enrollment_states` is current.
-/// Returns `Err(Fallback)` if `enrollment_states` is missing or needs recalculation.
-fn enrollment_state_based_on_date<'a>(
-    wf_state: &'a str,
-    es_state: Option<&'a str>,
+/// `Enrollment#state_based_on_date`, recalculating a stale state first.
+async fn enrollment_state_based_on_date(
+    req: &GqlRequest,
+    enrollment_id: i64,
+    wf_state: &str,
+    es_state: Option<&str>,
     es_restricted: Option<bool>,
     es_state_is_current: Option<bool>,
     es_access_is_current: Option<bool>,
     es_state_valid_until: Option<NaiveDateTime>,
     now: NaiveDateTime,
-) -> Result<&'a str, Fallback> {
-    if !matches!(wf_state, "invited" | "active" | "completed") {
-        return Ok(wf_state);
-    }
-    let Some(state) = es_state else {
-        return Err(Fallback("graphql: missing enrollment_state"));
+) -> Result<BasedOnDate, Fallback> {
+    let stored = Stored {
+        state: es_state,
+        restricted_access: es_restricted,
+        state_is_current: es_state_is_current,
+        access_is_current: es_access_is_current,
+        state_valid_until: es_state_valid_until,
     };
-    if es_state_is_current != Some(true) || es_access_is_current != Some(true) {
-        return Err(Fallback("graphql: stale enrollment_state"));
-    }
-    if es_state_valid_until.is_some_and(|until| until <= now) {
-        return Err(Fallback("graphql: expired enrollment_state"));
-    }
-    if es_restricted == Some(true) {
-        Ok("inactive")
-    } else if state == "pending_invited" {
-        Ok("invited")
-    } else if state == "pending_active" {
-        Ok("accepted")
-    } else {
-        Ok(state)
-    }
+    state_based_on_date(req.call.ctx.app.db.default_pool(), enrollment_id, wf_state, stored, now).await
 }
 
 /// `User#current_course_ids_for_dashboard(domain_root_account:)`
@@ -808,16 +797,17 @@ async fn current_course_ids_for_dashboard(
 
     let mut course_ids = Vec::new();
     let mut seen = HashSet::new();
+    // before any row's state is recalculated (saved)
+    if student_only && rows.iter().any(|r| r.course_horizon != Some(true) && r.course_homeroom == Some(true)) {
+        return Err(Fallback("graphql: dashboard homeroom course"));
+    }
     for r in &rows {
-        if student_only {
-            if r.course_horizon == Some(true) {
-                continue;
-            }
-            if r.course_homeroom == Some(true) {
-                return Err(Fallback("graphql: dashboard homeroom course"));
-            }
+        if student_only && r.course_horizon == Some(true) {
+            continue;
         }
-        let state = enrollment_state_based_on_date(
+        let based = enrollment_state_based_on_date(
+            req,
+            r.enrollment_id,
             &r.enrollment_workflow_state,
             r.es_state.as_deref(),
             r.es_restricted_access,
@@ -825,7 +815,8 @@ async fn current_course_ids_for_dashboard(
             r.es_access_is_current,
             r.es_state_valid_until,
             now,
-        )?;
+        ).await?;
+let state = based.effective.as_str();
         if r.course_workflow_state != "available" {
             continue;
         }
@@ -846,7 +837,7 @@ async fn current_course_ids_for_dashboard(
             continue;
         }
         let es_pending = matches!(
-            r.es_state.as_deref(),
+            based.state.as_deref(),
             Some("pending_active" | "pending_invited" | "creation_pending")
         );
         if r.enrollment_workflow_state == "invited" || es_pending || state == "creation_pending" {
@@ -2225,7 +2216,9 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
         } else if e.course_restrict_to_dates == Some(true) && e.course_conclude_at.is_some() {
             e.course_conclude_at.unwrap() < now
         } else {
-            let eff = enrollment_state_based_on_date(
+            let based = enrollment_state_based_on_date(
+                req,
+                e.id,
                 &e.workflow_state,
                 e.es_state.as_deref(),
                 e.es_restricted_access,
@@ -2233,7 +2226,8 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
                 e.es_access_is_current,
                 e.es_state_valid_until,
                 now,
-            )?;
+            ).await?;
+let eff = based.effective.as_str();
             eff != "active"
         };
 
