@@ -852,7 +852,7 @@ fn build_synthetic_saml_metadata(ap: &AuthProviderRow) -> String {
     )
 }
 
-fn update_account_yaml_settings(
+pub(super) fn update_account_yaml_settings(
     account: &AuthAccountRow,
     updates: &[(&str, Option<Yaml>)],
 ) -> String {

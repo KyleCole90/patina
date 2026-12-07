@@ -379,10 +379,19 @@ async fn index_page(
         }
     }
     // `saml_default_entity_id_for_account(persist: true)` saves the account
-    // for an existing SAML provider
+    // for an existing SAML provider (written once the page has rendered)
     let saml_setting = super::account_setting_str(account.settings.as_deref(), "saml_entity_id");
-    if saml_setting.is_none() && configs.iter().any(|c| c.auth_type.as_deref() == Some("saml")) {
-        return Err(Fallback("auth_providers saml entity id persist"));
+    let persist_saml = saml_setting.is_none() && configs.iter().any(|c| c.auth_type.as_deref() == Some("saml"));
+    if persist_saml {
+        // a blank stored value is truthy in Ruby: nothing is saved
+        let plain = match account.settings.as_deref().map(yaml::decode) {
+            None => true,
+            Some(Ok(Yaml::Hash(e))) => !e.iter().any(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "saml_entity_id")),
+            Some(_) => false,
+        };
+        if !plain {
+            return Err(Fallback("auth_providers saml entity id persist"));
+        }
     }
     let saml_entity_id = saml_setting.unwrap_or_else(|| format!("http://{}/saml2", shell.default_host));
 
@@ -460,7 +469,7 @@ async fn index_page(
         "  In order for a user to authenticate through an external identity provider (IdP), the user must have a login identifier that is both linked to this account and that matches the unique identifier returned by the IdP. To see a user&#39;s current logins, see the &quot;Login Information&quot; section on the user&#39;s profile page. (Found by searching for the user on the &quot;Users&quot; tab.)<br/>\n",
     );
     content.push_str(&format!(
-        "  For example, here is your profile page: <a href=\"{base_url}/accounts/{}/users/{}\">{}</a>\n</p>\n",
+        "  For example, here is your profile page: <a href=\"/accounts/{}/users/{}\">{}</a>\n</p>\n",
         account.id,
         shell.user.id,
         html_escape(friendly)
@@ -610,6 +619,15 @@ async fn index_page(
     let mut res = page::render(&req, &shell, page).await?;
     if let Some(c) = csrf_set_cookie {
         res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    if persist_saml {
+        let settings = super::providers::update_account_yaml_settings(
+            &account,
+            &[("saml_entity_id", Some(Yaml::Str(saml_entity_id.clone())))],
+        );
+        db::update_account_settings(pool, account.id, &settings, req.ctx.clock.now_naive())
+            .await
+            .map_err(Fallback::after_write)?;
     }
     Ok(res)
 }
