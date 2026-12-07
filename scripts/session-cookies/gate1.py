@@ -15,6 +15,7 @@ import json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import gate_db
 try:
     from served import served_by
 except Exception:
@@ -166,34 +167,14 @@ def notices(body):
 # --- DB snapshot / diff (from pilot-format/diff.py) ---
 
 def snapshot_db():
-    raw = subprocess.check_output([
-        "docker", "exec", "canvas-lms-postgres-1", "pg_dump", "-U", "postgres", "-d", DB, "--data-only",
-        "--exclude-table=public.schema_migrations", "--exclude-table=public.ar_internal_metadata",
-        "--exclude-table=public.switchman_shards"], text=True, stderr=subprocess.DEVNULL)
-    return re.sub(r'COPY public\.\S+ \([^)]+\) FROM stdin;\n\\\.\n\n?', '', raw)
+    return gate_db.snapshot(DB)
 
 
 def restore_db(snap):
-    trunc = (
-        "SET session_replication_role = 'replica';\n"
-        "DO $$ DECLARE r record; has_rows boolean; BEGIN "
-        "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
-        "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
-        "EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', r.schemaname, r.tablename) INTO has_rows; "
-        "IF has_rows THEN EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); END IF; "
-        "END LOOP; END $$;\n")
-    subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q",
-                    "-v", "ON_ERROR_STOP=1"], input=trunc + snap + "\nSET session_replication_role = 'origin';\n",
-                   text=True, stdout=subprocess.DEVNULL, check=True)
-    subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", str(SLOT + 1), "FLUSHDB"],
-                   stdout=subprocess.DEVNULL, check=True)
+    gate_db.restore(DB, snap, str(SLOT + 1))
 
 
-def tables(raw):
-    out = {}
-    for m in re.finditer(r'COPY public\.(\S+) \(([^)]+)\) FROM stdin;\n(.*?)\\\.\n', raw, re.S):
-        out[m.group(1)] = (m.group(2), sorted(m.group(3).splitlines()))
-    return out
+tables = gate_db.tables
 
 
 MASK = {"request_context_id", "uuid", "persistence_token", "single_access_token", "perishable_token",

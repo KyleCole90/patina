@@ -9,6 +9,7 @@ import base64, http.cookies, json, os, re, subprocess, sys, time, urllib.error, 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
+import gate_db
 import cases as C
 try:
     from served import served_by
@@ -31,31 +32,16 @@ def _redis_db():
 
 
 def snapshot_db():
-    raw = subprocess.check_output(["docker", "exec", "canvas-lms-postgres-1", "pg_dump", "-U", "postgres", "-d", DB, "--data-only",
-                                   "--exclude-table=public.schema_migrations", "--exclude-table=public.ar_internal_metadata",
-                                   "--exclude-table=public.switchman_shards"], text=True, stderr=subprocess.DEVNULL)
-    return re.sub(r'COPY public\.\S+ \([^)]+\) FROM stdin;\n\\\.\n\n?', '', raw)
+    return gate_db.snapshot(DB)
 
 
 def restore_db(snap):
-    trunc = ("SET session_replication_role = 'replica';\n"
-             "DO $$ DECLARE r record; has_rows boolean; BEGIN "
-             "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
-             "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
-             "EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I LIMIT 1)', r.schemaname, r.tablename) INTO has_rows; "
-             "IF has_rows THEN EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); END IF; "
-             "END LOOP; END $$;\n")
-    subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-v", "ON_ERROR_STOP=1"],
-                   input=trunc + snap + "\nSET session_replication_role = 'origin';\n", text=True, stdout=subprocess.DEVNULL, check=True)
-    subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", _redis_db(), "FLUSHDB"], stdout=subprocess.DEVNULL, check=True)
+    gate_db.restore(DB, snap, _redis_db())
 
 
 def dump_tables(raw=None):
-    raw = raw if raw is not None else snapshot_db()
-    out = {}
-    for m in re.finditer(r'COPY public\.(\S+) \(([^)]+)\) FROM stdin;\n(.*?)\\\.\n', raw, re.S):
-        out[m.group(1)] = (m.group(2), sorted(m.group(3).splitlines()))
-    return out
+    """Every table's rows after a write, by table."""
+    return gate_db.tables(raw if raw is not None else snapshot_db())
 
 
 MASK = {"backtrace", "uuid", "request_context_id", "crypted_password", "password_salt", "persistence_token",

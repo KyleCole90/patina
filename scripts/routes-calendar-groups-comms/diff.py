@@ -7,6 +7,8 @@ side (Rails and Rust), and compares the rows its `rows` SQL selects."""
 import json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import cases as C
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import gate_db
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
@@ -25,15 +27,7 @@ def seed():
     return s
 
 def dump_db():
-    raw = subprocess.check_output(
-        ["docker", "exec", "canvas-lms-postgres-1", "pg_dump", "-U", "postgres",
-         "--data-only", "--disable-triggers",
-         "--exclude-table=public.schema_migrations",
-         "--exclude-table=public.ar_internal_metadata",
-         "--exclude-table=public.switchman_shards", DB],
-        stderr=subprocess.DEVNULL,
-    )
-    return raw
+    return gate_db.pg_dump(DB, "--data-only", "--disable-triggers", *[f"--exclude-table=public.{t}" for t in gate_db.SKIP], text=False)
 
 def restore_db(snap):
     wipe = (
