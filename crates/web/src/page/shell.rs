@@ -224,6 +224,27 @@ const UNPORTED_PARAMS: &[&str] = &[
 /// The icons `_new_nav_header` renders from `shared/svg` partials.
 pub const HELP_ICONS: &[&str] = &["help", "information", "folder", "cog", "lifepreserver"];
 
+/// The root account settings every layout reads: `help_link_name` and
+/// `help_link_icon` (a setting or the default; the nav header renders a
+/// partial for these icons, `svg_icon` otherwise). `custom_dashboard_url`
+/// rewrites every dashboard link and `horizon_account_ids` the career
+/// redirects, neither modeled here.
+fn layout_root_settings(root_settings: &Settings, locale: &str) -> Result<(String, &'static str), Fallback> {
+    const UNMODELED: Fallback = Fallback("root account setting");
+    if root_settings.truthy("dashboard_url") || root_settings.truthy("horizon_account_ids") {
+        return Err(UNMODELED);
+    }
+    let name = match root_settings.get("help_link_name") {
+        None => crate::i18n::t_inferred(locale, "Help", &[]),
+        Some(v) => v.as_str().ok_or(UNMODELED)?.to_string(),
+    };
+    let icon = match root_settings.get("help_link_icon") {
+        None => "help",
+        Some(v) => HELP_ICONS.iter().copied().find(|&i| v.as_str() == Some(i)).ok_or(UNMODELED)?,
+    };
+    Ok((name, icon))
+}
+
 impl Shell {
     /// `Time.zone` for this request.
     pub fn zone(&self) -> Result<crate::routes::calendar::tz::CalTz, Fallback> {
@@ -412,25 +433,7 @@ impl Shell {
                 .ok_or(Fallback("external files_ui_version yaml"))?;
         }
         let visited_tabs = resolve_visited_tabs(pool, me, user.preferences.as_deref()).await?;
-        for key in ["dashboard_url", "horizon_account_ids"] {
-            if root_settings.truthy(key) {
-                return Err(Fallback("root account setting"));
-            }
-        }
-        // `help_link_name` / `help_link_icon`: a setting or the default; the
-        // nav header renders a partial for these icons, `svg_icon` otherwise
-        let help_link_name = match root_settings.get("help_link_name") {
-            None => crate::i18n::t_inferred(&locale, "Help", &[]),
-            Some(v) => v.as_str().ok_or(Fallback("root account setting"))?.to_string(),
-        };
-        let help_link_icon = match root_settings.get("help_link_icon") {
-            None => "help",
-            Some(v) => HELP_ICONS
-                .iter()
-                .copied()
-                .find(|&i| v.as_str() == Some(i))
-                .ok_or(Fallback("root account setting"))?,
-        };
+        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale)?;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let k5_association = unported::k5_user_association(pool, me).await?;
@@ -558,11 +561,11 @@ impl Shell {
         } else {
             let avatar_setting = match root_settings.get("avatars") {
                 None => "enabled",
-                Some(v) => v.as_str().ok_or(Fallback("root account setting"))?,
+                Some(v) => v
+                    .as_str()
+                    .filter(|s| matches!(*s, "enabled" | "enabled_pending" | "sis_only" | "disabled"))
+                    .ok_or(Fallback("root account setting"))?,
             };
-            if !matches!(avatar_setting, "enabled" | "enabled_pending" | "sis_only" | "disabled") {
-                return Err(Fallback("root account setting"));
-            }
             if avatar_setting == "disabled" {
                 default_avatar
             } else {
@@ -694,23 +697,7 @@ impl Shell {
         let inferred = super::locale::infer(req, None, root.default_locale.as_deref()).await?;
         let locale = page_locale(req, inferred.locale)?;
         let crumb_locale = page_locale(req, inferred.crumb_locale)?;
-        for key in ["dashboard_url", "horizon_account_ids"] {
-            if root_settings.truthy(key) {
-                return Err(Fallback("root account setting"));
-            }
-        }
-        let help_link_name = match root_settings.get("help_link_name") {
-            None => crate::i18n::t_inferred(&locale, "Help", &[]),
-            Some(v) => v.as_str().ok_or(Fallback("root account setting"))?.to_string(),
-        };
-        let help_link_icon = match root_settings.get("help_link_icon") {
-            None => "help",
-            Some(v) => HELP_ICONS
-                .iter()
-                .copied()
-                .find(|&i| v.as_str() == Some(i))
-                .ok_or(Fallback("root account setting"))?,
-        };
+        let (help_link_name, help_link_icon) = layout_root_settings(&root_settings, &locale)?;
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
