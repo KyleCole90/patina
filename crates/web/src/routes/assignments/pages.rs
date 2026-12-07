@@ -1395,7 +1395,6 @@ async fn root_outcome_group_json_for_course(
                 pool,
                 Some(("Course", course_id)),
                 None,
-                None,
                 course_name.unwrap_or(""),
                 None,
                 None,

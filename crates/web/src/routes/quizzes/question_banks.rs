@@ -1314,7 +1314,6 @@ async fn bank_show_html_inner(
                     pool,
                     Some((kind.db_type(), ctx_id)),
                     None,
-                    None,
                     &ctx_name,
                     None,
                     None,

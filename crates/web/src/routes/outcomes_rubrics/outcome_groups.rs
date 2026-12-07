@@ -433,7 +433,6 @@ async fn redirect(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>) -> O
                 pool,
                 ctx.context_pair(),
                 None,
-                None,
                 ctx.name(),
                 None,
                 None,
@@ -669,7 +668,6 @@ async fn create(
         ContextObj::Global => 0,
         other => other.root_account_id(call.ctx.domain_root_account.id),
     };
-    let root_gid = parent.root_learning_outcome_group_id.or(Some(parent.id));
     // `LinkedAttachmentHandler` after_save on `description`
     let assoc = crate::user_content::plan_associations(
         &crate::user_content::Req::from(&call),
@@ -688,7 +686,6 @@ async fn create(
         pool,
         ctx.context_pair(),
         Some(parent.id),
-        root_gid,
         title,
         description,
         vendor_guid,
@@ -1326,12 +1323,10 @@ async fn copy_outcome_group_recursive(
     root_acct: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<LearningOutcomeGroupRow, Fallback> {
-    let root_gid = target.root_learning_outcome_group_id.or(Some(target.id));
     let copy = writes::create_outcome_group(
         pool,
         ctx.context_pair(),
         Some(target.id),
-        root_gid,
         &source.title,
         source.description.as_deref(),
         source.vendor_guid.as_deref(),

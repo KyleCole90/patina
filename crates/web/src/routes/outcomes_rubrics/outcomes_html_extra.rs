@@ -561,7 +561,6 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
                     pool,
                     Some((ct, cid)),
                     None,
-                    None,
                     ctx.name(),
                     None,
                     None,

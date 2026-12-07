@@ -228,7 +228,6 @@ pub async fn create_outcome_group(
     pool: &PgPool,
     context: Option<(&str, i64)>,
     parent_id: Option<i64>,
-    root_group_id: Option<i64>,
     title: &str,
     description: Option<&str>,
     vendor_guid: Option<&str>,
@@ -241,16 +240,15 @@ pub async fn create_outcome_group(
     };
     let sql = format!(
         "INSERT INTO learning_outcome_groups \
-         (context_type, context_id, learning_outcome_group_id, root_learning_outcome_group_id, \
+         (context_type, context_id, learning_outcome_group_id, \
           title, description, vendor_guid, root_account_id, workflow_state, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $8) \
          RETURNING {GROUP_COLS}"
     );
     sqlx::query_as(&sql)
         .bind(ct)
         .bind(cid)
         .bind(parent_id)
-        .bind(root_group_id)
         .bind(title)
         .bind(description)
         .bind(vendor_guid)

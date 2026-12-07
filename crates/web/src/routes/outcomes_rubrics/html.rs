@@ -198,7 +198,6 @@ async fn ensure_root_outcome_group(
         pool,
         Some((context_type, context_id)),
         None,
-        None,
         name,
         None,
         None,
@@ -565,7 +564,6 @@ async fn account_outcomes_page(mut req: Req, raw_account: String) -> Result<Resp
             // write-safety: find-or-create root outcome group; Rails' rerun finds it
             writes::create_outcome_group(
                 pool,
-                None,
                 None,
                 None,
                 "Global Outcomes",

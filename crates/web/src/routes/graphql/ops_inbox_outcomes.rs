@@ -3666,7 +3666,6 @@ pub(super) async fn find_or_create_root_outcome_group(
         pool,
         context,
         None,
-        None,
         title,
         None,
         None,
