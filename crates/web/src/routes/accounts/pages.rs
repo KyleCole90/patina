@@ -145,10 +145,11 @@ pub async fn account_calendar_settings(
 async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let acct_row = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = acct_row.id;
     if account_id == shell.site_admin {
         return Err(Fallback("admin_tools on site_admin"));
     }
@@ -176,9 +177,6 @@ async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http
     }
 
     let pool = req.ctx.app.db.default_pool();
-    let acct_row = canvas_db::accounts_rows::find_account(pool, account_id)
-        .await?
-        .ok_or(Fallback("admin_tools missing account"))?;
     let root_id = acct_row.resolved_root_account_id();
 
     let env_flags = Env {
@@ -443,10 +441,11 @@ async fn course_user_search_page(
     }
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let acct_row = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = acct_row.id;
     if account_id == shell.site_admin {
         return Err(Fallback("course_user_search on site_admin"));
     }
@@ -497,9 +496,6 @@ async fn course_user_search_page(
     }
 
     let pool = req.ctx.app.db.default_pool();
-    let acct_row = canvas_db::accounts_rows::find_account(pool, account_id)
-        .await?
-        .ok_or(Fallback("course_user_search missing account"))?;
     let root_id = acct_row.resolved_root_account_id();
     let root_row = if root_id == account_id {
         acct_row.clone()
@@ -677,10 +673,11 @@ async fn course_user_search_page(
 /// `RoleOverridesController#index` (`GET /accounts/:account_id/permissions`).
 async fn permissions_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let acct_row = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = acct_row.id;
     if account_id == shell.site_admin {
         return Err(Fallback("permissions page on site_admin"));
     }
@@ -690,9 +687,6 @@ async fn permissions_page(req: Req, account_raw: String, headers: axum::http::He
     }
 
     let pool = req.ctx.app.db.default_pool();
-    let acct_row = canvas_db::accounts_rows::find_account(pool, account_id)
-        .await?
-        .ok_or(Fallback("permissions page missing account"))?;
     let penv = super::roles::build_permissions_page_env(
         &req.ctx,
         &req.base_url(),
@@ -1293,10 +1287,11 @@ pub(crate) async fn course_roles_json_in(
 /// session's) on Rails, so the schema is the stock one.
 async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let account = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = account.id;
     if account_id == shell.site_admin {
         return Err(Fallback("theme_editor on site_admin"));
     }
@@ -1305,9 +1300,6 @@ async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::H
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account_id, None) }));
     }
     let pool = req.ctx.app.db.default_pool();
-    let account = canvas_db::accounts_rows::find_account(pool, account_id)
-        .await?
-        .ok_or(Fallback("theme_editor missing account"))?;
     let root_id = account.resolved_root_account_id();
     let root_settings = if root_id == account_id {
         canvas_policy::facts::Settings::parse(account.settings.as_deref())
@@ -1403,10 +1395,11 @@ fn theme_editor_schema() -> &'static Value {
 /// history, plugin report settings and institutional tags stay in Rails.
 async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let account = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = account.id;
     if account_id == shell.site_admin {
         return Err(Fallback("reports_tab on site_admin"));
     }
@@ -1415,9 +1408,6 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     let pool = req.ctx.app.db.default_pool();
-    let account = canvas_db::accounts_rows::find_account(pool, account_id)
-        .await?
-        .ok_or(Fallback("reports_tab missing account"))?;
     let root_id = account.resolved_root_account_id();
     if canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await?.is_some() {
         return Err(Fallback("reports_tab plugin report settings"));

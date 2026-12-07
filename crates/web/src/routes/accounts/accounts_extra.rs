@@ -586,14 +586,12 @@ pub async fn reports(
 
 async fn reports_page(req: Req, account_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let acct = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = acct.id;
     let pool = req.ctx.app.db.default_pool();
-    let Some(acct) = adb::find_account(pool, account_id).await? else {
-        return Err(Fallback("accounts#reports missing account"));
-    };
     let root_id = acct.resolved_root_account_id();
     let flag_env = FlagEnv {
         pool,
@@ -1068,14 +1066,12 @@ async fn confirm_delete_user_page(
     user_raw: String,
 ) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    let account_id = match super::page_account_id(&req, &shell, &account_raw, &headers).await? {
-        Ok(id) => id,
+    let acct = match super::page_account(&req, &shell, &account_raw, &headers).await? {
+        Ok(a) => a,
         Err(res) => return Ok(res),
     };
+    let account_id = acct.id;
     let pool = req.ctx.app.db.default_pool();
-    let Some(acct) = adb::find_account(pool, account_id).await? else {
-        return Err(Fallback("confirm_delete_user missing account"));
-    };
     if !acct.is_root() {
         let mut res = page::render(
             &req,

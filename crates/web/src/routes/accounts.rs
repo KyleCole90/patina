@@ -1237,10 +1237,29 @@ pub(crate) async fn page_account_id(
     if raw == "self" {
         return Ok(Ok(shell.root.id));
     }
-    if let Some(id) = crate::api::find::account_id(&req.ctx, raw).await?
-        && adb::find_account(req.ctx.app.db.default_pool(), id).await?.is_some_and(|a| a.workflow_state != "deleted")
+    Ok(page_account(req, shell, raw, headers).await?.map(|a| a.id))
+}
+
+/// [`page_account_id`]'s account row, for an action that reads it.
+pub(crate) async fn page_account(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
+    raw: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<Result<adb::AccountRow, Response>, Fallback> {
+    if shell.fake_student() {
+        return crate::routes::users::reject_student_view_page(req, shell, headers).await.map(Err);
+    }
+    // `api_find(Account, "self")` is `@domain_root_account`, whatever its state
+    let (id, any_state) = match raw {
+        "self" => (Some(shell.root.id), true),
+        _ => (crate::api::find::account_id(&req.ctx, raw).await?, false),
+    };
+    if let Some(id) = id
+        && let Some(a) = adb::find_account(req.ctx.app.db.default_pool(), id).await?
+        && (any_state || a.workflow_state != "deleted")
     {
-        return Ok(Ok(id));
+        return Ok(Ok(a));
     }
     crate::page::error_pages::not_found_page(req, headers, None).await.map(Err)
 }
