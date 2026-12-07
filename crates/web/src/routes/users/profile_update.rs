@@ -170,7 +170,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         sortable = Some(s.to_string());
     }
     if let Some(s) = text(&up, "time_zone") {
-        time_zone = if s.is_empty() { None } else { Some(super::profile_api::tz_to_rails_name(s)?.to_string()) };
+        time_zone = super::profile_api::stored_zone(s);
     }
     if let Some(s) = text(&up, "locale") {
         locale = match s {

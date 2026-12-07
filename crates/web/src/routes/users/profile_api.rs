@@ -545,19 +545,19 @@ fn resolve_avatar_url(
 }
 
 
-pub(super) fn tz_to_rails_name(tz: &str) -> Result<&str, Fallback> {
-    match tz {
-        "UTC" | "Etc/UTC" => Ok("UTC"),
-        "Mountain Time (US & Canada)" | "America/Denver" => Ok("Mountain Time (US & Canada)"),
-        "Pacific Time (US & Canada)" | "America/Los_Angeles" => Ok("Pacific Time (US & Canada)"),
-        "Central Time (US & Canada)" | "America/Chicago" => Ok("Central Time (US & Canada)"),
-        "Eastern Time (US & Canada)" | "America/New_York" => Ok("Eastern Time (US & Canada)"),
-        "Arizona" | "America/Phoenix" => Ok("Arizona"),
-        "London" | "Europe/London" => Ok("London"),
-        // any other Rails zone name is stored and read back as itself
-        n if canvas_serializers::course::rails_zone_iana(n).is_some() => Ok(n),
-        _ => Err(Fallback("non-standard timezone name")),
-    }
+/// `user.time_zone || @domain_root_account.try(:default_time_zone) || Time.zone`,
+/// then `.name` (`user_json`'s `time_zone`).
+pub(super) fn user_zone_name(user_tz: Option<&str>, root_tz: Option<&str>) -> String {
+    user_tz
+        .and_then(crate::time_parse::rails_zone_name)
+        .or_else(|| crate::time_parse::account_zone_name(root_tz))
+        .unwrap_or_else(|| "UTC".to_string())
+}
+
+/// The `time_zone_attribute` writer: `TimeZone[tz]&.name`, the name as
+/// given, or nil when Rails doesn't know it.
+pub(super) fn stored_zone(tz: &str) -> Option<String> {
+    crate::time_parse::rails_zone_exists(tz).then(|| tz.to_string())
 }
 
 async fn load_extra_user_data(
@@ -625,16 +625,7 @@ async fn load_extra_user_data(
     let root_tz = db::account_tz_and_settings(pool, root_id)
         .await?
         .and_then(|(tz, _)| tz);
-    let raw_tz = user
-        .time_zone
-        .as_deref()
-        .or(root_tz.as_deref())
-        .unwrap_or("UTC");
-    let time_zone_name = if has(includes, "time_zone") {
-        tz_to_rails_name(raw_tz)?.to_string()
-    } else {
-        raw_tz.to_string()
-    };
+    let time_zone_name = user_zone_name(user.time_zone.as_deref(), root_tz.as_deref());
 
     let account_uuid = if has(includes, "uuid") {
         db::account_uuid(pool, root_id).await?
@@ -1071,9 +1062,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         if s.is_empty() {
             new_time_zone = None;
         } else {
-            // Ensure it's a timezone we map accurately
-            let canonical = tz_to_rails_name(s)?;
-            new_time_zone = Some(canonical.to_string());
+            new_time_zone = stored_zone(s);
         }
     }
     if let Some(p) = user_hash.get("locale") {
@@ -1707,14 +1696,13 @@ async fn account_users_index_action(
     } else {
         None
     };
-    let default_tz = root_tz.as_deref().unwrap_or("UTC");
     let viewer_locale = effective_locale(&call).await?;
     let origin = call.origin.as_str();
     let mut out = Vec::with_capacity(page_user_ids.len());
     for &uid in &page_user_ids {
         let (uuid, utz) = user_extra_map.get(&uid).cloned().unwrap_or((None, None));
         let tz_name = if has(&includes, "time_zone") {
-            tz_to_rails_name(utz.as_deref().unwrap_or(default_tz))?.to_string()
+            user_zone_name(utz.as_deref(), root_tz.as_deref())
         } else {
             String::new()
         };
