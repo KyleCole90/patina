@@ -23,6 +23,7 @@ pub(crate) mod module_action;
 mod overrides_and_rules;
 pub(crate) mod progression;
 mod update_item;
+mod redirect_lock;
 mod web_actions;
 mod web_writes;
 
@@ -596,27 +597,19 @@ impl<'a> ModPerm<'a> {
     }
 }
 
-/// Evaluates `DifferentiableAssignment.teacher_or_public_user?(user, course)` and returns
-/// `None` if no DA filtering applies, or `Some(user_ids)` to filter by.
-pub(crate) async fn da_filter_user_ids(
+/// `DifferentiableAssignment.teacher_or_public_user?(user, course)` without `is_teacher`.
+pub(crate) async fn teacher_or_public_user(
     pool: &canvas_db::PgPool,
     perm: &mut ModPerm<'_>,
     course: &CourseRow,
-    user_id: Option<i64>,
-    is_teacher_hint: bool,
-) -> Result<Option<Vec<i64>>, Fallback> {
-    if is_teacher_hint {
-        return Ok(None);
-    }
-    let Some(uid) = user_id else {
-        return Ok(None);
-    };
+    uid: i64,
+) -> Result<bool, Fallback> {
     if !mdb::course_includes_user(pool, course.id, uid).await? {
-        return Ok(None);
+        return Ok(true);
     }
     let cid = CourseId(course.id);
     let me = Some(UserId(uid));
-    let has_admin_perm = perm
+    Ok(perm
         .ask(|p| {
             let c = &p.facts.courses[&cid];
             [
@@ -632,8 +625,25 @@ pub(crate) async fn da_filter_user_ids(
             .iter()
             .any(|r| p.grants(c, me, r))
         })
-        .await?;
-    if has_admin_perm {
+        .await?)
+}
+
+/// Evaluates `DifferentiableAssignment.teacher_or_public_user?(user, course)` and returns
+/// `None` if no DA filtering applies, or `Some(user_ids)` to filter by.
+pub(crate) async fn da_filter_user_ids(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    user_id: Option<i64>,
+    is_teacher_hint: bool,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    if is_teacher_hint {
+        return Ok(None);
+    }
+    let Some(uid) = user_id else {
+        return Ok(None);
+    };
+    if teacher_or_public_user(pool, perm, course, uid).await? {
         return Ok(None);
     }
     let is_observer = mdb::course_user_has_been_observer(pool, course.id, uid).await?;

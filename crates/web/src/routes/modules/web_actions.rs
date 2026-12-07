@@ -798,31 +798,6 @@ async fn item_redirect_action(
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
         return Err(refuse());
     }
-    // `reevaluate_modules_if_locked(@tag)`: content that can be locked
-    // (dates, overrides, module gates, a quiz's own checks) reads the module
-    // YAML and may evaluate every module, so it goes to Rails
-    let content = tag.content_id.unwrap_or(0);
-    let could_be_locked = match tag.content_type_str() {
-        "Quizzes::Quiz" | "Quiz" => None,
-        t => canvas_db::module_item_locks::content_could_be_locked(pool, t, content).await?,
-    };
-    if could_be_locked != Some(false) {
-        return Err(Fallback("item_redirect content that can be locked"));
-    }
-
-    // Evaluate progression for logged-in user and uncollapse if collapsed.
-    let now = call.ctx.clock.now_naive();
-    if let Some(uid) = me {
-        if let Some(p) =
-            super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now).await?
-        {
-            if p.collapsed == Some(true) {
-                // write-safety: Rails' uncollapse! finds it uncollapsed
-                mdb::update_progression_collapsed(pool, p.id, false, now).await?;
-            }
-        }
-    }
-
     let suffix = format!("?module_item_id={}", tag.id);
     let cid = tag.content_id.unwrap_or(0);
     let loc = match tag.content_type_str() {
@@ -862,6 +837,56 @@ async fn item_redirect_action(
         }
         _ => return Err(Fallback("item_redirect html/external content type")),
     };
+    // `reevaluate_modules_if_locked(@tag)`
+    let now = call.ctx.clock.now_naive();
+    if let Some(uid) = me {
+        let lock = super::redirect_lock::content_locked_for(
+            &mut perm,
+            course.id,
+            tag.content_type_str(),
+            tag.content_id.unwrap_or(0),
+            uid,
+        )
+        .await?;
+        let wrote = lock.locked || !lock.created.is_empty();
+        if wrote {
+            let mods = mdb::course_modules(pool, course.id, true).await?;
+            // `available_for?`'s `find_or_create_progression`
+            for m in lock.created.iter().filter_map(|id| mods.iter().find(|m| m.id == *id)) {
+                super::progression::find_or_create_progression(pool, &mut perm, &course, m, uid, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+            // locked: `@context.context_modules.active.each { |m| m.evaluate_for(@current_user) }`
+            if lock.locked {
+                for m in mods.iter().filter(|m| m.active()) {
+                    super::progression::evaluate_for(pool, &mut perm, &course, m, uid, now)
+                        .await
+                        .map_err(Fallback::after_write)?;
+                }
+            }
+        }
+        // `@progression = @tag.context_module.evaluate_for(@current_user)`, uncollapsed
+        let p = super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now).await;
+        let p = if wrote { p.map_err(Fallback::after_write)? } else { p? };
+        if let Some(p) = p {
+            if p.collapsed == Some(true) {
+                // write-safety: Rails' uncollapse! finds it uncollapsed
+                mdb::update_progression_collapsed(pool, p.id, false, now).await?;
+            }
+        }
+    } else if tag.content_type_str() == "Quiz" {
+        return Err(Fallback("item_redirect lockable content for nobody"));
+    } else if super::redirect_lock::nobody_touches_on_unlock(
+        pool,
+        tag.content_type_str(),
+        tag.content_id.unwrap_or(0),
+        call.ctx.clock.now_naive(),
+    )
+    .await?
+    {
+        return Err(Fallback("item_redirect touch_on_unlock job"));
+    }
     redirect_302(&loc, true)
 }
 
