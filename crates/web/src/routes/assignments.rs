@@ -490,6 +490,8 @@ pub(super) struct CwPerm<'a> {
     flags: PolicyFlags<'a>,
     env: Env<'a>,
     now: NaiveDateTime,
+    /// `Time.zone`, for the lock explanations the serializers print.
+    zone: crate::routes::calendar::tz::CalTz,
 }
 
 impl<'a> CwPerm<'a> {
@@ -526,7 +528,9 @@ impl<'a> CwPerm<'a> {
             None => load_groups(pool, &scope).await?,
         };
         coursework_facts::load(pool, &mut facts, cw).await?;
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
         Ok(CwPerm {
+            zone,
             facts,
             flags: PolicyFlags::new(&app.flags),
             env: Env {
@@ -541,10 +545,14 @@ impl<'a> CwPerm<'a> {
     }
 
     pub(super) async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
-        let (facts, now) = (&self.facts, self.now);
+        let (facts, now, zone) = (&self.facts, self.now, &self.zone);
         Ok(self
             .flags
-            .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
+            .settle(&self.env, |features| {
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), || {
+                    ask(&Policy::new(facts, features, now))
+                })
+            })
             .await?)
     }
 }
