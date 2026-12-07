@@ -580,12 +580,20 @@ async fn web_create_assignment_action(
         return Ok(unauthorized(&call));
     }
 
+    // `params[:assignment][:post_to_sis]`, then `params.require(:assignment)`
+    let ap = match call.params.value("assignment") {
+        None | Some(crate::api::Param::Null | crate::api::Param::Hash(_)) => match call.params.require("assignment") {
+            Ok(crate::api::Param::Hash(ap)) => ap,
+            _ => {
+                let at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"));
+                return Err(Fallback::parameter_missing_at(at));
+            }
+        },
+        Some(_) => return Err(Fallback("assignments#create web non-hash assignment param")),
+    };
     if !wants_json {
         return Err(Fallback("assignments#create web html flash redirect"));
     }
-    let Some(crate::api::Param::Hash(ap)) = call.params.value("assignment") else {
-        return Err(Fallback("assignments#create web missing assignment param"));
-    };
 
     // Only handle clean quick-add params; fall back on any complex or exotic key.
     const ALLOWED_WEB_KEYS: &[&str] = &[

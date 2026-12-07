@@ -1867,8 +1867,10 @@ async fn web_comment_update_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(sc_map)) = call.params.value("submission_comment") else {
-        return Err(Fallback("submission_comments#update missing submission_comment param"));
+    let sc_map = match call.params.require("submission_comment") {
+        Ok(Param::Hash(m)) => m,
+        Ok(_) => return Err(Fallback("submission_comments#update non-hash submission_comment param")),
+        Err(_) => return Err(Fallback::parameter_missing_at(Default::default())),
     };
     let new_text = sc_map.get("comment").and_then(Param::text);
     let new_draft: Option<bool> = match sc_map.get("draft") {

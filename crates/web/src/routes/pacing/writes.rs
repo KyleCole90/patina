@@ -63,8 +63,13 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
         return Ok(res);
     }
 
-    let Some(Param::List(incoming_raw)) = call.params.value("blackout_dates") else {
-        return Err(Fallback("missing or non-array blackout_dates param"));
+    // `params.permit(blackout_dates: [...])` drops a scalar: `nil.pluck`
+    let incoming_raw = match call.params.value("blackout_dates") {
+        Some(Param::List(l)) => l,
+        None | Some(Param::Null | Param::Str(_) | Param::Num(_) | Param::Bool(_)) => {
+            return Err(Fallback::nil_method("pluck"));
+        }
+        Some(Param::Hash(_)) => return Err(Fallback("hash blackout_dates param")),
     };
 
     let mut parsed = Vec::with_capacity(incoming_raw.len());

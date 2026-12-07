@@ -220,8 +220,11 @@ fn parse_alert_params(
     roles: &[rdb::RoleRow],
     require_criteria: bool,
 ) -> Result<ParsedAlertInput, Fallback> {
-    let Some(Param::Hash(alert_map)) = call.params.value("alert") else {
-        return Err(Fallback("missing alert param"));
+    // `convert_recipients`: `params[:alert][:recipients]`
+    let alert_map = match call.params.value("alert") {
+        Some(Param::Hash(m)) => m,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("[]")),
+        Some(_) => return Err(Fallback("non-hash alert param")),
     };
     let mut errors = Map::new();
 
@@ -434,6 +437,10 @@ async fn update_inner(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
+    // `convert_recipients` runs before the `find`
+    if matches!(call.params.value("alert"), None | Some(Param::Null)) {
+        return Err(Fallback::nil_method("[]"));
+    }
     let Some(aid) = GlobalId::parse(strip_json(&id_raw)).filter(|g| g.shard() == 0).map(|g| g.0) else {
         return Ok(call.error(ApiError::NotFound));
     };
