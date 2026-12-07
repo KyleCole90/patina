@@ -1320,6 +1320,36 @@ async fn perform_save(
         .map_err(crate::api::Fallback::after_write)?;
     }
 
+    // `log_asset_access(@page, "wiki", @wiki, "participate")`
+    if let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) {
+        use canvas_db::discussions_store as ddb;
+        let membership = match ctx {
+            PageContext::Course(c) => ddb::user_course_enrollment_feed(pool, c.id, uid)
+                .await
+                .map_err(Fallback::after_write)?
+                .map(|(_, t)| t),
+            PageContext::Group(g) => ddb::user_group_membership_uuid(pool, g.id, uid)
+                .await
+                .map_err(Fallback::after_write)?
+                .map(|_| "GroupMembership".to_string()),
+        };
+        ddb::log_asset_participate(
+            pool,
+            uid,
+            ctx.context_type(),
+            ctx.id(),
+            ctx.root_account_id(),
+            &format!("wiki_page_{}", saved.id),
+            "wiki",
+            &format!("wiki_{}", wiki.id),
+            saved.title.as_deref(),
+            membership.as_deref(),
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
+
     // `broadcast_notifications` after the commit
     if let Some((n, plan, rendered, root_account_id)) = &broadcast {
         canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), rendered, now).await?;
