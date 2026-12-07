@@ -2257,6 +2257,8 @@ pub(crate) fn compute_enrollment_state(
             let ended_at = ranges.iter().filter_map(|&(_, e)| e).min();
             ("completed".to_string(), ended_at, None)
         }
+        // `fake_student?`: the student view may use the course before it starts
+        Some(_) if kind == "StudentViewEnrollment" => (wf_state.to_string(), None, None),
         Some(gs) => {
             let st = if !is_admin {
                 if wf_state == "active" { "pending_active" } else { "pending_invited" }
