@@ -1901,7 +1901,7 @@ pub(crate) async fn update_for_topic(
     group_category: Option<i64>,
 ) -> Outcome {
     let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false, group_category };
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, false).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, UpdateEntry::Nested).await
 }
 
 /// `update_for_topic` from `DiscussionTopicsController#update`'s
@@ -1915,7 +1915,7 @@ pub(crate) async fn update_for_rest_topic(
     description: Option<String>,
 ) -> Outcome {
     let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false, group_category: None };
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, false).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, UpdateEntry::Nested).await
 }
 
 /// The `publish!` that follows a REST create's `apply_assignment_parameters`
@@ -1928,13 +1928,24 @@ pub(crate) async fn publish_for_rest_topic(
     description: Option<String>,
 ) -> Outcome {
     let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true, group_category: None };
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, false).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller, UpdateEntry::Nested).await
 }
 
 /// `@event.update(due_at:)` from `PUT /api/v1/calendar_events/assignment_:id`:
 /// the API update path with `call.params` holding `assignment[due_at]`.
+/// Which entry point runs [`update_action_as`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateEntry {
+    /// `assignments_api#update`, whose `track_update_metrics` reads `hide_in_gradebook`
+    Api,
+    /// a caller that shaped the API params itself (discussion topics)
+    Nested,
+    /// `calendar_events_api#update`'s `@event.update(due_at:)`
+    Calendar,
+}
+
 pub(crate) async fn update_for_calendar(call: Call, course_id: i64, asg_id: i64) -> Outcome {
-    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, UpdateCaller::Rest, false).await
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, UpdateCaller::Rest, UpdateEntry::Calendar).await
 }
 
 async fn update_action(
@@ -1943,7 +1954,7 @@ async fn update_action(
     raw_asg: String,
     lang: Option<String>,
 ) -> Outcome {
-    update_action_as(call, raw_course, raw_asg, lang, UpdateCaller::Rest, true).await
+    update_action_as(call, raw_course, raw_asg, lang, UpdateCaller::Rest, UpdateEntry::Api).await
 }
 
 async fn update_action_as(
@@ -1952,9 +1963,9 @@ async fn update_action_as(
     raw_asg: String,
     lang: Option<String>,
     caller: UpdateCaller<'_>,
-    // `assignments_api#update`, whose `track_update_metrics` reads `hide_in_gradebook`
-    api_update: bool,
+    entry: UpdateEntry,
 ) -> Outcome {
+    let api_update = entry == UpdateEntry::Api;
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let wins = matches!(caller, UpdateCaller::Rest) && crate::api::locale::course_locale_wins_for(&call, &raw_course).await?;
     if !wins {
@@ -2283,6 +2294,13 @@ async fn update_action_as(
             None | Some(Param::Null) => Ok(None),
             Some(p) => match p.text() {
                 None | Some("") => Ok(None),
+                // the calendar's `@event.update(due_at:)` casts the attribute:
+                // `Time.zone.parse`, nil where it finds no date or raises
+                Some(s) if entry == UpdateEntry::Calendar => match crate::time_parse::zone_parse(&zone, s, now) {
+                    Ok(t) => Ok(t),
+                    Err(crate::time_parse::Invalid::Raised(_)) => Ok(None),
+                    Err(crate::time_parse::Invalid::Unmodeled) => Err(Fallback("assignment update unmodeled date")),
+                },
                 Some(s) => super::parse_api_time(&zone, s, now).map(Some).ok_or(Fallback("assignment update invalid date")),
             },
         }
@@ -2299,9 +2317,11 @@ async fn update_action_as(
             mem
         }
     };
-    let due_mem = assigned(parse_opt_date_update("due_at", existing.due_at)?, existing.due_at, true);
+    // `infer_times` runs in `update_api_assignment`, not in the calendar's plain `update`
+    let infer = entry != UpdateEntry::Calendar;
+    let due_mem = assigned(parse_opt_date_update("due_at", existing.due_at)?, existing.due_at, infer);
     let unlock_mem = assigned(parse_opt_date_update("unlock_at", existing.unlock_at)?, existing.unlock_at, false);
-    let lock_mem = assigned(parse_opt_date_update("lock_at", existing.lock_at)?, existing.lock_at, true);
+    let lock_mem = assigned(parse_opt_date_update("lock_at", existing.lock_at)?, existing.lock_at, infer);
     let new_due = due_mem.map(super::micros);
     let new_unlock = unlock_mem.map(super::micros);
     let new_lock = lock_mem.map(super::micros);
@@ -2684,7 +2704,8 @@ async fn update_action_as(
         existing.allowed_extensions.clone()
     };
 
-    let time_zone_edited = if ap.get("due_at").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
+    // `update_api_assignment` sets it; the calendar's plain `update` doesn't
+    let time_zone_edited = if entry != UpdateEntry::Calendar && ap.get("due_at").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
         Some(zone_name.as_str())
     } else {
         None
