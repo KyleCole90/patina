@@ -436,7 +436,7 @@ async fn delete_peer_review_action(
     // body carries the error report's id
     let Some(ar) = store::find_assessment_request_for_assignment(pool, asg_id, req_id).await? else {
         if !store::assessment_request_exists(pool, req_id).await? {
-            return Err(Fallback("delete_peer_review unknown request raises"));
+            return Err(Fallback::nil_method("asset"));
         }
         // another assignment's request
         if wants_json {

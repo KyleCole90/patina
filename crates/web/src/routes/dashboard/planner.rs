@@ -3131,14 +3131,14 @@ async fn overrides_create_action(call: Call) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    let Some(ptype_str) = param_opt_str(&call, "plannable_type") else {
-        return Err(Fallback("missing plannable_type"));
+    // `PLANNABLE_TYPES[params[:plannable_type]].constantize`: any other value is nil
+    let Some(ruby_class) = call.params.get("plannable_type").and_then(plannable_type_to_class) else {
+        return Err(Fallback::nil_method("constantize"));
     };
-    let Some(ruby_class) = plannable_type_to_class(&ptype_str) else {
-        return Err(Fallback("invalid plannable_type"));
-    };
-    let Some(pid_str) = param_opt_str(&call, "plannable_id") else {
-        return Err(Fallback("missing plannable_id"));
+    let pid_str = match call.params.value("plannable_id") {
+        // `.find(nil)`
+        None | Some(crate::api::Param::Null) => return Err(Fallback::NOT_FOUND),
+        Some(p) => p.text().ok_or(Fallback("non-scalar plannable_id"))?.to_string(),
     };
     let pid = parse_local_id(&pid_str)?;
     let pool = call.ctx.app.db.default_pool();

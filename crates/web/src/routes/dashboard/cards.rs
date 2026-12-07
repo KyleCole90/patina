@@ -701,11 +701,16 @@ async fn set_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
                     )));
                 }
             },
-            _ => {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "Invalid position provided" }),
-                )));
+            // `Integer(val)` raises `TypeError` (not the rescued `ArgumentError`)
+            other => {
+                let class = match other {
+                    Value::Array(_) => "Array",
+                    Value::Object(_) => "ActionController::Parameters",
+                    Value::Bool(true) => "true",
+                    Value::Bool(false) => "false",
+                    _ => "nil",
+                };
+                return Err(Fallback::raised("TypeError", format!("can't convert {class} into Integer")));
             }
         };
         if pos.abs() > 1_000 {
@@ -770,7 +775,11 @@ fn extract_positions_param(call: &Call) -> Result<Map<String, Value>, Fallback> 
                 Ok(n) => Value::Number(n.into()),
                 Err(_) => Value::String(s.clone()),
             },
-            _ => return Err(Fallback("non-scalar dashboard_positions value")),
+            // kept for `Integer(val)`'s `TypeError` at this key's turn
+            Param::List(_) => Value::Array(vec![]),
+            Param::Hash(_) => Value::Object(Map::new()),
+            Param::Null => Value::Null,
+            Param::Bool(b) => Value::Bool(*b),
         };
         out.insert(k.clone(), jv);
     }
