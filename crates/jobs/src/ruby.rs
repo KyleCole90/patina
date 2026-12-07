@@ -815,6 +815,27 @@ pub fn enrollment_term_recompute_scores_for_batch(
     (job, opts)
 }
 
+/// `GradingPeriodGroup#recompute_course_scores` after a `weighted` change:
+/// production's `handle_asynchronously` queues the method itself, which
+/// then calls `recompute_course_scores_later` per term
+/// (`app/models/grading_period_group.rb:93`).
+pub fn grading_period_group_recompute_course_scores(
+    group_id: i64,
+    group_global_id: i64,
+    shard_id: Option<i64>,
+) -> (RubyJob, RubyOptions) {
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("GradingPeriodGroup", group_id, "recompute_course_scores")
+            .kwarg("synchronous", RubyValue::Bool(true)),
+    );
+    let opts = RubyOptions {
+        singleton: Some(format!("grading_period_group:recompute:GradingPeriodGroup:{group_global_id}")),
+        shard_id,
+        ..RubyOptions::default()
+    };
+    (job, opts)
+}
+
 /// `GradingPeriodGroup#cleanup_associations_and_recompute_scores_later`
 /// (`app/models/grading_period_group.rb:123`).
 pub fn grading_period_group_cleanup_and_recompute(
@@ -997,6 +1018,23 @@ pub fn group_category_assign_unassigned_members(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grading_period_group_recompute_handler_matches_rails() {
+        let (job, opts) = grading_period_group_recompute_course_scores(3, 10000000000003, None);
+        assert_eq!(job.tag(), "GradingPeriodGroup#recompute_course_scores");
+        assert_eq!(opts.singleton.as_deref(), Some("grading_period_group:recompute:GradingPeriodGroup:10000000000003"));
+        assert_eq!(opts.priority, priority::NORMAL);
+        assert_eq!(opts.max_attempts, 1);
+        assert!(job.handler().starts_with(concat!(
+            "--- !ruby/struct:Delayed::PerformableMethod\n",
+            "object: !ruby/ActiveRecord:GradingPeriodGroup 3\n",
+            "method: :recompute_course_scores\n",
+            "args: []\n",
+            "kwargs:\n",
+            "  :synchronous: true\n",
+        )));
+    }
 
     #[test]
     fn course_recompute_handler_and_opts_match_rails() {
