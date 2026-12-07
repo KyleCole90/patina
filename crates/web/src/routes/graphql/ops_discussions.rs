@@ -347,9 +347,6 @@ async fn topic_message(
     ctx_type: &str,
     ctx_id: i64,
 ) -> Result<Value, Fallback> {
-    if let Ok(v) = safe_topic_message(message) {
-        return Ok(v);
-    }
     let Some(msg) = message else {
         return Ok(Value::Null);
     };
@@ -364,27 +361,6 @@ async fn topic_message(
         is_public: false,
     };
     crate::user_content::rewrite(&req.call, msg, &c).await.map(Value::String)
-}
-
-/// Safe subset of `GraphQLHelpers::UserContent.process` / `api_user_content`:
-/// returns `None`/empty/plain text or simple `<p>plain text</p>` unchanged.
-fn safe_topic_message(msg: Option<&str>) -> Result<Value, Fallback> {
-    let Some(s) = msg else {
-        return Ok(Value::Null);
-    };
-    if s.trim().is_empty() {
-        return Ok(Value::String(s.to_string()));
-    }
-    let plain = |t: &str| !t.contains(['<', '>', '&', '\r', '\0']);
-    if plain(s) {
-        return Ok(Value::String(s.to_string()));
-    }
-    if let Some(inner) = s.strip_prefix("<p>").and_then(|x| x.strip_suffix("</p>")) {
-        if plain(inner) {
-            return Ok(Value::String(s.to_string()));
-        }
-    }
-    Err(Fallback("graphql: discussion message user_content"))
 }
 
 /// Collect numeric `data-mention="ID"` user IDs from entry HTML that triggers

@@ -1411,10 +1411,12 @@ pub(crate) fn needs_api_user_content(call: &Call, html: &str) -> bool {
     !html.is_empty() && (!in_app || html_needs_ruby_rewrite(html))
 }
 
-/// True when `html` might be altered by `CanvasSanitize` or `api_user_content`.
+/// True when `html` might be altered by `CanvasSanitize` or `api_user_content`:
+/// markup, characters Nokogiri's serializer escapes or the parser drops, and
+/// links the rewriter touches (a `/courses/:id` URL loses its trailing slash).
 pub(crate) fn html_needs_ruby_rewrite(html: &str) -> bool {
-    html.contains('<')
-        || html.contains('&')
+    html.contains(['<', '&', '>', '\u{a0}', '\r', '\0'])
+        || html.contains("/courses/")
         || html.contains("$CANVAS")
         || html.contains("{{")
         || html.contains("http://")

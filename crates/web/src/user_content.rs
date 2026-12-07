@@ -81,18 +81,6 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         return Ok(html.to_string());
     }
     let lower = html.to_ascii_lowercase();
-    if lower.contains("$canvas_")
-        || lower.contains("$wiki_")
-        || lower.contains("user_content")
-        || lower.contains("data-mathml")
-        || lower.contains("<script")
-        || lower.contains("<style")
-        || lower.contains("<svg")
-        || lower.contains("<math")
-    {
-        return Err(Fallback("api_user_content HTML rewrite"));
-    }
-
     let app = &call.ctx.app;
     let pool = app.db.default_pool();
     let domain_root_id = call.ctx.domain_root_account.id;
