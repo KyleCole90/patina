@@ -2279,7 +2279,28 @@ async fn log_topic_participate(
 }
 
 /// `Mutations::CreateDiscussionEntry` for ungraded discussion topics.
+/// `Mutations::CreateDiscussionEntry`, then the controller's
+/// `prep_page_view_for_create_discussion_entry`: its
+/// `DiscussionTopic.find(raw id)` casts the variable, so for a relay id it
+/// finds no row and raises after the mutation ran (Rails' API 404).
 async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
+    let found_by_cast = match req.variables.get("discussionTopicId") {
+        Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()) => true,
+        Some(Value::Number(_)) => true,
+        Some(Value::String(s)) if crate::api::find::where_id(s).is_none() => false,
+        // a cast id (`12abc`) the find may resolve to another row
+        _ => return Err(Fallback("graphql: CreateDiscussionEntry relay topic id")),
+    };
+    let out = create_discussion_entry_as(req, apollo, found_by_cast).await;
+    match out {
+        Ok(_) if !found_by_cast => Ok(req.call.error(crate::api::ApiError::NotFound)),
+        out => out,
+    }
+}
+
+/// [`create_discussion_entry`]'s mutation; `page_view` logs the participate
+/// access the controller's `find` reaches.
+async fn create_discussion_entry_as(req: &GqlRequest, apollo: bool, page_view: bool) -> Outcome {
     let Some(topic_id) = parse_id_var(
         req.variables.get("discussionTopicId"),
         "DiscussionTopic",
@@ -2287,13 +2308,6 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     )? else {
         return required_variable(req, "discussionTopicId");
     };
-    // the controller's `DiscussionTopic.find` casts the raw variable with
-    // `to_i`, so a relay id finds another row or none
-    if !matches!(req.variables.get("discussionTopicId"), Some(Value::String(s)) if s.bytes().all(|b| b.is_ascii_digit()))
-        && !matches!(req.variables.get("discussionTopicId"), Some(Value::Number(_)))
-    {
-        return Err(Fallback("graphql: CreateDiscussionEntry relay topic id"));
-    }
     let Some(Value::String(message)) = req.variables.get("message") else {
         return Err(Fallback("graphql: CreateDiscussionEntry missing message"));
     };
@@ -2980,7 +2994,9 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
 
     // `prep_page_view_for_create_discussion_entry`: an answer without errors
     // logs `log_asset_access(topic, "topics", "topics", "participate")`
-    log_topic_participate(req, &topic, &ctx, now).await.map_err(crate::api::Fallback::after_write)?;
+    if page_view {
+        log_topic_participate(req, &topic, &ctx, now).await.map_err(crate::api::Fallback::after_write)?;
+    }
 
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
         return Err(crate::api::Fallback::AFTER_WRITE);
@@ -3150,8 +3166,8 @@ async fn my_sub_assignment_submissions(
                 m.insert("_id".into(), Value::String(r.id.to_string()));
                 m.insert("submissionStatus".into(), json!(super::ops_discussions::compute_submission_status(r)));
                 m.insert("subAssignmentTag".into(), json!(r.sub_assignment_tag));
-                m.insert("cachedDueDate".into(), super::helpers::opt_iso8601_utc(r.cached_due_date));
-                m.insert("submittedAt".into(), super::helpers::opt_iso8601_utc(r.submitted_at));
+                m.insert("cachedDueDate".into(), super::helpers::opt_iso8601(r.cached_due_date));
+                m.insert("submittedAt".into(), super::helpers::opt_iso8601(r.submitted_at));
                 typename(&mut m, apollo, "Submission");
                 Value::Object(m)
             })
