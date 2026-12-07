@@ -25,7 +25,7 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, iso8601_utc, opt_iso8601_utc,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, iso8601, opt_iso8601,
     paginate_connection, var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -1634,7 +1634,7 @@ fn serialize_discussion_entry(
         let lr = match ec.last_replies.get(&entry.id) {
             Some(dt) => {
                 let mut lrm = Map::new();
-                lrm.insert("createdAt".into(), Value::String(iso8601_utc(*dt)));
+                lrm.insert("createdAt".into(), Value::String(iso8601(*dt)));
                 add_typename(&mut lrm, with_typename, "DiscussionEntry");
                 Value::Object(lrm)
             }
@@ -1722,7 +1722,7 @@ fn serialize_discussion_entry(
             qm.insert("_id".into(), Value::String(qe.id.to_string()));
             qm.insert(
                 "createdAt".into(),
-                Value::String(iso8601_utc(qe.created_at)),
+                Value::String(iso8601(qe.created_at)),
             );
             qm.insert("message".into(), q_msg);
             qm.insert("author".into(), short_user(qe.user_id, true));
@@ -1759,8 +1759,8 @@ fn serialize_discussion_entry(
                                 "message".into(),
                                 Value::String(v.message.clone().unwrap_or_default()),
                             );
-                            vm.insert("updatedAt".into(), Value::String(iso8601_utc(v.updated_at)));
-                            vm.insert("createdAt".into(), Value::String(iso8601_utc(v.created_at)));
+                            vm.insert("updatedAt".into(), Value::String(iso8601(v.updated_at)));
+                            vm.insert("createdAt".into(), Value::String(iso8601(v.created_at)));
                             add_typename(&mut vm, with_typename, "DiscussionEntryVersion");
                             Value::Object(vm)
                         })
@@ -1798,13 +1798,13 @@ fn serialize_discussion_entry(
     m.insert("_id".into(), Value::String(entry.id.to_string()));
     m.insert(
         "createdAt".into(),
-        Value::String(iso8601_utc(entry.created_at)),
+        Value::String(iso8601(entry.created_at)),
     );
     m.insert(
         "updatedAt".into(),
-        Value::String(iso8601_utc(entry.updated_at)),
+        Value::String(iso8601(entry.updated_at)),
     );
-    m.insert("editedAt".into(), opt_iso8601_utc(entry.edited_at));
+    m.insert("editedAt".into(), opt_iso8601(entry.edited_at));
     m.insert("deleted".into(), Value::Bool(entry.deleted()));
     m.insert("message".into(), msg);
     m.insert(
@@ -1976,9 +1976,9 @@ async fn serialize_post_assignment_overrides(
             Value::String(encode_relay_id("AssignmentOverride", o.id)),
         );
         om.insert("_id".into(), Value::String(o.id.to_string()));
-        om.insert("dueAt".into(), opt_iso8601_utc(o.due_at));
-        om.insert("lockAt".into(), opt_iso8601_utc(o.lock_at));
-        om.insert("unlockAt".into(), opt_iso8601_utc(o.unlock_at));
+        om.insert("dueAt".into(), opt_iso8601(o.due_at));
+        om.insert("lockAt".into(), opt_iso8601(o.lock_at));
+        om.insert("unlockAt".into(), opt_iso8601(o.unlock_at));
         om.insert(
             "title".into(),
             o.title
@@ -2170,9 +2170,9 @@ async fn serialize_edit_overrides(
             om.insert("_id".into(), Value::Null);
             om.insert("id".into(), Value::Null);
         }
-        om.insert("dueAt".into(), opt_iso8601_utc(o.due_at));
-        om.insert("lockAt".into(), opt_iso8601_utc(o.lock_at));
-        om.insert("unlockAt".into(), opt_iso8601_utc(o.unlock_at));
+        om.insert("dueAt".into(), opt_iso8601(o.due_at));
+        om.insert("lockAt".into(), opt_iso8601(o.lock_at));
+        om.insert("unlockAt".into(), opt_iso8601(o.unlock_at));
         om.insert("unassignItem".into(), Value::Bool(o.unassign_item));
         om.insert("contextModule".into(), cm_val);
         om.insert("set".into(), set_val);
@@ -2208,10 +2208,10 @@ pub(super) fn compute_submission_status(s: &ddb::SubAssignmentSubmissionRow) -> 
 fn serialize_section(s: &ddb::CourseSectionFullRow, user_count: i64, with_typename: bool) -> Value {
     let mut m = Map::new();
     m.insert("_id".into(), Value::String(s.id.to_string()));
-    m.insert("createdAt".into(), Value::String(iso8601_utc(s.created_at)));
+    m.insert("createdAt".into(), Value::String(iso8601(s.created_at)));
     m.insert("id".into(), Value::String(encode_relay_id("Section", s.id)));
     m.insert("name".into(), Value::String(s.name.clone()));
-    m.insert("updatedAt".into(), Value::String(iso8601_utc(s.updated_at)));
+    m.insert("updatedAt".into(), Value::String(iso8601(s.updated_at)));
     m.insert("userCount".into(), json!(user_count));
     add_typename(&mut m, with_typename, "Section");
     Value::Object(m)
@@ -2333,14 +2333,10 @@ pub(super) async fn discussion_node(
         return Err(Fallback("graphql: GetDiscussionQuery drafts filter"));
     }
 
-    let Some(topic_id) = parse_legacy_id(raw_id) else {
-        return Ok(None);
-    };
-
+    let topic_id = super::helpers::node_row_id(raw_id, super::helpers::missing_discussion)?;
     let pool = req.call.ctx.app.db.default_pool();
-    // Rails raises on a missing row (a 500)
     let Some(topic) = ddb::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: discussion not found"));
+        return Err(super::helpers::missing_discussion());
     };
     if topic.workflow_state == "deleted" {
         return Ok(None);
@@ -3019,7 +3015,7 @@ pub(super) async fn discussion_node(
                     "pointsPossible".into(),
                     json!(cp.points_possible.unwrap_or(0.0)),
                 );
-                cpm.insert("dueAt".into(), opt_iso8601_utc(cp_due_at));
+                cpm.insert("dueAt".into(), opt_iso8601(cp_due_at));
                 cpm.insert(
                     "onlyVisibleToOverrides".into(),
                     Value::Bool(cp.only_visible_to_overrides),
@@ -3059,8 +3055,8 @@ pub(super) async fn discussion_node(
                         .as_ref()
                         .map_or(Value::Null, |t| Value::String(t.clone())),
                 );
-                sm.insert("cachedDueDate".into(), opt_iso8601_utc(s.cached_due_date));
-                sm.insert("submittedAt".into(), opt_iso8601_utc(s.submitted_at));
+                sm.insert("cachedDueDate".into(), opt_iso8601(s.cached_due_date));
+                sm.insert("submittedAt".into(), opt_iso8601(s.submitted_at));
                 add_typename(&mut sm, with_typename, "Submission");
                 Value::Object(sm)
             })
@@ -3096,11 +3092,11 @@ pub(super) async fn discussion_node(
                 arm.insert("_id".into(), Value::String(ar.id.to_string()));
                 arm.insert(
                     "createdAt".into(),
-                    Value::String(iso8601_utc(ar.created_at)),
+                    Value::String(iso8601(ar.created_at)),
                 );
                 arm.insert(
                     "updatedAt".into(),
-                    Value::String(iso8601_utc(ar.updated_at)),
+                    Value::String(iso8601(ar.updated_at)),
                 );
                 arm.insert("user".into(), Value::Object(um));
                 arm.insert(
@@ -3113,7 +3109,7 @@ pub(super) async fn discussion_node(
             .collect();
 
         let mut prm = Map::new();
-        prm.insert("dueAt".into(), opt_iso8601_utc(asgn.peer_reviews_due_at));
+        prm.insert("dueAt".into(), opt_iso8601(asgn.peer_reviews_due_at));
         add_typename(&mut prm, with_typename, "PeerReviews");
 
         let mut am = Map::new();
@@ -3124,9 +3120,9 @@ pub(super) async fn discussion_node(
         am.insert("_id".into(), Value::String(asgn.id.to_string()));
         let (unlock_at, lock_at, due_at) =
             student_dates.unwrap_or((asgn.unlock_at, asgn.lock_at, asgn.due_at));
-        am.insert("dueAt".into(), opt_iso8601_utc(due_at));
-        am.insert("lockAt".into(), opt_iso8601_utc(lock_at));
-        am.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
+        am.insert("dueAt".into(), opt_iso8601(due_at));
+        am.insert("lockAt".into(), opt_iso8601(lock_at));
+        am.insert("unlockAt".into(), opt_iso8601(unlock_at));
         am.insert(
             "onlyVisibleToOverrides".into(),
             Value::Bool(asgn.only_visible_to_overrides),
@@ -3663,14 +3659,14 @@ pub(super) async fn discussion_node(
     dm.insert("message".into(), topic_message_val);
     dm.insert(
         "createdAt".into(),
-        Value::String(iso8601_utc(topic.created_at)),
+        Value::String(iso8601(topic.created_at)),
     );
     dm.insert(
         "updatedAt".into(),
-        Value::String(iso8601_utc(topic.updated_at)),
+        Value::String(iso8601(topic.updated_at)),
     );
-    dm.insert("editedAt".into(), opt_iso8601_utc(topic.edited_at));
-    dm.insert("postedAt".into(), opt_iso8601_utc(topic.posted_at));
+    dm.insert("editedAt".into(), opt_iso8601(topic.edited_at));
+    dm.insert("postedAt".into(), opt_iso8601(topic.posted_at));
     dm.insert(
         "requireInitialPost".into(),
         Value::Bool(topic.require_initial_post),
@@ -3708,7 +3704,7 @@ pub(super) async fn discussion_node(
     );
     dm.insert(
         "delayedPostAt".into(),
-        opt_iso8601_utc(topic.effective_delayed_post_at()),
+        opt_iso8601(topic.effective_delayed_post_at()),
     );
     dm.insert("subscribed".into(), Value::Bool(subscribed));
     dm.insert("published".into(), Value::Bool(topic.published()));
@@ -3717,7 +3713,7 @@ pub(super) async fn discussion_node(
         "canReplyAnonymously".into(),
         Value::Bool(can_reply_anonymously),
     );
-    dm.insert("lockAt".into(), opt_iso8601_utc(topic.lock_at));
+    dm.insert("lockAt".into(), opt_iso8601(topic.lock_at));
     dm.insert("availableForUser".into(), Value::Bool(available_for_user));
     dm.insert("userCount".into(), json!(user_count));
     dm.insert("replyToEntryRequiredCount".into(), json!(reply_req_count));
@@ -3763,13 +3759,10 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
         return required_variable(req, "discussionTopicId");
     };
-    let Some(topic_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req);
-    };
+    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
     let pool = req.call.ctx.app.db.default_pool();
-    // Rails raises on a missing row (a 500)
     let Some(topic) = ddb::find_topic(pool, topic_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: discussion not found"));
+        return Err(super::helpers::missing_discussion());
     };
     if topic.workflow_state == "deleted" {
         return null_legacy_node(req);
@@ -4318,7 +4311,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             "count".into(),
             asgn.peer_review_count.map_or(Value::Null, |v| json!(v)),
         );
-        prm.insert("dueAt".into(), opt_iso8601_utc(asgn.peer_reviews_due_at));
+        prm.insert("dueAt".into(), opt_iso8601(asgn.peer_reviews_due_at));
         prm.insert("enabled".into(), Value::Bool(asgn.peer_reviews));
         prm.insert(
             "intraReviews".into(),
@@ -4374,9 +4367,9 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                 );
 
                 let mut cpm = Map::new();
-                cpm.insert("dueAt".into(), opt_iso8601_utc(cp.due_at));
-                cpm.insert("unlockAt".into(), opt_iso8601_utc(cp.unlock_at));
-                cpm.insert("lockAt".into(), opt_iso8601_utc(cp.lock_at));
+                cpm.insert("dueAt".into(), opt_iso8601(cp.due_at));
+                cpm.insert("unlockAt".into(), opt_iso8601(cp.unlock_at));
+                cpm.insert("lockAt".into(), opt_iso8601(cp.lock_at));
                 cpm.insert(
                     "name".into(),
                     cp.title
@@ -4448,9 +4441,9 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             "visibleToEveryone".into(),
             Value::Bool(asgn_visible_to_everyone),
         );
-        am.insert("dueAt".into(), opt_iso8601_utc(asgn.due_at));
-        am.insert("unlockAt".into(), opt_iso8601_utc(asgn.unlock_at));
-        am.insert("lockAt".into(), opt_iso8601_utc(asgn.lock_at));
+        am.insert("dueAt".into(), opt_iso8601(asgn.due_at));
+        am.insert("unlockAt".into(), opt_iso8601(asgn.unlock_at));
+        am.insert("lockAt".into(), opt_iso8601(asgn.lock_at));
         am.insert("gradingStandard".into(), gs_val);
         am.insert("peerReviews".into(), Value::Object(prm));
         am.insert("assignmentGroup".into(), ag_val);
@@ -4532,16 +4525,16 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             .map_or(Value::Null, |s| Value::String(s.clone())),
     );
     dm.insert("allowRating".into(), Value::Bool(topic.allow_rating));
-    dm.insert("todoDate".into(), opt_iso8601_utc(topic.todo_date));
+    dm.insert("todoDate".into(), opt_iso8601(topic.todo_date));
     dm.insert(
         "onlyGradersCanRate".into(),
         Value::Bool(topic.only_graders_can_rate),
     );
     dm.insert(
         "delayedPostAt".into(),
-        opt_iso8601_utc(topic.effective_delayed_post_at()),
+        opt_iso8601(topic.effective_delayed_post_at()),
     );
-    dm.insert("lockAt".into(), opt_iso8601_utc(topic.lock_at));
+    dm.insert("lockAt".into(), opt_iso8601(topic.lock_at));
     dm.insert("locked".into(), Value::Bool(topic.locked));
     dm.insert("published".into(), Value::Bool(topic.published()));
     dm.insert("canGroup".into(), Value::Bool(can_group));
@@ -5274,15 +5267,13 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     };
     let cursor = var_str(&req.variables, "cursor");
 
-    let Some(topic_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req);
-    };
+    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = ddb::find_topic(pool, topic_id)
         .await
         .map_err(db_err)?
     else {
-        return null_legacy_node(req);
+        return Err(super::helpers::missing_discussion());
     };
     if topic.workflow_state == "deleted" {
         return null_legacy_node(req);
@@ -5498,115 +5489,113 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
     };
     let pool = req.call.ctx.app.db.default_pool();
 
-    let legacy_node = match parse_legacy_id(&raw_id) {
-        None => Value::Null,
-        Some(topic_id) => {
-            let topic_opt = ddb::find_topic(pool, topic_id)
-                .await
-                .map_err(db_err)?;
-            match topic_opt {
-                None => Value::Null,
-                Some(t) if t.workflow_state == "deleted" => Value::Null,
-                Some(topic) => {
-                    let ctx = resolve_topic_context(pool, &topic).await?;
-                    let scope = GroupScope {
-                        users: vec![UserId(req.user_id)],
-                        courses: ctx.course.iter().map(|c| CourseId(c.id)).collect(),
-                        groups: ctx.group.iter().map(|g| g.id).collect(),
-                        accounts: vec![AccountId(ctx.root_account_id)],
-                        ..Default::default()
-                    };
-                    let mut facts = load_groups(pool, &scope)
-                        .await
-                        .map_err(db_err)?;
-                    let cw_scope = CourseworkScope {
-                        discussion_topics: vec![topic.id],
-                        ..Default::default()
-                    };
-                    coursework_facts::load(pool, &mut facts, &cw_scope)
-                        .await
-                        .map_err(db_err)?;
-                    let env = flag_env(&req.call).await?;
-                    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-                    let now = req.call.ctx.clock.now_naive();
-                    let (can_read, can_read_as_admin) = flags
-                        .settle(&env, |f| {
-                            let p = Policy::new(&facts, f, now);
-                            let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
-                                return (false, false);
-                            };
-                            (
-                                p.grants(dt, Some(UserId(req.user_id)), "read"),
-                                p.grants(dt, Some(UserId(req.user_id)), "read_as_admin"),
-                            )
-                        })
-                        .await
-                        .map_err(db_err)?;
-                    if !can_read {
-                        Value::Null
-                    } else {
-                        let part = match ddb::find_topic_participant(pool, topic.id, req.user_id)
-                            .await
-                            .map_err(db_err)?
-                        {
-                            Some(p) => p,
-                            None => {
-                                let initial_post_req = compute_initial_post_required(
-                                    pool,
-                                    &topic,
-                                    &ctx,
-                                    req.user_id,
-                                    can_read_as_admin,
-                                )
-                                .await?;
-                                let sub_hold = compute_subscription_hold(
-                                    pool,
-                                    &topic,
-                                    req.user_id,
-                                    initial_post_req,
-                                )
-                                .await?;
-                                let counts =
-                                    ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
-                                        .await
-                                        .map_err(db_err)?;
-                                let (_, unread_cnt) =
-                                    counts.get(&topic.id).copied().unwrap_or((0, 0));
-                                let default_sub = topic.user_id == Some(req.user_id) && !sub_hold;
-                                ddb::insert_default_topic_participant(
-                                    pool,
-                                    topic.id,
-                                    req.user_id,
-                                    topic.root_account_id,
-                                    unread_cnt as i32,
-                                    default_sub,
-                                    topic.summary_enabled,
-                                )
-                                .await
-                                .map_err(crate::api::Fallback::after_write)?
-                            }
+    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
+    let legacy_node = {
+        let topic_opt = ddb::find_topic(pool, topic_id)
+            .await
+            .map_err(db_err)?;
+        match topic_opt {
+            None => return Err(super::helpers::missing_discussion()),
+            Some(t) if t.workflow_state == "deleted" => Value::Null,
+            Some(topic) => {
+                let ctx = resolve_topic_context(pool, &topic).await?;
+                let scope = GroupScope {
+                    users: vec![UserId(req.user_id)],
+                    courses: ctx.course.iter().map(|c| CourseId(c.id)).collect(),
+                    groups: ctx.group.iter().map(|g| g.id).collect(),
+                    accounts: vec![AccountId(ctx.root_account_id)],
+                    ..Default::default()
+                };
+                let mut facts = load_groups(pool, &scope)
+                    .await
+                    .map_err(db_err)?;
+                let cw_scope = CourseworkScope {
+                    discussion_topics: vec![topic.id],
+                    ..Default::default()
+                };
+                coursework_facts::load(pool, &mut facts, &cw_scope)
+                    .await
+                    .map_err(db_err)?;
+                let env = flag_env(&req.call).await?;
+                let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+                let now = req.call.ctx.clock.now_naive();
+                let (can_read, can_read_as_admin) = flags
+                    .settle(&env, |f| {
+                        let p = Policy::new(&facts, f, now);
+                        let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
+                            return (false, false);
                         };
-                        let mut pm = Map::new();
-                        pm.insert(
-                            "id".into(),
-                            Value::String(encode_relay_id("DiscussionParticipant", part.id)),
-                        );
-                        pm.insert(
-                            "preferredLanguage".into(),
-                            preferred_language_enum(part.preferred_language.as_deref()),
-                        );
-                        add_typename(&mut pm, with_typename, "DiscussionParticipant");
+                        (
+                            p.grants(dt, Some(UserId(req.user_id)), "read"),
+                            p.grants(dt, Some(UserId(req.user_id)), "read_as_admin"),
+                        )
+                    })
+                    .await
+                    .map_err(db_err)?;
+                if !can_read {
+                    Value::Null
+                } else {
+                    let part = match ddb::find_topic_participant(pool, topic.id, req.user_id)
+                        .await
+                        .map_err(db_err)?
+                    {
+                        Some(p) => p,
+                        None => {
+                            let initial_post_req = compute_initial_post_required(
+                                pool,
+                                &topic,
+                                &ctx,
+                                req.user_id,
+                                can_read_as_admin,
+                            )
+                            .await?;
+                            let sub_hold = compute_subscription_hold(
+                                pool,
+                                &topic,
+                                req.user_id,
+                                initial_post_req,
+                            )
+                            .await?;
+                            let counts =
+                                ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
+                                    .await
+                                    .map_err(db_err)?;
+                            let (_, unread_cnt) =
+                                counts.get(&topic.id).copied().unwrap_or((0, 0));
+                            let default_sub = topic.user_id == Some(req.user_id) && !sub_hold;
+                            ddb::insert_default_topic_participant(
+                                pool,
+                                topic.id,
+                                req.user_id,
+                                topic.root_account_id,
+                                unread_cnt as i32,
+                                default_sub,
+                                topic.summary_enabled,
+                            )
+                            .await
+                            .map_err(crate::api::Fallback::after_write)?
+                        }
+                    };
+                    let mut pm = Map::new();
+                    pm.insert(
+                        "id".into(),
+                        Value::String(encode_relay_id("DiscussionParticipant", part.id)),
+                    );
+                    pm.insert(
+                        "preferredLanguage".into(),
+                        preferred_language_enum(part.preferred_language.as_deref()),
+                    );
+                    add_typename(&mut pm, with_typename, "DiscussionParticipant");
 
-                        let mut dm = Map::new();
-                        dm.insert(
-                            "id".into(),
-                            Value::String(encode_relay_id("Discussion", topic.id)),
-                        );
-                        dm.insert("_id".into(), Value::String(topic.id.to_string()));
-                        dm.insert("participant".into(), Value::Object(pm));
-                        add_typename(&mut dm, with_typename, "Discussion");
-                        Value::Object(dm)
-                    }
+                    let mut dm = Map::new();
+                    dm.insert(
+                        "id".into(),
+                        Value::String(encode_relay_id("Discussion", topic.id)),
+                    );
+                    dm.insert("_id".into(), Value::String(topic.id.to_string()));
+                    dm.insert("participant".into(), Value::Object(pm));
+                    add_typename(&mut dm, with_typename, "Discussion");
+                    Value::Object(dm)
                 }
             }
         }

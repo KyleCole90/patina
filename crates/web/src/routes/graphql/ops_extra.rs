@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, opt_iso8601_utc,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, opt_iso8601,
     paginate_connection, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -765,144 +765,142 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
     };
     let pool = req.call.ctx.app.db.default_pool();
 
-    let legacy_node = match parse_legacy_id(&raw_id) {
-        None => Value::Null,
-        Some(topic_id) => {
-            let topic = gdb::find_discussion_topic_for_node(pool, topic_id)
-                .await
-                .map_err(super::raised::db_err)?;
-            match topic {
-                None => Value::Null,
-                Some((id, ctx_type, ctx_id, ws))
-                    if ws != "deleted" && (ctx_type == "Course" || ctx_type == "Group") =>
-                {
-                    let scope = if ctx_type == "Course" {
-                        GroupScope {
-                            users: vec![UserId(req.user_id)],
-                            courses: vec![CourseId(ctx_id)],
-                            ..Default::default()
+    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
+    let legacy_node = {
+        let topic = gdb::find_discussion_topic_for_node(pool, topic_id)
+            .await
+            .map_err(super::raised::db_err)?;
+        match topic {
+            None => return Err(super::helpers::missing_discussion()),
+            Some((id, ctx_type, ctx_id, ws))
+                if ws != "deleted" && (ctx_type == "Course" || ctx_type == "Group") =>
+            {
+                let scope = if ctx_type == "Course" {
+                    GroupScope {
+                        users: vec![UserId(req.user_id)],
+                        courses: vec![CourseId(ctx_id)],
+                        ..Default::default()
+                    }
+                } else {
+                    let Some(grp) = gdb::find_group(pool, ctx_id)
+                        .await
+                        .map_err(super::raised::db_err)?
+                    else {
+                        return Ok(req.call.json({
+                            let mut ty_obj = Map::new();
+                            ty_obj.insert("name".into(), Value::String("PreferredLanguageType".into()));
+                            let enum_vals: Vec<Value> = PREFERRED_LANGUAGES
+                                .iter()
+                                .map(|(_, name, desc)| {
+                                    let mut ev = Map::new();
+                                    ev.insert("name".into(), Value::String((*name).to_string()));
+                                    ev.insert("description".into(), Value::String((*desc).to_string()));
+                                    if with_typename {
+                                        ev.insert("__typename".into(), Value::String("__EnumValue".into()));
+                                    }
+                                    Value::Object(ev)
+                                })
+                                .collect();
+                            ty_obj.insert("enumValues".into(), Value::Array(enum_vals));
+                            if with_typename {
+                                ty_obj.insert("__typename".into(), Value::String("__Type".into()));
+                            }
+                            let mut data = Map::new();
+                            data.insert("legacyNode".into(), Value::Null);
+                            data.insert("__type".into(), Value::Object(ty_obj));
+                            data_response(data)
+                        }));
+                    };
+                    let mut courses = Vec::new();
+                    if grp.context_type.as_deref() == Some("Course") {
+                        if let Some(cid) = grp.context_id {
+                            courses.push(CourseId(cid));
                         }
-                    } else {
-                        let Some(grp) = gdb::find_group(pool, ctx_id)
+                    }
+                    GroupScope {
+                        users: vec![UserId(req.user_id)],
+                        courses,
+                        groups: vec![grp.id],
+                        ..Default::default()
+                    }
+                };
+                let mut facts = load_groups(pool, &scope)
+                    .await
+                    .map_err(super::raised::db_err)?;
+                let cw_scope = CourseworkScope {
+                    discussion_topics: vec![id],
+                    ..Default::default()
+                };
+                coursework_facts::load(pool, &mut facts, &cw_scope)
+                    .await
+                    .map_err(super::raised::db_err)?;
+                let env = flag_env(&req.call).await?;
+                let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+                let now = req.call.ctx.clock.now_naive();
+                let can_read = flags
+                    .settle(&env, |f| {
+                        let p = Policy::new(&facts, f, now);
+                        facts
+                            .coursework
+                            .discussion_topics
+                            .get(&id)
+                            .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
+                    })
+                    .await
+                    .map_err(super::raised::db_err)?;
+                if !can_read {
+                    Value::Null
+                } else {
+                    // `DiscussionType#participant` creates a participant row if absent;
+                    // only serve from Rust when the row already exists.
+                    let Some(part) =
+                        gdb::find_discussion_participant(pool, id, req.user_id)
                             .await
                             .map_err(super::raised::db_err)?
-                        else {
-                            return Ok(req.call.json({
-                                let mut ty_obj = Map::new();
-                                ty_obj.insert("name".into(), Value::String("PreferredLanguageType".into()));
-                                let enum_vals: Vec<Value> = PREFERRED_LANGUAGES
-                                    .iter()
-                                    .map(|(_, name, desc)| {
-                                        let mut ev = Map::new();
-                                        ev.insert("name".into(), Value::String((*name).to_string()));
-                                        ev.insert("description".into(), Value::String((*desc).to_string()));
-                                        if with_typename {
-                                            ev.insert("__typename".into(), Value::String("__EnumValue".into()));
-                                        }
-                                        Value::Object(ev)
-                                    })
-                                    .collect();
-                                ty_obj.insert("enumValues".into(), Value::Array(enum_vals));
-                                if with_typename {
-                                    ty_obj.insert("__typename".into(), Value::String("__Type".into()));
-                                }
-                                let mut data = Map::new();
-                                data.insert("legacyNode".into(), Value::Null);
-                                data.insert("__type".into(), Value::Object(ty_obj));
-                                data_response(data)
-                            }));
-                        };
-                        let mut courses = Vec::new();
-                        if grp.context_type.as_deref() == Some("Course") {
-                            if let Some(cid) = grp.context_id {
-                                courses.push(CourseId(cid));
-                            }
-                        }
-                        GroupScope {
-                            users: vec![UserId(req.user_id)],
-                            courses,
-                            groups: vec![grp.id],
-                            ..Default::default()
-                        }
+                    else {
+                        return Err(Fallback(
+                            "graphql: GetPreferredLanguage create participant",
+                        ));
                     };
-                    let mut facts = load_groups(pool, &scope)
-                        .await
-                        .map_err(super::raised::db_err)?;
-                    let cw_scope = CourseworkScope {
-                        discussion_topics: vec![id],
-                        ..Default::default()
-                    };
-                    coursework_facts::load(pool, &mut facts, &cw_scope)
-                        .await
-                        .map_err(super::raised::db_err)?;
-                    let env = flag_env(&req.call).await?;
-                    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-                    let now = req.call.ctx.clock.now_naive();
-                    let can_read = flags
-                        .settle(&env, |f| {
-                            let p = Policy::new(&facts, f, now);
-                            facts
-                                .coursework
-                                .discussion_topics
-                                .get(&id)
-                                .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
-                        })
-                        .await
-                        .map_err(super::raised::db_err)?;
-                    if !can_read {
-                        Value::Null
-                    } else {
-                        // `DiscussionType#participant` creates a participant row if absent;
-                        // only serve from Rust when the row already exists.
-                        let Some(part) =
-                            gdb::find_discussion_participant(pool, id, req.user_id)
-                                .await
-                                .map_err(super::raised::db_err)?
-                        else {
-                            return Err(Fallback(
-                                "graphql: GetPreferredLanguage create participant",
-                            ));
-                        };
-                        let lang_enum = part.preferred_language.as_deref().and_then(|raw| {
-                            PREFERRED_LANGUAGES
-                                .iter()
-                                .find(|(code, _, _)| *code == raw)
-                                .map(|(_, gql_name, _)| Value::String((*gql_name).to_string()))
-                        });
-                        let mut pm = Map::new();
+                    let lang_enum = part.preferred_language.as_deref().and_then(|raw| {
+                        PREFERRED_LANGUAGES
+                            .iter()
+                            .find(|(code, _, _)| *code == raw)
+                            .map(|(_, gql_name, _)| Value::String((*gql_name).to_string()))
+                    });
+                    let mut pm = Map::new();
+                    pm.insert(
+                        "id".into(),
+                        Value::String(encode_relay_id("DiscussionParticipant", part.id)),
+                    );
+                    pm.insert(
+                        "preferredLanguage".into(),
+                        lang_enum.unwrap_or(Value::Null),
+                    );
+                    if with_typename {
                         pm.insert(
-                            "id".into(),
-                            Value::String(encode_relay_id("DiscussionParticipant", part.id)),
+                            "__typename".into(),
+                            Value::String("DiscussionParticipant".into()),
                         );
-                        pm.insert(
-                            "preferredLanguage".into(),
-                            lang_enum.unwrap_or(Value::Null),
-                        );
-                        if with_typename {
-                            pm.insert(
-                                "__typename".into(),
-                                Value::String("DiscussionParticipant".into()),
-                            );
-                        }
-
-                        let mut dm = Map::new();
-                        dm.insert(
-                            "id".into(),
-                            Value::String(encode_relay_id("Discussion", id)),
-                        );
-                        dm.insert("_id".into(), Value::String(id.to_string()));
-                        dm.insert("participant".into(), Value::Object(pm));
-                        if with_typename {
-                            dm.insert("__typename".into(), Value::String("Discussion".into()));
-                        }
-                        Value::Object(dm)
                     }
+
+                    let mut dm = Map::new();
+                    dm.insert(
+                        "id".into(),
+                        Value::String(encode_relay_id("Discussion", id)),
+                    );
+                    dm.insert("_id".into(), Value::String(id.to_string()));
+                    dm.insert("participant".into(), Value::Object(pm));
+                    if with_typename {
+                        dm.insert("__typename".into(), Value::String("Discussion".into()));
+                    }
+                    Value::Object(dm)
                 }
-                Some((_, ctx_type, _, ws)) if ws != "deleted" && ctx_type != "Course" => {
-                    return Err(Fallback("graphql: GetPreferredLanguage non-course topic"));
-                }
-                _ => Value::Null,
             }
+            Some((_, ctx_type, _, ws)) if ws != "deleted" && ctx_type != "Course" => {
+                return Err(Fallback("graphql: GetPreferredLanguage non-course topic"));
+            }
+            _ => Value::Null,
         }
     };
 
@@ -1324,9 +1322,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
         return super::variables::required_variable(req, "moduleId");
     };
-    let Some(mod_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
-    };
+    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -1664,9 +1660,9 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                         .unwrap_or(Value::Null),
                 );
                 m.insert("graded".into(), Value::Bool(graded));
-                m.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
-                m.insert("lockAt".into(), opt_iso8601_utc(a.lock_at));
-                m.insert("unlockAt".into(), opt_iso8601_utc(a.unlock_at));
+                m.insert("dueAt".into(), opt_iso8601(a.due_at));
+                m.insert("lockAt".into(), opt_iso8601(a.lock_at));
+                m.insert("unlockAt".into(), opt_iso8601(a.unlock_at));
                 m.insert("isNewQuiz".into(), Value::Bool(is_new_quiz));
                 m.insert("canUnpublish".into(), Value::Bool(true));
                 m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
@@ -1699,8 +1695,8 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                     d.title.clone().map(Value::String).unwrap_or(Value::Null),
                 );
                 m.insert("type".into(), Value::String("Discussion".into()));
-                m.insert("lockAt".into(), opt_iso8601_utc(d.lock_at));
-                m.insert("todoDate".into(), opt_iso8601_utc(d.todo_date));
+                m.insert("lockAt".into(), opt_iso8601(d.lock_at));
+                m.insert("todoDate".into(), opt_iso8601(d.todo_date));
                 m.insert(
                     "discussionType".into(),
                     d.discussion_type
@@ -1830,9 +1826,9 @@ fn base_assigned_to_date(
 ) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), Value::Null);
-    m.insert("dueAt".into(), opt_iso8601_utc(due_at));
-    m.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
-    m.insert("lockAt".into(), opt_iso8601_utc(lock_at));
+    m.insert("dueAt".into(), opt_iso8601(due_at));
+    m.insert("unlockAt".into(), opt_iso8601(unlock_at));
+    m.insert("lockAt".into(), opt_iso8601(lock_at));
     m.insert("title".into(), Value::Null);
     m.insert("base".into(), Value::Null);
     m.insert("set".into(), Value::Null);

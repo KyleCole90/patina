@@ -24,7 +24,7 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, iso8601_utc,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, iso8601,
     paginate_connection, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -821,15 +821,13 @@ async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
     };
     let cursor = var_str(&req.variables, "cursor");
 
-    let Some(topic_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
-    };
+    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(topic) = gdb::find_discussion_topic_for_entries(pool, topic_id)
         .await
         .map_err(super::raised::db_err)?
     else {
-        return null_field(req, "legacyNode");
+        return Err(super::helpers::missing_discussion());
     };
     if topic.context_type != "Course" || topic.workflow_state == "deleted" {
         return Err(Fallback("graphql: non-course or deleted discussion"));
@@ -980,9 +978,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
         return super::variables::required_variable(req, "moduleId");
     };
-    let Some(mod_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
-    };
+    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -1367,7 +1363,7 @@ fn build_subs_conn(
                     m.insert(
                         "cachedDueDate".into(),
                         s.cached_due_date
-                            .map(|d| Value::String(iso8601_utc(d)))
+                            .map(|d| Value::String(iso8601(d)))
                             .unwrap_or(Value::Null),
                     );
                     m.insert("missing".into(), Value::Bool(sub_is_missing(s, now)));
@@ -1487,13 +1483,13 @@ fn build_student_module_item_content(
             m.insert(
                 "lockAt".into(),
                 d.lock_at
-                    .map(|dt| Value::String(iso8601_utc(dt)))
+                    .map(|dt| Value::String(iso8601(dt)))
                     .unwrap_or(Value::Null),
             );
             m.insert(
                 "todoDate".into(),
                 d.todo_date
-                    .map(|dt| Value::String(iso8601_utc(dt)))
+                    .map(|dt| Value::String(iso8601(dt)))
                     .unwrap_or(Value::Null),
             );
             m.insert(
@@ -1684,15 +1680,13 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
     let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
         return super::variables::required_variable(req, "discussionTopicId");
     };
-    let Some(topic_id) = parse_legacy_id(&raw_id) else {
-        return null_field(req, "legacyNode");
-    };
+    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some((id, ctx_type, ctx_id, ws)) = gdb::find_discussion_topic_for_node(pool, topic_id)
         .await
         .map_err(super::raised::db_err)?
     else {
-        return null_field(req, "legacyNode");
+        return Err(super::helpers::missing_discussion());
     };
     if ctx_type != "Course" || ws == "deleted" {
         return Err(Fallback("graphql: non-course or deleted discussion"));

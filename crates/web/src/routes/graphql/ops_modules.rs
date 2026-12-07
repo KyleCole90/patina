@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, data_response, encode_cursor, encode_relay_id,
-    execution_error_response, iso8601_utc, opt_iso8601_utc, paginate_connection,
+    execution_error_response, iso8601, opt_iso8601, paginate_connection,
     parse_relay_or_legacy_id, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -1793,7 +1793,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
                 .unwrap_or(Value::Null),
         );
         n.insert("submissionTypes".into(), Value::Array(sub_types));
-        n.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
+        n.insert("dueAt".into(), opt_iso8601(a.due_at));
         n.insert(
             "published".into(),
             Value::Bool(a.workflow_state == "published"),
@@ -1986,7 +1986,7 @@ async fn get_modules(req: &GqlRequest) -> Outcome {
                 .unwrap_or(Value::Null),
         );
         n.insert("published".into(), Value::Bool(m.workflow_state == "active"));
-        n.insert("unlockAt".into(), opt_iso8601_utc(m.unlock_at));
+        n.insert("unlockAt".into(), opt_iso8601(m.unlock_at));
         n.insert(
             "requirementCount".into(),
             m.requirement_count
@@ -2035,9 +2035,7 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
         return required_variable(req, "moduleId");
     };
-    let Some(mod_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "legacyNode");
-    };
+    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -2552,7 +2550,7 @@ fn build_teacher_subs_conn(
         .map(|(_, s)| {
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(s.id.to_string()));
-            m.insert("cachedDueDate".into(), opt_iso8601_utc(s.cached_due_date));
+            m.insert("cachedDueDate".into(), opt_iso8601(s.cached_due_date));
             m.insert("missing".into(), Value::Bool(teacher_sub_is_missing(s, now)));
             Value::Object(m)
         })
@@ -2685,9 +2683,9 @@ fn build_assignment_overrides_conn(
 
             let mut node = Map::new();
             node.insert("_id".into(), Value::String(ov.id.to_string()));
-            node.insert("dueAt".into(), opt_iso8601_utc(ov.due_at));
-            node.insert("lockAt".into(), opt_iso8601_utc(ov.lock_at));
-            node.insert("unlockAt".into(), opt_iso8601_utc(ov.unlock_at));
+            node.insert("dueAt".into(), opt_iso8601(ov.due_at));
+            node.insert("lockAt".into(), opt_iso8601(ov.lock_at));
+            node.insert("unlockAt".into(), opt_iso8601(ov.unlock_at));
             node.insert("set".into(), set_val);
 
             let mut edge = Map::new();
@@ -2910,9 +2908,9 @@ fn build_assigned_to_dates(
                     d.id.map(|id| Value::String(id.to_string()))
                         .unwrap_or(Value::Null),
                 );
-                m.insert("dueAt".into(), opt_iso8601_utc(d.due_at));
-                m.insert("unlockAt".into(), opt_iso8601_utc(d.unlock_at));
-                m.insert("lockAt".into(), opt_iso8601_utc(d.lock_at));
+                m.insert("dueAt".into(), opt_iso8601(d.due_at));
+                m.insert("unlockAt".into(), opt_iso8601(d.unlock_at));
+                m.insert("lockAt".into(), opt_iso8601(d.lock_at));
                 m.insert(
                     "title".into(),
                     d.title.map(Value::String).unwrap_or(Value::Null),
@@ -2945,9 +2943,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     let Some(raw_id) = var_id(&req.variables, "moduleId") else {
         return required_variable(req, "moduleId");
     };
-    let Some(mod_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req, "legacyNode");
-    };
+    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
     let pool = req.call.ctx.app.db.default_pool();
     let Some(cm) = gdb::find_module(pool, mod_id)
         .await
@@ -3505,8 +3501,8 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                         .unwrap_or(Value::Null),
                 );
                 m.insert("locked".into(), Value::Bool(f.locked));
-                m.insert("lockAt".into(), opt_iso8601_utc(f.lock_at));
-                m.insert("unlockAt".into(), opt_iso8601_utc(f.unlock_at));
+                m.insert("lockAt".into(), opt_iso8601(f.lock_at));
+                m.insert("unlockAt".into(), opt_iso8601(f.unlock_at));
                 m.insert("graded".into(), Value::Bool(false));
                 Value::Object(m)
             }
@@ -3607,9 +3603,9 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                         .unwrap_or(Value::Null),
                 );
                 m.insert("graded".into(), Value::Bool(graded));
-                m.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
-                m.insert("lockAt".into(), opt_iso8601_utc(a.lock_at));
-                m.insert("unlockAt".into(), opt_iso8601_utc(a.unlock_at));
+                m.insert("dueAt".into(), opt_iso8601(a.due_at));
+                m.insert("lockAt".into(), opt_iso8601(a.lock_at));
+                m.insert("unlockAt".into(), opt_iso8601(a.unlock_at));
                 m.insert("isNewQuiz".into(), Value::Bool(is_new_quiz));
                 m.insert("canUnpublish".into(), Value::Bool(can_unpub));
                 m.insert(
@@ -3681,7 +3677,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                         let subs = build_teacher_subs_conn(subs_by_asgn.get(&a.id), now);
                         let mut am = Map::new();
                         am.insert("_id".into(), Value::String(a.id.to_string()));
-                        am.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
+                        am.insert("dueAt".into(), opt_iso8601(a.due_at));
                         am.insert("assignmentOverrides".into(), overrides_conn);
                         (subs, Value::Object(am), dates)
                     }
@@ -3699,8 +3695,8 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                     d.title.clone().map(Value::String).unwrap_or(Value::Null),
                 );
                 m.insert("type".into(), Value::String("Discussion".into()));
-                m.insert("lockAt".into(), opt_iso8601_utc(d.lock_at));
-                m.insert("todoDate".into(), opt_iso8601_utc(d.todo_date));
+                m.insert("lockAt".into(), opt_iso8601(d.lock_at));
+                m.insert("todoDate".into(), opt_iso8601(d.todo_date));
                 m.insert(
                     "discussionType".into(),
                     d.discussion_type
@@ -4212,7 +4208,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
                         let pr_sub_val = match sub_row {
                             Some(s) => {
                                 let mut sm = Map::new();
-                                sm.insert("dueAt".into(), opt_iso8601_utc(s.due_at));
+                                sm.insert("dueAt".into(), opt_iso8601(s.due_at));
                                 if include_typename {
                                     sm.insert(
                                         "__typename".into(),
@@ -4284,7 +4280,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
                                         arm.insert("available".into(), Value::Bool(available));
                                         arm.insert(
                                             "createdAt".into(),
-                                            Value::String(iso8601_utc(ar.created_at)),
+                                            Value::String(iso8601(ar.created_at)),
                                         );
                                         arm.insert(
                                             "workflowState".into(),
