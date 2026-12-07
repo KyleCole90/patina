@@ -1,10 +1,42 @@
 //! `Api::V1::Locked#locked_json`, `LockedFor#locked_for?`, and
 //! `Canvas::LockExplanation#lock_explanation`.
 
+use std::cell::RefCell;
+
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value};
 
 use crate::{Unported, opt, time};
+
+/// A UTC time to its wall time in `Time.zone`.
+pub type ToLocal = Box<dyn Fn(NaiveDateTime) -> NaiveDateTime>;
+
+thread_local! {
+    static TO_LOCAL: RefCell<Option<ToLocal>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` (synchronous, so it stays on this thread) with lock explanations
+/// printed in `Time.zone`, given as `to_local`. Outside it they print UTC.
+pub fn in_zone<R>(to_local: ToLocal, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<ToLocal>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TO_LOCAL.with(|z| *z.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(TO_LOCAL.with(|z| z.borrow_mut().replace(to_local)));
+    f()
+}
+
+/// Whether an [`in_zone`] scope is active.
+pub fn zone_given() -> bool {
+    TO_LOCAL.with(|z| z.borrow().is_some())
+}
+
+/// `t` in the [`in_zone`] zone (UTC outside one).
+pub fn local(t: NaiveDateTime) -> NaiveDateTime {
+    TO_LOCAL.with(|z| z.borrow().as_ref().map_or(t, |f| f(t)))
+}
 
 #[derive(Clone, Debug)]
 pub struct ContextModuleLock {
@@ -84,7 +116,8 @@ pub fn locked_json(
     Ok(())
 }
 
-/// `Canvas::LockExplanation#lock_explanation` for English / UTC (`Time.zone == UTC`).
+/// `Canvas::LockExplanation#lock_explanation` in English, its times in the
+/// [`in_zone`] zone.
 pub fn lock_explanation(
     info: &LockInfo,
     item_type: &str,
@@ -177,9 +210,11 @@ pub fn lock_explanation(
     .to_string())
 }
 
-/// `TextHelper#datetime_string(dt, :event)` in English / UTC.
-/// Matches `Utils::DatetimeRangePresenter` with `Utils::DatePresenter(:no_words)` and `Utils::TimePresenter`.
+/// `TextHelper#datetime_string(dt, :event)` in English, in the [`in_zone`]
+/// zone. Matches `Utils::DatetimeRangePresenter` with
+/// `Utils::DatePresenter(:no_words)` and `Utils::TimePresenter`.
 pub fn datetime_string_event(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    let (dt, now) = (local(dt), local(now));
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -235,5 +270,10 @@ mod tests {
         assert_eq!(datetime_string_event(same_year_min, now), "Nov 25 at 5:30pm");
         let other_year = NaiveDate::from_ymd_opt(2025, 1, 9).unwrap().and_hms_opt(12, 5, 0).unwrap();
         assert_eq!(datetime_string_event(other_year, now), "Jan 9, 2025 at 12:05pm");
+        // a -7h zone moves both the time and "now" across New Year
+        let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap().and_hms_opt(3, 0, 0).unwrap();
+        let minus7: ToLocal = Box::new(|t| t - chrono::Duration::hours(7));
+        assert_eq!(in_zone(minus7, || datetime_string_event(new_year, new_year)), "Dec 31 at 8pm");
+        assert_eq!(datetime_string_event(new_year, now), "Jan 1, 2027 at 3am");
     }
 }

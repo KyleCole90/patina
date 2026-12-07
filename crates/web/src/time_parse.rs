@@ -145,11 +145,21 @@ pub async fn utc_course_only(ctx: &crate::ctx::Ctx, stored: Option<&str>, root_a
 /// `account.default_time_zone&.name`: the Rails name, `None` for a name
 /// `ActiveSupport::TimeZone[]` doesn't know.
 pub fn account_zone_name(stored: Option<&str>) -> Option<String> {
-    if stored.is_some_and(|z| known_zone(z).is_none()) {
+    rails_zone_name(stored.unwrap_or(if canvas_serializers::account::utc_default_time_zone() { "UTC" } else { "America/Denver" }))
+}
+
+/// A `time_zone_attribute` reader's `.name`:
+/// `TimeZoneHelper.rails_preferred_zone(TimeZone[stored])`, so `America/Denver`
+/// reads as `Mountain Time (US & Canada)` and a Rails name reads as itself.
+/// `None` when Rails doesn't know the zone.
+pub fn rails_zone_name(stored: &str) -> Option<String> {
+    if !rails_zone_exists(stored) {
         return None;
     }
-    let zone = account_zone(stored);
-    Some(if zone.is_utc() { "UTC".to_string() } else { crate::routes::calendar::tz::rails_preferred_name(&zone.iana) })
+    if canvas_serializers::course::rails_zone_iana(stored).is_some() {
+        return Some(stored.to_string());
+    }
+    Some(crate::routes::calendar::tz::rails_preferred_name(stored))
 }
 
 /// `ActiveSupport::TimeZone[name]`, `None` for a name it doesn't know.
@@ -158,6 +168,18 @@ pub fn known_zone(name: &str) -> Option<CalTz> {
         return None;
     }
     CalTz::resolve(Some(name)).ok()
+}
+
+/// Whether `ActiveSupport::TimeZone[name]` finds a zone: a Rails name, or
+/// an identifier TZInfo's `ZoneinfoDataSource` lists (exact, so no
+/// surrounding spaces, and none of the files it skips).
+pub fn rails_zone_exists(name: &str) -> bool {
+    const SKIPPED: &[&str] =
+        &["+VERSION", "leapseconds", "localtime", "posix", "posixrules", "right", "SECURITY", "src", "timeconfig"];
+    if name.trim() != name || name.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return false;
+    }
+    !SKIPPED.contains(&name.split('/').next().unwrap_or("")) && known_zone(name).is_some()
 }
 
 /// A `TimeWithZone` (in `zone`) through Oj's `to_json` (`render json:`, a
@@ -172,14 +194,35 @@ pub fn oj_time(zone: &CalTz, t: NaiveDateTime) -> String {
     format!("{}{sign}{:02}:{:02}", local.format("%Y-%m-%dT%H:%M:%S"), off.abs() / 60, off.abs() % 60)
 }
 
-/// `ActiveSupport::TimeZone[name].tzinfo.name` (a zone's `as_json`): the
-/// IANA name for a Rails or IANA zone name.
-pub fn tzinfo_name(name: &str) -> Result<String, crate::api::Fallback> {
-    // `CalTz` folds these into UTC; TZInfo keeps their own names
-    if matches!(name.trim(), "GMT" | "Etc/GMT") {
-        return Err(crate::api::Fallback("GMT tzinfo name"));
+/// `zone` for [`canvas_serializers::locked_for::in_zone`].
+pub fn to_local(zone: &CalTz) -> canvas_serializers::locked_for::ToLocal {
+    let zone = zone.clone();
+    Box::new(move |t| zone.utc_to_local(t))
+}
+
+/// `TimeWithZone#to_s` (string interpolation): the wall time in `zone`, then
+/// `formatted_offset(false, "UTC")`, so `+0530`, and `UTC` only in UTC itself.
+pub fn twz_to_s(zone: &CalTz, t: NaiveDateTime) -> String {
+    if zone.is_utc() {
+        return t.format("%Y-%m-%d %H:%M:%S UTC").to_string();
     }
-    Ok(CalTz::resolve(Some(name))?.iana)
+    let off = zone.offset_at_utc(t) as i64;
+    let local = t + Duration::seconds(off);
+    let sign = if off < 0 { '-' } else { '+' };
+    format!("{} {sign}{:02}{:02}", local.format("%Y-%m-%d %H:%M:%S"), off.abs() / 3600, off.abs() % 3600 / 60)
+}
+
+/// `ActiveSupport::TimeZone[name].tzinfo.name` (a zone's `as_json`): the
+/// mapped IANA name for a Rails zone name, else the TZInfo name as given
+/// (`GMT`, `Zulu`, `US/Mountain` and `Asia/Calcutta` keep their own).
+pub fn tzinfo_name(name: &str) -> Result<String, crate::api::Fallback> {
+    if let Some(iana) = canvas_serializers::course::rails_zone_iana(name) {
+        return Ok(iana.to_string());
+    }
+    if rails_zone_exists(name) {
+        return Ok(name.to_string());
+    }
+    Err(crate::api::Fallback("unknown zone tzinfo name"))
 }
 
 /// `Time.zone.parse(str)` with `Time.zone.now` at `now_utc`.

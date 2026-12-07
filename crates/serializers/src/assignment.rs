@@ -1115,8 +1115,9 @@ impl AssignmentView<'_> {
             return Err(Unported("vericite plugin"));
         }
 
-        // Check timezone for lock_explanation formatting if locked.
-        let non_utc_tz = self
+        // `lock_explanation` prints in `Time.zone`, which a caller without
+        // `locked_for::in_zone` hasn't given; refuse the zones UTC would get wrong.
+        let non_utc_tz = !crate::locked_for::zone_given() && self
             .rows
             .course_extras
             .get(&course_id)
