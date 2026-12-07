@@ -341,6 +341,7 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 struct AgPublished {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
+    zones: crate::notifications::Zones,
     root_account_id: i64,
     course_name: String,
 }
@@ -362,8 +363,7 @@ impl AgPublished {
             courses: &self.course_name,
             available_slots,
         };
-        let r = crate::notifications::appointment_group_published(&base, &msg, now);
-        let rendered = vec![r; self.plan.deliveries.len()];
+        let rendered = self.zones.render(&self.plan, || crate::notifications::appointment_group_published(&base, &msg, now));
         ns::write(pool, &self.n, &self.plan, "AppointmentGroup", ag.id, Some(self.root_account_id), &rendered, now).await?;
         Ok(())
     }
@@ -395,11 +395,9 @@ async fn plan_ag_published(
         return Ok(None);
     };
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
-        return Err(Fallback("calendar broadcast time zone"));
-    }
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let course_name = ns::names(pool, "courses", &[course.id]).await?.pop().unwrap_or_default();
-    Ok(Some(AgPublished { n, plan, root_account_id, course_name }))
+    Ok(Some(AgPublished { n, plan, zones, root_account_id, course_name }))
 }
 
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {

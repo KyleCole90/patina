@@ -2104,6 +2104,7 @@ pub(crate) fn apply_date_defaults(
 pub(super) struct NewEventBroadcast {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
+    zones: crate::notifications::Zones,
     root_account_id: i64,
     course_id: i64,
     course_name: String,
@@ -2113,17 +2114,18 @@ impl NewEventBroadcast {
     pub(super) async fn send(&self, call: &Call, row: &cdb::CalendarEventRow, now: NaiveDateTime) -> Result<(), Fallback> {
         let pool = call.ctx.app.db.default_pool();
         let base = crate::notifications::base_url(&call.ctx);
-        let r = crate::notifications::new_event_created(
-            &base,
-            self.course_id,
-            &self.course_name,
-            row.id,
-            row.title.as_deref().unwrap_or(""),
-            row.start_at,
-            row.end_at,
-            now,
-        );
-        let rendered = vec![r; self.plan.deliveries.len()];
+        let rendered = self.zones.render(&self.plan, || {
+            crate::notifications::new_event_created(
+                &base,
+                self.course_id,
+                &self.course_name,
+                row.id,
+                row.title.as_deref().unwrap_or(""),
+                row.start_at,
+                row.end_at,
+                now,
+            )
+        });
         canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", row.id, Some(self.root_account_id), &rendered, now)
             .await?;
         Ok(())
@@ -2167,11 +2169,9 @@ pub(super) async fn plan_new_event_created(call: &Call, ctx: ContextRef, viewer:
         return Ok(None);
     };
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
-        return Err(Fallback("calendar broadcast time zone"));
-    }
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
-    Ok(Some(NewEventBroadcast { n, plan, root_account_id, course_id, course_name }))
+    Ok(Some(NewEventBroadcast { n, plan, zones, root_account_id, course_id, course_name }))
 }
 
 /// `event_date_changed` for an update, planned before its writes: the course
@@ -2180,6 +2180,7 @@ pub(super) async fn plan_new_event_created(call: &Call, ctx: ContextRef, viewer:
 pub(super) struct DateChangedBroadcast {
     n: canvas_db::notify_store::Notification,
     plan: canvas_db::notify_store::Plan,
+    zones: crate::notifications::Zones,
     root_account_id: i64,
     course_id: i64,
     course_name: String,
@@ -2197,17 +2198,18 @@ impl DateChangedBroadcast {
             return Ok(());
         }
         let base = crate::notifications::base_url(ctx);
-        let r = crate::notifications::event_date_changed(
-            &base,
-            self.course_id,
-            &self.course_name,
-            head.id,
-            head.title.as_deref().unwrap_or(""),
-            head.start_at,
-            head.end_at,
-            now,
-        );
-        let rendered = vec![r; self.plan.deliveries.len()];
+        let rendered = self.zones.render(&self.plan, || {
+            crate::notifications::event_date_changed(
+                &base,
+                self.course_id,
+                &self.course_name,
+                head.id,
+                head.title.as_deref().unwrap_or(""),
+                head.start_at,
+                head.end_at,
+                now,
+            )
+        });
         canvas_db::notify_store::write(pool, &self.n, &self.plan, "CalendarEvent", head.id, Some(self.root_account_id), &rendered, now)
             .await?;
         Ok(())
@@ -2258,13 +2260,12 @@ pub(super) async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result
         return Ok(None);
     };
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
-        return Err(Fallback("calendar broadcast time zone"));
-    }
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
     Ok(Some(DateChangedBroadcast {
         n,
         plan,
+        zones,
         root_account_id,
         course_id,
         course_name,
@@ -3389,6 +3390,7 @@ struct ReservationBroadcast {
 }
 
 struct CanceledMsg {
+    zones: crate::notifications::Zones,
     ag_id: i64,
     ppa: Option<i32>,
     title: String,
@@ -3410,21 +3412,17 @@ impl ReservationBroadcast {
                     None => None,
                 };
                 let base = crate::notifications::base_url(&call.ctx);
-                let r = crate::notifications::appointment_canceled_by_user(
-                    &base,
-                    &crate::notifications::ReservationMsg {
-                        ag_id: m.ag_id,
-                        title: &m.title,
-                        start_at: m.start_at,
-                        attendee: &m.updating_user,
-                        courses: &m.course,
-                        available_slots: slots,
-                        updating_user: &m.updating_user,
-                        cancel_reason: m.cancel_reason.as_deref(),
-                    },
-                    now,
-                );
-                vec![r; self.plan.deliveries.len()]
+                let msg = crate::notifications::ReservationMsg {
+                    ag_id: m.ag_id,
+                    title: &m.title,
+                    start_at: m.start_at,
+                    attendee: &m.updating_user,
+                    courses: &m.course,
+                    available_slots: slots,
+                    updating_user: &m.updating_user,
+                    cancel_reason: m.cancel_reason.as_deref(),
+                };
+                m.zones.render(&self.plan, || crate::notifications::appointment_canceled_by_user(&base, &msg, now))
             }
         };
         ns::write(pool, &self.n, &self.plan, "CalendarEvent", event_id, Some(self.root_account_id), &rendered, now).await?;
@@ -3476,9 +3474,7 @@ async fn plan_reservation_delete(
         return Err(Fallback("calendar broadcast notifications"));
     }
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-    if !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
-        return Err(Fallback("calendar broadcast time zone"));
-    }
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let start_at = event.start_at.ok_or(Fallback("calendar broadcast notifications"))?;
     let msg = CanceledMsg {
         ag_id,
@@ -3488,6 +3484,7 @@ async fn plan_reservation_delete(
         updating_user: ns::names(pool, "users", &[updating_user]).await?.pop().unwrap_or_default(),
         course: ns::names(pool, "courses", &facts.course_ids).await?.pop().unwrap_or_default(),
         cancel_reason: cancel_reason.map(str::to_string),
+        zones,
     };
     Ok(Some(ReservationBroadcast { n, plan, root_account_id, msg: Some(msg) }))
 }
@@ -3858,6 +3855,7 @@ async fn participants_action(call: Call, raw_id: String, lang: Option<String>) -
 /// unless they reserved), planned before the reservation's writes.
 struct ReservedBroadcast {
     items: Vec<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, bool)>,
+    zones: crate::notifications::Zones,
     root_account_id: i64,
     ag_id: i64,
     ppa: Option<i32>,
@@ -3888,8 +3886,8 @@ impl ReservedBroadcast {
             cancel_reason: None,
         };
         for (n, plan, by_user) in &self.items {
-            let r = crate::notifications::appointment_reserved(&base, &msg, reservation_id, *by_user, now);
-            let rendered = vec![r; plan.deliveries.len()];
+            let rendered =
+                self.zones.render(plan, || crate::notifications::appointment_reserved(&base, &msg, reservation_id, *by_user, now));
             ns::write(pool, n, plan, "CalendarEvent", reservation_id, Some(self.root_account_id), &rendered, now).await?;
         }
         Ok(())
@@ -3941,12 +3939,11 @@ async fn plan_reserved(
     if items.is_empty() {
         return Ok(None);
     }
-    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
-        return Err(Fallback("calendar broadcast time zone"));
-    }
+    let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let start_at = slot.start_at.ok_or(Fallback("calendar broadcast notifications"))?;
     Ok(Some(ReservedBroadcast {
         items,
+        zones,
         root_account_id,
         ag_id,
         ppa: facts.participants_per_appointment,

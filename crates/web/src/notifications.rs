@@ -9,6 +9,7 @@
 use canvas_db::notify_store::{self as ns, Notification, Plan, Rendered};
 
 use crate::redirect::html_escape;
+use crate::routes::calendar::tz::CalTz;
 
 // `_layout.email.html.erb` rendered in English with no custom logo, split
 // around `inner_html` and the footer link.
@@ -126,6 +127,40 @@ const LAYOUT_TAIL: &str = r###"
 </body>
 </html>
 "###;
+
+/// Each recipient's `Time.zone` while `Message#parse!` renders their message:
+/// their own zone when Rails knows it, else the root account's
+/// `Account#time_zone`. Loaded before the writes a broadcast follows.
+pub(crate) struct Zones {
+    root: CalTz,
+    users: std::collections::HashMap<i64, CalTz>,
+}
+
+impl Zones {
+    pub(crate) async fn load(pool: &canvas_db::PgPool, user_ids: &[i64], root_account_id: i64) -> Result<Zones, crate::api::Fallback> {
+        let root = canvas_db::accounts::layout(pool, root_account_id).await?;
+        let root = crate::time_parse::account_zone(root.and_then(|r| r.default_time_zone).as_deref());
+        let mut users = std::collections::HashMap::new();
+        for &id in user_ids {
+            let tz = canvas_db::users::profile(pool, id).await?.and_then(|u| u.time_zone);
+            if let Some(z) = tz.as_deref().filter(|z| crate::time_parse::rails_zone_exists(z)).and_then(crate::time_parse::known_zone) {
+                users.insert(id, z);
+            }
+        }
+        Ok(Zones { root, users })
+    }
+
+    /// One message per delivery, each rendered in its recipient's zone.
+    pub(crate) fn render(&self, plan: &Plan, render: impl Fn() -> Rendered) -> Vec<Rendered> {
+        plan.deliveries
+            .iter()
+            .map(|d| {
+                let zone = self.users.get(&d.user_id).unwrap_or(&self.root);
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), &render)
+            })
+            .collect()
+    }
+}
 
 /// Every message's origin (`HostUrl.protocol` is http in test).
 pub(crate) fn base_url(ctx: &crate::ctx::Ctx) -> String {
@@ -661,10 +696,13 @@ pub(crate) struct AppointmentGroupMsg<'a> {
     pub available_slots: Option<i64>,
 }
 
-/// `date_string(start_at, end_at, :no_words)` in UTC (`TextHelper.date_string`).
+/// `date_string(start_at, end_at, :no_words)` (`TextHelper.date_string`) in
+/// the `locked_for::in_zone` zone.
 fn date_range_no_words(start: Option<chrono::NaiveDateTime>, end: Option<chrono::NaiveDateTime>, now: chrono::NaiveDateTime) -> String {
     let Some(s) = start else { return String::new() };
-    let day = |d: chrono::NaiveDateTime| d.date().and_hms_opt(0, 0, 0).unwrap_or(d);
+    let local = canvas_serializers::locked_for::local;
+    let now = local(now);
+    let day = |d: chrono::NaiveDateTime| local(d).date().and_hms_opt(0, 0, 0).unwrap_or(d);
     let sd = crate::i18n::date_string("en", day(s), now);
     match end.map(day) {
         Some(e) if e != day(s) => crate::i18n::t(

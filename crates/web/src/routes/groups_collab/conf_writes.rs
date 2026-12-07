@@ -554,7 +554,7 @@ struct ConferenceEvent {
     start_at: NaiveDateTime,
     end_at: NaiveDateTime,
     all_day: bool,
-    broadcast: Option<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, String, i64)>,
+    broadcast: Option<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, String, i64, crate::notifications::Zones)>,
 }
 
 /// `create_or_update_calendar_event_for_conference`: an event built with the
@@ -600,11 +600,9 @@ async fn plan_conference_event(
         let root = ns::course_root_account_id(pool, course_id).await?;
         if let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &users, root).await? {
             let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
-            if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root).await? {
-                return Err(Fallback("calendar broadcast time zone"));
-            }
+            let zones = crate::notifications::Zones::load(pool, &recipients, root).await?;
             let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
-            broadcast = Some((n, plan, course_name, root));
+            broadcast = Some((n, plan, course_name, root, zones));
         }
     }
     Ok(ConferenceEvent { start_at: start, end_at: end, all_day, broadcast })
@@ -660,12 +658,10 @@ async fn save_conference_event(
     sync_event_conference(call, conf_id, true, Some(title), Some(Some(plan.start_at)))
         .await
         .map_err(crate::api::Fallback::after_write)?;
-    if let Some((n, p, course_name, root)) = &plan.broadcast {
+    if let Some((n, p, course_name, root, zones)) = &plan.broadcast {
         let base = crate::notifications::base_url(&call.ctx);
-        let rendered = if p.deliveries.is_empty() {
-            Vec::new()
-        } else {
-            let r = crate::notifications::new_event_created(
+        let rendered = zones.render(p, || {
+            crate::notifications::new_event_created(
                 &base,
                 course_id,
                 course_name,
@@ -674,9 +670,8 @@ async fn save_conference_event(
                 Some(plan.start_at),
                 Some(plan.end_at),
                 now,
-            );
-            vec![r; p.deliveries.len()]
-        };
+            )
+        });
         canvas_db::notify_store::write(pool, n, p, "CalendarEvent", row.id, Some(*root), &rendered, now).await?;
     }
     Ok(())
