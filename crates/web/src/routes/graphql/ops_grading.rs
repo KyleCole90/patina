@@ -35,8 +35,8 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, decode_relay_id, encode_relay_id, iso8601_utc,
-    opt_iso8601_utc, paginate_connection, parse_relay_or_legacy_id, var_bool, var_i64, var_id,
+    DEFAULT_MAX_PAGE_SIZE, ListId, data_response, encode_relay_id, iso8601,
+    opt_iso8601, paginate_connection, parse_relay_or_legacy_id, var_bool, var_i64, var_id,
     var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -136,9 +136,9 @@ fn build_grading_period_json(
 ) -> Value {
     let mut m = Map::new();
     m.insert("_id".into(), Value::String(gp.id.to_string()));
-    m.insert("createdAt".into(), Value::String(iso8601_utc(gp.created_at)));
+    m.insert("createdAt".into(), Value::String(iso8601(gp.created_at)));
     m.insert("displayTotals".into(), Value::Bool(gp.group_display_totals));
-    m.insert("closeDate".into(), opt_iso8601_utc(gp.close_date));
+    m.insert("closeDate".into(), opt_iso8601(gp.close_date));
     m.insert(
         "title".into(),
         gp.title.clone().map(Value::String).unwrap_or(Value::Null),
@@ -156,9 +156,9 @@ fn build_grading_period_json(
         "id".into(),
         Value::String(encode_relay_id("GradingPeriod", gp.id)),
     );
-    m.insert("startDate".into(), opt_iso8601_utc(gp.start_date));
-    m.insert("updatedAt".into(), Value::String(iso8601_utc(gp.updated_at)));
-    m.insert("endDate".into(), opt_iso8601_utc(gp.end_date));
+    m.insert("startDate".into(), opt_iso8601(gp.start_date));
+    m.insert("updatedAt".into(), Value::String(iso8601(gp.updated_at)));
+    m.insert("endDate".into(), opt_iso8601(gp.end_date));
     if with_typename {
         m.insert("__typename".into(), Value::String("GradingPeriod".into()));
     }
@@ -3611,7 +3611,7 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
                 "redoRequest".into(),
                 s.redo_request.map(Value::Bool).unwrap_or(Value::Null),
             );
-            m.insert("submittedAt".into(), opt_iso8601_utc(s.submitted_at));
+            m.insert("submittedAt".into(), opt_iso8601(s.submitted_at));
             m.insert(
                 "userId".into(),
                 if hide_user {
@@ -3892,9 +3892,9 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             .copied()
             .unwrap_or((cp.unlock_at, cp.lock_at, cp.due_at));
         let mut cm = Map::new();
-        cm.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
-        cm.insert("lockAt".into(), opt_iso8601_utc(lock_at));
-        cm.insert("dueAt".into(), opt_iso8601_utc(due_at));
+        cm.insert("unlockAt".into(), opt_iso8601(unlock_at));
+        cm.insert("lockAt".into(), opt_iso8601(lock_at));
+        cm.insert("dueAt".into(), opt_iso8601(due_at));
         cm.insert(
             "name".into(),
             cp.title.clone().map(Value::String).unwrap_or(Value::Null),
@@ -4032,7 +4032,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             "submissionTypes".into(),
             Value::Array(filter_submission_types(a.submission_types.as_deref())),
         );
-        m.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
+        m.insert("dueAt".into(), opt_iso8601(a.due_at));
         m.insert(
             "groupCategoryId".into(),
             a.group_category_id.map(|id| json!(id)).unwrap_or(Value::Null),
@@ -4124,11 +4124,9 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         Ok(id) => id,
         Err(answer) => return answer,
     };
-    // `submissionsConnection(studentIds:)` and `usersConnection(userIds:)`
-    // both prepare the id, each its own way
-    let Ok(student_id) = parse_relay_or_legacy_id(&raw_user_id, "User") else {
-        return Err(Fallback("graphql: invalid userId"));
-    };
+    // `usersConnection(filter: {userIds:})` and `submissionsConnection(studentIds:)`
+    // each prepare `[$userId]` once the course resolves
+    let student = super::helpers::list_id(&raw_user_id, "User")?;
     let cursor = var_str(&req.variables, "cursor");
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -4180,6 +4178,22 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     if !can_read {
         return null_field(req, "course");
     }
+    let student_id = match student {
+        ListId::Id(id) => id,
+        ListId::WrongType => return Err(super::helpers::prepared_list_error()),
+        ListId::InvalidInput => {
+            let doc = &req.raw_query;
+            let errors: Option<Vec<Value>> = ["usersConnection", "submissionsConnection"]
+                .iter()
+                .map(|f| super::helpers::invalid_input_error(doc, &["course", f], &raw_user_id))
+                .collect();
+            let errors = errors.ok_or(Fallback("graphql: GradebookStudentQuery error position"))?;
+            return Ok(req.call.json(json!({
+                "errors": errors,
+                "data": {"course": {"usersConnection": null, "submissionsConnection": null}},
+            })));
+        }
+    };
     let can_manage_or_view = can_manage_grades || can_view_all_grades;
     let can_users_conn = can_read_roster || can_manage_or_view || student_id == req.user_id;
 
@@ -4550,7 +4564,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
                     .map(Value::String)
                     .unwrap_or(Value::Null),
             );
-            m.insert("submittedAt".into(), opt_iso8601_utc(s.submitted_at));
+            m.insert("submittedAt".into(), opt_iso8601(s.submitted_at));
             m.insert("state".into(), Value::String(s.workflow_state.clone()));
             m.insert(
                 "sticker".into(),
@@ -4585,7 +4599,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
                     Value::String(s.user_id.to_string())
                 },
             );
-            m.insert("cachedDueDate".into(), opt_iso8601_utc(s.cached_due_date));
+            m.insert("cachedDueDate".into(), opt_iso8601(s.cached_due_date));
             m.insert(
                 "gradingPeriodId".into(),
                 s.grading_period_id
@@ -4867,7 +4881,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
             m.insert("mediaObject".into(), Value::Null);
             m.insert("attachments".into(), Value::Array(vec![]));
             m.insert("author".into(), author_val);
-            m.insert("updatedAt".into(), Value::String(iso8601_utc(c.updated_at)));
+            m.insert("updatedAt".into(), Value::String(iso8601(c.updated_at)));
             Value::Object(m)
         })
         .collect();
@@ -5772,7 +5786,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         .map(|(_, s)| {
             let mut m = Map::new();
             m.insert("_id".into(), Value::String(s.id.to_string()));
-            m.insert("submittedAt".into(), opt_iso8601_utc(s.submitted_at));
+            m.insert("submittedAt".into(), opt_iso8601(s.submitted_at));
             if with_typename {
                 m.insert("__typename".into(), Value::String("Submission".into()));
             }
@@ -6069,7 +6083,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
             "url".into(),
             ar.sub_url.clone().map(Value::String).unwrap_or(Value::Null),
         );
-        sm.insert("submittedAt".into(), opt_iso8601_utc(ar.sub_submitted_at));
+        sm.insert("submittedAt".into(), opt_iso8601(ar.sub_submitted_at));
         sm.insert("mediaObject".into(), Value::Null);
         sm.insert("attachments".into(), Value::Array(vec![]));
         sm.insert("user".into(), sub_user_val);
@@ -6088,7 +6102,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         arm.insert("_id".into(), Value::String(ar.id.to_string()));
         arm.insert("available".into(), Value::Bool(available));
         arm.insert("workflowState".into(), Value::String(ar.workflow_state.clone()));
-        arm.insert("createdAt".into(), Value::String(iso8601_utc(ar.created_at)));
+        arm.insert("createdAt".into(), Value::String(iso8601(ar.created_at)));
         arm.insert("rubricAssessment".into(), ra_val);
         arm.insert("anonymousId".into(), anon_id_val);
         arm.insert("anonymizedUser".into(), anon_user_val);
@@ -6140,9 +6154,9 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let pr_sub_val = match eff_pr_dates {
         Some((unlock_at, lock_at, due_at)) => {
             let mut sm = Map::new();
-            sm.insert("dueAt".into(), opt_iso8601_utc(due_at));
-            sm.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
-            sm.insert("lockAt".into(), opt_iso8601_utc(lock_at));
+            sm.insert("dueAt".into(), opt_iso8601(due_at));
+            sm.insert("unlockAt".into(), opt_iso8601(unlock_at));
+            sm.insert("lockAt".into(), opt_iso8601(lock_at));
             if with_typename {
                 sm.insert(
                     "__typename".into(),
@@ -6160,7 +6174,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         "name".into(),
         asgn.title.clone().map(Value::String).unwrap_or(Value::Null),
     );
-    a_obj.insert("dueAt".into(), opt_iso8601_utc(eff_asgn_due_at));
+    a_obj.insert("dueAt".into(), opt_iso8601(eff_asgn_due_at));
     a_obj.insert("description".into(), desc_val);
     a_obj.insert(
         "expectsSubmission".into(),
@@ -6433,12 +6447,10 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     let cursor = var_str(&req.variables, "cursor");
     let peer_review = var_bool(&req.variables, "peerReview").unwrap_or(false);
 
-    let sub_id = match decode_relay_id(&raw_sid) {
-        Some((ref ty, ref id_s)) if ty == "Submission" => match id_s.parse::<i64>() {
-            Ok(id) => id,
-            Err(_) => return null_field(req, "submissionComments"),
-        },
-        _ => return null_field(req, "submissionComments"),
+    let sub_id = match super::helpers::node_id(req, &raw_sid, "Submission", "submissionComments") {
+        Ok(Some(id)) => id,
+        Ok(None) => return null_field(req, "submissionComments"),
+        Err(out) => return out,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -6839,7 +6851,7 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
             "read".into(),
             Value::Bool(sub_is_read || viewed_ids.contains(&c.id)),
         );
-        cm.insert("updatedAt".into(), Value::String(iso8601_utc(c.updated_at)));
+        cm.insert("updatedAt".into(), Value::String(iso8601(c.updated_at)));
         if with_typename {
             cm.insert(
                 "__typename".into(),
@@ -6897,9 +6909,9 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(course_id) = parse_legacy_id(&raw_course_id) else {
         return null_field(req, "legacyNode");
     };
-    let Ok(student_id) = parse_relay_or_legacy_id(&raw_student_id, "User") else {
-        return Err(Fallback("graphql: invalid studentId"));
-    };
+    // `usersConnection(filter: {userIds: [$studentId]})` prepares it once
+    // the course resolves
+    let student = super::helpers::list_id(&raw_student_id, "User")?;
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(course) = gdb::find_course(pool, course_id)
@@ -6941,6 +6953,12 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     if !can_read {
         return null_field(req, "legacyNode");
     }
+    let student_id = match student {
+        ListId::Id(id) => Some(id),
+        ListId::WrongType => return Err(super::helpers::prepared_list_error()),
+        // `Invalid input` on `usersConnection`, which is null
+        ListId::InvalidInput => None,
+    };
 
     let rel_gpg = ggdb::course_relevant_grading_period_group(pool, course.id)
         .await
@@ -7262,7 +7280,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
                 );
             }
             let mut gm = Map::new();
-            gm.insert("createdAt".into(), Value::String(iso8601_utc(gpg.created_at)));
+            gm.insert("createdAt".into(), Value::String(iso8601(gpg.created_at)));
             gm.insert(
                 "displayTotals".into(),
                 Value::Bool(gpg.display_totals_for_all_grading_periods),
@@ -7285,7 +7303,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
                 "title".into(),
                 gpg.title.clone().map(Value::String).unwrap_or(Value::Null),
             );
-            gm.insert("updatedAt".into(), Value::String(iso8601_utc(gpg.updated_at)));
+            gm.insert("updatedAt".into(), Value::String(iso8601(gpg.updated_at)));
             gm.insert("weighted".into(), Value::Bool(gpg.weighted));
             gm.insert(
                 "gradingPeriodsConnection".into(),
@@ -7312,8 +7330,21 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         .map(|gp| gp.id);
 
     // UsersConnection
+    let mut errors = Vec::new();
+    let student_id = match student_id {
+        Some(id) => id,
+        None => {
+            errors.push(
+                super::helpers::invalid_input_error(&req.raw_query, &["legacyNode", "usersConnection"], &raw_student_id)
+                    .ok_or(Fallback("graphql: GetGradeSummary error position"))?,
+            );
+            crate::api::find::NO_ROW
+        }
+    };
     let can_users_conn = can_read_roster || can_manage_or_view || student_id == req.user_id;
-    let users_conn_val = if !can_users_conn {
+    let users_conn_val = if !errors.is_empty() {
+        Value::Null
+    } else if !can_users_conn {
         Value::Null
     } else if ggdb::course_user_has_enrollment_for_users_conn(pool, course.id, student_id)
         .await
@@ -7393,7 +7424,12 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(c_obj));
-    Ok(req.call.json(data_response(data)))
+    let mut body = data_response(data);
+    if !errors.is_empty() {
+        // graphql-ruby puts `errors` first
+        body = json!({"errors": errors, "data": body["data"].take()});
+    }
+    Ok(req.call.json(body))
 }
 
 // ============================================================================
@@ -7404,26 +7440,10 @@ async fn next_submission(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_sid) = var_id(&req.variables, "submissionID") else {
         return super::variables::required_variable(req, "submissionID");
     };
-    if super::helpers::relay_id_invalid_input(&raw_sid) {
-        let body = super::helpers::node_invalid_input(&req.raw_query, &raw_sid)
-            .ok_or(Fallback("graphql: NextSubmission node position"))?;
-        return Ok(req.call.json(body));
-    }
-    if super::helpers::relay_id_unsupported_type(&raw_sid) {
-        // `GraphQLNodeLoader` raises; `GraphQLController` rescues nothing.
-        let ty = super::helpers::relay_id_type(&raw_sid).unwrap_or_default();
-        return Err(Fallback::after_write(crate::after_write::RubyError {
-            class: "GraphQLNodeLoader::UnsupportedTypeError",
-            message: format!("don't know how to load {}", String::from_utf8_lossy(&ty)),
-        }));
-    }
-    let sub_id = match decode_relay_id(&raw_sid) {
-        Some((ref ty, ref id_s)) if ty == "Submission" => match id_s.parse::<i64>() {
-            Ok(id) => id,
-            Err(_) => return null_field(req, "node"),
-        },
-        // Another node type loads (or not) and fails `... on Submission`.
-        _ => return Err(Fallback("graphql: NextSubmission node of another type")),
+    let sub_id = match super::helpers::node_id(req, &raw_sid, "Submission", "node") {
+        Ok(Some(id)) => id,
+        Ok(None) => return null_field(req, "node"),
+        Err(out) => return out,
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -7568,11 +7588,11 @@ async fn assignment_scheduled_post(req: &GqlRequest) -> Outcome {
             let mut sm = Map::new();
             sm.insert(
                 "postCommentsAt".into(),
-                Value::String(iso8601_utc(sp.post_comments_at)),
+                Value::String(iso8601(sp.post_comments_at)),
             );
             sm.insert(
                 "postGradesAt".into(),
-                Value::String(iso8601_utc(sp.post_grades_at)),
+                Value::String(iso8601(sp.post_grades_at)),
             );
             Value::Object(sm)
         } else {
