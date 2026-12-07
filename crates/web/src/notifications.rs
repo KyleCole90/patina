@@ -150,12 +150,17 @@ impl Zones {
         Ok(Zones { root, users })
     }
 
+    /// The zone `user_id`'s message renders in.
+    pub(crate) fn of(&self, user_id: i64) -> &CalTz {
+        self.users.get(&user_id).unwrap_or(&self.root)
+    }
+
     /// One message per delivery, each rendered in its recipient's zone.
     pub(crate) fn render(&self, plan: &Plan, render: impl Fn() -> Rendered) -> Vec<Rendered> {
         plan.deliveries
             .iter()
             .map(|d| {
-                let zone = self.users.get(&d.user_id).unwrap_or(&self.root);
+                let zone = self.of(d.user_id);
                 canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), &render)
             })
             .collect()
@@ -1216,24 +1221,24 @@ impl AssignmentBroadcast {
         if p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
             return Ok(());
         }
-        // `parse!` renders in `user.time_zone || root_account.time_zone`
-        let root_zone = crate::time_parse::account_zone(ns::account_time_zone(pool, self.root_account_id).await?.as_deref());
+        let mut users: Vec<i64> = p.deliveries.iter().map(|d| d.user_id).chain(p.summaries.iter().map(|s| s.user_id)).collect();
+        users.extend(&p.dashboard);
+        users.sort_unstable();
+        users.dedup();
+        let zones = Zones::load(pool, &users, self.root_account_id).await?;
         let mut renders: std::collections::HashMap<String, (Rendered, String)> = std::collections::HashMap::new();
-        let mut render_for = |user_zone: Option<&str>| -> (Rendered, String) {
-            let zone = user_zone.and_then(crate::time_parse::known_zone).unwrap_or_else(|| root_zone.clone());
+        let mut render_for = |user_id: i64| -> (Rendered, String) {
+            let zone = zones.of(user_id);
             renders
                 .entry(zone.iana.clone())
-                .or_insert_with(|| assignment_message(base, self.note, &self.course_name, a, &zone, now))
+                .or_insert_with(|| assignment_message(base, self.note, &self.course_name, a, zone, now))
                 .clone()
         };
-        let mut email = Vec::with_capacity(p.deliveries.len());
-        for d in &p.deliveries {
-            email.push(render_for(ns::user_time_zone(pool, d.user_id).await?.as_deref()).0);
-        }
+        let email: Vec<Rendered> = p.deliveries.iter().map(|d| render_for(d.user_id).0).collect();
         let shard_id = canvas_db::default_shard_id(pool).await?;
         let mut summaries = Vec::with_capacity(p.summaries.len());
         for s in &p.summaries {
-            let (r, summary) = render_for(s.time_zone.as_deref());
+            let (r, summary) = render_for(s.user_id);
             summaries.push(ns::SummaryText {
                 subject: r.subject,
                 url: r.url,
@@ -1241,10 +1246,7 @@ impl AssignmentBroadcast {
                 send_at: summary_send_at(s, shard_id, now)?,
             });
         }
-        let mut dashboard = Vec::with_capacity(p.dashboard.len());
-        for &u in &p.dashboard {
-            dashboard.push(render_for(ns::user_time_zone(pool, u).await?.as_deref()).0);
-        }
+        let dashboard: Vec<Rendered> = p.dashboard.iter().map(|&u| render_for(u).0).collect();
         let stream = ns::StreamCtx { context_type: "Course", context_id: a.course_id, short_name: &self.course_code };
         ns::write_full(
             pool,

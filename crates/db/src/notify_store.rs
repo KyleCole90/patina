@@ -991,22 +991,4 @@ pub async fn course_names(pool: &PgPool, course_id: i64) -> Result<(String, Stri
     Ok((name.unwrap_or_default(), code.unwrap_or_default()))
 }
 
-/// `users.time_zone` as stored.
-pub async fn user_time_zone(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT time_zone FROM public.users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .map(Option::flatten)
-        .map(|z| z.filter(|z| !z.is_empty()))
-}
 
-/// An account's stored `default_time_zone`.
-pub async fn account_time_zone(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT default_time_zone FROM public.accounts WHERE id = $1")
-        .bind(account_id)
-        .fetch_optional(pool)
-        .await
-        .map(Option::flatten)
-        .map(|z| z.filter(|z| !z.is_empty()))
-}
