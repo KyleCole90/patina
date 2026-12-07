@@ -597,6 +597,7 @@ pub async fn insert_group(
     .await
 }
 
+/// A save with no changed attribute writes nothing, `updated_at` included.
 pub async fn update_group(
     conn: &mut sqlx::PgConnection,
     id: i64,
@@ -608,7 +609,8 @@ pub async fn update_group(
     sqlx::query(
         "UPDATE public.grading_period_groups
          SET title = $2, weighted = $3, display_totals_for_all_grading_periods = $4, updated_at = $5
-         WHERE id = $1",
+         WHERE id = $1
+           AND (title, weighted, display_totals_for_all_grading_periods) IS DISTINCT FROM ($2, $3, $4)",
     )
     .bind(id)
     .bind(title)
@@ -767,6 +769,19 @@ pub async fn group_active_term_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i
          ORDER BY id ASC",
     )
     .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `term.courses_to_recompute` (`courses.active`), in id order as
+/// `find_ids_in_ranges` walks them.
+pub async fn term_active_course_ids(pool: &PgPool, term_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.courses
+         WHERE enrollment_term_id = $1 AND workflow_state != 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(term_id)
     .fetch_all(pool)
     .await
 }

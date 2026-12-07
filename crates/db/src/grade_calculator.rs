@@ -284,7 +284,9 @@ struct GroupSum {
 struct TotalScore {
     grade: Option<f64>,
     total: Option<f64>,
-    dropped: Vec<i64>,
+    /// `None` for a total from weighted grading periods, which Rails builds
+    /// without a `:dropped` key (stored as `null`)
+    dropped: Option<Vec<i64>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,7 +1263,7 @@ fn calculate_total_from_group_scores(group_sums: &[GroupSum], percent_weighted: 
         TotalScore {
             grade: rounded,
             total: rounded,
-            dropped,
+            dropped: Some(dropped),
         }
     } else {
         let (total_dec, possible_dec) = group_sums.iter().fold((0_i128, 0_i128), |(m, n), gs| {
@@ -1274,13 +1276,13 @@ fn calculate_total_from_group_scores(group_sums: &[GroupSum], percent_weighted: 
             TotalScore {
                 grade: Some(grade),
                 total: Some(total),
-                dropped,
+                dropped: Some(dropped),
             }
         } else {
             TotalScore {
                 grade: None,
                 total: Some(total),
-                dropped,
+                dropped: Some(dropped),
             }
         }
     }
@@ -1327,12 +1329,12 @@ fn calculate_total_from_weighted_grading_periods(
         TotalScore {
             grade: c_opt,
             total: c_opt,
-            dropped: vec![],
+            dropped: None,
         },
         TotalScore {
             grade: f_opt,
             total: f_opt,
-            dropped: vec![],
+            dropped: None,
         },
     )
 }
@@ -1345,8 +1347,11 @@ fn opt_f64_json(v: Option<f64>) -> String {
     }
 }
 
-fn dropped_json(curr: &[i64], fin: &[i64]) -> String {
-    let fmt_list = |xs: &[i64]| -> String {
+fn dropped_json(curr: Option<&[i64]>, fin: Option<&[i64]>) -> String {
+    let fmt_list = |xs: Option<&[i64]>| -> String {
+        let Some(xs) = xs else {
+            return "null".to_string();
+        };
         let mut s = String::from("[");
         for (i, x) in xs.iter().enumerate() {
             if i > 0 {
@@ -1481,7 +1486,7 @@ async fn save_scores_in_tx(
         for uid in &uids {
             let curr = &current_updates[uid];
             let fin = &final_updates[uid];
-            let details = dropped_json(&curr.dropped, &fin.dropped);
+            let details = dropped_json(curr.dropped.as_deref(), fin.dropped.as_deref());
             if let Some(enrolls) = enrollments_by_user.get(uid) {
                 for e in enrolls {
                     meta_entries.push((e.id, details.clone()));
@@ -1554,7 +1559,7 @@ async fn save_scores_in_tx(
                             opt_f64_json(Some(f.score)),
                         ));
                         if ignore_muted {
-                            ag_meta.push((e.id, g.id, dropped_json(&c.dropped, &f.dropped)));
+                            ag_meta.push((e.id, g.id, dropped_json(Some(&c.dropped), Some(&f.dropped))));
                         }
                     }
                 }

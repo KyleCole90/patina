@@ -297,67 +297,77 @@ pub async fn update_assignment_group(
     Ok(group)
 }
 
-/// Move active assignments from `from_group_id` to `to_group_id` and reorder positions.
-pub async fn move_assignments_and_destroy_group(
+/// `AssignmentGroup#move_assignments_to`: the group's active assignments go
+/// to the end of the target group, which is touched.
+pub async fn move_group_assignments(
     pool: &PgPool,
     course_id: i64,
     from_group_id: i64,
-    to_group_id: Option<i64>,
+    target_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let mut order: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+           AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
+    )
+    .bind(course_id)
+    .bind(target_id)
+    .fetch_all(&mut *tx)
+    .await?;
 
-    if let Some(target_id) = to_group_id {
-        let mut order: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM assignments \
-             WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
-               AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
-             ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
+    let moved: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+           AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
+    )
+    .bind(course_id)
+    .bind(from_group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if !moved.is_empty() {
+        sqlx::query(
+            "UPDATE assignments SET assignment_group_id = $1, updated_at = $2 \
+             WHERE id = ANY($3)",
         )
-        .bind(course_id)
         .bind(target_id)
-        .fetch_all(&mut *tx)
+        .bind(now)
+        .bind(&moved)
+        .execute(&mut *tx)
         .await?;
+        order.extend(moved);
+    }
 
-        let moved: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM assignments \
-             WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
-               AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
-             ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
-        )
-        .bind(course_id)
-        .bind(from_group_id)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if !moved.is_empty() {
-            sqlx::query(
-                "UPDATE assignments SET assignment_group_id = $1, updated_at = $2 \
-                 WHERE id = ANY($3)",
-            )
-            .bind(target_id)
-            .bind(now)
-            .bind(&moved)
-            .execute(&mut *tx)
-            .await?;
-            order.extend(moved);
-        }
-
-        for (idx, aid) in order.iter().enumerate() {
-            sqlx::query("UPDATE assignments SET position = $1 WHERE id = $2")
-                .bind((idx + 1) as i32)
-                .bind(*aid)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
-            .bind(now)
-            .bind(target_id)
+    for (idx, aid) in order.iter().enumerate() {
+        sqlx::query("UPDATE assignments SET position = $1 WHERE id = $2")
+            .bind((idx + 1) as i32)
+            .bind(*aid)
             .execute(&mut *tx)
             .await?;
     }
 
+    sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `AssignmentGroup#destroy`: soft-deletes the group and its scores, closes the
+/// position gap, and `touch_context` touches the course.
+pub async fn destroy_assignment_group(
+    pool: &PgPool,
+    course_id: i64,
+    from_group_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     // Soft-delete active scores for this assignment group (matches `AssignmentGroup#destroy_scores`).
     sqlx::query(
         "UPDATE scores SET workflow_state = 'deleted', updated_at = $1 \
@@ -397,6 +407,11 @@ pub async fn move_assignments_and_destroy_group(
         .await?;
     }
 
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -5827,18 +5842,6 @@ pub async fn delete_assignment_embeddings(pool: &PgPool, assignment_id: i64) -> 
         .execute(pool)
         .await
         .map(drop)
-}
-
-/// The students `Course#recompute_student_scores` covers.
-pub async fn course_score_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 \
-           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
-           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive') ORDER BY user_id",
-    )
-    .bind(course_id)
-    .fetch_all(pool)
-    .await
 }
 
 /// A checkpointed parent: `has_sub_assignments = true`.

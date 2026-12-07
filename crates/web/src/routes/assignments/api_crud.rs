@@ -3087,7 +3087,7 @@ async fn update_action_as(
         )
         .await?;
         if grade_affecting && has_students {
-            super::enqueue_course_score_recompute(pool, course.id, now).await?;
+            super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
         }
     }
     if moderation.is_some() {
@@ -3153,7 +3153,7 @@ pub(super) async fn write_create_versions(
 }
 
 /// [`write_create_versions`] with times in a non-UTC `Time.zone`.
-async fn write_create_versions_in(
+pub(super) async fn write_create_versions_in(
     pool: &canvas_db::PgPool,
     caller: CreateCaller<'_>,
     asg_id: i64,
@@ -3558,19 +3558,9 @@ pub(crate) async fn destroy_assignment_saves(
     // SubAssignment's own reminder stays) and its overrides' reminders
     canvas_db::assignments_submittable::delete_destroyed_assignment_alerts(pool, asg_id).await?;
     // submissions stay: the lifecycle job removes them later; the scores are
-    // recomputed (inline in test mode, like `delay_if_production`)
-    if has_students && call.ctx.app.test_mode {
-        let students = store::course_score_student_ids(pool, course_id).await?;
-        canvas_db::grade_calculator::recompute_final_score(
-            pool,
-            &students,
-            course_id,
-            now,
-            canvas_db::grade_calculator::RecomputeOptions::default(),
-        )
-        .await?;
-    } else if has_students {
-        super::enqueue_course_score_recompute(pool, course_id, now).await?;
+    // recomputed
+    if has_students {
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course_id, super::RecomputeFrom::AfterSave, now).await?;
     }
     let _ = root_account_id;
     Ok(())

@@ -423,7 +423,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     .await?;
 
     if has_students {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
 
     render_group_row(&call, &created)
@@ -598,7 +598,7 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     .await?;
 
     if needs_recompute {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
 
     render_group_row(&call, &updated)
@@ -687,10 +687,15 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
         None
     };
 
-    store::move_assignments_and_destroy_group(pool, course.id, group_id, move_to, now).await?;
-    if needs_recompute {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    // `move_assignments_to`, the controller's `recompute_student_scores`, then
+    // `destroy`: the emptied group's scores are recomputed before they're deleted
+    if let Some(target) = move_to {
+        store::move_group_assignments(pool, course.id, group_id, target, now).await?;
     }
+    if needs_recompute {
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::Controller, now).await?;
+    }
+    store::destroy_assignment_group(pool, course.id, group_id, now).await?;
     render_group_row(&call, &existing)
 }
 
@@ -839,7 +844,7 @@ async fn reorder_assignments_action(
         }
     }
     if has_students {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::Controller, now).await?;
     }
     Ok(call.json(json!({ "reorder": true, "order": new_order })))
 }

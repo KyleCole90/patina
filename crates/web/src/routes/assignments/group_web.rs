@@ -424,7 +424,7 @@ async fn web_update_action(
     .await?;
 
     if weight_changed && store::course_has_student_enrollments(pool, course.id).await? {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
 
     let flash = "Assignment Group was successfully updated.";
@@ -510,7 +510,7 @@ async fn web_destroy_action(
             if store::find_active_assignment_group(pool, course.id, tid).await?.is_none() {
                 return Ok(call.error(ApiError::NotFound));
             }
-            needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;
+            // unlike the API, `AssignmentGroupsController#destroy` doesn't recompute
             Some(tid)
         } else {
             let ids = store::group_active_assignment_ids(pool, course.id, group_id).await?;
@@ -534,9 +534,12 @@ async fn web_destroy_action(
         None
     };
 
-    store::move_assignments_and_destroy_group(pool, course.id, group_id, move_to, now).await?;
+    if let Some(target) = move_to {
+        store::move_group_assignments(pool, course.id, group_id, target, now).await?;
+    }
+    store::destroy_assignment_group(pool, course.id, group_id, now).await?;
     if needs_recompute {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
 
     if !wants_json {

@@ -834,7 +834,7 @@ async fn web_create_assignment_action(
     let time_zone_edited = Some(zone_name.as_str());
     let muted = true;
 
-    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    let slm = super::NewAssignmentSave::plan(&call, course.id, "assignments#create web test_mode sync SLM edge case").await?;
     let new_id = store::create_assignment(
         pool,
         &store::NewAssignmentRow {
@@ -901,18 +901,18 @@ async fn web_create_assignment_action(
         .await?;
     }
 
-    if has_students {
-        super::enqueue_slm_recompute(
-            pool,
-            course.id,
-            vec![new_id],
-            false,
-            me,
-            "rust:assignments#create",
-            now,
-        )
-        .await?;
-    }
+    // `@assignment.save`, as API create: the new record's version, the default
+    // post policy, and the participation counts refresh of an unpublished save
+    super::api_crud::write_create_versions_in(
+        pool,
+        super::api_crud::CreateCaller::Rest,
+        new_id,
+        (!zone.is_utc()).then_some(&zone),
+        &[],
+        now,
+    )
+    .await?;
+    slm.after_create(&call, course.id, course.root_account_id, new_id, me, "rust:assignments#create", now).await?;
 
     // Compute `rights_status` for ActiveModel `as_json(permissions: { user:, session: })`.
     let need = AssignmentNeed {
@@ -1208,7 +1208,7 @@ async fn web_create_assignment_group_action(
     store::move_new_assignment_group_to_top(pool, course.id, created.id, position, now).await?;
     // `update_student_grades`: group_weight changed from nil
     if store::course_has_student_enrollments(pool, course.id).await? {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
 
     let flash = "Assignment Group was successfully created.";

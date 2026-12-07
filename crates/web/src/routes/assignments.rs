@@ -854,22 +854,46 @@ pub(super) fn has_str(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
 
-/// Enqueue `Course#recompute_student_scores` onto `delayed_jobs` (`canvas_queue`).
-pub(super) async fn enqueue_course_score_recompute(
+/// Where Rails calls `Course#recompute_student_scores`.
+#[derive(Clone, Copy)]
+pub(crate) enum RecomputeFrom {
+    /// a controller action, outside any transaction
+    Controller,
+    /// a model's after_save, inside the save's transaction: the inline
+    /// `update_score_statistics` reads on the secondary connection and sees
+    /// the scores from before the request
+    AfterSave,
+}
+
+/// `Course#recompute_student_scores` with its default arguments. It goes
+/// through `delay_if_production`: a test-mode server recomputes inline (as
+/// the spec harness's Rails server does), and production queues the
+/// `recompute_student_scores:<course>` singleton job.
+pub(crate) async fn recompute_student_scores(
+    test_mode: bool,
     pool: &canvas_db::PgPool,
     course_id: i64,
+    from: RecomputeFrom,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    if test_mode {
+        // `recompute_student_scores_without_send_later`: every
+        // `admin_visible_student_enrollments` user
+        let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course_id).await?;
+        let after_save = matches!(from, RecomputeFrom::AfterSave);
+        if after_save {
+            canvas_db::score_statistics::update(pool, course_id, now).await?;
+        }
+        let opts = canvas_db::grade_calculator::RecomputeOptions { score_statistics: !after_save, ..Default::default() };
+        canvas_db::grade_calculator::recompute_final_score(pool, &students, course_id, now, opts).await?;
+        return Ok(());
+    }
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
-    let (job, opts) = canvas_jobs::ruby::course_recompute_student_scores(
-        course_id,
-        course_id,
-        None,
-        None,
-        true,
-        shard_id,
-    );
+    // the singleton names the course's global id
+    let course_gid = default_shard * 10_000_000_000_000 + course_id;
+    let (job, opts) =
+        canvas_jobs::ruby::course_recompute_student_scores(course_id, course_gid, None, None, true, shard_id);
     let mut conn = pool.acquire().await?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
@@ -880,7 +904,7 @@ pub(super) async fn enqueue_course_score_recompute(
 /// Enqueue `SubmissionLifecycleManager.recompute_course` onto `delayed_jobs` (`canvas_queue`).
 /// `AbstractAssignment#refresh_course_content_participation_counts`, once per
 /// save that triggers it: a queued Progress and its singleton job.
-pub(super) async fn refresh_participation_counts(
+pub(crate) async fn refresh_participation_counts(
     pool: &canvas_db::PgPool,
     course_id: i64,
     times: usize,
@@ -945,6 +969,69 @@ pub(crate) async fn enqueue_slm_recompute(
         .await
         .map_err(Fallback::after_write)?;
     Ok(())
+}
+
+/// A new assignment's save callbacks. Its `SubmissionLifecycleManager` runs
+/// inline in test mode (`delay_if_production`) and is queued otherwise;
+/// [`NewAssignmentSave::plan`] runs before any write, so the inline cases Rust
+/// hasn't ported go to Rails first.
+pub(crate) struct NewAssignmentSave {
+    has_students: bool,
+    deprioritize_nonactive: bool,
+}
+
+impl NewAssignmentSave {
+    pub(crate) async fn plan(call: &Call, course_id: i64, caller: &'static str) -> Result<Self, Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
+        let mut deprioritize_nonactive = false;
+        if has_students && call.ctx.app.test_mode {
+            if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[-1]).await? {
+                return Err(Fallback(caller));
+            }
+            let scope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
+            let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
+            deprioritize_nonactive = perm
+                .ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+                .await?;
+        }
+        Ok(Self { has_students, deprioritize_nonactive })
+    }
+
+    /// `touch_assignment_group`, `touch_context`, the default post policy, the
+    /// participation counts refresh, and its students' submissions.
+    pub(crate) async fn after_create(
+        &self,
+        call: &Call,
+        course_id: i64,
+        root_account_id: i64,
+        assignment_id: i64,
+        executing_user_id: Option<i64>,
+        caller: &str,
+        now: NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        canvas_db::assignments_store::touch_assignment_group_of(pool, assignment_id, now).await?;
+        canvas_db::assignments_store::touch_course(pool, course_id, now).await?;
+        canvas_db::assignments_store::create_default_post_policy(pool, course_id, assignment_id, root_account_id, now).await?;
+        refresh_participation_counts(pool, course_id, 1, now).await?;
+        if !self.has_students {
+            return Ok(());
+        }
+        if call.ctx.app.test_mode {
+            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                pool,
+                course_id,
+                root_account_id,
+                &[assignment_id],
+                self.deprioritize_nonactive,
+                now,
+            )
+            .await?;
+            return Ok(());
+        }
+        enqueue_slm_recompute(pool, course_id, vec![assignment_id], false, executing_user_id, caller, now).await
+    }
 }
 
 /// The assignment ids `params[:grading_period_id]` keeps, or `None` when Rails
