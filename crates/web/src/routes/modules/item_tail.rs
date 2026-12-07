@@ -74,7 +74,7 @@ async fn choose_mastery_path_page(
     let item_published = item.workflow_state == "active";
     let mod_published = cm.workflow_state == "active";
     if !item_published || !mod_published {
-        return Err(Fallback("choose_mastery_path 404 unpublished"));
+        return Err(super::not_found_message(cid));
     }
 
     // Load mastery_paths rule for this item (if it's an Assignment/Quiz/Discussion triggering a rule)
@@ -112,7 +112,7 @@ async fn choose_mastery_path_page(
     };
     let mp_map = mastery_paths_for_items(&call, cid, me, me, &[(item.id, asg_id)]).await?;
     let Some(Value::Object(rule)) = mp_map.get(&item.id) else {
-        return Err(Fallback("choose_mastery_path 404 no rule"));
+        return Err(super::not_found_message(cid));
     };
     let locked = rule.get("locked").and_then(Value::as_bool).unwrap_or(false);
     let selected_set_id = rule.get("selected_set_id").cloned().unwrap_or(Value::Null);
@@ -123,7 +123,7 @@ async fn choose_mastery_path_page(
         .unwrap_or_default();
 
     if !(locked || selected_set_id.is_null() || sets.len() > 1) {
-        return Err(Fallback("choose_mastery_path 404 already chosen single set"));
+        return Err(super::not_found_message(cid));
     }
     if locked {
         // Sets `flash[:warning] = "Module Item is locked."` and redirects to modules
@@ -265,7 +265,7 @@ async fn item_redirect_mastery_paths_action(
         "Assignment" => "assignments",
         "Quizzes::Quiz" => "quizzes",
         "DiscussionTopic" => "discussion_topics",
-        _ => return Err(Fallback("edit_mastery_paths unsupported content_type 404")),
+        _ => return Err(super::not_found_message(course.id)),
     };
     let mut url = format!("{}/courses/{}/{}/{}/edit", call.origin, course.id, path_segment, content_id);
     if let Some(rt) = call.params.get("return_to").filter(|v| !v.is_empty()) {

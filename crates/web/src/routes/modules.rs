@@ -391,6 +391,13 @@ pub(crate) fn web_unauthorized_in(call: &Call, json_format: bool, course_id: i64
     web_unauthorized(call, true)
 }
 
+/// `render status: :not_found, template: "shared/errors/404_message"` in
+/// the course's modules tab, under the "Modules" crumb.
+pub(crate) fn not_found_message(course_id: i64) -> Fallback {
+    use crate::page::error_pages::{ErrorAt, ErrorCrumb};
+    Fallback::not_found_message_at(ErrorAt { crumb: Some(ErrorCrumb::MODULES), ..ErrorAt::new("Course", course_id, Some("modules")) })
+}
+
 pub(crate) fn web_unauthorized(call: &Call, json_format: bool) -> Result<Response, Fallback> {
     if !json_format {
         return Err(Fallback("web unauthorized response"));

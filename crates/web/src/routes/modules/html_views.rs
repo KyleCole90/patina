@@ -434,7 +434,7 @@ async fn items_html_action(
         .account_feature_enabled(course.account_id, "modules_perf")
         .await?
     {
-        return Err(Fallback("items_html modules_perf disabled 404"));
+        return Err(super::not_found_message(course.id));
     }
 
     let (can_read, is_student, can_view, can_add, can_edit, can_delete, can_direct_share, can_view_grades, can_manage_grades, can_read_as_admin, rqd_extra_admin) =
@@ -445,7 +445,7 @@ async fn items_html_action(
 
     let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
     let Some(cm) = vis_mods.iter().find(|m| m.id == module_id) else {
-        return Err(Fallback("items_html module not found 404"));
+        return Err(super::not_found_message(course.id));
     };
 
     if is_student && course_conditional_release_enabled(&mut perm, &course).await? {
@@ -525,7 +525,7 @@ async fn bulk_items_html_action(
         .account_feature_enabled(course.account_id, "modules_perf")
         .await?
     {
-        return Err(Fallback("bulk_items_html modules_perf disabled 404"));
+        return Err(super::not_found_message(course.id));
     }
 
     let (can_read, is_student, can_view, can_add, can_edit, can_delete, can_direct_share, can_view_grades, can_manage_grades, can_read_as_admin, rqd_extra_admin) =
@@ -692,7 +692,7 @@ async fn module_html_action(
         .account_feature_enabled(course.account_id, "modules_perf")
         .await?
     {
-        return Err(Fallback("module_html modules_perf disabled 404"));
+        return Err(super::not_found_message(course.id));
     }
 
     let (can_read, is_student, can_view, can_add, can_edit, can_delete, can_direct_share, can_view_grades, can_manage_grades, can_read_as_admin, rqd_extra_admin) =
@@ -703,7 +703,7 @@ async fn module_html_action(
 
     let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
     let Some(cm) = vis_mods.iter().find(|m| m.id == module_id) else {
-        return Err(Fallback("module_html module not found 404"));
+        return Err(super::not_found_message(course.id));
     };
 
     if is_student && course_conditional_release_enabled(&mut perm, &course).await? {
