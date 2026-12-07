@@ -63,12 +63,8 @@ pub(crate) async fn mark_topic_read_state(
     }
 
     let now = call.ctx.clock.now_naive();
-    let asset_type = if topic.is_announcement() {
-        "Announcement"
-    } else {
-        "DiscussionTopic"
-    };
-    ddb::update_stream_item_read_state(pool, asset_type, topic.id, me, new_state).await?;
+    // stream items store the base class, DiscussionTopic, for announcements too
+    ddb::update_stream_item_read_state(pool, "DiscussionTopic", topic.id, me, new_state).await?;
 
     let default_unread = ddb::subentry_counts_by_topic(pool, &[topic.id])
         .await?
@@ -181,12 +177,8 @@ pub(crate) async fn mark_all_topics_read(
         ddb::subentry_counts_by_topic(pool, &ids).await?.into_iter().collect();
 
     for t in &eligible {
-        let asset_type = if t.is_announcement() {
-            "Announcement"
-        } else {
-            "DiscussionTopic"
-        };
-        ddb::update_stream_item_read_state(pool, asset_type, t.id, me, "read").await?;
+        // stream items store the base class, DiscussionTopic, for announcements too
+        ddb::update_stream_item_read_state(pool, "DiscussionTopic", t.id, me, "read").await?;
         let default_unread = subcounts.get(&t.id).copied().unwrap_or(0) as i32;
         let new_count = t.is_announcement().then_some(0);
         ddb::upsert_topic_participant(
@@ -250,12 +242,8 @@ pub(crate) async fn mark_all_read_state(
         .then(|| call.params.boolean("forced_read_state"));
     let now = call.ctx.clock.now_naive();
 
-    let asset_type = if topic.is_announcement() {
-        "Announcement"
-    } else {
-        "DiscussionTopic"
-    };
-    ddb::update_stream_item_read_state(pool, asset_type, topic.id, me, new_state).await?;
+    // stream items store the base class, DiscussionTopic, for announcements too
+    ddb::update_stream_item_read_state(pool, "DiscussionTopic", topic.id, me, new_state).await?;
     ddb::bulk_mark_topic_entries_read_state(
         pool,
         topic.id,

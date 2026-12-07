@@ -1654,6 +1654,44 @@ impl ResolvedContext {
     }
 }
 
+/// `log_asset_access(@topic, "topics", "topics", "participate")`, with the
+/// user's enrollment or group membership as `@context_membership`. An
+/// Announcement's `asset_string` names its base class, `discussion_topic`.
+pub(crate) async fn log_topic_participate(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    me: i64,
+    topic_id: i64,
+    title: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    let (root_account, membership) = match ctx {
+        ResolvedContext::Course(c) => {
+            let enr = ddb::user_course_enrollment_feed(pool, c.id, me).await?;
+            (c.root_account_id, enr.map(|(_, t)| t))
+        }
+        ResolvedContext::Group(g) => {
+            let gm = ddb::user_group_membership_uuid(pool, g.id, me).await?;
+            (g.root_account_id, gm.map(|_| "GroupMembership".to_string()))
+        }
+    };
+    ddb::log_asset_participate(
+        pool,
+        me,
+        ctx.context_type(),
+        ctx.id(),
+        root_account,
+        &format!("discussion_topic_{topic_id}"),
+        "topics",
+        "topics",
+        title,
+        membership.as_deref(),
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) fn strip_json_ext(raw: &str) -> &str {
     raw.strip_suffix(".json").unwrap_or(raw)
 }

@@ -428,35 +428,7 @@ pub(crate) async fn save_entry(
     }
 
     // `log_asset_access(@topic, "topics", "topics", "participate")`
-    let (_, _, root_account, membership) = match ctx {
-        ResolvedContext::Course(c) => {
-            let enr = canvas_db::discussions_store::user_course_enrollment_feed(pool, c.id, me).await?;
-            ("Course", c.id, c.root_account_id, enr.map(|(_, t)| t))
-        }
-        ResolvedContext::Group(g) => {
-            let gm = canvas_db::discussions_store::user_group_membership_uuid(pool, g.id, me).await?;
-            ("Group", g.id, g.root_account_id, gm.map(|_| "GroupMembership".to_string()))
-        }
-    };
-    let asset = if topic.is_announcement() {
-        format!("announcement_{}", topic.id)
-    } else {
-        format!("discussion_topic_{}", topic.id)
-    };
-    canvas_db::discussions_store::log_asset_participate(
-        pool,
-        me,
-        ctx_type,
-        ctx_id,
-        root_account,
-        &asset,
-        "topics",
-        "topics",
-        topic.title.as_deref(),
-        membership.as_deref(),
-        now,
-    )
-    .await?;
+    super::log_topic_participate(pool, ctx, me, topic.id, topic.title.as_deref(), now).await?;
 
     if let Some(plan) = upload {
         let mut touched = vec![topic.id];

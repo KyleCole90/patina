@@ -1180,6 +1180,8 @@ pub(crate) async fn create(
         }
         None => {}
     }
+    // `process_discussion_topic` logs the save as participation
+    super::log_topic_participate(pool, &ctx, me, new_id, Some(title), now).await.map_err(Fallback::after_write)?;
     let rewritten_message = resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), &format!("discussion_topic_{new_id}")).await.map_err(Fallback::after_write)?;
     render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await.map_err(Fallback::after_write)
 }
@@ -2210,6 +2212,8 @@ pub(crate) async fn update(
             .map_err(Fallback::after_write)?;
     }
 
+    // `process_discussion_topic` logs the save as participation
+    super::log_topic_participate(pool, &ctx, me, topic.id, Some(&new_title), now).await.map_err(Fallback::after_write)?;
     render_saved_topic(&call, &ctx, topic.id, me, now, rewritten_message).await.map_err(Fallback::after_write)
 }
 

@@ -2257,11 +2257,8 @@ async fn log_topic_participate(
                 .map(|(_, t)| t),
         ),
     };
-    let asset = if topic.is_announcement() {
-        format!("announcement_{}", topic.id)
-    } else {
-        format!("discussion_topic_{}", topic.id)
-    };
+    // `asset_string` names the base class: an Announcement is a discussion_topic
+    let asset = format!("discussion_topic_{}", topic.id);
     canvas_db::discussions_store::log_asset_participate(
         pool,
         req.user_id,

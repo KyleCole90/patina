@@ -2148,11 +2148,8 @@ async fn course_topic_show_inner(
     // 2. `log_asset_access(@topic, "topics", "topics")`
     let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
     let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
-    let topic_asset_str = if topic.is_announcement() {
-        format!("announcement_{}", topic.id)
-    } else {
-        format!("discussion_topic_{}", topic.id)
-    };
+    // `asset_string` names the base class: an Announcement is a discussion_topic
+    let topic_asset_str = format!("discussion_topic_{}", topic.id);
     let mut env = Map::new();
     let domain = shell
         .base_url

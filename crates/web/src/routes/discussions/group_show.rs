@@ -363,11 +363,8 @@ pub(crate) async fn group_topic_show_inner(
             .map_err(|f| Fallback::after_write(f.0));
     }
 
-    let asset_str = if topic.is_announcement() {
-        format!("announcement_{}", topic.id)
-    } else {
-        format!("discussion_topic_{}", topic.id)
-    };
+    // `asset_string` names the base class: an Announcement is a discussion_topic
+    let asset_str = format!("discussion_topic_{}", topic.id);
     ddb::log_asset_access(
         pool,
         me,
