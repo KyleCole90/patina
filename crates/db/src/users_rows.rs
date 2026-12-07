@@ -5154,12 +5154,19 @@ pub async fn list_splitable_merge_from_user_ids(
 }
 
 
-pub async fn user_graded_submission_ids(
+/// One page of `user_graded_submissions`' leaf collection
+/// (`Plannable::Bookmarker.new(Submission, true, :graded_at, :id)`): up to
+/// `limit` `(id, assignment_id, course_id, graded_at)` rows in
+/// `graded_at IS NULL, graded_at DESC, id DESC` order, after `after`
+/// (`(graded_at text, id)`, compared the way the bookmarker's SQL does).
+pub async fn user_graded_submissions_page(
     pool: &PgPool,
     user_id: i64,
     only_current_enrollments: bool,
     only_published_assignments: bool,
-) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    after: Option<(Option<&str>, i64)>,
+    limit: i64,
+) -> Result<Vec<(i64, i64, i64, Option<NaiveDateTime>)>, sqlx::Error> {
     let mut sql = String::from(
         "SELECT DISTINCT s.id, s.assignment_id, a.context_id, s.graded_at
          FROM public.submissions s
@@ -5180,12 +5187,26 @@ pub async fn user_graded_submission_ids(
               )",
         );
     }
-    sql.push_str(" ORDER BY s.graded_at DESC NULLS LAST, s.id DESC");
-    let rows: Vec<(i64, i64, i64, Option<NaiveDateTime>)> = sqlx::query_as(&sql)
-        .bind(user_id)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.into_iter().map(|(s, a, c, _)| (s, a, c)).collect())
+    match after {
+        // `graded_at < ?` (with NULLs, which sort last) or a tie on `id < ?`
+        Some((Some(_), _)) => sql.push_str(
+            " AND ((s.graded_at < $3::timestamp OR s.graded_at IS NULL)
+                   OR s.graded_at = $3::timestamp AND s.id < $4)",
+        ),
+        // a nil `graded_at` with `<` becomes `IS NOT NULL` in `column_comparison`
+        Some((None, _)) => sql.push_str(" AND ($3::text IS NULL AND (s.graded_at IS NOT NULL OR s.graded_at IS NULL AND s.id < $4))"),
+        None => {}
+    }
+    // `graded_at IS NULL, graded_at DESC`, spelled so DISTINCT accepts it
+    sql.push_str(" ORDER BY s.graded_at DESC NULLS LAST, s.id DESC LIMIT $2");
+    let q = sqlx::query_as(&sql).bind(user_id).bind(limit);
+    let q = match after {
+        Some((Some(t), id)) => q.bind(t).bind(id),
+        // $3 unused: bind a NULL so $4 keeps its number
+        Some((None, id)) => q.bind(None::<String>).bind(id),
+        None => q,
+    };
+    q.fetch_all(pool).await
 }
 
 
@@ -5200,4 +5221,12 @@ pub async fn user_message(pool: &PgPool, user_id: i64, id: i64) -> Result<Option
     .bind(id)
     .fetch_optional(pool)
     .await
+}
+
+/// `Shard.current.id` for this database: the default `switchman_shards`
+/// row's id, or `None` for Switchman's `DefaultShard` (id `"default"`).
+pub async fn default_shard_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT id FROM public.switchman_shards WHERE "default" ORDER BY id LIMIT 1"#)
+        .fetch_optional(pool)
+        .await
 }

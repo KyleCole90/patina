@@ -1,8 +1,6 @@
 //! `Api.paginate` over a `BookmarkedCollection.wrap(SimpleBookmarker, scope)`:
 //! the `page` param, the bookmark tokens (`JSONToken`) and the `Link` header.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::NaiveDateTime;
 use serde_json::Value;
 
@@ -29,18 +27,12 @@ pub(crate) fn page(params: &Params) -> Result<Bookmark, Fallback> {
         return Ok(Bookmark::First);
     };
     if let Some(tok) = raw.strip_prefix("bookmark:") {
-        if !tok.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'=') {
-            return Err(Fallback("bookmark token Base64.decode64 leniency"));
-        }
-        let Ok(bytes) = URL_SAFE_NO_PAD.decode(tok.trim_end_matches('=')) else {
-            return Err(Fallback("bookmark token Base64.decode64 leniency"));
-        };
-        return match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Array(a)) => Ok(Bookmark::After(a)),
-            // `JSON.parse` raises (rescued: the first page) or a scalar fails `validate`
-            Ok(_) => Ok(Bookmark::First),
-            Err(_) => Err(Fallback("bookmark token that isn't JSON")),
-        };
+        // `JSONToken.decode` raising is rescued into the first page, and a
+        // scalar fails `validate`
+        return Ok(match crate::api::paginate::json_token_decode(tok) {
+            Some(Value::Array(a)) => Bookmark::After(a),
+            _ => Bookmark::First,
+        });
     }
     if !raw.is_empty() && raw.bytes().all(|c| c.is_ascii_digit()) && crate::api::paginate::ruby_to_i(raw) > 1 {
         return Err(Fallback::INVALID_PAGE);
@@ -64,44 +56,9 @@ pub(crate) fn format_time(t: NaiveDateTime) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
-fn token(b: &Value) -> String {
-    format!("bookmark:{}", URL_SAFE_NO_PAD.encode(b.to_string().as_bytes()))
-}
-
-/// `Api.paginate`'s `Link` header for a bookmarked page: `current` (the
-/// bookmark the page started after, or `first`), `next` when there are more
-/// rows, `first`, and `last` = current when there is no next page.
+/// `Api.paginate`'s `Link` header for a bookmarked page (see
+/// [`crate::api::paginate::bookmark_link_header`]).
 pub(crate) fn link_header(params: &Params, base_url: &str, per_page: i64, current: Option<&Value>, next: Option<&Value>) -> String {
-    let current = current.map_or_else(|| "first".to_string(), token);
-    let next = next.map(token);
-    let mut base = format!("{base_url}?");
-    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
-    if !query.is_empty() {
-        base.push_str(&query);
-        base.push('&');
-    }
-    // `LINK_PRIORITY`: next, last, prev, current, first
-    let rels: [(&str, Option<&str>); 4] = [
-        ("next", next.as_deref()),
-        ("last", next.is_none().then_some(current.as_str())),
-        ("current", Some(current.as_str())),
-        ("first", Some("first")),
-    ];
-    let mut kept = Vec::new();
-    let mut size = 0;
-    for (rel, tok) in rels {
-        let Some(tok) = tok else { continue };
-        let link = format!("{base}page={tok}&per_page={per_page}");
-        if size + link.len() > 6 * 1024 {
-            break;
-        }
-        size += link.len();
-        kept.push((rel, link));
-    }
-    ["current", "next", "prev", "first", "last"]
-        .iter()
-        .filter_map(|r| kept.iter().find(|(k, _)| k == r))
-        .map(|(r, l)| format!("<{l}>; rel=\"{r}\""))
-        .collect::<Vec<_>>()
-        .join(",")
+    let token = |b: &Value| format!("bookmark:{}", crate::api::paginate::json_token_encode(b));
+    crate::api::paginate::bookmark_link_header(params, base_url, per_page, current.map(token).as_deref(), next.map(token).as_deref())
 }

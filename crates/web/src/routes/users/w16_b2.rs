@@ -397,28 +397,40 @@ async fn user_graded_submissions_action(call: Call, id_raw: String) -> Result<Re
     }
     let only_current = call.params.boolean("only_current_enrollments");
     let only_published = call.params.boolean("only_published_assignments");
-    let per_page: usize = call
-        .params
-        .get("per_page")
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(10)
-        .clamp(1, 100) as usize;
-    if !matches!(call.params.get("page"), None | Some("") | Some("first")) {
-        return Err(Fallback("graded_submissions bookmark page"));
+    let per_page = call.params.get("per_page").map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i).clamp(1, api::paginate::MAX_PER_PAGE);
+    // `BookmarkedCollection.merge([Shard.current.id, leaf])`: a page's
+    // bookmark is `[shard, [graded_at, id]]`
+    let shard = db::default_shard_id(pool).await?.map_or_else(|| json!("default"), |id| json!(id));
+    let (current, after) = match graded_page(&call, call.params.get("page")).await? {
+        Ok(page) => page,
+        Err(e) => return Ok(call.error(e)),
+    };
+    let mut all = db::user_graded_submissions_page(
+        pool,
+        target_id,
+        only_current,
+        only_published,
+        after.as_ref().map(|(t, id)| (t.as_deref(), *id)),
+        per_page + 1,
+    )
+    .await?;
+    let mut next = None;
+    if all.len() as i64 > per_page {
+        all.truncate(per_page as usize);
+        if let Some(&(id, _, _, at)) = all.last() {
+            let at = at.map(|t| t.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+            next = Some(format!("bookmark:{}", api::paginate::json_token_encode(&json!([shard, [at, id]]))));
+        }
     }
-    let all = db::user_graded_submission_ids(pool, target_id, only_current, only_published).await?;
-    if all.len() > per_page {
-        return Err(Fallback("graded_submissions multi-page bookmark"));
-    }
-    let slice = &all[..];
+    let slice: Vec<(i64, i64, i64)> = all.iter().map(|r| (r.0, r.1, r.2)).collect();
     let includes = call.params.array("include");
 
     let mut by_course: indexmap::IndexMap<i64, (Vec<i64>, Vec<i64>)> = indexmap::IndexMap::new();
-    for (sid, aid, cid) in slice {
-        let entry = by_course.entry(*cid).or_default();
-        entry.0.push(*sid);
-        if !entry.1.contains(aid) {
-            entry.1.push(*aid);
+    for &(sid, aid, cid) in &slice {
+        let entry = by_course.entry(cid).or_default();
+        entry.0.push(sid);
+        if !entry.1.contains(&aid) {
+            entry.1.push(aid);
         }
     }
     let mut rendered = std::collections::HashMap::new();
@@ -441,16 +453,70 @@ async fn user_graded_submissions_action(call: Call, id_raw: String) -> Result<Re
         .iter()
         .filter_map(|(sid, _, _)| rendered.remove(sid))
         .collect();
-    let base_url = format!("{}/api/v1/users/{target_id}/graded_submissions", call.origin);
-    let q = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
-    let prefix = if q.is_empty() {
-        format!("{base_url}?")
-    } else {
-        format!("{base_url}?{q}&")
-    };
-    let first_url = format!("{prefix}page=first&per_page={per_page}");
-    let link = format!(
-        "<{first_url}>; rel=\"current\",<{first_url}>; rel=\"first\",<{first_url}>; rel=\"last\""
+    // `api_v1_user_submissions_url` keeps the path's id (`self`)
+    let base_url = format!(
+        "{}/api/v1/users/{}/graded_submissions",
+        call.origin,
+        crate::routes::pages::json::escape_url_segment(&id_raw)
     );
+    let link = api::paginate::bookmark_link_header(&call.params, &base_url, per_page, current.as_deref(), next.as_deref());
     Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+/// `params[:page]` for the merged graded submissions collection: the
+/// current page token (`None` on the first page) and the leaf bookmark the
+/// page starts after, or `InvalidPage`.
+///
+/// `CompositeCollection#validate` keeps any `[label, leaf]` with a leaf as
+/// the current bookmark; the leaf restricts rows only when
+/// `Plannable::Bookmarker#validate` takes it: `graded_at` nil or a string
+/// `Time.zone.parse` reads, and an Integer id.
+async fn graded_page(
+    call: &Call,
+    page: Option<&str>,
+) -> Result<Result<(Option<String>, Option<(Option<String>, i64)>), ApiError>, Fallback> {
+    let Some(page) = page else { return Ok(Ok((None, None))) };
+    let Some(tok) = page.strip_prefix("bookmark:") else {
+        if api::paginate::bookmark_page_invalid(page) {
+            return Ok(Err(api::paginate::invalid_page()));
+        }
+        return Ok(Ok((None, None)));
+    };
+    let Some(Value::Array(b)) = api::paginate::json_token_decode(tok) else { return Ok(Ok((None, None))) };
+    if b.len() != 2 || b[1].is_null() {
+        return Ok(Ok((None, None)));
+    }
+    if !plain_json(&b[0]) || !plain_json(&b[1]) {
+        return Err(Fallback("graded_submissions bookmark with floats or objects"));
+    }
+    let current = format!("bookmark:{}", api::paginate::json_token_encode(&Value::Array(b.clone())));
+    let leaf = match &b[1] {
+        Value::Array(l) if l.len() == 2 => l,
+        _ => return Ok(Ok((Some(current), None))),
+    };
+    let Some(id) = leaf[1].as_i64() else { return Ok(Ok((Some(current), None))) };
+    let at = match &leaf[0] {
+        Value::Null => None,
+        Value::String(t) => {
+            let zone = crate::time_parse::request_zone(&call.ctx).await?;
+            match crate::time_parse::zone_parse(&zone, t, call.ctx.clock.now_naive()) {
+                Ok(Some(_)) => Some(t.clone()),
+                Ok(None) | Err(crate::time_parse::Invalid::Raised(_)) => return Ok(Ok((Some(current), None))),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        _ => return Ok(Ok((Some(current), None))),
+    };
+    Ok(Ok((Some(current), Some((at, id)))))
+}
+
+/// JSON that `to_json` writes the way serde does: no floats, no objects,
+/// integers within `i64`.
+fn plain_json(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.is_i64(),
+        Value::Object(_) => false,
+        Value::Array(a) => a.iter().all(plain_json),
+        _ => true,
+    }
 }

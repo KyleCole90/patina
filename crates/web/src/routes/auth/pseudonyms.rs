@@ -206,41 +206,23 @@ async fn index_action(
         let link = page.link_header(&base, &call.params);
         Ok(api::with_link(call.json(Value::Array(items)), &link))
     } else {
-        // User-scoped list uses `ShardedBookmarkedCollection` ordered by `:id`
-        if let Some(page) = call.params.get("page")
-            && !page.is_empty()
-            && page != "first"
-            && page != "1"
-        {
-            return Err(Fallback("pseudonyms user index bookmark pagination"));
-        }
-        let per_page = call
-            .params
-            .get("per_page")
-            .map_or(10i64, api::paginate::ruby_to_i)
-            .clamp(1, 100) as usize;
+        // `ShardedBookmarkedCollection.build` over one shard is the plain
+        // relation, so `Api.paginate` numbers the pages
         let rows = db::list_pseudonyms_for_user(pool, target_user_id)
             .await
             .map_err(crate::api::raised::db_err)?;
-        if rows.len() > per_page {
-            return Err(Fallback("pseudonyms user index multi-page bookmark"));
-        }
-        let mut items = Vec::with_capacity(rows.len());
-        for p in &rows {
+        let Some(page) = Page::from_params(&call.params, rows.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let mut items = Vec::new();
+        for p in page.slice(&rows) {
             let sis_allowed = can_read_or_manage_sis(&call.ctx, p.account_id, actor_id).await?;
             items.push(pseudonym_json(p, sis_allowed));
         }
-        let base = format!("{}/api/v1/users/{target_user_id}/logins", call.origin);
-        let extra_q = call
-            .params
-            .to_query(&["page", "per_page", "access_token", "api_key"]);
-        let prefix = if extra_q.is_empty() {
-            format!("{base}?")
-        } else {
-            format!("{base}?{extra_q}&")
-        };
-        let first_url = format!("{prefix}page=first&per_page={per_page}");
-        let link = format!("<{first_url}>; rel=\"current\",<{first_url}>; rel=\"first\"");
+        // `api_v1_user_pseudonyms_url` keeps the path's user id (`self`)
+        let user_seg = raw_user_id.map_or_else(|| target_user_id.to_string(), |u| crate::routes::pages::json::escape_url_segment(&u));
+        let base = format!("{}/api/v1/users/{user_seg}/logins", call.origin);
+        let link = page.link_header(&base, &call.params);
         Ok(api::with_link(call.json(Value::Array(items)), &link))
     }
 }

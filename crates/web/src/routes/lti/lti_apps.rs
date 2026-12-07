@@ -851,8 +851,7 @@ fn parse_merge_page(params: &api::Params) -> Result<Option<MergeBookmark>, Fallb
     };
     let unusual = || Fallback("lti_apps unusual bookmark page");
     let token = page.strip_prefix("bookmark:").ok_or_else(unusual)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).map_err(|_| unusual())?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| unusual())?;
+    let v = crate::api::paginate::json_token_decode(token).ok_or_else(unusual)?;
     let (Some(coll), Some(leaf)) = (v.get(0).and_then(Value::as_str), v.get(1).and_then(Value::as_array)) else {
         return Err(unusual());
     };
@@ -913,8 +912,7 @@ fn merge_page<T>(
     Ok((keyed.into_iter().map(|e| e.4).collect(), next))
 }
 
-/// `JSONToken.encode`: `{"_binary" => Base64.encode64(key)}`, Rails' JSON,
-/// then URL-safe base64 without padding.
+/// `JSONToken.encode` of the bookmark: the key as `{"_binary" => Base64.encode64(key)}`.
 fn merge_page_token(b: &MergeBookmark) -> String {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&b.key);
@@ -923,19 +921,10 @@ fn merge_page_token(b: &MergeBookmark) -> String {
         encode64.push_str(std::str::from_utf8(chunk).unwrap_or_default());
         encode64.push('\n');
     }
-    let json = json!([MERGE_COLLECTIONS[b.coll], [{ "_binary": encode64 }, b.id, b.name]]).to_string();
-    // ActiveSupport escapes these in JSON strings
-    let json = json
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+    let v = json!([MERGE_COLLECTIONS[b.coll], [{ "_binary": encode64 }, b.id, b.name]]);
+    format!("bookmark:{}", crate::api::paginate::json_token_encode(&v))
 }
 
-/// `Api.paginate`'s Link for a bookmarked collection: current, next, first,
-/// and last only when there is no next page.
 fn merge_page_link(
     base_url: &str,
     params: &api::Params,
@@ -943,22 +932,8 @@ fn merge_page_link(
     current: Option<&MergeBookmark>,
     next: Option<&MergeBookmark>,
 ) -> String {
-    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
-    let prefix = if query.is_empty() {
-        format!("{base_url}?")
-    } else {
-        format!("{base_url}?{query}&")
-    };
-    let current = current.map_or_else(|| "first".to_string(), merge_page_token);
-    let mut links = vec![format!("<{prefix}page={current}&per_page={per_page}>; rel=\"current\"")];
-    if let Some(n) = next {
-        links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"next\"", merge_page_token(n)));
-    }
-    links.push(format!("<{prefix}page=first&per_page={per_page}>; rel=\"first\""));
-    if next.is_none() {
-        links.push(format!("<{prefix}page={current}&per_page={per_page}>; rel=\"last\""));
-    }
-    links.join(",")
+    let (current, next) = (current.map(merge_page_token), next.map(merge_page_token));
+    crate::api::paginate::bookmark_link_header(params, base_url, per_page, current.as_deref(), next.as_deref())
 }
 
 // ============================================================================

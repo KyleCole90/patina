@@ -235,49 +235,31 @@ async fn user_generated_tokens_action(call: Call, raw_user_id: String) -> Outcom
 
     let default_key = ensure_default_developer_key(&call).await?;
 
-    // Bookmark pagination: if a bookmark page param is supplied or count > per_page, fall back
-    // to Rails so ShardedBookmarkedCollection bookmarks stay byte-identical.
-    if let Some(page) = call.params.get("page")
-        && !page.is_empty()
-        && page != "first"
-        && page != "1"
-    {
-        return Err(Fallback("user_generated_tokens bookmark pagination"));
+    // `ShardedBookmarkedCollection.build` over one shard is the plain
+    // relation, so `Api.paginate` numbers the pages. `per_page` is
+    // `params[:per_page]&.to_i || 10`, which `per_page_for` doesn't clamp.
+    let per_page = call.params.get("per_page").map_or(10, api::paginate::ruby_to_i);
+    if per_page < 1 {
+        // folio divides by it: 0 never ends, a negative one raises
+        return Err(Fallback("user_generated_tokens per_page below 1"));
     }
-    let per_page = call
-        .params
-        .get("per_page")
-        .map_or(10i64, api::paginate::ruby_to_i)
-        .clamp(1, 100) as usize;
-
     let tokens = db::list_user_generated_tokens(pool, target_user_id, default_key.id)
         .await
         .map_err(crate::api::raised::db_err)?;
-    if tokens.len() > per_page {
-        return Err(Fallback("user_generated_tokens multi-page bookmark"));
-    }
+    let Some(mut page) = api::paginate::Page::from_params(&call.params, tokens.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    page.per_page = per_page;
 
     let now = call.ctx.clock.now_naive();
-    let json_tokens: Vec<Value> = tokens
-        .iter()
-        .map(|t| token_json(t, default_key.id, None, now))
-        .collect();
+    let json_tokens: Vec<Value> = page.slice(&tokens).iter().map(|t| token_json(t, default_key.id, None, now)).collect();
 
-    // `Api.paginate(ShardedBookmarkedCollection)` emits `current` and `first` links
+    // `api_v1_user_generated_tokens_path`: no host
     let base = format!(
-        "{}/api/v1/users/{target_user_id}/user_generated_tokens",
-        call.origin
+        "/api/v1/users/{}/user_generated_tokens",
+        crate::routes::pages::json::escape_url_segment(&raw_user_id)
     );
-    let extra_q = call
-        .params
-        .to_query(&["page", "per_page", "access_token", "api_key"]);
-    let prefix = if extra_q.is_empty() {
-        format!("{base}?")
-    } else {
-        format!("{base}?{extra_q}&")
-    };
-    let first_url = format!("{prefix}page=first&per_page={per_page}");
-    let link = format!("<{first_url}>; rel=\"current\",<{first_url}>; rel=\"first\"");
+    let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(json_tokens)), &link))
 }
 
