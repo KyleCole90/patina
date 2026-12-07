@@ -28,7 +28,7 @@ use super::rrule::{
 use super::tz::CalTz;
 use super::{
     CalPerm, ContextRef, Outcome, ag_eligible_group, ag_eligible_user, ag_participant_type,
-    ag_rights, ascii_collation_key, calendar_event_grants, check_limited_access,
+    ag_rights, collation_key, calendar_event_grants, check_limited_access,
     check_restricted_file_access, context_grants, course_concluded,
     course_friendly_name, course_is_public_for_calendar, course_section_visibility,
     ensure_single_shard, get_enabled_account_calendar_ids, get_selected_calendar_contexts,
@@ -4322,11 +4322,11 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
         .await?
         .into_iter()
         .collect();
-    let mut keyed_courses: Vec<(u8, String, CourseCalRow)> = Vec::with_capacity(courses.len());
+    let mut keyed_courses: Vec<(u8, Vec<u8>, CourseCalRow)> = Vec::with_capacity(courses.len());
     for c in courses.drain(..) {
         let fav = if fav_ids.contains(&c.id) { 0 } else { 1 };
-        let k = ascii_collation_key(c.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("non-ASCII course name ICU sort"))?;
+        let k = collation_key(c.name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("course name ICU sort key"))?;
         keyed_courses.push((fav, k, c));
     }
     keyed_courses.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

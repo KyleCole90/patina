@@ -1535,27 +1535,23 @@ async fn account_users_index_action(
     let desc = call.params.get("order") == Some("desc");
     match sort {
         "" | "username" => {
-            if list.len() > 1 && list.iter().any(|u| !u.sortable_name.as_deref().unwrap_or("").is_ascii()) {
-                return Err(Fallback("non-ASCII sortable_name ICU sort"));
-            }
             let use_desc = sort == "username" && desc;
-            list.sort_by(|a, b| {
-                let sa = a.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase();
-                let sb = b.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase();
-                let cmp = sa.cmp(&sb).then_with(|| a.id.cmp(&b.id));
-                if use_desc { cmp.reverse() } else { cmp }
-            });
+            crate::routes::calendar::collate_by(
+                &mut list,
+                |u| u.sortable_name.as_deref().unwrap_or(""),
+                |a, b| a.id.cmp(&b.id),
+                use_desc,
+                "sortable_name ICU sort key",
+            )?;
         }
         "name" => {
-            if list.len() > 1 && list.iter().any(|u| !u.name.as_deref().unwrap_or("").is_ascii()) {
-                return Err(Fallback("non-ASCII name ICU sort"));
-            }
-            list.sort_by(|a, b| {
-                let sa = a.name.as_deref().unwrap_or("").to_ascii_lowercase();
-                let sb = b.name.as_deref().unwrap_or("").to_ascii_lowercase();
-                let cmp = sa.cmp(&sb).then_with(|| a.id.cmp(&b.id));
-                if desc { cmp.reverse() } else { cmp }
-            });
+            crate::routes::calendar::collate_by(
+                &mut list,
+                |u| u.name.as_deref().unwrap_or(""),
+                |a, b| a.id.cmp(&b.id),
+                desc,
+                "name ICU sort key",
+            )?;
         }
         "email" => {
             list.sort_by(|a, b| match (&a.email, &b.email) {
@@ -2429,9 +2425,6 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
             found
         }
     };
-    if courses.len() > 1 && courses.iter().any(|c| !c.name.is_ascii()) {
-        return Err(Fallback("manageable_courses non-ASCII ICU sort"));
-    }
     // `datetime_string(.., :verbose)` runs in the request's `Time.zone` and locale
     let tz = if courses.iter().any(|c| c.start_at.is_some() || c.conclude_at.is_some()) {
         let me_row = db::find_user(pool, me).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -2456,16 +2449,17 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
         }
     };
 
-    courses.sort_by(|a, b| {
-        // Default term first (`!a.is_default_term` => false < true),
-        // then `term_start_at` (None first via CanvasSort::First),
-        // then alphabetical case-insensitive name.
-        (!a.is_default_term)
-            .cmp(&(!b.is_default_term))
-            .then_with(|| a.term_start_at.cmp(&b.term_start_at))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    // Default term first (`!a.is_default_term` => false < true), then
+    // `term_start_at` (None first via CanvasSort::First), then
+    // `Canvas::ICU.collation_key(name)`.
+    crate::routes::calendar::collate_by(
+        &mut courses,
+        |c| c.name.as_str(),
+        |a, b| a.name.cmp(&b.name),
+        false,
+        "manageable_courses ICU sort key",
+    )?;
+    courses.sort_by(|a, b| (!a.is_default_term).cmp(&(!b.is_default_term)).then_with(|| a.term_start_at.cmp(&b.term_start_at)));
     courses.truncate(100);
 
     let course_ids: Vec<i64> = courses.iter().map(|c| c.id).collect();

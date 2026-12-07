@@ -2349,14 +2349,6 @@ async fn load_menu_courses_for_user(
             .map_err(db_err)?
     };
 
-    if courses.len() > 1
-        && courses
-            .iter()
-            .any(|c| !c.name.as_deref().unwrap_or("").is_ascii())
-    {
-        return Err(Fallback("graphql: GetUserCourses non-ASCII ICU sort"));
-    }
-
     courses.sort_by(|a, b| {
         a.primary_enrollment_rank
             .cmp(&b.primary_enrollment_rank)
@@ -2367,16 +2359,14 @@ async fn load_menu_courses_for_user(
             })
     });
     courses.truncate(limit);
-    courses.sort_by(|a, b| {
-        a.primary_enrollment_rank
-            .cmp(&b.primary_enrollment_rank)
-            .then_with(|| {
-                dashboard::ascii_natural_cmp(
-                    a.name.as_deref().unwrap_or(""),
-                    b.name.as_deref().unwrap_or(""),
-                )
-            })
-    });
+    crate::routes::calendar::collate_by(
+        &mut courses,
+        |c| c.name.as_deref().unwrap_or(""),
+        |_, _| std::cmp::Ordering::Equal,
+        false,
+        "graphql: GetUserCourses ICU sort key",
+    )?;
+    courses.sort_by_key(|c| c.primary_enrollment_rank);
 
     let all_cids: Vec<i64> = courses
         .iter()

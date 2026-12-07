@@ -800,8 +800,8 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         for (sid, sname, sacct) in raw {
             let schain = pedb::account_chain_settings(pool, sacct).await?;
             if account_inherited_bool(&schain, "enable_as_k5_account", false) {
-                let key = crate::routes::calendar::ascii_collation_key(&sname)
-                    .ok_or(Fallback("courses#settings non-ASCII synced subject sort"))?;
+                let key = crate::routes::calendar::collation_key(&sname)
+                    .ok_or(Fallback("courses#settings synced subject sort key"))?;
                 out.push((key, sid, sname));
             }
         }

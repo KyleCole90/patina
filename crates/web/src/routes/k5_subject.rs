@@ -112,8 +112,8 @@ async fn load_course_observed_users(
     if obs_rows.len() > 1 {
         let mut keyed = Vec::with_capacity(obs_rows.len());
         for (uid, sname) in obs_rows.drain(..) {
-            let k = crate::routes::calendar::ascii_collation_key(sname.as_deref().unwrap_or(""))
-                .ok_or(Fallback("non-ASCII observed user sort"))?;
+            let k = crate::routes::calendar::collation_key(sname.as_deref().unwrap_or(""))
+                .ok_or(Fallback("observed user sort key"))?;
             keyed.push((k, uid, sname));
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

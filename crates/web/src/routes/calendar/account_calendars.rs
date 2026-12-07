@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::json::account_calendar_json;
 use super::{
-    CalPerm, Outcome, ascii_collation_key, ensure_single_shard, invalid_page, parse_id,
+    CalPerm, Outcome, collation_key, ensure_single_shard, invalid_page, parse_id,
     require_user, unauthorized,
 };
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Params};
@@ -202,10 +202,10 @@ async fn index_action(call: Call, lang: Option<String>) -> Outcome {
         });
     }
     // Sort by ICU collation key of name
-    let mut keyed: Vec<(String, AccountCalRow)> = Vec::with_capacity(accounts.len());
+    let mut keyed: Vec<(Vec<u8>, AccountCalRow)> = Vec::with_capacity(accounts.len());
     for a in accounts {
-        let k = ascii_collation_key(a.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("non-ASCII account name ICU sort"))?;
+        let k = collation_key(a.name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("account name ICU sort key"))?;
         keyed.push((k, a));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -395,10 +395,10 @@ async fn all_calendars_action(call: Call, raw_account: String, lang: Option<Stri
 }
 
 fn sort_accounts_by_name_id(accounts: Vec<AccountCalRow>) -> Result<Vec<AccountCalRow>, Fallback> {
-    let mut keyed: Vec<(String, i64, AccountCalRow)> = Vec::with_capacity(accounts.len());
+    let mut keyed: Vec<(Vec<u8>, i64, AccountCalRow)> = Vec::with_capacity(accounts.len());
     for a in accounts {
-        let k = ascii_collation_key(a.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("non-ASCII account name ICU sort"))?;
+        let k = collation_key(a.name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("account name ICU sort key"))?;
         let id = a.id;
         keyed.push((k, id, a));
     }

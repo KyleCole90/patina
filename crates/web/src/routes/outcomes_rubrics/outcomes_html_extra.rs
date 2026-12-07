@@ -468,10 +468,14 @@ pub async fn account_outcome_result_redirect(
     api::serve(app, req, move |call| outcome_result_redirect(call, ScopeKind::Account, aid, oid, id)).await
 }
 pub async fn course_outcome_list(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
-    api::serve(app, req, move |call| outcome_list(call, ScopeKind::Course, cid)).await
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let res = api::serve(app, req, move |call| outcome_list(call, ScopeKind::Course, cid)).await;
+    crate::routes::auth::login_redirect::cache_buster(xhr, res)
 }
 pub async fn account_outcome_list(State(app): State<AppState>, Path(aid): Path<String>, req: Request) -> Response {
-    api::serve(app, req, move |call| outcome_list(call, ScopeKind::Account, aid)).await
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    let res = api::serve(app, req, move |call| outcome_list(call, ScopeKind::Account, aid)).await;
+    crate::routes::auth::login_redirect::cache_buster(xhr, res)
 }
 pub async fn course_add_outcome(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     api::serve_json(app, req, move |call| add_outcome(call, ScopeKind::Course, cid)).await
@@ -940,20 +944,13 @@ async fn outcome_list(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcome 
             .collect();
         outcomes.retain(|o| !linked.contains(&o.id));
     }
-    if outcomes
-        .iter()
-        .any(|o| o.short_description.as_deref().is_some_and(|s| !s.is_ascii()))
-    {
-        return Err(Fallback("outcomes#list non-ASCII ICU sort"));
-    }
-    outcomes.sort_by(|a, b| {
-        let ta = a.short_description.as_deref().unwrap_or("");
-        let tb = b.short_description.as_deref().unwrap_or("");
-        ta.to_ascii_lowercase()
-            .cmp(&tb.to_ascii_lowercase())
-            .then_with(|| ta.cmp(tb))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    crate::routes::calendar::collate_by(
+        &mut outcomes,
+        |o| o.short_description.as_deref().unwrap_or(""),
+        |a, b| a.short_description.cmp(&b.short_description).then_with(|| a.id.cmp(&b.id)),
+        false,
+        "outcomes#list ICU sort key",
+    )?;
     let mut name_cache: HashMap<(String, i64), Option<String>> = HashMap::new();
     let mut items = Vec::with_capacity(outcomes.len());
     for o in &outcomes {

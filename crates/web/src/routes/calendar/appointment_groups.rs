@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use super::events_api::load_render_data;
 use super::json::{EventJsonOpts, appointment_group_json, calendar_event_json};
 use super::{
-    CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, ascii_collation_key,
+    CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, collation_key,
     course_concluded, ensure_single_shard, invalid_page, param_strings, parse_id,
     require_user, unauthorized, user_appointment_context_codes,
     user_manageable_appointment_context_codes,
@@ -1178,14 +1178,14 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     // Load users and sort by (ICU(sortable_name), id)
     let user_rows = cdb::users_by_ids(pool, &student_ids).await?;
     // Filter out fake_student (normalize_recipients filters out test students)
-    let mut keyed: Vec<(String, i64)> = Vec::new();
+    let mut keyed: Vec<(Vec<u8>, i64)> = Vec::new();
     for u in &user_rows {
         let prefs = canvas_policy::facts::Settings::parse(u.preferences.as_deref());
         if prefs.truthy("fake_student") {
             continue;
         }
-        let k = ascii_collation_key(u.sortable_name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("non-ASCII user sortable_name ICU sort"))?;
+        let k = collation_key(u.sortable_name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("user sortable_name ICU sort key"))?;
         keyed.push((k, u.id));
     }
     if let Some(code) = context_code.as_deref().filter(|_| !keyed.is_empty()) {

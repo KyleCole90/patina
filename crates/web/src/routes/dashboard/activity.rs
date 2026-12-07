@@ -28,7 +28,7 @@ use crate::routes::calendar::assignments_cal::{
 };
 use crate::routes::calendar::events_api::load_render_data;
 use crate::routes::calendar::json::{EventJsonOpts, calendar_event_json};
-use crate::routes::calendar::{ascii_collation_key, user_section_context_codes};
+use crate::routes::calendar::{collation_key, user_section_context_codes};
 
 // ============================================================================
 // Activity stream summary: courses#activity_stream_summary & users#activity_stream_summary
@@ -1782,14 +1782,14 @@ async fn upcoming_events_action(call: Call) -> Outcome {
     }
 
     enum UpcomingEntry {
-        Cal(usize, Option<NaiveDateTime>, String),
-        Asg(i64, Option<NaiveDateTime>, String),
+        Cal(usize, Option<NaiveDateTime>, Vec<u8>),
+        Asg(i64, Option<NaiveDateTime>, Vec<u8>),
     }
 
     let mut entries: Vec<UpcomingEntry> = Vec::new();
     for (idx, ev) in cal_events.iter().enumerate() {
-        let key = ascii_collation_key(ev.title.as_deref().unwrap_or(""))
-            .ok_or(Fallback("upcoming_events non-ASCII ICU sort"))?;
+        let key = collation_key(ev.title.as_deref().unwrap_or(""))
+            .ok_or(Fallback("upcoming_events ICU sort key"))?;
         entries.push(UpcomingEntry::Cal(idx, ev.start_at, key));
     }
 
@@ -1812,7 +1812,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         let jwt_key = jwt_encryption_key()?;
 
         let course_set: HashSet<i64> = course_ids.iter().copied().collect();
-        let selected_asgs: Vec<(i64, Option<NaiveDateTime>, String)> = perm
+        let selected_asgs: Vec<(i64, Option<NaiveDateTime>, Vec<u8>)> = perm
             .ask(|p| {
                 let v = View {
                     p,
@@ -1852,8 +1852,8 @@ async fn upcoming_events_action(call: Call) -> Outcome {
                     if due < now || due > end_at {
                         continue;
                     }
-                    let key = ascii_collation_key(a.title.as_deref().unwrap_or(""))
-                        .ok_or(Fallback("upcoming_events non-ASCII ICU sort"))?;
+                    let key = collation_key(a.title.as_deref().unwrap_or(""))
+                        .ok_or(Fallback("upcoming_events ICU sort key"))?;
                     picked.push((aid, Some(due), key));
                 }
                 Ok::<_, Fallback>(picked)
@@ -1893,10 +1893,10 @@ async fn upcoming_events_action(call: Call) -> Outcome {
 
     entries.sort_by(|a, b| {
         let (an, ad, at) = match a {
-            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_str()),
+            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_slice()),
         };
         let (bn, bd, bt) = match b {
-            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_str()),
+            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_slice()),
         };
         (an, ad, at).cmp(&(bn, bd, bt))
     });

@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml as RYaml;
 
 use super::{
-    ag_rights, ascii_collation_key, course_concluded, course_friendly_name, course_settings,
+    ag_rights, collation_key, course_concluded, course_friendly_name, course_settings,
     get_enabled_account_calendar_ids, get_selected_calendar_contexts, get_user_course_nicknames,
     get_user_pref, parse_id, set_user_pref,
 };
@@ -126,11 +126,11 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
         .await?
         .into_iter()
         .collect();
-    let mut keyed_courses: Vec<(u8, String, CourseCalRow)> = Vec::with_capacity(raw_courses.len());
+    let mut keyed_courses: Vec<(u8, Vec<u8>, CourseCalRow)> = Vec::with_capacity(raw_courses.len());
     for c in raw_courses.drain(..) {
         let fav = if fav_ids.contains(&c.id) { 0 } else { 1 };
-        let k = ascii_collation_key(c.name.as_deref().unwrap_or(""))
-            .ok_or(Fallback("non-ASCII course name ICU sort"))?;
+        let k = collation_key(c.name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("course name ICU sort key"))?;
         keyed_courses.push((fav, k, c));
     }
     keyed_courses.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

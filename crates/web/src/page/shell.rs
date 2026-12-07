@@ -875,11 +875,9 @@ impl Shell {
         if obs_rows.len() > 1 {
             let mut keyed = Vec::with_capacity(obs_rows.len());
             for (uid, sname) in obs_rows.drain(..) {
-                let raw = sname.as_deref().unwrap_or("");
-                if !raw.is_ascii() {
-                    return Err(Fallback("non-ASCII observed user sort"));
-                }
-                keyed.push((raw.to_ascii_lowercase(), uid, sname));
+                let k = crate::routes::calendar::collation_key(sname.as_deref().unwrap_or(""))
+                    .ok_or(Fallback("observed user ICU sort key"))?;
+                keyed.push((k, uid, sname));
             }
             keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             obs_rows = keyed.into_iter().map(|(_, uid, sname)| (uid, sname)).collect();

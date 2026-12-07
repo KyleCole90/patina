@@ -1091,20 +1091,16 @@ async fn user_rubrics_page(
     let mut rubrics: Vec<db::RubricRow> = Vec::with_capacity(raw_rubrics.len());
     for r in raw_rubrics {
         if seen.insert(r.id) {
-            if r.title.as_deref().is_some_and(|t| !t.is_ascii()) {
-                return Err(Fallback("user rubrics#index non-ASCII ICU sort"));
-            }
-            rubrics.push(r);
+                        rubrics.push(r);
         }
     }
-    rubrics.sort_by(|a, b| {
-        let ta = a.title.as_deref().unwrap_or("");
-        let tb = b.title.as_deref().unwrap_or("");
-        ta.to_ascii_lowercase()
-            .cmp(&tb.to_ascii_lowercase())
-            .then_with(|| ta.cmp(tb))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    crate::routes::calendar::collate_by(
+            &mut rubrics,
+            |r| r.title.as_deref().unwrap_or(""),
+            |a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)),
+            false,
+            "rubrics#index ICU sort key",
+        )?;
 
     let right_side = Some(format!(
         "<a href=\"{ctx_prefix}/rubrics\" class=\"btn button-sidebar-wide add_rubric_link\">\n\
@@ -1928,20 +1924,16 @@ async fn build_legacy_rubrics_page(
                 {
                     return Err(Fallback("legacy rubrics#index cross-context rubric"));
                 }
-                if r.title.as_deref().is_some_and(|t| !t.is_ascii()) {
-                    return Err(Fallback("legacy rubrics#index non-ASCII ICU sort"));
-                }
-                rubrics.push(r);
+                                rubrics.push(r);
             }
         }
-        rubrics.sort_by(|a, b| {
-            let ta = a.title.as_deref().unwrap_or("");
-            let tb = b.title.as_deref().unwrap_or("");
-            ta.to_ascii_lowercase()
-                .cmp(&tb.to_ascii_lowercase())
-                .then_with(|| ta.cmp(tb))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        crate::routes::calendar::collate_by(
+            &mut rubrics,
+            |r| r.title.as_deref().unwrap_or(""),
+            |a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)),
+            false,
+            "rubrics#index ICU sort key",
+        )?;
 
         let rids: Vec<i64> = rubrics.iter().map(|r| r.id).collect();
         let grading_counts: HashMap<i64, i64> =

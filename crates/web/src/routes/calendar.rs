@@ -1593,11 +1593,28 @@ pub(crate) fn user_has_non_utc_tz(user: Option<&UserCalRow>, root_tz: Option<&st
     false
 }
 
-/// Simple ASCII case-folded comparison key (matches `Canvas::ICU.collation_key` for ASCII strings).
-/// Falls back to Rails if any string contains non-ASCII chars where ICU collation differs.
-pub(crate) fn ascii_collation_key(s: &str) -> Option<String> {
-    if !s.is_ascii() {
-        return None;
-    }
-    Some(s.to_ascii_lowercase())
+/// `Canvas::ICU.collation_key(s)` under the root collator (ICU 70); `None`
+/// for a discontiguous contraction the port doesn't model.
+pub(crate) fn collation_key(s: &str) -> Option<Vec<u8>> {
+    canvas_core::icu_collation::collation_key(s)
+}
+
+/// Sorts `v` by [`collation_key`] of `text`, then `tie`; `why` when a key
+/// can't be built. `desc` reverses the whole order.
+pub(crate) fn collate_by<T>(
+    v: &mut Vec<T>,
+    text: impl Fn(&T) -> &str,
+    tie: impl Fn(&T, &T) -> std::cmp::Ordering,
+    desc: bool,
+    why: &'static str,
+) -> Result<(), Fallback> {
+    let keys = v.iter().map(|t| collation_key(text(t)).ok_or(Fallback(why))).collect::<Result<Vec<_>, _>>()?;
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&i, &j| {
+        let c = keys[i].cmp(&keys[j]).then_with(|| tie(&v[i], &v[j]));
+        if desc { c.reverse() } else { c }
+    });
+    let mut slots: Vec<Option<T>> = v.drain(..).map(Some).collect();
+    v.extend(idx.into_iter().filter_map(|i| slots[i].take()));
+    Ok(())
 }

@@ -836,8 +836,8 @@ async fn load_observed_users(
     if obs_rows.len() > 1 {
         let mut keyed = Vec::with_capacity(obs_rows.len());
         for (uid, sname) in obs_rows.drain(..) {
-            let k = crate::routes::calendar::ascii_collation_key(sname.as_deref().unwrap_or(""))
-                .ok_or(Fallback("non-ASCII observed user sort"))?;
+            let k = crate::routes::calendar::collation_key(sname.as_deref().unwrap_or(""))
+                .ok_or(Fallback("observed user sort key"))?;
             keyed.push((k, uid, sname));
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -2719,21 +2719,13 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
     let mut delete_obs_cookie: Option<String> = None;
     if is_observer {
         let (has_own, mut observed) = db::observer_k5_users(pool, me).await?;
-        if observed.len() > 1
-            && observed
-                .iter()
-                .any(|(_, sn)| !sn.as_deref().unwrap_or("").is_ascii())
-        {
-            return Err(Fallback("K5 observer non-ASCII sort"));
-        }
-        observed.sort_by(|a, b| {
-            let sa = a.1.as_deref().unwrap_or("");
-            let sb = b.1.as_deref().unwrap_or("");
-            sa.to_ascii_lowercase()
-                .cmp(&sb.to_ascii_lowercase())
-                .then_with(|| sa.cmp(sb))
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        crate::routes::calendar::collate_by(
+            &mut observed,
+            |o| o.1.as_deref().unwrap_or(""),
+            |a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)),
+            false,
+            "K5 observer ICU sort key",
+        )?;
         let mut user_ids: Vec<i64> = Vec::with_capacity(observed.len() + usize::from(has_own));
         if has_own {
             user_ids.push(me);
