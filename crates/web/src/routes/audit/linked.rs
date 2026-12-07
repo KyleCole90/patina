@@ -1,4 +1,4 @@
-//! Shared helpers for the `audit` route group: UTC/English guard, `api_find`
+//! Shared helpers for the `audit` route group: English guard, `api_find`
 //! ID parsing, `pseudonym_json`, `page_view_json`, and `LoggingFilter.filter_uri`.
 
 use canvas_core::id::GlobalId;
@@ -9,8 +9,9 @@ use serde_json::{Map, Value, json};
 use crate::api::{Call, Fallback};
 use crate::routes::courses;
 
-/// Checks `set_locale` (English only) and `set_time_zone` (UTC only), plus
-/// single-shard guard when `require_single_shard` is true.
+/// Checks `set_locale` (English only), plus a single-shard guard when
+/// `require_single_shard` is true. `Time.zone` reaches only the bookmarks
+/// (`bookmark::Zone`); the JSON prints UTC.
 pub async fn check_request_env(
     call: &Call,
     accept_language: Option<&str>,
@@ -20,25 +21,6 @@ pub async fn check_request_env(
     let pool = call.ctx.app.db.default_pool();
     if require_single_shard && audit_rows::has_shards(pool).await? {
         return Err(Fallback("multi-shard audit query"));
-    }
-    if let Some(login) = &call.ctx.login {
-        if let Some(user) = canvas_db::users::profile(pool, login.user.id).await? {
-            if user
-                .time_zone
-                .as_deref()
-                .is_some_and(|z| z != "UTC" && z != "Etc/UTC")
-            {
-                return Err(Fallback("non-UTC user time_zone"));
-            }
-        }
-    }
-    if let Some(root) = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await? {
-        match root.default_time_zone.as_deref() {
-            Some("UTC") | Some("Etc/UTC") => {}
-            Some(_) => return Err(Fallback("non-UTC account time_zone")),
-            None if !call.ctx.app.test_mode => return Err(Fallback("non-UTC default time_zone")),
-            None => {}
-        }
     }
     Ok(())
 }

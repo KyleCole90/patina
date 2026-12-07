@@ -36,7 +36,8 @@ pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>)
 
     let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
     let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
-    let page = match SimplePage::from_params(&call.params) {
+    let zone = bookmark::Zone::of(&call.ctx).await?;
+    let page = match SimplePage::from_params(&call.params, &zone)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -52,7 +53,7 @@ pub async fn for_course(call: Call, raw_course_id: String, lang: Option<String>)
     let has_more = rows.len() as i64 > page.per_page;
     rows.truncate(page.per_page as usize);
     let next_page = if has_more {
-        rows.last().map(|r| SimplePage::next_page(r.created_at, r.id))
+        rows.last().map(|r| SimplePage::next_page(&zone, r.created_at, r.id))
     } else {
         None
     };
@@ -84,7 +85,8 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
 
     let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
     let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
-    let page = match SimplePage::from_params(&call.params) {
+    let zone = bookmark::Zone::of(&call.ctx).await?;
+    let page = match SimplePage::from_params(&call.params, &zone)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -100,7 +102,7 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
     let has_more = rows.len() as i64 > page.per_page;
     rows.truncate(page.per_page as usize);
     let next_page = if has_more {
-        rows.last().map(|r| SimplePage::next_page(r.created_at, r.id))
+        rows.last().map(|r| SimplePage::next_page(&zone, r.created_at, r.id))
     } else {
         None
     };

@@ -11,7 +11,7 @@ use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::{Need, Rows, Unported, time};
 use serde_json::{Value, json};
 
-use super::bookmark::{self, MergedPage, SimplePage, parse_query_time, ruby_time_to_s};
+use super::bookmark::{self, MergedPage, SimplePage, parse_query_time};
 use super::linked::{
     ApiId, apply_test_mode_utc_default, check_request_env, parse_api_id,
     page_view_json, pseudonym_json,
@@ -52,7 +52,8 @@ pub async fn for_login(call: Call, raw_login_id: String, lang: Option<String>) -
 
     let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
     let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
-    let page = match SimplePage::from_params(&call.params) {
+    let zone = bookmark::Zone::of(&call.ctx).await?;
+    let page = match SimplePage::from_params(&call.params, &zone)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -68,7 +69,7 @@ pub async fn for_login(call: Call, raw_login_id: String, lang: Option<String>) -
     let has_more = rows.len() as i64 > page.per_page;
     rows.truncate(page.per_page as usize);
     let next_page = if has_more {
-        rows.last().map(|r| SimplePage::next_page(r.created_at, r.id))
+        rows.last().map(|r| SimplePage::next_page(&zone, r.created_at, r.id))
     } else {
         None
     };
@@ -111,7 +112,8 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
 
     let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
     let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
-    let page = match SimplePage::from_params(&call.params) {
+    let zone = bookmark::Zone::of(&call.ctx).await?;
+    let page = match SimplePage::from_params(&call.params, &zone)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -127,7 +129,7 @@ pub async fn for_account(call: Call, raw_account_id: String, lang: Option<String
     let has_more = rows.len() as i64 > page.per_page;
     rows.truncate(page.per_page as usize);
     let next_page = if has_more {
-        rows.last().map(|r| SimplePage::next_page(r.created_at, r.id))
+        rows.last().map(|r| SimplePage::next_page(&zone, r.created_at, r.id))
     } else {
         None
     };
@@ -186,7 +188,8 @@ pub async fn for_user(call: Call, raw_user_id: String, lang: Option<String>) -> 
 
     let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
     let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
-    let page = match MergedPage::from_params(&call.params) {
+    let zone = bookmark::Zone::of(&call.ctx).await?;
+    let page = match MergedPage::from_params(&call.params, &zone)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -230,8 +233,8 @@ pub async fn for_user(call: Call, raw_user_id: String, lang: Option<String>) -> 
             .min_by(|&a, &b| {
                 let ra = &buckets[a].1[positions[a]];
                 let rb = &buckets[b].1[positions[b]];
-                (ruby_time_to_s(ra.created_at), ra.id, a)
-                    .cmp(&(ruby_time_to_s(rb.created_at), rb.id, b))
+                (zone.to_s(ra.created_at), ra.id, a)
+                    .cmp(&(zone.to_s(rb.created_at), rb.id, b))
             });
         let Some(idx) = best else { break };
         let item = buckets[idx].1[positions[idx]].clone();
@@ -245,7 +248,7 @@ pub async fn for_user(call: Call, raw_user_id: String, lang: Option<String>) -> 
     let next_page = if has_more {
         merged
             .last()
-            .map(|(lbl, r)| MergedPage::next_page(lbl.clone(), r.created_at, r.id))
+            .map(|(lbl, r)| MergedPage::next_page(&zone, lbl.clone(), r.created_at, r.id))
     } else {
         None
     };

@@ -5,10 +5,12 @@ use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use canvas_db::audit_rows::BookmarkCursor;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, Fallback, Params};
+use crate::routes::calendar::tz::CalTz;
+use crate::time_parse::Invalid;
 
 pub const PER_PAGE: i64 = 10;
 pub const MAX_PER_PAGE: i64 = 100;
@@ -25,40 +27,31 @@ pub async fn parse_query_time(ctx: &crate::ctx::Ctx, params: &Params, name: &str
     crate::time_parse::param_try_parse(ctx, params.get(name)).await
 }
 
-/// Parses ISO-8601 / RFC3339 / Ruby `Time#to_s` / `YYYY-MM-DD` timestamps into UTC.
-pub fn parse_utc_time(s: &str) -> Option<NaiveDateTime> {
-    let s = s.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc).naive_utc());
-    }
-    // `2026-11-23 12:34:56 UTC` or with fractional seconds
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f UTC",
-        "%Y-%m-%d %H:%M:%S UTC",
-        "%Y-%m-%d %H:%M:%S%.f %z",
-        "%Y-%m-%d %H:%M:%S %z",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-    ] {
-        if fmt.contains("%z") {
-            if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
-                return Some(dt.with_timezone(&Utc).naive_utc());
-            }
-        } else if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(ndt);
-        }
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return d.and_hms_opt(0, 0, 0);
-    }
-    None
+/// The zone and clock of a request: `Bookmarker` prints and parses its
+/// timestamps in `Time.zone`.
+pub struct Zone {
+    pub tz: CalTz,
+    pub now: NaiveDateTime,
 }
 
-/// `Time.zone.at(t).to_s` in UTC: `"YYYY-MM-DD HH:MM:SS UTC"` (whole seconds).
-pub fn ruby_time_to_s(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+impl Zone {
+    pub async fn of(ctx: &crate::ctx::Ctx) -> Result<Zone, Fallback> {
+        Ok(Zone { tz: crate::time_parse::request_zone(ctx).await?, now: ctx.clock.now_naive() })
+    }
+
+    /// `created_at.to_s` (`TimeWithZone#to_s`).
+    pub fn to_s(&self, t: NaiveDateTime) -> String {
+        crate::time_parse::twz_to_s(&self.tz, t)
+    }
+
+    /// `Time.zone.parse(s)`, where `Bookmarker#validate` rescues any error.
+    fn parse(&self, s: &str) -> Result<Option<NaiveDateTime>, Fallback> {
+        match crate::time_parse::zone_parse(&self.tz, s, self.now) {
+            Ok(t) => Ok(t),
+            Err(Invalid::Raised(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// `JSONToken.encode(data)`: compact JSON -> URL-safe base64 without padding.
@@ -126,40 +119,39 @@ pub struct SimplePage {
 }
 
 impl SimplePage {
-    pub fn from_params(params: &Params) -> Result<SimplePage, ApiError> {
+    pub fn from_params(params: &Params, zone: &Zone) -> Result<Result<SimplePage, ApiError>, Fallback> {
         let per_page = per_page(params);
-        let raw = parse_raw_page(params)?;
+        let raw = match parse_raw_page(params) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
         let (cursor, current_page) = match raw {
             RawPage::First => (None, "first".to_string()),
-            RawPage::Decoded(val) => match validate_leaf_bookmark(&val) {
+            RawPage::Decoded(val) => match validate_leaf_bookmark(&val, zone)? {
                 Some(cursor) => (Some(cursor), format!("bookmark:{}", json_token_encode(&val))),
                 None => (None, "first".to_string()),
             },
         };
-        Ok(SimplePage { cursor, current_page, per_page })
+        Ok(Ok(SimplePage { cursor, current_page, per_page }))
     }
 
-    pub fn next_page(created_at: NaiveDateTime, id: i64) -> String {
-        let val = json!([ruby_time_to_s(created_at), id]);
+    pub fn next_page(zone: &Zone, created_at: NaiveDateTime, id: i64) -> String {
+        let val = json!([zone.to_s(created_at), id]);
         format!("bookmark:{}", json_token_encode(&val))
     }
 }
 
-/// Validates a leaf `EventStream::IndexStrategy::ActiveRecord::Bookmarker` value.
-pub fn validate_leaf_bookmark(val: &Value) -> Option<BookmarkCursor> {
-    match val {
+/// `EventStream::IndexStrategy::ActiveRecord::Bookmarker#validate` and the
+/// pager's `Time.zone.parse` of a leaf bookmark.
+pub fn validate_leaf_bookmark(val: &Value, zone: &Zone) -> Result<Option<BookmarkCursor>, Fallback> {
+    Ok(match val {
         Value::Array(arr) if arr.len() == 2 => {
-            let ts = arr[0].as_str()?;
-            let created_at = parse_utc_time(ts)?;
-            let id = arr[1].as_i64()?;
-            Some(BookmarkCursor::TimeAndId { created_at, id, include: false })
+            let (Some(ts), Some(id)) = (arr[0].as_str(), arr[1].as_i64()) else { return Ok(None) };
+            zone.parse(ts)?.map(|created_at| BookmarkCursor::TimeAndId { created_at, id, include: false })
         }
-        Value::String(ts) => {
-            let created_at = parse_utc_time(ts)?;
-            Some(BookmarkCursor::TimeOnly { created_at })
-        }
+        Value::String(ts) => zone.parse(ts)?.map(|created_at| BookmarkCursor::TimeOnly { created_at }),
         _ => None,
-    }
+    })
 }
 
 /// Decoded `CompositeCollection` bookmark at depth 1: `[label, leaf_bookmark]`.
@@ -171,9 +163,12 @@ pub struct MergedPage {
 }
 
 impl MergedPage {
-    pub fn from_params(params: &Params) -> Result<MergedPage, ApiError> {
+    pub fn from_params(params: &Params, zone: &Zone) -> Result<Result<MergedPage, ApiError>, Fallback> {
         let per_page = per_page(params);
-        let raw = parse_raw_page(params)?;
+        let raw = match parse_raw_page(params) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
         let (label, leaf, current_page) = match raw {
             RawPage::First => (None, None, "first".to_string()),
             RawPage::Decoded(val) => {
@@ -181,7 +176,7 @@ impl MergedPage {
                 // where bookmark = val[1] is non-nil.
                 match val.as_array() {
                     Some(arr) if arr.len() == 2 && !arr[1].is_null() => {
-                        let leaf = validate_leaf_bookmark(&arr[1]);
+                        let leaf = validate_leaf_bookmark(&arr[1], zone)?;
                         let cp = format!("bookmark:{}", json_token_encode(&val));
                         (Some(arr[0].clone()), leaf, cp)
                     }
@@ -189,11 +184,11 @@ impl MergedPage {
                 }
             }
         };
-        Ok(MergedPage { label, leaf, current_page, per_page })
+        Ok(Ok(MergedPage { label, leaf, current_page, per_page }))
     }
 
-    pub fn next_page(label: Value, created_at: NaiveDateTime, id: i64) -> String {
-        let val = json!([label, [ruby_time_to_s(created_at), id]]);
+    pub fn next_page(zone: &Zone, label: Value, created_at: NaiveDateTime, id: i64) -> String {
+        let val = json!([label, [zone.to_s(created_at), id]]);
         format!("bookmark:{}", json_token_encode(&val))
     }
 }
@@ -244,6 +239,7 @@ pub fn link_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     #[test]
     fn encodes_and_decodes_bookmarks() {
@@ -251,13 +247,18 @@ mod tests {
             .unwrap()
             .and_hms_opt(12, 34, 56)
             .unwrap();
-        let page = SimplePage::next_page(t, 42);
+        let utc = Zone { tz: CalTz::utc(), now: t };
+        let page = SimplePage::next_page(&utc, t, 42);
         assert!(page.starts_with("bookmark:"));
         let raw = json_token_decode(page.strip_prefix("bookmark:").unwrap()).unwrap();
         assert_eq!(raw, json!(["2026-11-23 12:34:56 UTC", 42]));
-        let merged = MergedPage::next_page(json!("public"), t, 42);
+        let merged = MergedPage::next_page(&utc, json!("public"), t, 42);
         let raw_m = json_token_decode(merged.strip_prefix("bookmark:").unwrap()).unwrap();
         assert_eq!(raw_m, json!(["public", ["2026-11-23 12:34:56 UTC", 42]]));
+        let kol = Zone { tz: CalTz::resolve(Some("Asia/Kolkata")).unwrap(), now: t };
+        assert_eq!(kol.to_s(t), "2026-11-23 18:04:56 +0530");
+        let back = validate_leaf_bookmark(&json!([kol.to_s(t), 42]), &kol).unwrap();
+        assert!(matches!(back, Some(BookmarkCursor::TimeAndId { created_at, id: 42, .. }) if created_at == t));
     }
 
     #[test]

@@ -468,7 +468,8 @@ async fn render_events(
     let pool = call.ctx.app.db.default_pool();
     let oldest = parse_query_time(&call.ctx, &call.params, "start_time").await?;
     let newest = parse_query_time(&call.ctx, &call.params, "end_time").await?;
-    let page = match SimplePage::from_params(&call.params) {
+    let zone = bookmark::Zone::of(&call.ctx).await?;
+    let page = match SimplePage::from_params(&call.params, &zone)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
@@ -490,13 +491,13 @@ async fn render_events(
         let has_more = rows.len() as i64 > page.per_page;
         rows.truncate(page.per_page as usize);
         let next = if has_more {
-            rows.last().map(|r| SimplePage::next_page(r.created_at, r.id))
+            rows.last().map(|r| SimplePage::next_page(&zone, r.created_at, r.id))
         } else {
             None
         };
         (rows, next)
     } else {
-        paginate_excluding_overrides(pool, filter, oldest, newest, page.cursor, page.per_page)
+        paginate_excluding_overrides(pool, &zone, filter, oldest, newest, page.cursor, page.per_page)
             .await?
     };
 
@@ -879,6 +880,7 @@ async fn render_events(
 /// (`submission_id IS NULL`) so `next_bookmark` matches Rails exactly.
 async fn paginate_excluding_overrides(
     pool: &canvas_db::PgPool,
+    zone: &bookmark::Zone,
     filter: &GradeChangeFilter,
     oldest: Option<chrono::NaiveDateTime>,
     newest: Option<chrono::NaiveDateTime>,
@@ -922,7 +924,7 @@ async fn paginate_excluding_overrides(
         cursor = sub_next;
     }
     let next_page = if has_more {
-        out.last().map(|r| SimplePage::next_page(r.created_at, r.id))
+        out.last().map(|r| SimplePage::next_page(zone, r.created_at, r.id))
     } else {
         None
     };
