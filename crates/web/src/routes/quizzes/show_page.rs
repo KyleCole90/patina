@@ -1507,7 +1507,7 @@ pub(super) async fn quizzes_show_inner(
         css_bundles: vec!["quizzes", "learning_outcomes"],
         env,
         crumbs,
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         context_in_env: true,
         content,
         right_side,

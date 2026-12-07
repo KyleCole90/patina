@@ -161,7 +161,7 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
             Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules/{}", cm.id)),
             Crumb::text(title),
         ],
-        active_tab: Some("modules"),
+        active_tab: Some("modules".into()),
         content,
         ..Page::default()
     });

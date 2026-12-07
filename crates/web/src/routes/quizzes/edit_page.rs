@@ -753,7 +753,7 @@ async fn quizzes_edit_inner(
                 format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url),
             ),
         ],
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         context_in_env: true,
         content,
         ..Page::default()

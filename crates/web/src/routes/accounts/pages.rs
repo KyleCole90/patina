@@ -300,7 +300,7 @@ async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http
         css_bundles: vec!["account_admin_tools"],
         env,
         crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Admin tools", &[]))],
-        active_tab: Some("admin_tools"),
+        active_tab: Some("admin_tools".into()),
         instui_topnav: true,
         content: format!("<h1>{h1}</h1>\n\n<div id=\"admin-tools-app\">\n</div>"),
         ..Page::default()
@@ -422,7 +422,7 @@ async fn calendar_settings_page(mut req: Req, account_raw: String, headers: axum
         css_bundles: vec!["account_calendar_settings"],
         env,
         crumbs: vec![Crumb::text(cal_title)],
-        active_tab: Some("account_calendars"),
+        active_tab: Some("account_calendars".into()),
         content: r#"<div id="account-calendar-settings-container"></div>"#.into(),
         ..Page::default()
     });
@@ -719,7 +719,7 @@ async fn permissions_page(req: Req, account_raw: String, headers: axum::http::He
         body_classes: vec!["full-width"],
         env,
         crumbs: vec![Crumb::text("Permissions")],
-        active_tab: Some("permissions"),
+        active_tab: Some("permissions".into()),
         instui_topnav: true,
         content: format!(
             r#"<div id="permissions_root" data-is-site-admin="{}"></div>"#,
@@ -754,7 +754,7 @@ async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::htt
     let page = ctx.page(Page {
         title: Some(title),
         crumbs: vec![Crumb::text(crumb)],
-        active_tab: Some("sub_accounts"),
+        active_tab: Some("sub_accounts".into()),
         instui_topnav: true,
         js_env_from_view: true,
         content: r#"<div id="sub_account_mount">"#.into(),
@@ -1169,7 +1169,7 @@ async fn statistics_page(mut req: Req, account_raw: String, headers: axum::http:
     let page = ctx.page(Page {
         title: Some(crate::i18n::t(l, "accounts.statistics.page_title", "Statistics for %{account}", &[("account", &name)])),
         crumbs: vec![Crumb::text(crate::i18n::t(l, "accounts.crumb_statistics", "Statistics", &[]))],
-        active_tab: Some("statistics"),
+        active_tab: Some("statistics".into()),
         instui_topnav: true,
         js_env_from_view: true,
         css_bundles: vec!["statistics"],
@@ -1373,7 +1373,7 @@ async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::H
         title: Some(format!("Theme Editor: {}", account.name.as_deref().unwrap_or(""))),
         css_bundles: vec!["common", "theme_editor"],
         js_bundles: vec!["theme_editor"],
-        active_tab: Some("brand_configs"),
+        active_tab: Some("brand_configs".into()),
         env,
         bare: true,
         ..Page::default()
@@ -1708,7 +1708,7 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
             "SIS Import",
             &[],
         ))],
-        active_tab: Some("sis_import"),
+        active_tab: Some("sis_import".into()),
         js_bundles: vec!["sis_import"],
         env,
         content: c,

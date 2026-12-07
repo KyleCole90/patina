@@ -135,7 +135,7 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
         css_bundles: vec!["developer_keys"],
         env,
         crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.developer_keys", "Developer Keys", &[]))],
-        active_tab: Some("developer_keys"),
+        active_tab: Some("developer_keys".into()),
         content: r#"<div id="reactContent"></div>"#.into(),
         ..Page::default()
     });
@@ -181,7 +181,7 @@ async fn accessibility_page(mut req: Req, course: String, headers: axum::http::H
         js_bundles: vec!["accessibility_checker"],
         env,
         crumbs: vec![Crumb::text(a11y_title)],
-        active_tab: Some("accessibility"),
+        active_tab: Some("accessibility".into()),
         ..Page::default()
     });
     page::render(&req, &shell, page).await

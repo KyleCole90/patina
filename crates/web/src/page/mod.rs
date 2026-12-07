@@ -134,8 +134,8 @@ pub struct Page {
     pub tabs: Option<Vec<Tab>>,
     /// Course enrollment term subtitle above `#section-tabs` when not the default term.
     pub term_subtitle: Option<String>,
-    /// `set_active_tab`.
-    pub active_tab: Option<&'static str>,
+    /// `set_active_tab`: a fixed tab name, or a tool's asset string.
+    pub active_tab: Option<std::borrow::Cow<'static, str>>,
     /// `@context.asset_string`, for the body class.
     pub context_asset: Option<String>,
     /// The action set `@context` before its first `js_env` call, so

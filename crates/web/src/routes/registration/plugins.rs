@@ -133,7 +133,7 @@ async fn show_page(mut req: Req, id: String) -> Result<Response, Fallback> {
             Crumb::link(crate::i18n::t(l, "crumbs.plugins", "Plugins", &[]), "/plugins"),
             Crumb::text("Canvadocs"),
         ],
-        active_tab: Some("plugins"),
+        active_tab: Some("plugins".into()),
         js_env_from_view: true,
         content,
         ..Page::default()

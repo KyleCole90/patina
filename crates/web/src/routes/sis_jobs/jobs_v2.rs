@@ -751,7 +751,7 @@ async fn jobs_v2_index_page(mut req: crate::page::Req) -> Result<Response, Fallb
         title: Some(crate::i18n::t_inferred(l, "Jobs Control Panel v2", &[])),
         css_bundles: vec!["jobs_v2"],
         deferred_js_bundles: vec!["jobs_v2"],
-        active_tab: Some("jobs"),
+        active_tab: Some("jobs".into()),
         crumbs: vec![crate::page::Crumb::text(crate::i18n::t(l, "crumbs.jobs", "Jobs", &[]))],
         env,
         content: String::new(),
@@ -776,7 +776,7 @@ async fn job_stats_page(mut req: crate::page::Req) -> Result<Response, Fallback>
     let mut page = ctx.page(crate::page::Page {
         title: Some(crate::i18n::t_inferred(l, "Jobs Stats by Cluster", &[])),
         deferred_js_bundles: vec!["job_stats"],
-        active_tab: Some("jobs"),
+        active_tab: Some("jobs".into()),
         crumbs: vec![crate::page::Crumb::text(crate::i18n::t_inferred(l, "Job Stats by Cluster", &[]))],
         env,
         content: String::new(),

@@ -608,7 +608,7 @@ async fn index_page(
         js_bundles,
         env,
         crumbs: vec![Crumb::text("Authentication Settings")],
-        active_tab: Some("authentication"),
+        active_tab: Some("authentication".into()),
         instui_topnav: true,
         content,
         right_side: Some(right),

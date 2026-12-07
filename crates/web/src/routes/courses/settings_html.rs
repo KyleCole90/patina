@@ -2669,7 +2669,7 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
             env,
             remotes: Some(Value::Object(remotes)),
             crumbs: vec![Crumb::link("Settings", format!("/courses/{cid}/details"))],
-            active_tab: Some("settings"),
+            active_tab: Some("settings".into()),
             context_in_env: true,
             content,
             right_side: Some(right),

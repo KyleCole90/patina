@@ -158,7 +158,7 @@ async fn not_found(req: &Req, course: Option<i64>) -> Result<Response, Fallback>
         js_bundles: vec!["not_found_index"],
         css_bundles: vec!["not_found_index"],
         // FilesController's `before_action { |c| c.active_tab = "files" }`
-        active_tab: Some("files"),
+        active_tab: Some("files".into()),
         content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
         ..Default::default()
     };
@@ -410,7 +410,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
                 title: Some(title),
                 js_bundles,
                 crumbs,
-                active_tab: Some("files"),
+                active_tab: Some("files".into()),
                 content,
                 js_env_from_view: true,
                 student_view_button,
@@ -436,7 +436,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
                 title: Some(crate::i18n::join_title(l, &[&name, shell.user.name.as_deref().unwrap_or("")])),
                 js_bundles,
                 crumbs,
-                active_tab: Some("files"),
+                active_tab: Some("files".into()),
                 content,
                 env,
                 context_asset: Some(format!("user_{me}")),

@@ -2375,7 +2375,7 @@ async fn course_show_page(
         } else {
             vec![]
         },
-        active_tab: Some(if is_syllabus_home { "syllabus" } else { "home" }),
+        active_tab: Some(if is_syllabus_home { "syllabus".into() } else { "home".into() }),
         content,
         right_side: Some(right),
         prefetches,
@@ -3330,7 +3330,7 @@ async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http:
             Crumb::link(crate::i18n::t(l, "crumbs.people", "People", &[]), format!("/courses/{cid}/users")),
             Crumb::text(crate::i18n::t(l, "crumbs.prior_users", "Prior Users", &[])),
         ],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         instui_topnav: true,
         js_env_from_view: true,
         content,
@@ -3973,7 +3973,7 @@ pub(super) fn user_services_page(prefix: &str) -> Page {
             Crumb::link("People", format!("{prefix}/users")),
             Crumb::link("Registered Services", format!("{prefix}/user_services")),
         ],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         instui_topnav: true,
         content,
         right_side: Some(right),

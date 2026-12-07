@@ -122,7 +122,7 @@ async fn content_shares_page(mut req: Req, headers: axum::http::HeaderMap) -> Re
             ),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("content_shares"),
+        active_tab: Some("content_shares".into()),
         context_asset: Some(format!("user_{}", shell.user.id)),
         context_in_env: true,
         ..Page::default()

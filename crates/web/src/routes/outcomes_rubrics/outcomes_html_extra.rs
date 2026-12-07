@@ -1287,7 +1287,7 @@ async fn account_outcome_show_page(
     .await?;
     // `linked_learning_outcomes.find` comes before `authorized_action`
     let Some(outcome) = outcome else {
-        let p = ctx.page(Page { env, active_tab: Some("outcomes"), ..Page::default() });
+        let p = ctx.page(Page { env, active_tab: Some("outcomes".into()), ..Page::default() });
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage_outcomes") {
@@ -1343,7 +1343,7 @@ async fn account_outcome_show_page(
             Crumb::link("Outcomes", format!("/accounts/{account_id}/outcomes")),
             Crumb::link(short_desc.to_string(), format!("/accounts/{account_id}/outcomes/{}", outcome.id)),
         ],
-        active_tab: Some("outcomes"),
+        active_tab: Some("outcomes".into()),
         context_in_env: true,
         content,
         right_side: Some(right_side),
@@ -1370,7 +1370,7 @@ async fn account_user_outcome_results_page(
     };
     // `@context.all_users.find(user_id)` comes before `authorized_action`
     let Some((user_id, name_opt)) = found else {
-        let p = ctx.page(Page { active_tab: Some("outcomes"), ..Page::default() });
+        let p = ctx.page(Page { active_tab: Some("outcomes".into()), ..Page::default() });
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage") {
@@ -1411,7 +1411,7 @@ async fn account_user_outcome_results_page(
         js_bundles: vec!["rubric_assessment"],
         css_bundles: vec!["learning_outcomes"],
         crumbs: vec![Crumb::link("Outcomes", format!("/accounts/{account_id}/outcomes"))],
-        active_tab: Some("outcomes"),
+        active_tab: Some("outcomes".into()),
         context_in_env: true,
         content,
         ..Page::default()

@@ -383,7 +383,7 @@ pub(super) async fn page(
             Crumb::link("People", format!("/courses/{cid}/users")),
             Crumb::link(&short_name, format!("/courses/{cid}/users/{target}")),
         ],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         body_classes: if profiles { vec!["not-editing"] } else { Vec::new() },
         student_view_button,
         // `known_user` is a `MessageableUser` record: its `as_json` keeps the integer id

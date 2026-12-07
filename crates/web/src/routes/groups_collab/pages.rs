@@ -174,7 +174,7 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
                 js_bundles: vec!["manage_groups"],
                 env,
                 crumbs,
-                active_tab: Some("people"),
+                active_tab: Some("people".into()),
                 instui_topnav: true,
                 ..Page::default()
             },
@@ -199,7 +199,7 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
                 js_bundles: vec!["groups"],
                 env,
                 crumbs,
-                active_tab: Some("people"),
+                active_tab: Some("people".into()),
                 instui_topnav: true,
                 // the action itself never calls `js_env`; the view does
                 js_env_from_view: true,
@@ -301,7 +301,7 @@ async fn account_groups_page(mut req: Req, raw_account: String, headers: axum::h
                 format!("/accounts/{account_id}/groups"),
             ),
         ],
-        active_tab: Some("users"),
+        active_tab: Some("users".into()),
         instui_topnav: true,
         ..Page::default()
     });
@@ -985,7 +985,7 @@ async fn group_show_page(
         js_bundles: vec!["dashboard", "past_global_alert", "student_group_dialog"],
         css_bundles: vec!["dashboard"],
         env,
-        active_tab: Some("home"),
+        active_tab: Some("home".into()),
         instui_topnav: true,
         head_extra,
         content,
@@ -1237,7 +1237,7 @@ pub(crate) async fn group_roster_page_with_headers(
         js_bundles: vec!["context_roster_groups"],
         css_bundles: vec!["roster", "addpeople"],
         crumbs: vec![Crumb::link(people_lbl, format!("/groups/{gid}/users"))],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         instui_topnav: true,
         js_env_from_view: true,
         content,
@@ -1481,7 +1481,7 @@ async fn unauthorized_page_body(
     let mut page = wrap(Page {
         title: Some(format!("  {unauth_title}\n")),
         body_classes,
-        active_tab,
+        active_tab: active_tab.map(Into::into),
         context_in_env: true,
         instui_topnav,
         content,

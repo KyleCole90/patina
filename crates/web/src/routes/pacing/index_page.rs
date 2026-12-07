@@ -336,7 +336,7 @@ pub async fn course_pacing_page(
         css_bundles: vec!["course_paces"],
         env,
         crumbs: vec![Crumb::text(pacing_label)],
-        active_tab: Some("course_paces"),
+        active_tab: Some("course_paces".into()),
         context_in_env: true,
         content: r#"<div id="course_paces"></div>"#.into(),
         prefetches,

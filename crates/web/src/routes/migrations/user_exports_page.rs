@@ -58,7 +58,7 @@ async fn user_index_page(mut req: Req) -> Result<Response, Fallback> {
         title: Some(title.clone()),
         crumbs: vec![Crumb::text(title)],
         tabs: None,
-        active_tab: Some("settings"),
+        active_tab: Some("settings".into()),
         js_bundles: vec!["content_exports"],
         js_env_from_view: true,
         context_asset: Some(format!("user_{me}")),

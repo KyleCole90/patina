@@ -60,7 +60,7 @@ async fn profile_observees_page(mut req: Req, headers: axum::http::HeaderMap) ->
             Crumb::text(crate::i18n::t(l, "profile.crumbs.observees", "Observing", &[])),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("observees"),
+        active_tab: Some("observees".into()),
         context_asset: Some(format!("user_{}", shell.user.id)),
         context_in_env: true,
         ..Page::default()

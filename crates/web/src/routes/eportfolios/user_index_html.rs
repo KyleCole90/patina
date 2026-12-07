@@ -157,7 +157,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
             Crumb::text(crate::i18n::t(l, "eportfolios.crumb", "ePortfolios", &[])),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("eportfolios"),
+        active_tab: Some("eportfolios".into()),
         context_asset: Some(format!("user_{me}")),
         context_in_env: true,
         content,

@@ -113,7 +113,7 @@ async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallb
 
     let page = ctx.page(Page {
         title: Some(crate::i18n::t(l, "lti.registrations.index.title", "Apps", &[])),
-        active_tab: Some("apps"),
+        active_tab: Some("apps".into()),
         js_bundles: vec!["lti_registrations"],
         css_bundles: vec!["lti_registrations"],
         env,

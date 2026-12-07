@@ -473,7 +473,7 @@ async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum
                 crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]),
                 format!("/courses/{course_id}/assignments"),
             )],
-            active_tab: Some("assignments"),
+            active_tab: Some("assignments".into()),
             context_in_env: true,
             content: "\n<div id=\"hidden\"></div>\n".into(),
             prefetches,

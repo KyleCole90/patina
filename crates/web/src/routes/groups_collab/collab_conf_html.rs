@@ -385,7 +385,7 @@ pub(crate) async fn render_lti_collaborations_page(
     base_page.js_bundles = vec!["lti_collaborations"];
     base_page.css_bundles = vec!["react_collaborations"];
     base_page.crumbs.push(Crumb::link(crate::i18n::t(l, "crumbs.collaborations", "Collaborations", &[]), crumb_href));
-    base_page.active_tab = Some("collaborations");
+    base_page.active_tab = Some("collaborations".into());
     base_page.env = env;
     base_page.content = String::new();
     Ok(base_page)
@@ -872,7 +872,7 @@ pub(crate) async fn render_collaborations_index(
             crate::i18n::t(l, "crumbs.collaborations", "Collaborations", &[]),
             format!("{}/collaborations", info.path_prefix),
         )],
-        active_tab: Some("collaborations"),
+        active_tab: Some("collaborations".into()),
         instui_topnav: true,
         content: html,
         right_side: Some(right_side),
@@ -1827,7 +1827,7 @@ pub(crate) async fn render_conferences_index(
             crate::i18n::t(l, "crumbs.conferences", "Conferences", &[]),
             format!("{}/conferences", info.path_prefix),
         )],
-        active_tab: Some("conferences"),
+        active_tab: Some("conferences".into()),
         instui_topnav: true,
         content: html,
         ..Page::default()

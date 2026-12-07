@@ -163,7 +163,7 @@ async fn reorder_raise(
         p.crumb_ids.clear();
         p.context_crumbs = 0;
         // `before_action { c.active_tab = "files" }`
-        p.active_tab = Some("files");
+        p.active_tab = Some("files".into());
         // a JSON request reached the action with a nil `@js_env`
         p.js_env_from_view = !req.html_format;
         req.html_format = true;

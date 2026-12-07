@@ -245,7 +245,7 @@ async fn quizzes_statistics_page_inner(
             Crumb::link(title, quiz_path.clone()),
             Crumb::link("Statistics", format!("{quiz_path}/statistics")),
         ],
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         context_in_env: true,
         content: String::new(),
         ..Page::default()
@@ -691,7 +691,7 @@ async fn quizzes_moderate_html_inner(
             Crumb::link(title.to_string(), quiz_path),
             Crumb::text("Moderate Quiz"),
         ],
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         context_in_env: true,
         content: body,
         ..Page::default()

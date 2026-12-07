@@ -141,7 +141,7 @@ async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, F
 
     let page = account_shell.page(Page {
         title: Some(crate::i18n::t_inferred(l, "Canvas Release Notes", &[])),
-        active_tab: Some("release_notes"),
+        active_tab: Some("release_notes".into()),
         crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Release Notes", &[]))],
         env,
         content: String::new(),

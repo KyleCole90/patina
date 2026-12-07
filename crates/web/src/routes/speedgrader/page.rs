@@ -835,7 +835,7 @@ async fn speed_grader_page_action(
         keyboard_navigation: (!shell.flag(Owner::User, "disable_keyboard_shortcuts"))
             .then(|| r#"<ul class="navigation_list" tabindex="-1"></ul>"#.to_string()),
         crumbs: vec![Crumb::link("Grades", format!("/courses/{}/grades", course.id))],
-        active_tab: Some("grades"),
+        active_tab: Some("grades".into()),
         context_in_env: true,
         content,
         no_headers: true,

@@ -109,7 +109,7 @@ async fn communication_page(mut req: Req, headers: axum::http::HeaderMap) -> Res
             Crumb::text(crate::i18n::t_inferred(l, "Notification Settings", &[])),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("notifications"),
+        active_tab: Some("notifications".into()),
         context_asset: Some(format!("user_{}", shell.user.id)),
         context_in_env: true,
         instui_topnav: true,
@@ -157,7 +157,7 @@ async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallba
             Crumb::text(crate::i18n::t_inferred(l, "Global Announcements", &[])),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("past_global_announcements"),
+        active_tab: Some("past_global_announcements".into()),
         instui_topnav: true,
         context_asset: Some(format!("user_{}", shell.user.id)),
         ..Page::default()

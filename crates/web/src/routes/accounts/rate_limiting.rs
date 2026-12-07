@@ -251,7 +251,7 @@ async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Respons
     ));
     let page = account_shell.page(HtmlPage {
         title: Some(page_title),
-        active_tab: Some("rate_limiting"),
+        active_tab: Some("rate_limiting".into()),
         crumbs: vec![Crumb::text(crumb_lbl)],
         js_bundles: vec!["rate_limiting_settings"],
         env,

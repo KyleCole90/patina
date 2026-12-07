@@ -391,7 +391,7 @@ pub async fn render_not_found(
             title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            active_tab: nf.active_tab,
+            active_tab: nf.active_tab.map(Into::into),
             env: nf.env,
             content: format!(
                 "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
@@ -496,7 +496,7 @@ async fn render_404_message_at(req: &crate::page::Req, headers: &axum::http::Hea
         };
         crumbs.push(crate::page::Crumb::link(crate::i18n::t(l, c.key, c.default, &[]), format!("/{base}/{id}/{}", c.path)));
     }
-    let mut p = crate::page::Page { active_tab: at.tab, crumbs, js_env_from_view: at.js_env_from_view, ..Default::default() };
+    let mut p = crate::page::Page { active_tab: at.tab.map(Into::into), crumbs, js_env_from_view: at.js_env_from_view, ..Default::default() };
     if let Some(layout) = context_layout(req, &shell, headers, at).await? {
         p = layout(p);
     }
@@ -565,7 +565,7 @@ async fn render_unreported(
             header_title: Some("Page Error".into()),
             body_classes: vec!["full-width"],
             js_bundles: vec!["error_form"],
-            active_tab: nf.active_tab,
+            active_tab: nf.active_tab.map(Into::into),
             env: nf.env,
             content: error_message_content(req, shell, status == StatusCode::BAD_REQUEST).await?,
             ..Default::default()

@@ -636,7 +636,7 @@ async fn quizzes_index_inner(
             crate::i18n::t(l, "crumbs.quizzes", "Quizzes", &[]),
             format!("/courses/{course_id}/quizzes"),
         )],
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         context_in_env: true,
         content: String::new(),
         student_view_button,

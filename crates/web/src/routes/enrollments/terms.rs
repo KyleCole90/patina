@@ -1399,7 +1399,7 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
         js_bundles: vec!["terms_index"],
         css_bundles: vec!["terms"],
         crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Terms", &[]))],
-        active_tab: Some("terms"),
+        active_tab: Some("terms".into()),
         instui_topnav: true,
         js_env_from_view: true,
         content,

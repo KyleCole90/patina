@@ -1660,7 +1660,7 @@ async fn submission_show_action(
                 ),
                 Crumb::text(user_crumb),
             ],
-            active_tab: Some("assignments"),
+            active_tab: Some("assignments".into()),
             context_in_env: true,
             content,
             right_side: None,

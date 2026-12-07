@@ -1654,7 +1654,7 @@ async fn handle_grade_summary(
         css_bundles: vec!["grade_summary"],
         env,
         crumbs,
-        active_tab: Some("grades"),
+        active_tab: Some("grades".into()),
         context_in_env: true,
         content,
         right_side: Some(right_side),

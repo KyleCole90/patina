@@ -500,7 +500,7 @@ async fn course_outcomes_page(mut req: Req, raw_course: String, headers: axum::h
             crate::i18n::t(l, "crumbs.outcomes", "Outcomes", &[]),
             format!("/courses/{course_id}/outcomes"),
         )],
-        active_tab: Some("outcomes"),
+        active_tab: Some("outcomes".into()),
         student_view_button,
         context_in_env: true,
         content,
@@ -690,7 +690,7 @@ async fn account_outcomes_page(mut req: Req, raw_account: String, headers: axum:
             crate::i18n::t(l, "crumbs.outcomes", "Outcomes", &[]),
             format!("/accounts/{account_id}/outcomes"),
         )],
-        active_tab: Some("outcomes"),
+        active_tab: Some("outcomes".into()),
         context_in_env: true,
         content,
         ..Page::default()
@@ -847,7 +847,7 @@ async fn course_rubrics_page(
     let page_spec = ctx.page(Page {
         css_bundles: vec!["enhanced_rubrics"],
         env,
-        active_tab: Some("rubrics"),
+        active_tab: Some("rubrics".into()),
         context_in_env: true,
         ..Page::default()
     });
@@ -971,7 +971,7 @@ async fn account_rubrics_page(
     let page_spec = ctx.page(Page {
         css_bundles: vec!["enhanced_rubrics"],
         env,
-        active_tab: Some("rubrics"),
+        active_tab: Some("rubrics".into()),
         context_in_env: true,
         ..Page::default()
     });
@@ -1047,7 +1047,7 @@ async fn user_rubrics_page(
             title: Some("Rubrics".into()),
             css_bundles: vec!["enhanced_rubrics"],
             env,
-            active_tab: Some("rubrics"),
+            active_tab: Some("rubrics".into()),
             crumbs: vec![Crumb::text("Rubrics")],
             ..Page::default()
         };
@@ -1195,7 +1195,7 @@ async fn user_rubrics_page(
         css_bundles: vec!["learning_outcomes"],
         env,
         crumbs: vec![Crumb::text("Rubrics")],
-        active_tab: Some("rubrics"),
+        active_tab: Some("rubrics".into()),
         content,
         right_side,
         ..Page::default()
@@ -1907,7 +1907,7 @@ async fn build_legacy_rubrics_page(
                 Crumb::link("Rubrics", format!("{ctx_prefix}/rubrics")),
                 Crumb::text(r_title),
             ],
-            active_tab: Some("rubrics"),
+            active_tab: Some("rubrics".into()),
             context_in_env: true,
             content,
             right_side,
@@ -2091,7 +2091,7 @@ async fn build_legacy_rubrics_page(
             css_bundles: vec!["learning_outcomes", "proficiency_table", "side_tabs_table"],
             env,
             crumbs: vec![Crumb::text("Rubrics")],
-            active_tab: Some("rubrics"),
+            active_tab: Some("rubrics".into()),
             context_in_env: true,
             content,
             right_side,
@@ -2288,7 +2288,7 @@ async fn course_outcome_show_page(
         None => None,
     };
     let Some(outcome) = outcome else {
-        let p = ctx.page(Page { env, active_tab: Some("outcomes"), ..Page::default() });
+        let p = ctx.page(Page { env, active_tab: Some("outcomes".into()), ..Page::default() });
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage_outcomes") {
@@ -2354,7 +2354,7 @@ async fn course_outcome_show_page(
                 format!("/courses/{course_id}/outcomes/{}", outcome.id),
             ),
         ],
-        active_tab: Some("outcomes"),
+        active_tab: Some("outcomes".into()),
         context_in_env: true,
         content,
         right_side: Some(right_side),
@@ -2447,7 +2447,7 @@ async fn course_user_outcome_results_page(
     };
     // `@context.users.find(user_id)` comes before `authorized_action`
     let Some((user_id, name_opt, short_opt)) = found else {
-        let p = ctx.page(Page { active_tab: Some("outcomes"), ..Page::default() });
+        let p = ctx.page(Page { active_tab: Some("outcomes".into()), ..Page::default() });
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage") {
@@ -2617,7 +2617,7 @@ async fn course_user_outcome_results_page(
         js_bundles: vec!["rubric_assessment", "user_outcome_results"],
         css_bundles: vec!["learning_outcomes"],
         crumbs: vec![Crumb::link("Outcomes", format!("/courses/{course_id}/outcomes"))],
-        active_tab: Some("outcomes"),
+        active_tab: Some("outcomes".into()),
         context_in_env: false,
         content,
         right_side: Some(right_side),

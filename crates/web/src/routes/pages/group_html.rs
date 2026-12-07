@@ -203,7 +203,7 @@ async fn group_index_inner(
         css_bundles: vec!["wiki_page", "tinymce"],
         env,
         crumbs: vec![crumb],
-        active_tab: Some("pages"),
+        active_tab: Some("pages".into()),
         content: String::new(),
         padless: true,
         ..Page::default()
@@ -538,7 +538,7 @@ async fn group_page_inner(
         css_bundles,
         env,
         crumbs: vec![crumb, Crumb::text(page_title)],
-        active_tab: Some("pages"),
+        active_tab: Some("pages".into()),
         content,
         padless: true,
         ..Page::default()
@@ -662,7 +662,7 @@ async fn group_new_inner(
         css_bundles: vec!["tinymce", "pages"],
         env,
         crumbs: vec![crumb, Crumb::text(new_page_t)],
-        active_tab: Some("pages"),
+        active_tab: Some("pages".into()),
         collapse_course_menu: true,
         content: String::new(),
         ..Page::default()
@@ -928,7 +928,7 @@ async fn group_front_page_inner(
         css_bundles: vec!["wiki_page"],
         env,
         crumbs: vec![crumb],
-        active_tab: Some("pages"),
+        active_tab: Some("pages".into()),
         content: "<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>".to_string(),
         padless: true,
         ..Page::default()
@@ -1133,7 +1133,7 @@ async fn group_revisions_inner(
             Crumb::link(page_title, page_url),
             Crumb::text(crate::i18n::t(l, "crumbs.revisions", "Revisions", &[])),
         ],
-        active_tab: Some("pages"),
+        active_tab: Some("pages".into()),
         content: "<div id=\"wiki_page_revisions\" class=\"clearfix\">\n</div>".into(),
         padless: true,
         ..Page::default()

@@ -185,7 +185,7 @@ pub async fn render(
             content,
             // unauthorized_feed renders before anything calls js_env
             js_env_from_view: true,
-            active_tab,
+            active_tab: active_tab.map(Into::into),
             ..crate::page::Page::default()
         };
         let mut res = crate::page::render(&req, &shell, page).await?;

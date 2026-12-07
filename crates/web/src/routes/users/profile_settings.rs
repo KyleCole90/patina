@@ -106,7 +106,7 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
         env,
         crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))],
         // no `@context` for another user's profile, so no section tabs
-        active_tab: Some("profile"),
+        active_tab: Some("profile".into()),
         instui_topnav: true,
         content: o,
         ..Page::default()
@@ -471,7 +471,7 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
         env,
         crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{me}"))],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("profile"),
+        active_tab: Some("profile".into()),
         context_asset: Some(format!("user_{me}")),
         context_in_env: true,
         instui_topnav: true,
@@ -2360,7 +2360,7 @@ to access the Canvas site on your behalf:⟦/⟧
             Crumb::text(crate::i18n::t_inferred(l, "Settings", &[])),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
-        active_tab: Some("profile_settings"),
+        active_tab: Some("profile_settings".into()),
         context_asset: Some(format!("user_{me}")),
         context_in_env: true,
         instui_topnav: true,

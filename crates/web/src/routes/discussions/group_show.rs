@@ -653,7 +653,7 @@ pub(crate) async fn group_topic_show_inner(
         mobile_embed: is_mobile_embed,
         env,
         crumbs: vec![section_crumb, topic_crumb],
-        active_tab: Some(active_tab),
+        active_tab: Some(active_tab.into()),
         context_in_env: true,
         instui_topnav: true,
         head_extra,

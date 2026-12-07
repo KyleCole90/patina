@@ -73,7 +73,7 @@ pub async fn account_grading_standards(mut req: Req, account: String) -> Result<
             crate::i18n::t(l, "crumbs.grading_standards", "Grading", &[]),
             format!("/accounts/{account}/grading_standards"),
         )],
-        active_tab: Some("grading_standards"),
+        active_tab: Some("grading_standards".into()),
         content: r#"<div id="react_grading_tabs"></div>"#.into(),
         ..Page::default()
     });
@@ -120,7 +120,7 @@ pub async fn course_grading_standards(mut req: Req, course: String) -> Result<Re
             crate::i18n::t(l, "crumbs.grading_standards", "Grading", &[]),
             format!("/courses/{course_id}/grading_standards"),
         )],
-        active_tab: Some("grading_standards"),
+        active_tab: Some("grading_standards".into()),
         content: r#"<div id="react_grading_tabs"></div>"#.into(),
         ..Page::default()
     });
@@ -163,7 +163,7 @@ pub async fn account_grading_settings(mut req: Req, account: String) -> Result<R
             crate::i18n::t(l, "crumbs.grading_settings", "Grading", &[]),
             format!("/accounts/{account}/grading_settings"),
         )],
-        active_tab: Some("grading_standards"),
+        active_tab: Some("grading_standards".into()),
         content: String::new(),
         ..Page::default()
     });

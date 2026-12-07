@@ -53,7 +53,7 @@ pub(super) async fn account_files_html(State(app): State<AppState>, Path(raw): P
             context: Some(("Account", aid)),
         };
         let raised = Raised { class: "NameError", message: "uninitialized constant Account::TAB_FILES" };
-        let mut page = ctx.page(Page { active_tab: Some("files"), ..Page::default() });
+        let mut page = ctx.page(Page { active_tab: Some("files".into()), ..Page::default() });
         page.crumbs.clear();
         page.crumb_ids.clear();
         server_error(&r, &shell, &facts, &act, &raised, page).await
@@ -81,7 +81,7 @@ async fn unauthorized(req: &page::Req, shell: &Shell, ctx: AccountShell) -> Resu
         title: Some(format!("  {title}\n")),
         body_classes: vec!["full-width"],
         content,
-        active_tab: Some("files"),
+        active_tab: Some("files".into()),
         js_env_from_view: true,
         ..Page::default()
     });

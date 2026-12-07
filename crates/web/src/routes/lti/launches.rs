@@ -476,7 +476,7 @@ async fn external_tool_show_html_action(
     }
 
     let shell = Shell::load(&req).await?;
-    let cshell = CourseShell::load(&req, &shell, cid, &["read"]).await?;
+    let cshell = CourseShell::load(&req, &shell, cid, &["read", "manage"]).await?;
     if !cshell.can("read") {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, None) }));
     }
@@ -688,10 +688,8 @@ async fn external_tool_show_html_action(
 
     let mut page = Page::default();
     page.title = Some(label.clone());
-    page.crumbs.push(Crumb {
-        name: label,
-        url: Some(req.path.clone()),
-    });
+    // `add_crumb(@tool.label_for(placement, I18n.locale))`, with no link
+    page.crumbs.push(Crumb { name: label, url: None });
     page.js_bundles.push("external_tools_show");
     page.js_bundles.push("external_tool_redirect");
     let enhanced_rubrics_assignments =
@@ -700,7 +698,20 @@ async fn external_tool_show_html_action(
     if !enhanced_rubrics_assignments {
         page.js_bundles.push("edit_rubric");
     }
+    // `set_tutorial_js_env`, after `LTI_LAUNCH_RESOURCE_URL` below
+    let mut tutorial_env = serde_json::Map::new();
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    crate::page::env_helpers::insert_tutorial_js_env(&mut tutorial_env, pool, &fenv, &shell, true, cshell.can("manage"))
+        .await?;
     let mut page = cshell.page(page);
+    // `set_active_tab @tool.asset_string`: the tool's course nav tab
+    page.active_tab = Some(format!("context_external_tool_{}", tool.id).into());
     if is_borderless {
         page.borderless_lti = true;
     } else {
@@ -743,11 +754,10 @@ async fn external_tool_show_html_action(
         .insert("redirect_return_cancel_url".into(), json!(cancel_url));
     page.env.insert("course_id".into(), json!(course.id));
     page.env
-        .insert("active_context_tab".into(), json!(format!("context_external_tool_{}", tool.id)));
-    page.env
         .insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
     page.env
         .insert("LTI_LAUNCH_RESOURCE_URL".into(), json!(resource_url));
+    page.env.extend(tutorial_env);
     if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
         page.env
             .insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));

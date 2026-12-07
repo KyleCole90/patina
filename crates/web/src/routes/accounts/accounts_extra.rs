@@ -628,7 +628,7 @@ async fn reports_page(req: Req, account_raw: String, headers: axum::http::Header
     let acct_name = acct.name.unwrap_or_default();
     let page = ctx.page(HtmlPage {
         title: Some(format!("Reports: {acct_name}")),
-        active_tab: Some("account_reports"),
+        active_tab: Some("account_reports".into()),
         crumbs: vec![Crumb::text("Reports")],
         css_bundles: vec!["reports"],
         instui_topnav: true,
@@ -778,7 +778,7 @@ async fn eportfolio_moderation_page(req: Req, account_raw: String, headers: axum
 
     let page = ctx.page(HtmlPage {
         title: Some("Eportfolio Moderation".into()),
-        active_tab: Some("eportfolio_moderation"),
+        active_tab: Some("eportfolio_moderation".into()),
         crumbs: vec![Crumb::text("Eportfolio Moderation")],
         js_bundles: vec!["eportfolio_moderation"],
         css_bundles: vec!["eportfolio_moderation"],

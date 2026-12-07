@@ -1004,7 +1004,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             // `ungraded_discussion_overrides` are models, not hashes, when `js_env` stringifies
             raw_env_keys: vec!["DISCUSSION_TOPIC.ATTRIBUTES.ungraded_discussion_overrides"],
             crumbs,
-            active_tab: (!active_tab.is_empty()).then_some(active_tab),
+            active_tab: (!active_tab.is_empty()).then_some(active_tab.into()),
             context_in_env: true,
             instui_topnav: true,
             content: String::new(),

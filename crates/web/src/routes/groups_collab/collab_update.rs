@@ -237,11 +237,11 @@ async fn update(
         let mut p = if group {
             // write-safety: `aw` answers AFTER_WRITE once the save above ran
             let g = GroupShell::load(&req, &shell, ctx_id, &[]).await.map_err(aw)?;
-            g.page(Page { active_tab: Some("collaborations"), ..Page::default() })
+            g.page(Page { active_tab: Some("collaborations".into()), ..Page::default() })
         } else {
             // write-safety: `aw` answers AFTER_WRITE once the save above ran
             let course = CourseShell::load(&req, &shell, ctx_id, &[]).await.map_err(aw)?;
-            course.page(Page { active_tab: Some("collaborations"), ..Page::default() })
+            course.page(Page { active_tab: Some("collaborations".into()), ..Page::default() })
         };
         p.crumbs.clear();
         p.crumb_ids.clear();

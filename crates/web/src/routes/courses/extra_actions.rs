@@ -532,7 +532,7 @@ async fn course_statistics_page(mut req: Req, raw_course: String, headers: axum:
         css_bundles: vec!["statistics"],
         env,
         crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.stats", "Statistics", &[]))],
-        active_tab: Some("settings"),
+        active_tab: Some("settings".into()),
         content,
         ..Page::default()
     });
@@ -2285,7 +2285,7 @@ pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
                 format!("{prefix}/user_services"),
             ),
         ],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         instui_topnav: true,
         js_env_from_view: true,
         content,

@@ -139,7 +139,7 @@ async fn preview_page(req: Req, raw: String) -> Result<Response, Fallback> {
     let page = ctx.page(Page {
         js_bundles: vec!["theme_preview"],
         css_bundles: vec!["theme_preview"],
-        active_tab: Some("brand_configs"),
+        active_tab: Some("brand_configs".into()),
         content: include_str!("theme_preview.html").replace("{ORIGIN}", &origin),
         // no `js_env` before the view's (layout) one
         js_env_from_view: true,
@@ -251,7 +251,7 @@ async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
         crumbs: vec![page::Crumb::text(themes)],
         css_bundles: vec!["brand_config_index"],
         js_bundles: vec!["brand_configs"],
-        active_tab: Some("brand_configs"),
+        active_tab: Some("brand_configs".into()),
         instui_topnav: true,
         env,
         ..Page::default()

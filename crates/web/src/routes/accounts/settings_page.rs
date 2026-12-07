@@ -2903,7 +2903,7 @@ acknowledge that you have read and agreed to the
         css_bundles,
         env,
         crumbs: vec![Crumb::text("Settings")],
-        active_tab: Some("settings"),
+        active_tab: Some("settings".into()),
         instui_topnav: true,
         content: out,
         ..Page::default()

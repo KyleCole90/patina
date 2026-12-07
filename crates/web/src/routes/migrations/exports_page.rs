@@ -92,7 +92,7 @@ async fn index_page(mut req: Req, raw_cid: String, headers: axum::http::HeaderMa
     let page = ctx.page(Page {
         title: Some(title.clone()),
         crumbs: vec![Crumb::text(title)],
-        active_tab: Some("settings"),
+        active_tab: Some("settings".into()),
         js_bundles: vec!["content_exports"],
         js_env_from_view: true,
         context_in_env: true,

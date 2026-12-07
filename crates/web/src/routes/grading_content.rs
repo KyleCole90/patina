@@ -201,7 +201,7 @@ async fn blank_submission_page(mut req: Req, raw_course: String) -> Result<Respo
     let mut page = ctx.page(Page {
         no_headers: true,
         content,
-        active_tab: Some("grades"),
+        active_tab: Some("grades".into()),
         crumbs: vec![Crumb::link(
             crate::i18n::t(l, "crumbs.grades", "Grades", &[]),
             format!("/courses/{course_id}/grades"),

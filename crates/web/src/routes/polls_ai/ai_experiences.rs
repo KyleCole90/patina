@@ -985,7 +985,7 @@ async fn handle_html_index(mut req: Req, course_id_raw: String, headers: HeaderM
         body_classes: vec!["with_item_groups"],
         keyboard_navigation: Some("true".into()),
         crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.ai_experiences", "AI Experiences", &[]))],
-        active_tab: Some("ai_experiences"),
+        active_tab: Some("ai_experiences".into()),
         content: "\n\n<div id=\"ai-experiences-index\"></div>".into(),
         ..Page::default()
     });
@@ -1030,7 +1030,7 @@ async fn handle_html_show(mut req: Req, course_id_raw: String, id_raw: String, h
             ),
             Crumb::text(exp.title),
         ],
-        active_tab: Some("ai_experiences"),
+        active_tab: Some("ai_experiences".into()),
         content: r#"<div id="ai_experiences_show"></div>"#.into(),
         ..Page::default()
     });
@@ -1066,7 +1066,7 @@ async fn handle_html_new(mut req: Req, course_id_raw: String, headers: HeaderMap
             ),
             Crumb::text(crate::i18n::t(l, "crumbs.new_ai_experience", "New AI Experience", &[])),
         ],
-        active_tab: Some("ai_experiences"),
+        active_tab: Some("ai_experiences".into()),
         content: "\n\n<div id=\"ai-experience-edit\"></div>".into(),
         ..Page::default()
     });
@@ -1116,7 +1116,7 @@ async fn handle_html_edit(mut req: Req, course_id_raw: String, id_raw: String, h
             ),
             Crumb::text(exp.title),
         ],
-        active_tab: Some("ai_experiences"),
+        active_tab: Some("ai_experiences".into()),
         content: "\n\n<div id=\"ai-experience-edit\"></div>".into(),
         ..Page::default()
     });

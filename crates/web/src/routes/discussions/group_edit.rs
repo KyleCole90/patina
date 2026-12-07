@@ -510,7 +510,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         css_bundles: vec!["discussions_index", "learning_outcomes", "conditional_release_editor"],
         env,
         crumbs,
-        active_tab: (!active_tab.is_empty()).then_some(active_tab),
+        active_tab: (!active_tab.is_empty()).then_some(active_tab.into()),
         context_in_env: true,
         instui_topnav: true,
         content: String::new(),

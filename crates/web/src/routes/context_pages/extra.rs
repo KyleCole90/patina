@@ -409,7 +409,7 @@ async fn group_roster_user_page(
             ),
             Crumb::link(&short_name, format!("/groups/{gid}/users/{target}")),
         ],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
@@ -823,7 +823,7 @@ async fn course_usage_html(
             Crumb::link(&short_name, format!("/courses/{cid}/users/{uid}")),
             Crumb::text(crate::i18n::t(l, "crumbs.access_report", "Access Report", &[])),
         ],
-        active_tab: Some("people"),
+        active_tab: Some("people".into()),
         ..Page::default()
     });
     page::render(&req, &shell, page).await

@@ -1746,7 +1746,7 @@ async fn quizzes_history_page_inner(
             ),
             Crumb::text(hist_crumb),
         ],
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         context_in_env: true,
         content,
         right_side,

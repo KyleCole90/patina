@@ -104,7 +104,7 @@ async fn lockdown_browser_required_page(
 
     let page = ctx.page(Page {
         crumbs: vec![Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes"))],
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         js_env_from_view: true,
         content,
         ..Page::default()
@@ -298,7 +298,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
     env.insert("quiz_max_combination_count".into(), json!(200));
     let page = ctx.page(Page {
         title: Some(title.clone()),
-        active_tab: Some("quizzes"),
+        active_tab: Some("quizzes".into()),
         css_bundles: vec!["side_tabs_table", "quizzes"],
         js_bundles: vec!["quizzes"],
         crumbs: vec![

@@ -848,7 +848,7 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
         title: Some(a11y_label.clone()),
         crumbs: vec![Crumb::text(a11y_label)],
         instui_topnav: true,
-        active_tab: Some("accessibility"),
+        active_tab: Some("accessibility".into()),
         js_bundles: vec!["accessibility_course_statistics"],
         content: String::new(),
         js_env_from_view: true,

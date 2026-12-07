@@ -600,7 +600,7 @@ pub async fn index_page(mut req: Req) -> Result<Response, Fallback> {
         deferred_js_bundles: vec!["jobs"],
         env,
         crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.jobs", "Jobs", &[]))],
-        active_tab: Some("jobs"),
+        active_tab: Some("jobs".into()),
         js_env_from_view: true,
         content,
         ..Page::default()

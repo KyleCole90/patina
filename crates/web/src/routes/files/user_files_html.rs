@@ -345,7 +345,7 @@ async fn user_files_page(mut req: Req) -> Result<Response, Fallback> {
         css_bundles: vec!["react_files"],
         env,
         body_classes: vec!["full-width", "padless-content"],
-        active_tab: Some("files"),
+        active_tab: Some("files".into()),
         // the user context's crumb (`add_crumb(@context.short_name, user_url)` -> `/about/:id`)
         crumbs: vec![crate::page::Crumb::link(
             shell.user.short_name().to_string(),

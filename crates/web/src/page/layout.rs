@@ -642,7 +642,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
             body.push("pages".into());
         }
-        body.push(page.active_tab.unwrap_or_default().to_string());
+        body.push(page.active_tab.as_deref().unwrap_or_default().to_string());
         if shell.flag(Owner::User, "underline_all_links") {
             body.push("Underline-All-Links__enabled".into());
         }
@@ -674,7 +674,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .tabs
         .iter()
         .flatten()
-        .map(|t| t.localized(locale).map(|t| Tpl::from_safe_string(t.html_in(page.active_tab, locale))))
+        .map(|t| t.localized(locale).map(|t| Tpl::from_safe_string(t.html_in(page.active_tab.as_deref(), locale))))
         .collect::<Result<_, _>>()?;
     let enhanced_rubrics = page.context.as_ref().is_some_and(|c| c.enhanced_rubrics);
     let crumbs: Vec<Tpl> = page
