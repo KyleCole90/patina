@@ -10,7 +10,7 @@ use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 
-use super::{Outcome, Perm, parse_id, unauthorized, yaml_to_json};
+use super::{Outcome, Perm, parse_id, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::routes::ported;
@@ -53,7 +53,7 @@ async fn cancel_action(call: Call, raw_id: String) -> Outcome {
     let results = match progress.results.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => match yaml::decode(raw) {
             Ok(YVal::Nil) => None,
-            Ok(v) => Some(yaml_to_json(&v).map_err(|_| Fallback::AFTER_WRITE)?),
+            Ok(v) => Some(crate::api::raised::yaml_json_utc(&v).map_err(|_| Fallback::AFTER_WRITE)?),
             Err(e) => return Err(Fallback::after_write(e)),
         },
         None => None,
@@ -295,7 +295,7 @@ async fn show_action(call: Call, raw_id: String) -> Outcome {
         match progress.results.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(raw) => match yaml::decode(raw) {
                 Ok(YVal::Nil) => None,
-                Ok(v) => Some(yaml_to_json(&v)?),
+                Ok(v) => Some(crate::api::raised::yaml_json_utc(&v)?),
                 Err(_) => return Err(Fallback("progress results yaml")),
             },
             None => None,
@@ -306,3 +306,4 @@ async fn show_action(call: Call, raw_id: String) -> Outcome {
 
     Ok(call.json(progress.json(results, &call.origin)))
 }
+
