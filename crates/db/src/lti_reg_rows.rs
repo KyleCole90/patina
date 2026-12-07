@@ -471,3 +471,40 @@ pub async fn reset_overlay(db: &mut sqlx::PgConnection, id: i64, clear_data: boo
         .await?;
     Ok(())
 }
+
+/// An `lti_registration_history_entries` row (jsonb columns as text).
+#[derive(Debug, sqlx::FromRow)]
+pub struct HistoryEntryRow {
+    pub id: i64,
+    pub root_account_id: i64,
+    pub lti_registration_id: i64,
+    pub created_by_id: Option<i64>,
+    pub diff: Option<String>,
+    pub update_type: Option<String>,
+    pub comment: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+    pub old_configuration: Option<String>,
+    pub new_configuration: Option<String>,
+    pub old_context_controls: Option<String>,
+    pub new_context_controls: Option<String>,
+}
+
+/// `RegistrationHistoryEntry.for_lti_registration(registration, account)
+/// .where(root_account:).order(created_at: :desc, id: :desc)`, the first
+/// `limit` rows.
+pub async fn history_entries(pool: &PgPool, registration_id: i64, templates: bool, root_account_id: i64, limit: i64) -> Result<Vec<HistoryEntryRow>, sqlx::Error> {
+    let col = if templates { "app_id" } else { "lti_registration_id" };
+    sqlx::query_as(&format!(
+        "SELECT id, root_account_id, lti_registration_id, created_by_id, diff::text AS diff, update_type, comment, created_at, updated_at, \
+         old_configuration::text AS old_configuration, new_configuration::text AS new_configuration, \
+         old_context_controls::text AS old_context_controls, new_context_controls::text AS new_context_controls \
+         FROM public.lti_registration_history_entries WHERE {col} = $1 AND root_account_id = $2 \
+         ORDER BY created_at DESC, id DESC, created_at, id LIMIT $3"
+    ))
+    .bind(registration_id)
+    .bind(root_account_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}

@@ -411,6 +411,13 @@ pub async fn controls_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<ControlRo
     sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
 }
 
+/// `Lti::ContextControl.where(id: ids)`, in the order Postgres returns
+/// them (callers group by first appearance, as Rails does).
+pub async fn controls_by_ids_unordered(pool: &PgPool, ids: &[i64]) -> Result<Vec<ControlRow>, sqlx::Error> {
+    let sql = format!("SELECT {CONTROL_COLS} FROM public.lti_context_controls c WHERE c.id = ANY($1)");
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
 /// `Account.partitioned_sub_account_ids_recursive(ids)`: each account's
 /// active descendants (through active accounts).
 pub async fn sub_account_ids_by_parent(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {

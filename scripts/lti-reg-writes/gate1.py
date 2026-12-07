@@ -57,7 +57,9 @@ def run(cases, rails, rust, setup):
             # setup's own rows (each table's ids start at a multiple of
             # 100000), once named and new rows are renamed
             tb = re.sub(r'"(\w*id)":([1-9]\d{5})\b', r'"\1":SETUP_ROW', tb)
-            res.append((st, ct, cc, text(str(link)), tb))
+            tb = re.sub(r'\[([1-9]\d{5})\]|"([1-9]\d{5})":', lambda m: "[SETUP_ROW]" if m[1] else '"SETUP_ROW":', tb)
+            # bookmark tokens carry a per-side timestamp and id
+            res.append((st, ct, cc, re.sub(r"page=bookmark:[\w-]+", "page=bookmark:TOKEN", text(str(link))), tb))
             writes.append(rename(gate.walk(norm, text), new_ids))
         diffs = d.diff(writes[0], writes[1])
         ok = res[0] == res[1] and not diffs
@@ -176,6 +178,19 @@ ov = [
     ("overlay history after reset", "GET", OVH, None, "admin_tok"),
 ]
 
-sets = {"dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov}
+HIST = REGS + "/{reg}/history"
+hist = [
+    ("bulk for history", "POST", CTL + "/bulk", lambda w: [{"account_id": w["subsub"], "available": False}, {"course_id": w["sub_course"]}], "admin_tok"),
+    ("create for history", "POST", CTL, lambda w: {"course_id": w["sub3_course"], "available": False, "comment": "c"}, "admin_tok"),
+    ("history", "GET", HIST, None, "admin_tok"),
+    ("history per_page 1", "GET", HIST + "?per_page=1", None, "admin_tok"),
+    ("history templates root", "GET", "/api/v1/accounts/{troot}/lti_registrations/{treg}/history", None, "admin_tok"),
+    ("history other root", "GET", "/api/v1/accounts/{troot}/lti_registrations/{reg}/history", None, "admin_tok"),
+    ("history missing", "GET", REGS + "/999999999/history", None, "admin_tok"),
+    ("history teacher", "GET", HIST, None, "teacher_tok"),
+    ("history logged out", "GET", HIST, None, None),
+]
+
+sets = {"dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

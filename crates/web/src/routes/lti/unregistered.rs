@@ -42,7 +42,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(rg::show).put(g::registrations_plain).delete(g::registrations_plain)),
         )
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/bind", ported(post(g::registrations_plain).delete(g::registrations_unbind)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/history", ported(get(g::registrations_history)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/history", ported(get(rg::history)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/overlay_history", ported(get(super::registrations::overlay_history)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/reset", ported(put(super::registrations::reset)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/install_from_template", ported(post(g::registrations_plain)))

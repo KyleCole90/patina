@@ -9,13 +9,15 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::dev_keys_lti;
-use canvas_db::lti_gates_rows::{self as rows, BindingRow, OverlayRow, RegistrationFull, RegistrationParts};
+use canvas_db::lti_gates_rows::{self as rows, BindingRow, ControlRow, DeploymentRow, OverlayRow, RegistrationFull, RegistrationParts};
 use canvas_db::lti_reg_rows::OverlayVersionRow;
 use canvas_db::lti_rows::AccountRow;
 use canvas_policy::ids::{AccountId, UserId};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
+use super::bookmark;
+use super::controls_json;
 use super::deployments::{int_id, param};
 use super::gates::{self, Family};
 use super::{Env, Outcome};
@@ -515,6 +517,134 @@ handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
     let overlay = overlay_for(&e, l.reg.id, acc.id).await.map_err(Fallback::after_write)?;
     let body = registration_json(&e, &l, &acc, &inc, None, overlay.as_ref(), None).await.map_err(Fallback::after_write)?;
     Ok(e.call.json(body))
+});
+
+fn jsonb(s: &Option<String>) -> Result<Value, Fallback> {
+    match s {
+        None => Ok(Value::Null),
+        Some(s) => serde_json::from_str(s).map_err(|_| Fallback("lti history jsonb that isn't JSON")),
+    }
+}
+
+/// `serialize_context_controls`: each deployment with a control in the
+/// snapshot, its snapshot controls' JSON merged with the stored values.
+async fn history_controls(
+    e: &Env<'_>,
+    historical: &Value,
+    groups: &[(DeploymentRow, Vec<ControlRow>)],
+    calc: &HashMap<i64, controls_json::Calc>,
+) -> Result<Value, Fallback> {
+    let Some(hist) = historical.as_object().filter(|h| !h.is_empty()) else {
+        return Ok(json!([]));
+    };
+    let mut out = Vec::new();
+    let mut tpl = controls_json::Templates::new(e);
+    for (d, controls) in groups {
+        let picked: Vec<ControlRow> = controls.iter().filter(|c| hist.contains_key(&c.id.to_string())).cloned().collect();
+        if picked.is_empty() {
+            continue;
+        }
+        let mut dj = controls_json::deployment_json(e, &mut tpl, d, Some((&picked, calc))).await?;
+        if let Some(Value::Array(list)) = dj.get_mut("context_controls") {
+            for c in list.iter_mut() {
+                let id = c["id"].to_string();
+                let Some(Value::Object(attrs)) = hist.get(&id) else {
+                    return Err(Fallback("lti history control snapshot that isn't a hash"));
+                };
+                let Value::Object(m) = c else { unreachable!() };
+                for (k, v) in attrs {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out.push(dj);
+    }
+    Ok(Value::Array(out))
+}
+
+// `history`: the first page, newest first (`SimpleBookmarker` pages after
+// it compare against the descending order: those fall back)
+handler!(history, Some("lti_registrations_history"), |e, acc, p| {
+    let Some(id) = int_id(&e, param(&p, "id"))? else {
+        return e.render(ApiError::NotFound);
+    };
+    let Some(reg) = rows::active_registration_full(e.pool, id).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    if let Some(res) = wrong_account(&e, &reg, &acc) {
+        return Ok(res);
+    }
+    if !matches!(bookmark::page(&e.call.params)?, bookmark::Bookmark::First) {
+        return Err(Fallback("lti registration history past the first page"));
+    }
+    let per_page = bookmark::per_page_for(&e.call.params, api::paginate::PER_PAGE);
+    let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
+    let mut entries = canvas_db::lti_reg_rows::history_entries(e.pool, reg.id, templates, acc.id, per_page + 1).await?;
+    let next = (entries.len() as i64 > per_page).then(|| {
+        entries.truncate(per_page as usize);
+        let last = entries.last().expect("a full page");
+        json!([bookmark::format_time(last.created_at), last.id])
+    });
+    // `preload_context_controls_for_entries`
+    let mut snaps = Vec::with_capacity(entries.len());
+    let mut ids: Vec<i64> = Vec::new();
+    for en in &entries {
+        let (old, new) = (jsonb(&en.old_context_controls)?, jsonb(&en.new_context_controls)?);
+        for v in [&old, &new] {
+            match v {
+                Value::Null => {}
+                Value::Object(m) => {
+                    for k in m.keys() {
+                        ids.push(k.parse().map_err(|_| Fallback("lti history control id that isn't an integer"))?);
+                    }
+                }
+                _ => return Err(Fallback("lti history controls that aren't a hash")),
+            }
+        }
+        snaps.push((old, new));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let controls = if ids.is_empty() { vec![] } else { rows::controls_by_ids_unordered(e.pool, &ids).await? };
+    let mut order: Vec<i64> = Vec::new();
+    let mut by_dep: HashMap<i64, Vec<ControlRow>> = HashMap::new();
+    for c in &controls {
+        if !by_dep.contains_key(&c.deployment_id) {
+            order.push(c.deployment_id);
+        }
+        by_dep.entry(c.deployment_id).or_default().push(c.clone());
+    }
+    let deps: HashMap<i64, DeploymentRow> = rows::deployments_by_ids(e.pool, &order).await?.into_iter().map(|d| (d.id, d)).collect();
+    let mut groups = Vec::with_capacity(order.len());
+    for d in &order {
+        let dep = deps.get(d).cloned().ok_or(Fallback("lti history control without its deployment"))?;
+        groups.push((dep, by_dep.remove(d).unwrap_or_default()));
+    }
+    let calc = controls_json::preload_calculated_attrs(&e, &controls).await?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (en, (old, new)) in entries.iter().zip(&snaps) {
+        let mut m = Map::new();
+        m.insert("id".into(), json!(en.id));
+        m.insert("root_account_id".into(), json!(en.root_account_id));
+        m.insert("lti_registration_id".into(), json!(en.lti_registration_id));
+        m.insert("created_at".into(), t(en.created_at));
+        m.insert("updated_at".into(), t(en.updated_at));
+        m.insert("diff".into(), jsonb(&en.diff)?);
+        m.insert("update_type".into(), json!(en.update_type));
+        m.insert("comment".into(), json!(en.comment));
+        m.insert("old_configuration".into(), jsonb(&en.old_configuration)?);
+        m.insert("new_configuration".into(), jsonb(&en.new_configuration)?);
+        if let Some(by) = by_user(&e, en.created_by_id, acc.id).await? {
+            m.insert("created_by".into(), by);
+        }
+        m.insert("old_controls_by_deployment".into(), history_controls(&e, old, &groups, &calc).await?);
+        m.insert("new_controls_by_deployment".into(), history_controls(&e, new, &groups, &calc).await?);
+        out.push(Value::Object(m));
+    }
+    // `api_v1_lti_registration_history_url`
+    let base = format!("{}/api/v1/accounts/{}/lti_registrations/{}/history", e.call.origin, param(&p, "account_id"), param(&p, "id"));
+    let link = bookmark::link_header(&e.call.params, &base, per_page, None, next.as_ref());
+    Ok(api::with_link(e.call.json(Value::Array(out)), &link))
 });
 
 handler!(show_by_client_id, None, |e, acc, p| {

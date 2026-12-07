@@ -99,7 +99,7 @@ out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA all
   out[side] = { root: root.id, troot: troot.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
                 admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
-                tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id,
+                tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id, ttool: treg.deployments.first&.id,
                 reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id }
 end
 puts JSON.generate(out)
