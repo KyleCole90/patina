@@ -342,10 +342,6 @@ pub async fn render_not_found(
 ) -> Result<Response, Fallback> {
     use axum::http::HeaderValue;
     let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
-    // `send_broken_content!` reads the referer
-    if hv(header::REFERER).is_some() {
-        return Err(Fallback("404 page with a referer"));
-    }
     if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("404 page session state"));
     }
@@ -368,6 +364,10 @@ pub async fn render_not_found(
         let accept = hv(header::ACCEPT).unwrap_or("*/*");
         if !(accept.contains("text/html") || accept.starts_with("*/*")) {
             return Err(Fallback("404 page format"));
+        }
+        // `404_message.html.erb` calls `send_broken_content!`, which reads the referer
+        if hv(header::REFERER).is_some() {
+            return Err(Fallback("404 page with a referer"));
         }
         let loaded;
         let shell = match shell {
