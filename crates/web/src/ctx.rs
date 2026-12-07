@@ -230,6 +230,23 @@ pub(crate) fn request_clock(app: &AppState, headers: &HeaderMap) -> Clock {
     if app.test_mode { TestHeaders::read(headers).clock() } else { Clock::Real }
 }
 
+/// The clock and `env["canvas.domain_root_account"]` a Rack middleware sees,
+/// for handlers that port a middleware: no controller runs, so no login,
+/// session or `Account.site_admin` read.
+pub(crate) async fn middleware_root(app: &AppState, headers: &HeaderMap) -> Result<(Clock, Account), CtxError> {
+    let test = if app.test_mode { TestHeaders::read(headers) } else { TestHeaders::default() };
+    let clock = test.clock();
+    let root = match test.domain_root_account {
+        Some(id) => accounts::find(app.db.default_pool(), id)
+            .await?
+            .ok_or(CtxError::Unsupported("test domain root account missing"))?,
+        None => crate::site_admin::default_at(app, clock.now_naive())
+            .await
+            .map_err(|f| CtxError::Unsupported(f.0))?,
+    };
+    Ok((clock, root))
+}
+
 impl Ctx {
     /// `@current_user`'s id. A web (non-`/api/`) route's login is always the
     /// session's: Rails reads an access token only for `api_request?` (or a
