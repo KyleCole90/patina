@@ -24,8 +24,8 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, iso8601_utc,
-    opt_iso8601_utc, paginate_connection, parse_relay_or_legacy_id, var_id, var_str,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, iso8601,
+    opt_iso8601, paginate_connection, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
 
@@ -540,11 +540,19 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(raw_uid) = var_id(&req.variables, "studentUserId").filter(|s| !s.is_empty()) else {
         return required_variable(req, "studentUserId");
     };
-    let Ok(asgn_id) = parse_relay_or_legacy_id(&raw_aid, "Assignment") else {
-        return Err(Fallback("graphql: invalid assignmentId"));
+    // `SubmissionByAssignmentAndUser`: `find_by(assignment_id:, user_id:)` of
+    // the prepared ids (a prepare's error value finds nothing)
+    let prepared = |raw: &str, ty: &str| super::helpers::prepared_root_id(req, raw, ty, "submission");
+    let asgn_id = match prepared(&raw_aid, "Assignment") {
+        Ok(t) => t.as_deref().and_then(crate::api::find::where_id),
+        Err(out) => return out,
     };
-    let Ok(student_user_id) = parse_relay_or_legacy_id(&raw_uid, "User") else {
-        return Err(Fallback("graphql: invalid studentUserId"));
+    let student_user_id = match prepared(&raw_uid, "User") {
+        Ok(t) => t.as_deref().and_then(crate::api::find::where_id),
+        Err(out) => return out,
+    };
+    let (Some(asgn_id), Some(student_user_id)) = (asgn_id, student_user_id) else {
+        return null_field(req, "submission");
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -959,7 +967,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
                     "collapsed".into(),
                     p.collapsed.map(Value::Bool).unwrap_or(Value::Null),
                 );
-                pm.insert("completedAt".into(), opt_iso8601_utc(p.completed_at));
+                pm.insert("completedAt".into(), opt_iso8601(p.completed_at));
                 pm.insert(
                     "completed".into(),
                     Value::Bool(p.workflow_state == "completed"),
@@ -991,7 +999,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         stats.insert(
             "latestDueAt".into(),
             latest_due
-                .map(|d| Value::String(iso8601_utc(d)))
+                .map(|d| Value::String(iso8601(d)))
                 .unwrap_or(Value::Null),
         );
         stats.insert("missingAssignmentCount".into(), json!(missing_cnt));
@@ -1011,7 +1019,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
                 .unwrap_or(Value::Null),
         );
         n.insert("published".into(), Value::Bool(m.workflow_state == "active"));
-        n.insert("unlockAt".into(), opt_iso8601_utc(m.unlock_at));
+        n.insert("unlockAt".into(), opt_iso8601(m.unlock_at));
         n.insert(
             "requirementCount".into(),
             m.requirement_count

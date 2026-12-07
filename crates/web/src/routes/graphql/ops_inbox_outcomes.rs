@@ -12,7 +12,6 @@ use std::sync::OnceLock;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::PgPool;
 use canvas_db::graphql_inbox_outcomes as gio;
-use canvas_db::graphql_rows as gdb;
 use canvas_db::inbox_store::{
     self, AccountBrief, ConversationParticipantRow, ConversationRow, ConversationScope,
     FilterMode, UserBrief,
@@ -33,7 +32,7 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, opt_iso8601_utc, paginate_connection,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, opt_iso8601, paginate_connection,
     parse_relay_or_legacy_id, var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome};
@@ -2359,27 +2358,6 @@ fn null_field(req: &GqlRequest, field: &str) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"))
-}
-
-async fn ensure_utc_request(req: &GqlRequest) -> Result<(), Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let user_tz = gdb::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?;
-    if !is_utc_tz(user_tz.as_deref()) {
-        return Err(Fallback("graphql: non-UTC user timezone"));
-    }
-    let root_tz = gio::account_default_time_zone(pool, req.call.ctx.domain_root_account.id)
-        .await
-        .map_err(super::raised::db_err)?;
-    if !is_utc_tz(root_tz.as_deref()) {
-        return Err(Fallback("graphql: non-UTC account timezone"));
-    }
-    Ok(())
-}
-
 fn opt_str(s: Option<String>) -> Value {
     match s {
         Some(v) => Value::String(v),
@@ -2836,7 +2814,6 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
         return Err(Fallback("graphql: GetConversationsQuery other user"));
     }
 
-    ensure_utc_request(req).await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     let scope_str = var_str(&req.variables, "scope").unwrap_or("");
@@ -2986,7 +2963,7 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
                     "body".into(),
                     Value::String(m.body.clone().unwrap_or_default()),
                 );
-                mm.insert("createdAt".into(), opt_iso8601_utc(m.created_at));
+                mm.insert("createdAt".into(), opt_iso8601(m.created_at));
                 let author_v = match m.author_id.and_then(|aid| user_map.get(&aid)) {
                     Some(u) => {
                         let mut am = Map::new();
@@ -3134,7 +3111,7 @@ pub(super) async fn build_message_nodes(
             "id".into(),
             Value::String(encode_relay_id("ConversationMessage", m.id)),
         );
-        mm.insert("createdAt".into(), opt_iso8601_utc(m.created_at));
+        mm.insert("createdAt".into(), opt_iso8601(m.created_at));
         mm.insert(
             "body".into(),
             Value::String(m.body.clone().unwrap_or_default()),
@@ -3183,7 +3160,6 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
         Ok(id) => id,
         Err(out) => return out,
     };
-    ensure_utc_request(req).await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(conv) = inbox_store::find_conversation(pool, conv_id)
@@ -3336,7 +3312,6 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
         Ok(id) => id,
         Err(out) => return out,
     };
-    ensure_utc_request(req).await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(conv) = inbox_store::find_conversation(pool, conv_id)

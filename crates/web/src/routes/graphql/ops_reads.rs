@@ -27,8 +27,8 @@ use canvas_policy::ids::AccountId;
 use scc_helpers::{add_typename, opt_f64, opt_str};
 
 use super::doc::doc_hash;
-use super::helpers::{encode_relay_id, parse_relay_or_legacy_id, var_id};
-use super::helpers::{DEFAULT_MAX_PAGE_SIZE, data_response, iso8601_utc, opt_iso8601_utc, paginate_connection, var_str};
+use super::helpers::{ListId, encode_relay_id, parse_relay_or_legacy_id, var_id};
+use super::helpers::{DEFAULT_MAX_PAGE_SIZE, data_response, iso8601, opt_iso8601, paginate_connection, var_str};
 use super::{GqlRequest, Outcome, flag_env};
 use super::variables::required_variable;
 
@@ -132,28 +132,7 @@ fn db_err<E: std::fmt::Debug + 'static>(e: E) -> Fallback {
     super::raised::db_err(e)
 }
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"))
-}
-
 /// `Types::DateTimeType` renders in `Time.zone`; only UTC users are served.
-async fn require_utc(req: &GqlRequest, reason: &'static str) -> Result<(), Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let user_tz = gdb::user_time_zone(pool, req.user_id).await.map_err(db_err)?;
-    if !is_utc_tz(user_tz.as_deref()) {
-        return Err(Fallback(reason));
-    }
-    if user_tz.as_deref().is_none_or(str::is_empty) {
-        let root = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
-            .await
-            .map_err(db_err)?;
-        if !is_utc_tz(root.as_ref().and_then(|a| a.default_time_zone.as_deref())) {
-            return Err(Fallback(reason));
-        }
-    }
-    Ok(())
-}
-
 fn legacy_id(raw: &str) -> Option<i64> {
     (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
         .then(|| raw.parse().ok())
@@ -427,7 +406,6 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     if !canvas_db::graphql_dashboard::user_exists(pool, student_id).await.map_err(db_err)? {
         return Err(Fallback::NOT_FOUND);
     }
-    require_utc(req, "graphql: GetAssignments non-UTC time zone").await?;
 
     // `can_current_user_read_given_user_submissions`: the student or their observer.
     let student_enrs = rdb::user_enrollments(pool, course_id, student_id).await.map_err(db_err)?;
@@ -644,13 +622,13 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
             "allowedAttempts".into(),
             a.allowed_attempts.filter(|n| *n > 0).map(|n| json!(n)).unwrap_or(Value::Null),
         );
-        m.insert("createdAt".into(), Value::String(iso8601_utc(a.created_at)));
+        m.insert("createdAt".into(), Value::String(iso8601(a.created_at)));
         m.insert(
             "htmlUrl".into(),
             Value::String(format!("{origin}/courses/{course_id}/assignments/{}", a.id)),
         );
         m.insert("assignmentGroupId".into(), id_val(a.assignment_group_id));
-        m.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
+        m.insert("dueAt".into(), opt_iso8601(a.due_at));
         m.insert(
             "gradeGroupStudentsIndividually".into(),
             a.grade_group_students_individually.map(Value::Bool).unwrap_or(Value::Null),
@@ -667,7 +645,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         m.insert("gradingStandard".into(), grading_standard);
         m.insert("groupCategoryId".into(), a.group_category_id.map(|n| json!(n)).unwrap_or(Value::Null));
         m.insert("hasSubmittedSubmissions".into(), Value::Bool(has_subs));
-        m.insert("lockAt".into(), opt_iso8601_utc(a.lock_at));
+        m.insert("lockAt".into(), opt_iso8601(a.lock_at));
         m.insert("name".into(), str_val(a.title.as_deref()));
         m.insert(
             "omitFromFinalGrade".into(),
@@ -678,8 +656,8 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         m.insert("position".into(), a.position.map(|n| json!(n)).unwrap_or(Value::Null));
         m.insert("published".into(), Value::Bool(a.workflow_state == "published"));
         m.insert("state".into(), Value::String(a.workflow_state.clone()));
-        m.insert("unlockAt".into(), opt_iso8601_utc(a.unlock_at));
-        m.insert("updatedAt".into(), Value::String(iso8601_utc(a.updated_at)));
+        m.insert("unlockAt".into(), opt_iso8601(a.unlock_at));
+        m.insert("updatedAt".into(), Value::String(iso8601(a.updated_at)));
         let mut ag = Map::new();
         ag.insert("_id".into(), id_val(a.assignment_group_id));
         ag.insert("name".into(), str_val(a.ag_name.as_deref()));
@@ -787,7 +765,7 @@ fn submission_json(
         let mut cm = Map::new();
         cm.insert("_id".into(), Value::String(c.id.to_string()));
         cm.insert("comment".into(), plain_comment(c.comment.as_deref())?);
-        cm.insert("createdAt".into(), Value::String(iso8601_utc(c.created_at)));
+        cm.insert("createdAt".into(), Value::String(iso8601(c.created_at)));
         cm.insert("author".into(), author);
         comment_nodes.push(Value::Object(cm));
     }
@@ -838,7 +816,7 @@ fn submission_json(
     m.insert("hideGradeFromStudent".into(), Value::Bool(hidden));
     m.insert("readState".into(), Value::String(read_state.into()));
     m.insert("late".into(), Value::Bool(late(s)));
-    m.insert("updatedAt".into(), Value::String(iso8601_utc(s.updated_at)));
+    m.insert("updatedAt".into(), Value::String(iso8601(s.updated_at)));
     m.insert("excused".into(), Value::Bool(excused(s)));
     m.insert("studentEnteredScore".into(), f64_val(s.student_entered_score));
     m.insert("state".into(), Value::String(s.workflow_state.clone()));
@@ -846,7 +824,7 @@ fn submission_json(
     m.insert("commentsConnection".into(), nodes(comment_nodes));
     m.insert("rubricAssessmentsConnection".into(), nodes(vec![]));
     m.insert("ltiAssetReportsConnection".into(), lti_reports);
-    m.insert("submittedAt".into(), opt_iso8601_utc(s.submitted_at));
+    m.insert("submittedAt".into(), opt_iso8601(s.submitted_at));
     Ok(Value::Object(m))
 }
 
@@ -859,25 +837,22 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     if ids.len() > 100 {
         return Err(Fallback("graphql: GetProgressOverview more than 100 ids"));
     }
-    // `relay_or_legacy_ids_prepare_func`, then `Course.where(id: ids)`.
-    // Probed on Rails 12-04 (slot 3): `/\A\d+\Z/` ids are legacy (`012`
-    // and `12\n` are 12); an id that isn't base64 (` 12`, `0~12`, `-12`)
-    // is `Invalid input` on `courses`; any other relay id goes to Rails
-    // (one of another type is a `NoMethodError` 500).
+    // `relay_or_legacy_ids_prepare_func`, then `Course.where(id: ids)`. The
+    // prepare stops at the first id that isn't base64 (`Invalid input` on
+    // `courses`) or is a relay id of another type (the list's `each` 500).
     let mut course_ids = Vec::new();
     for v in ids {
         let raw = &super::helpers::id_text(v);
-        let legacy = raw.strip_suffix('\n').unwrap_or(raw);
-        if legacy.is_empty() || !legacy.bytes().all(|b| b.is_ascii_digit()) {
-            if super::helpers::relay_id_invalid_input(raw) {
+        let id = match super::helpers::list_id(raw, "Course")? {
+            ListId::Id(id) => id,
+            ListId::WrongType => return Err(super::helpers::prepared_list_error()),
+            ListId::InvalidInput => {
                 return super::helpers::field_invalid_input(&req.raw_query, "courses", raw)
                     .map(|b| req.call.json(b))
                     .ok_or(Fallback("graphql: GetProgressOverview id argument position"));
             }
-            return Err(Fallback("graphql: GetProgressOverview relay course id"));
-        }
-        let Some(id) = crate::api::find::where_id(raw) else { continue };
-        if !course_ids.contains(&id) {
+        };
+        if id != crate::api::find::NO_ROW && !course_ids.contains(&id) {
             course_ids.push(id);
         }
     }
@@ -900,7 +875,6 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
         data.insert("courses".into(), Value::Array(vec![]));
         return Ok(req.call.json(data_response(data)));
     }
-    require_utc(req, "graphql: GetProgressOverview non-UTC time zone").await?;
     // `sort_by! { Canvas::ICU.collation_key(course.nickname_for(user)) }`.
     // With distinct keys the order doesn't depend on the unordered
     // `Course.where(id:)` read; equal names go to Rails.
@@ -1381,7 +1355,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
                 em.insert(
                     "last_activity_at".into(),
                     if can_see_activity {
-                        opt_iso8601_utc(e.last_activity_at)
+                        opt_iso8601(e.last_activity_at)
                     } else {
                         Value::Null
                     },
@@ -1591,7 +1565,6 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     if enrs.is_empty() || enrs.iter().any(|(t, ws, _)| t != "StudentEnrollment" || ws != "active") {
         return Err(Fallback("graphql: GetStudentAssignment enrollment state"));
     }
-    require_utc(req, "graphql: GetStudentAssignment non-UTC time zone").await?;
     if rdb::course_has_differentiation(pool, course_id).await.map_err(db_err)? {
         return Err(Fallback("graphql: GetStudentAssignment differentiated content"));
     }
@@ -1721,7 +1694,7 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         .map_err(db_err)?
         .unwrap_or_else(|| "immediate".into());
 
-    let assignment = obj(
+    let mut assignment = obj(
         vec![
             ("_id", Value::String(a.id.to_string())),
             ("allowedAttempts", a.allowed_attempts.filter(|n| *n > 0).map(|n| json!(n)).unwrap_or(Value::Null)),
@@ -1730,13 +1703,13 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
                 Some(_) | None => obj(vec![("name", str_val(a.ag_name.as_deref()))], "AssignmentGroup"),
             }),
             ("description", description),
-            ("dueAt", opt_iso8601_utc(a.due_at)),
+            ("dueAt", opt_iso8601(a.due_at)),
             ("expectsSubmission", Value::Bool(expects_submission)),
             ("gradingType", a.grading_type.as_deref().filter(|g| ALLOWED_GRADING_TYPES.contains(g)).map(|g| Value::String(g.into())).unwrap_or(Value::Null)),
             ("gradeGroupStudentsIndividually", a.grade_group_students_individually.map(Value::Bool).unwrap_or(Value::Null)),
             ("groupCategoryId", Value::Null),
             ("groupSet", Value::Null),
-            ("lockAt", opt_iso8601_utc(a.lock_at)),
+            ("lockAt", opt_iso8601(a.lock_at)),
             ("lockInfo", obj(vec![("isLocked", Value::Bool(lock.is_some()))], "LockInfo")),
             ("modules", Value::Array(modules)),
             ("name", str_val(a.title.as_deref())),
@@ -1744,13 +1717,16 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
             ("originalityReportVisibility", Value::String(originality)),
             ("pointsPossible", f64_val(a.points_possible)),
             ("submissionTypes", Value::Array(submission_types)),
-            ("unlockAt", opt_iso8601_utc(a.unlock_at)),
+            ("unlockAt", opt_iso8601(a.unlock_at)),
             ("rubricSelfAssessmentEnabled", a.rubric_self_assessment_enabled.map(Value::Bool).unwrap_or(Value::Null)),
-            ("rubric", rubric),
-            ("rubricAssociation", rubric_assoc),
         ],
         "Assignment",
     );
+    // `...StudentAssignment` ends with `__typename`, so it comes before the rubric fields
+    if let Value::Object(m) = &mut assignment {
+        m.insert("rubric".into(), rubric);
+        m.insert("rubricAssociation".into(), rubric_assoc);
+    }
     if a.ag_name.is_none() {
         return Err(Fallback("graphql: GetStudentAssignment missing assignment group"));
     }
@@ -2025,12 +2001,14 @@ async fn student_submission_json(
             ("submissionDraft", Value::Null), // owner drafts fall back; others see nil
             ("submissionStatus", Value::String(submission_status.into())),
             ("submissionType", str_val(s.submission_type.as_deref())),
-            ("submittedAt", opt_iso8601_utc(s.submitted_at)),
+            ("submittedAt", opt_iso8601(s.submitted_at)),
             ("turnitinData", Value::Null),
             ("feedbackForCurrentAttempt", Value::Bool(feedback)),
             ("unreadCommentCount", json!(unread_comment_count)),
             ("url", str_val(s.url.as_deref())),
             ("assignedAssessments", Value::Array(assessed)),
+            // `...SubmissionInterface` ends with `__typename`; `obj` keeps its place
+            ("__typename", Value::String("Submission".into())),
             ("_id", Value::String(s.id.to_string())),
             ("id", Value::String(encode_relay_id("Submission", s.id))),
             ("autoGradeResultPresent", Value::Bool(s.auto_grade_result_present)),
@@ -2579,7 +2557,6 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
             }
         }
     }
-    require_utc(req, "graphql: ViewableSubmissions non-UTC time zone").await?;
     if rdb::user_has_course_nicknames(pool, me).await.map_err(db_err)? {
         return Err(Fallback("graphql: ViewableSubmissions course nicknames"));
     }
@@ -2939,7 +2916,7 @@ async fn inbox_comment_nodes(
                     ("_id", Value::String(c.id.to_string())),
                     ("id", Value::String(encode_relay_id("SubmissionComment", c.id))),
                     ("submissionId", Value::String(s.id.to_string())),
-                    ("createdAt", Value::String(iso8601_utc(c.created_at))),
+                    ("createdAt", Value::String(iso8601(c.created_at))),
                     ("attempt", json!(c.attempt.unwrap_or(0))),
                     ("canReply", Value::Bool(can_reply)),
                     ("author", author),
@@ -2987,7 +2964,6 @@ pub(super) async fn inbox_comment_node(req: &GqlRequest, sid: i64, cid: Option<i
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: CreateInboxSubmissionComment submission"))?;
-    require_utc(req, "graphql: CreateInboxSubmissionComment non-UTC time zone").await?;
     if rdb::user_has_course_nicknames(pool, req.user_id).await.map_err(db_err)? {
         return Err(Fallback("graphql: CreateInboxSubmissionComment course nicknames"));
     }
@@ -3031,7 +3007,6 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    require_utc(req, "graphql: GetInboxSubmissionComments non-UTC time zone").await?;
     if rdb::user_has_course_nicknames(pool, req.user_id).await.map_err(db_err)? {
         return Err(Fallback("graphql: GetInboxSubmissionComments course nicknames"));
     }
