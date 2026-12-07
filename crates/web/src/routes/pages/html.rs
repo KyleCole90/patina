@@ -244,10 +244,47 @@ pub(crate) async fn course_front_page(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| front_page_inner(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| front_page_inner(req, course, headers)).await
 }
 
-async fn front_page_inner(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
+/// `front_page`'s `authorized_action(@context.wiki, ...)` refusal with no
+/// front page: the course's 401 page under the pages tab, carrying what
+/// `set_js_rights` and `set_js_wiki_data` set (`@page` is nil).
+async fn front_page_unauthorized(
+    mut req: Req,
+    cid: i64,
+    course: db::CourseRow,
+    wiki: &db::WikiRow,
+    headers: header::HeaderMap,
+) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let fenv = flag_env(&req, &shell);
+    let me = UserId(shell.user.id);
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[]).await?;
+    let now = req.ctx.clock.now_naive();
+    let (wiki_rights, _, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
+    let mut env = Map::new();
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: None,
+        },
+    );
+    let opts = crate::routes::discussions::pages::CourseUnauthOpts { env, active_tab: Some("pages"), ..Default::default() };
+    crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await
+}
+
+async fn front_page_inner(mut req: Req, raw_course: String, headers: header::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
@@ -285,13 +322,23 @@ async fn front_page_inner(mut req: Req, raw_course: String) -> Result<Response, 
             })
             .await?;
         if !can_read {
-            return Err(Fallback("front_page not authorized"));
+            if wiki.get_front_page_url().is_some() {
+                // `@page` is a temp record, whose `PAGE_RIGHTS` the 401 page carries
+                return Err(Fallback("front_page not authorized"));
+            }
+            if req.ctx.login.is_none() {
+                // the login redirect keeps the action's `cache_buster`
+                let at = crate::page::error_pages::ErrorAt { login_no_store: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, Some("pages")) };
+                return Err(Fallback::unauthorized_at(at));
+            }
+            return front_page_unauthorized(req, cid, course, &wiki, headers).await;
         }
         if !super::is_pages_tab_enabled(&PageContext::Course(course.clone()), rad)? {
             return Err(Fallback("pages tab disabled"));
         }
         let loc = format!("{}/courses/{}/pages", req.base_url(), course.id);
-        return Ok(crate::redirect::found(&loc));
+        let xhr = crate::page::error_pages::is_xhr(&headers);
+        return Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&loc)));
     };
 
     // Front page exists: render wiki_pages/show HTML
