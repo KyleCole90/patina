@@ -118,7 +118,7 @@ impl Table {
             }
         } else if let Some(list) = self.singles.get(&c) {
             out.extend_from_slice(list);
-        } else if let Some(&(start, n, step, p)) =
+        } else if let Some(&(start, _, step, p)) =
             self.runs.partition_point(|r| r.0 <= c).checked_sub(1).map(|k| &self.runs[k]).filter(|r| c < r.0 + r.1)
         {
             out.push((inc3(p, self.compressible(p >> 24), step * (c - start)), COMMON));
