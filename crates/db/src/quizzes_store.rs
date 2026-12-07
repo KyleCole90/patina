@@ -207,11 +207,14 @@ pub async fn insert_quiz_version(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at) \
          VALUES ($1, 'Quizzes::Quiz', \
                  COALESCE((SELECT MAX(number) FROM public.versions \
                            WHERE versionable_id = $1 AND versionable_type = 'Quizzes::Quiz'), 0) + 1, \
                  $2, $3)",
+        table = crate::assignment_versions::versions_table(quiz_id),
+    ),
     )
     .bind(quiz_id)
     .bind(yaml_body)
@@ -3313,9 +3316,37 @@ pub async fn insert_quiz_question(
 /// `update_assignment` (the unpublished question count, the assignment's
 /// points), and versions the quiz as loaded (`before`), so
 /// `mark_quiz_edited`'s `update_all` isn't in the version.
+/// Whether building a quiz's assignment has to carry over state Rust doesn't
+/// port: the quiz's overrides (`link_assignment_overrides`) or module items.
+pub async fn quiz_assignment_build_blockers(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.assignment_overrides \
+                         WHERE quiz_id = $1 AND workflow_state = 'active') \
+             OR EXISTS (SELECT 1 FROM public.content_tags \
+                         WHERE content_type = 'Quizzes::Quiz' AND content_id = $1 \
+                           AND workflow_state <> 'deleted')",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Links a newly built assignment to its quiz, before `did_edit`'s save.
+pub async fn set_quiz_assignment(pool: &PgPool, quiz_id: i64, assignment_id: i64, assignment_group_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quizzes SET assignment_id = $2, assignment_group_id = $3 WHERE id = $1")
+        .bind(quiz_id)
+        .bind(assignment_id)
+        .bind(assignment_group_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `built`: the assignment and group `build_assignment` gave this save.
 pub async fn mark_quiz_did_edit(
     pool: &PgPool,
     before: &crate::assignment_versions::RowAttrs,
+    built: Option<(i64, i64)>,
     points_possible: Option<f64>,
     unpublished_question_count: i32,
     now: NaiveDateTime,
@@ -3338,10 +3369,11 @@ pub async fn mark_quiz_did_edit(
         return Ok(());
     }
     crate::quiz_versions::set_last_assignment_id(pool, before).await?;
-    let assignment_id = match before.get("assignment_id") {
+    let last_assignment_id = match before.get("assignment_id") {
         Some(Y::Int(a)) => Some(*a),
         _ => None,
     };
+    let assignment_id = built.map(|(a, _)| a).or(last_assignment_id);
     if let Some(aid) = assignment_id {
         sqlx::query("UPDATE public.assignments SET points_possible = $2, updated_at = $3 WHERE id = $1")
             .bind(aid)
@@ -3355,7 +3387,11 @@ pub async fn mark_quiz_did_edit(
     saved.set("updated_at", crate::assignment_versions::yaml_time(now));
     saved.set("points_possible", points_possible.map_or(Y::Nil, Y::Float));
     saved.set("unpublished_question_count", Y::Int(unpublished_question_count.into()));
-    if let Some(aid) = assignment_id {
+    if let Some((aid, group_id)) = built {
+        saved.set("assignment_id", Y::Int(aid));
+        saved.set("assignment_group_id", Y::Int(group_id));
+    }
+    if let Some(aid) = last_assignment_id {
         saved.set("last_assignment_id", Y::Int(aid));
     }
     insert_quiz_version(pool, quiz_id, &saved.version_yaml(&[]), now).await?;
@@ -3860,8 +3896,11 @@ pub async fn insert_assessment_question_version(
     .unwrap_or(0)
         + 1;
     sqlx::query(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at) \
          VALUES ($1, 'AssessmentQuestion', $2, $3, $4)",
+        table = crate::assignment_versions::versions_table(aq_id),
+    ),
     )
     .bind(aq_id)
     .bind(next_num)
@@ -4461,8 +4500,11 @@ pub async fn insert_quiz_submission_version(
     .unwrap_or(0)
         + 1;
     sqlx::query(
-        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+        &format!(
+        "INSERT INTO public.{table} (versionable_id, versionable_type, number, yaml, created_at) \
          VALUES ($1, 'Quizzes::QuizSubmission', $2, $3, $4)",
+        table = crate::assignment_versions::versions_table(qs_id),
+    ),
     )
     .bind(qs_id)
     .bind(next_num)

@@ -39,6 +39,78 @@ use crate::api::{self, ApiError, Call, Fallback, Param};
 const MAX_COMMENT_BYTES: usize = 5 * 1024;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 
+/// `did_edit`'s save of a `created` quiz. A graded quiz with no assignment yet
+/// (an API create without a `quiz_type` leaves one) gets `build_assignment`
+/// on that save; [`FirstEdit::plan`] runs before any write.
+struct FirstEdit {
+    build: Option<crate::routes::assignments::NewAssignmentSave>,
+}
+
+impl FirstEdit {
+    async fn plan(call: &Call, course_id: i64, quiz: &qdb::QuizRow) -> Result<Self, Fallback> {
+        if quiz.workflow_state != "created" || quiz.assignment_id.is_some() || !quiz.is_graded() {
+            return Ok(Self { build: None });
+        }
+        let pool = call.ctx.app.db.default_pool();
+        if qdb::quiz_assignment_build_blockers(pool, quiz.id).await? {
+            return Err(Fallback("quiz build_assignment with overrides or module items"));
+        }
+        let slm = crate::routes::assignments::NewAssignmentSave::plan(
+            call,
+            course_id,
+            "quiz build_assignment test_mode sync SLM edge case",
+        )
+        .await?;
+        Ok(Self { build: Some(slm) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn did_edit(
+        &self,
+        call: &Call,
+        course_id: i64,
+        root_account_id: i64,
+        quiz: &qdb::QuizRow,
+        before: &canvas_db::assignment_versions::RowAttrs,
+        points: Option<f64>,
+        count: i32,
+        me: Option<i64>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), Fallback> {
+        let pool = call.ctx.app.db.default_pool();
+        let Some(slm) = &self.build else {
+            qdb::mark_quiz_did_edit(pool, before, None, points, count, now).await?;
+            return Ok(());
+        };
+        let group_id = match quiz.assignment_group_id {
+            Some(id) => id,
+            None => qdb::ensure_default_assignment_group_id(pool, course_id, root_account_id).await?,
+        };
+        // `build_assignment` saves title, due date, group and workflow; the
+        // quiz's `update_assignment` then syncs the rest, points included
+        let aid = qdb::insert_quiz_linked_assignment(
+            pool,
+            course_id,
+            root_account_id,
+            group_id,
+            quiz.title.as_deref().unwrap_or_default(),
+            quiz.description.as_deref(),
+            quiz.due_at,
+            quiz.lock_at,
+            quiz.unlock_at,
+            None,
+            "unpublished",
+            quiz.only_visible_to_overrides,
+            None,
+            now,
+        )
+        .await?;
+        qdb::set_quiz_assignment(pool, quiz.id, aid, group_id).await?;
+        qdb::mark_quiz_did_edit(pool, before, Some((aid, group_id)), points, count, now).await?;
+        slm.after_create(call, course_id, root_account_id, aid, me, "rust:quizzes/quiz_questions#create", now).await
+    }
+}
+
 // ============================================================================
 // Route entrypoints
 // ============================================================================
@@ -1165,6 +1237,7 @@ async fn add_existing_questions_action(
         site_admin_feature_enabled(call, "ams_add_question_bank_to_quiz_question").await?;
     let now = call.ctx.clock.now_naive();
     let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+    let first_edit = FirstEdit::plan(&call, course.id, &quiz).await?;
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
     let mut pos = match quiz_group_id {
         Some(gid) => qdb::max_question_position_in_group(pool, gid).await?,
@@ -1221,7 +1294,7 @@ async fn add_existing_questions_action(
         if quiz.workflow_state == "created" {
             let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await.map_err(Fallback::after_write)?;
             let points = if quiz.is_survey() { quiz.points_possible } else { points };
-            qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
+            first_edit.did_edit(&call, course.id, course.root_account_id, &quiz, &quiz_before, points, count, Some(me), now).await?;
         }
     }
     Ok(call.json(Value::Array(out)))
@@ -1307,6 +1380,7 @@ async fn questions_create_action(
     let qdata = build_question_data(&incoming, None, None, true, true)?;
     let now = call.ctx.clock.now_naive();
     let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+    let first_edit = FirstEdit::plan(&call, course.id, &quiz).await?;
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
 
     // `translate_links` (after the new assessment question saves) copies each
@@ -1383,7 +1457,7 @@ async fn questions_create_action(
         if quiz.workflow_state == "created" {
             let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
             let points = if quiz.is_survey() { quiz.points_possible } else { points };
-            qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
+            first_edit.did_edit(&call, course.id, course.root_account_id, &quiz, &quiz_before, points, count, me, now).await?;
         }
         let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
         let unsaved = qdb::QuizQuestionRow {
@@ -1504,7 +1578,7 @@ async fn questions_create_action(
     if quiz.workflow_state == "created" {
         let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await.map_err(Fallback::after_write)?;
         let points = if quiz.is_survey() { quiz.points_possible } else { points };
-        qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
+        first_edit.did_edit(&call, course.id, course.root_account_id, &quiz, &quiz_before, points, count, me, now).await?;
     }
 
     render_created_or_updated_question(
@@ -1648,6 +1722,7 @@ async fn questions_update_action(
     };
     let now = call.ctx.clock.now_naive();
     let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+    let first_edit = FirstEdit::plan(&call, course.id, &quiz).await?;
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
     let is_text_only = qdata.get("question_type").and_then(Value::as_str)
         == Some("text_only_question");
@@ -1781,7 +1856,7 @@ async fn questions_update_action(
     if quiz.workflow_state == "created" {
         let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await.map_err(Fallback::after_write)?;
         let points = if quiz.is_survey() { quiz.points_possible } else { points };
-        qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
+        first_edit.did_edit(&call, course.id, course.root_account_id, &quiz, &quiz_before, points, count, me, now).await?;
     }
 
     let aq_qdata_for_json = if let Some(ref aq) = aq_row {

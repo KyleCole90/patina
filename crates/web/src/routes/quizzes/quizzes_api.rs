@@ -802,6 +802,11 @@ async fn create_action(
     // `set_defaults`: an explicitly graded quiz's assignment is built first, so
     // `current_points_possible` is that assignment's (nil) points
     let points_possible = if explicit_graded && quiz_type == "assignment" { None } else { points_possible };
+    let asg_save = if should_build_assignment {
+        Some(crate::routes::assignments::NewAssignmentSave::plan(&call, course.id, "quizzes#create test_mode sync SLM edge case").await?)
+    } else {
+        None
+    };
     let created_asg_id = if should_build_assignment {
         let ag_id = match assignment_group_id {
             Some(id) => id,
@@ -947,6 +952,9 @@ async fn create_action(
         }
     }
 
+    if let (Some(save), Some(aid)) = (&asg_save, created_asg_id) {
+        save.after_create(&call, course.id, course.root_account_id, aid, me, "rust:quizzes/quizzes_api#create", now).await?;
+    }
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
