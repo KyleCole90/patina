@@ -340,15 +340,6 @@ pub(super) fn is_utc_tz(tz: Option<&str>) -> bool {
     }
 }
 
-fn description_needs_user_content_rewrite(desc: Option<&str>) -> bool {
-    let Some(d) = desc else { return false };
-    d.contains("/files/")
-        || d.contains("$CANVAS_")
-        || d.contains("instructure_file_link")
-        || d.contains("media_comment")
-        || d.contains("equation_image")
-}
-
 /// Build `CoursePerms` from `CourseShell`.
 pub async fn course_perms_from_shell(
     pool: &canvas_db::PgPool,
@@ -735,10 +726,32 @@ pub(super) async fn quizzes_show_inner(
         }
     }
 
-    // Description rewriting check.
-    if description_needs_user_content_rewrite(quiz.description.as_deref()) {
-        return Err(Fallback("quizzes#show description user_content rewrite"));
-    }
+    // The description as the page shows it (`user_content(@quiz.description,
+    // location:)`) and as `quiz_json` serializes it, before any write.
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
+    let description_html = match quiz.description.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let location = match &submission {
+                Some(sub) => format!("quiz_submission_{}", sub.id),
+                None => format!("quiz_{}", quiz.id),
+            };
+            let c = crate::user_content::Content {
+                ctx_type: "Course",
+                ctx_id: course_id,
+                media_ctx: None,
+                location: Some(&location),
+                viewer: Some(me),
+                is_public: cp.course_is_public,
+            };
+            Some(crate::user_content::rewrite_html(&ureq, d, &c).await?)
+        }
+        None => None,
+    };
+    let api_description = super::common::api_description(&ureq, &quiz, course_id, Some(me), cp.course_is_public).await?;
 
     // Non-UTC course time zone when formatting dates in HTML -> fallback so tooltips match Rails.
     let has_any_date = quiz.due_at.is_some()
@@ -1106,6 +1119,9 @@ pub(super) async fn quizzes_show_inner(
         json!(can_manage_tags),
     );
     let mut quiz_json_val = quiz_json_val;
+    if let Some(desc) = api_description {
+        super::common::set_api_description(&mut quiz_json_val, desc);
+    }
     // `@quiz.overridden_for(@current_user)`: an admin gets the dates of every
     // override they can see, not the quiz's own dates.
     if (cp.user_has_been_admin || (!cp.user_has_been_student && !cp.user_is_observer))
@@ -1446,6 +1462,7 @@ pub(super) async fn quizzes_show_inner(
         excused,
         locked,
         lock_info: lock_info.as_ref(),
+        description_html: description_html.as_deref(),
         me,
         now,
         csrf: &csrf,
@@ -1649,6 +1666,8 @@ struct ShowContentArgs<'a> {
     excused: bool,
     locked: bool,
     lock_info: Option<&'a LockInfo>,
+    /// `user_content(@quiz.description, location:)`, when the description isn't empty.
+    description_html: Option<&'a str>,
     me: i64,
     now: NaiveDateTime,
     csrf: &'a str,
@@ -2119,13 +2138,11 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
 
 fn render_teacher_details(out: &mut String, a: &ShowContentArgs<'_>) {
     let q = a.quiz;
-    if let Some(desc) = q.description.as_deref() {
-        if !desc.is_empty() {
-            let _ = write!(
-                out,
-                "<div class=\"description user_content teacher-version\">{desc}</div>\n"
-            );
-        }
+    if let Some(desc) = a.description_html {
+        let _ = write!(
+            out,
+            "<div class=\"description user_content teacher-version\">{desc}</div>\n"
+        );
     }
 
     out.push_str("<form class=\"form-horizontal bootstrap-form display-only\" style=\"margin-top:18px;\">\n<fieldset>\n");
@@ -2450,13 +2467,12 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
     // Instructions
     let show_instructions = !a.locked || a.lock_info.and_then(|l| l.lock_at).is_some();
     if show_instructions {
-        if let Some(desc) = q.description.as_deref() {
-            if !desc.trim().is_empty() {
-                let _ = write!(
-                    out,
-                    "<h2>Instructions</h2>\n<div class=\"description user_content\" role=\"region\" aria-label=\"Quiz Instructions\">\n{desc}\n</div>\n"
-                );
-            }
+        // `@quiz.description.present?`
+        if let Some(desc) = a.description_html.filter(|_| q.description.as_deref().is_some_and(|d| !d.trim().is_empty())) {
+            let _ = write!(
+                out,
+                "<h2>Instructions</h2>\n<div class=\"description user_content\" role=\"region\" aria-label=\"Quiz Instructions\">\n{desc}\n</div>\n"
+            );
         }
     }
 }

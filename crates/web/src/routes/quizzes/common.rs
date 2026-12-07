@@ -1144,9 +1144,6 @@ pub struct QuizJsonOpts {
     pub module_lock: Option<Option<LockInfo>>,
     /// Module overrides reach the quiz: the date lists the caller built.
     pub module_dates: Option<std::sync::Arc<ModuleDates>>,
-    /// `serialize_quiz_json` runs the description through `api_user_content`
-    /// afterwards, so file links needn't go to Rails.
-    pub description_rewritten: bool,
 }
 
 impl Default for QuizJsonOpts {
@@ -1159,7 +1156,6 @@ impl Default for QuizJsonOpts {
             skip_description: false,
             module_lock: None,
             module_dates: None,
-            description_rewritten: false,
             skip_permissions: false,
         }
     }
@@ -1209,8 +1205,6 @@ pub async fn serialize_quiz_json(
         }
         _ => opts,
     };
-    let rewritten = QuizJsonOpts { description_rewritten: true, ..opts.clone() };
-    let opts = &rewritten;
     let mut v = serialize_quiz_json_parts(
         origin,
         me,
@@ -1233,20 +1227,42 @@ pub async fn serialize_quiz_json(
         opts,
     )
     .await?;
-    // `description_formatter`: `api_user_content(description, context, user)`
-    if let Some(Value::String(desc)) = v.get_mut("description").filter(|d| d.as_str().is_some_and(|s| s.contains('<'))) {
-        let c = crate::user_content::Content {
-            ctx_type: "Course",
-            ctx_id: course.id,
-            media_ctx: None,
-            location: None,
-            viewer: me,
-            is_public: cp.course_is_public,
-        };
-        let rendered = crate::user_content::rewrite(call, desc.as_str(), &c).await?;
-        *desc = rendered;
+    if let Some(desc) = api_description(&crate::user_content::Req::from(call), quiz, course.id, me, cp.course_is_public).await? {
+        set_api_description(&mut v, desc);
     }
     Ok(v)
+}
+
+/// `QuizSerializer#description`'s `api_user_content(description, context, user)`,
+/// for a caller to run before its first write. The serializer writes the
+/// stored HTML, so every caller puts this in with [`set_api_description`].
+pub async fn api_description(
+    req: &crate::user_content::Req<'_>,
+    quiz: &QuizRow,
+    course_id: i64,
+    me: Option<i64>,
+    course_is_public: bool,
+) -> Result<Option<String>, Fallback> {
+    let Some(desc) = quiz.description.as_deref() else {
+        return Ok(None);
+    };
+    let c = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: None,
+        location: None,
+        viewer: me,
+        is_public: course_is_public,
+    };
+    Ok(Some(crate::user_content::rewrite_in(req, desc, &c).await?))
+}
+
+/// Puts [`api_description`]'s HTML into serialized quiz JSON, unless the
+/// serializer hid the description (a locked quiz shows a student "").
+pub fn set_api_description(v: &mut Value, rendered: String) {
+    if let Some(Value::String(desc)) = v.get_mut("description").filter(|d| d.as_str().is_some_and(|s| !s.is_empty())) {
+        *desc = rendered;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1272,16 +1288,6 @@ pub async fn serialize_quiz_json_parts(
     opts: &QuizJsonOpts,
 ) -> Result<Value, Fallback> {
 
-    // Description rewriting: if description contains Canvas user-content URLs that
-    // need verifiers (`api_user_content`), fall back to Rails.
-    if !opts.skip_description {
-        if let Some(desc) = &quiz.description {
-            let file_link = desc.contains("/files/") || desc.contains("instructure_file_link");
-            if (file_link && !opts.description_rewritten) || desc.contains("$CANVAS_") {
-                return Err(Fallback("quiz description user_content rewrite"));
-            }
-        }
-    }
 
     let md = opts.module_dates.as_deref();
     let visible_to_everyone = md.map_or(!quiz.only_visible_to_overrides, |m| m.visible_to_everyone);

@@ -135,16 +135,20 @@ pub async fn quizzes_take_post(
     .await
 }
 
-fn text_needs_user_content_rewrite(s: Option<&str>) -> bool {
-    let Some(t) = s else {
-        return false;
-    };
-    t.contains("/files/")
-        || t.contains("$CANVAS_")
-        || t.contains("equation_image")
-        || t.contains("<iframe")
-        || t.contains("<script")
-        || t.contains("math_equation_latex")
+/// `user_content(value, location:)` on a question or answer HTML field the
+/// page shows, when it is `present?`.
+async fn rewrite_field(
+    ureq: &crate::user_content::Req<'_>,
+    c: &crate::user_content::Content<'_>,
+    v: &mut Value,
+    key: &str,
+) -> Result<(), Fallback> {
+    if let Some(Value::String(s)) = v.get_mut(key) {
+        if !s.trim().is_empty() {
+            *s = crate::user_content::rewrite_html(ureq, s, c).await?;
+        }
+    }
+    Ok(())
 }
 
 fn is_utc_tz(tz: Option<&str>) -> bool {
@@ -925,12 +929,28 @@ async fn quizzes_take_get_inner(
         return Err(Fallback("quizzes#take non-utc timezone"));
     }
 
-    if text_needs_user_content_rewrite(quiz.description.as_deref()) {
-        return Err(Fallback("quizzes#take description user_content"));
-    }
+    // `user_content(..., location: "quiz_submission_#{@submission.id}")`
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
+    let location = format!("quiz_submission_{}", sub.id);
+    let uc = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: None,
+        location: Some(&location),
+        viewer: Some(me),
+        is_public: course_is_public,
+    };
+    let description_html = match quiz.description.as_deref() {
+        Some(d) => crate::user_content::rewrite_html(&ureq, d, &uc).await?,
+        None => String::new(),
+    };
 
     // Decode `submission.quiz_data` and `submission.submission_data`
-    let all_questions: Vec<Value> = match decode_yaml_json(sub.quiz_data.as_deref())? {
+    let mut all_questions: Vec<Value> = match decode_yaml_json(sub.quiz_data.as_deref())? {
         Some(Value::Array(arr)) => arr.into_iter().filter(|v| !v.is_null()).collect(),
         _ => Vec::new(),
     };
@@ -979,7 +999,7 @@ async fn quizzes_take_get_inner(
 
     // Check if any current question uses a complex type we leave to Rails
     for &idx in &current_indices {
-        let q = &all_questions[idx];
+        let q = &mut all_questions[idx];
         let qtype = q.get("question_type").and_then(Value::as_str).unwrap_or("");
         if matches!(
             qtype,
@@ -990,16 +1010,11 @@ async fn quizzes_take_get_inner(
         ) {
             return Err(Fallback("quizzes#take complex question type"));
         }
-        if text_needs_user_content_rewrite(q.get("question_text").and_then(Value::as_str)) {
-            return Err(Fallback("quizzes#take question user_content"));
-        }
-        if let Some(arr) = q.get("answers").and_then(Value::as_array) {
+        rewrite_field(&ureq, &uc, q, "question_text").await?;
+        if let Some(Value::Array(arr)) = q.get_mut("answers") {
             for a in arr {
-                if text_needs_user_content_rewrite(a.get("html").and_then(Value::as_str))
-                    || text_needs_user_content_rewrite(a.get("left_html").and_then(Value::as_str))
-                {
-                    return Err(Fallback("quizzes#take answer user_content"));
-                }
+                rewrite_field(&ureq, &uc, a, "html").await?;
+                rewrite_field(&ureq, &uc, a, "left_html").await?;
             }
         }
     }
@@ -1188,6 +1203,7 @@ async fn quizzes_take_get_inner(
     let content = render_take_content(TakeContentArgs {
         course_id,
         quiz: &quiz,
+        description_html: &description_html,
         sub: &sub,
         display_title: &display_title,
         me,
@@ -1326,6 +1342,8 @@ fn resolve_answered_question_ids(dataset: &Map<String, Value>) -> HashSet<i64> {
 struct TakeContentArgs<'a> {
     course_id: i64,
     quiz: &'a QuizRow,
+    /// `user_content(@quiz.description, location:)`
+    description_html: &'a str,
     sub: &'a QuizSubmissionRow,
     display_title: &'a str,
     me: i64,
@@ -1378,7 +1396,7 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
         .started_at
         .map(|t| datetime_string_utc(t, a.now))
         .unwrap_or_default();
-    let desc = a.quiz.description.as_deref().unwrap_or("");
+    let desc = a.description_html;
     let attempt = a.sub.attempt.unwrap_or(1);
     let time_left = a
         .sub
@@ -1630,7 +1648,7 @@ fn render_assessing_question(
                 .unwrap_or_default();
             out.push_str("        <div class=\"answer\">\n");
             if entry_type == "radio" || entry_type == "checkbox" {
-                let ans_html = ans.get("html").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let ans_html = ans.get("html").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
                 let ans_text = ans.get("text").and_then(Value::as_str).unwrap_or("");
                 let label_id = format!("question_{qid}_answer_{aid}_label");
                 out.push_str("          <label class=\"answer_row user_content\">\n            <span class=\"answer_input\">\n");

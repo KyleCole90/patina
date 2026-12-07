@@ -183,10 +183,25 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
         "\n  <a href=\"{}\" class=\"btn button-sidebar-wide\">\n    <i class=\"icon-arrow-left\"></i>\n    Back to Quiz Page\n  </a>\n",
         html_escape(&quiz_url)
     );
-    let desc = quiz.description.as_deref().unwrap_or("");
-    if desc.contains("/files/") || desc.contains("$CANVAS_") || desc.contains("equation_image") {
-        return Err(Fallback("quizzes#read_only user_content rewrite"));
-    }
+    // `user_content(@quiz.description, location: "quiz_#{@quiz.id}")`
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
+    let location = format!("quiz_{}", quiz.id);
+    let uc = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: None,
+        location: Some(&location),
+        viewer: Some(me),
+        is_public: course_env.is_public.unwrap_or(false),
+    };
+    let desc = match quiz.description.as_deref() {
+        Some(d) => crate::user_content::rewrite_html(&ureq, d, &uc).await?,
+        None => String::new(),
+    };
 
     enum RootEntry<'a> {
         Group(&'a qdb::QuizGroupRow, Vec<(&'a qdb::QuizQuestionRow, &'a Value)>),
