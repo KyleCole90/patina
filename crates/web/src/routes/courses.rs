@@ -15,6 +15,7 @@ mod settings;
 pub(crate) use settings::course_inherited_bool;
 mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;
+pub(crate) use settings::normalize_due_time;
 mod show_index;
 pub(crate) mod tabs;
 mod w16_routes;

@@ -19,7 +19,7 @@ use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::page::error_pages::ErrorAt;
 use crate::routes::accounts::settings_data::LOCALES;
 use crate::routes::accounts::{
-    Outcome, Perm, accept_language, english, english_account, param_to_bool, rails_tz_to_iana,
+    Outcome, Perm, accept_language, english, english_account, param_to_bool,
     reject_student_view, resolve_account, status_json, unauthorized, validate_time_zone,
 };
 
@@ -310,6 +310,13 @@ async fn web_update_action(
     if call.ctx.login.as_ref().is_some_and(|l| l.pseudonym.is_none()) {
         return Err(Fallback::LOGIN_REQUIRED);
     }
+    // the JSON answer prints times in `Time.zone`, read before the write
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("XMLHttpRequest"));
+    let cache_buster = |res: axum::response::Response| crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res);
     if let Some(res) = reject_student_view(&call).await? {
         return Ok(res);
     }
@@ -431,6 +438,7 @@ async fn web_update_action(
         .ok_or(Fallback("accounts#update missing full row"))?;
 
     let mut settings_entries = parse_settings_entries(full.settings.as_deref())?;
+    let old_settings = settings_entries.clone();
     let mut validation_errors: Map<String, Value> = Map::new();
     let add_val_err = |errs: &mut Map<String, Value>, field: &str, msg: &str| {
         let arr = errs
@@ -912,7 +920,7 @@ async fn web_update_action(
         if let Some(Param::Hash(ddt_map)) = sm.get_mut("default_due_time") {
             if let Some(val_param) = ddt_map.get("value") {
                 if let Some(s) = val_param.text() {
-                    let norm = normalize_due_time(s);
+                    let norm = crate::routes::courses::normalize_due_time(&call, s).await?;
                     ddt_map.insert(
                         "value".into(),
                         match norm {
@@ -1040,11 +1048,9 @@ async fn web_update_action(
             let s = p.text().unwrap_or("");
             if s.is_empty() {
                 new_tz = None;
-            } else if validate_time_zone(s)?.is_some() {
-                new_tz = Some(s.to_string());
             } else {
-                // Rails time_zone_attribute setter ignores unrecognized or stores nil; fallback to be exact
-                return Err(Fallback("accounts#update unrecognized time zone"));
+                // the `time_zone_attribute` setter stores `TimeZone[s]&.name`
+                new_tz = validate_time_zone(s)?.map(str::to_string);
             }
         }
     }
@@ -1498,7 +1504,7 @@ async fn web_update_action(
     let encoded_settings = if settings_entries.is_empty() && full.settings.is_none() {
         None
     } else {
-        Some(yaml::encode(&Yaml::Hash(settings_entries)))
+        Some(yaml::encode(&Yaml::Hash(settings_entries.clone())))
     };
 
     let new_stuck_sis_fields = if new_name != full.name {
@@ -1537,17 +1543,28 @@ async fn web_update_action(
         now,
     )
     .await?;
+    invalidate_inherited_caches(
+        pool,
+        account.id,
+        new_default_quota != full.default_storage_quota,
+        new_group_quota != full.default_group_storage_quota,
+        &old_settings,
+        &settings_entries,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
 
     if is_json {
         let updated = adb::find_account_full(pool, account.id)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let json_body = render_account_as_json(&call, &updated, &parent_chain)
+        let json_body = render_account_as_json(&call, &zone, &updated, &parent_chain)
             .map_err(crate::api::Fallback::after_write)?;
-        return Ok(call.json(json_body));
+        return Ok(cache_buster(call.json(json_body)));
     }
 
-    Ok(crate::redirect::found(&settings_url))
+    Ok(cache_buster(crate::redirect::found(&settings_url)))
 }
 
 fn redirect_with_flash_error(call: &Call, headers: &HeaderMap, target: &str) -> Response {
@@ -1964,27 +1981,6 @@ fn is_valid_ip_or_cidr(val: &str) -> bool {
     }
 }
 
-fn normalize_due_time(due_time: &str) -> Option<String> {
-    let s = due_time.trim();
-    if s.is_empty() || s == "inherit" {
-        return None;
-    }
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() == 2 || parts.len() == 3 {
-        let h: u32 = parts[0].parse().ok()?;
-        let m: u32 = parts[1].parse().ok()?;
-        let sec: u32 = if parts.len() == 3 {
-            parts[2].parse().ok()?
-        } else {
-            0
-        };
-        if h < 24 && m < 60 && sec < 60 {
-            return Some(format!("{h:02}:{m:02}:{sec:02}"));
-        }
-    }
-    None
-}
-
 fn update_id_set_setting(entries: &mut Vec<(Yaml, Yaml)>, key: &str, id: i64, add: bool) {
     let mut ids: BTreeSet<i64> = match find_setting(entries, key) {
         Some(Yaml::Array(arr)) => arr.iter().filter_map(Yaml::as_i64).collect(),
@@ -2048,6 +2044,66 @@ fn parse_stuck_sis_fields(raw: Option<&str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// `Account.inheritable_settings`, in Rails' order.
+const INHERITABLE_SETTINGS: &[&str] = &[
+    "csp_inherited_data", "sis_syncing", "sis_default_grade_export", "sis_require_assignment_due_date",
+    "sis_assignment_name_length", "sis_assignment_name_length_input", "restrict_quantitative_data",
+    "restrict_student_future_view", "restrict_student_future_listing", "restrict_student_past_view",
+    "enable_offline_web_export", "disable_rce_media_uploads", "allow_gradebook_show_first_last_names",
+    "lock_all_announcements", "default_dashboard_view", "usage_rights_required", "rce_favorite_tool_ids",
+    "top_nav_favorite_tool_ids", "enable_as_k5_account", "use_classic_font_in_k5", "default_due_time",
+    "conditional_release", "enable_course_paces", "allow_observers_in_appointment_groups",
+    "default_allow_observer_signup", "allow_assign_to_differentiation_tags", "horizon_account",
+    "decimal_separator", "thousand_separator", "early_access_program",
+];
+
+/// `setup_cache_invalidation` and `invalidate_caches_if_changed`: the
+/// changed quota columns, then each inheritable setting that changed,
+/// go to `Account.invalidate_inherited_caches` as a singleton job.
+async fn invalidate_inherited_caches(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    storage_quota_changed: bool,
+    group_quota_changed: bool,
+    old: &[(Yaml, Yaml)],
+    new: &[(Yaml, Yaml)],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml::RubyValue;
+    use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
+    let mut keys = Vec::new();
+    if storage_quota_changed {
+        keys.push(RubyValue::Str("default_storage_quota".into()));
+        keys.push(RubyValue::Str("current_quota".into()));
+    }
+    if group_quota_changed {
+        keys.push(RubyValue::Str("default_group_storage_quota".into()));
+    }
+    keys.extend(
+        INHERITABLE_SETTINGS
+            .iter()
+            .filter(|k| find_setting(old, k) != find_setting(new, k))
+            .map(|k| RubyValue::Symbol((*k).into())),
+    );
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let global_id = crate::routes::speedgrader::common::global_id(pool, account_id).await?;
+    // queued from an Account instance onto the class: an outside sender
+    let mut pm = PerformableMethod::on_class("Account", "invalidate_inherited_caches").sender(rjob::Sender::Other);
+    pm.args = vec![RubyValue::ActiveRecord { class: "Account".into(), id: account_id }, RubyValue::Array(keys)];
+    let opts = RubyOptions {
+        singleton: Some(format!("Account.invalidate_inherited_caches_{global_id}")),
+        shard_id: rjob::shard_id_from_default(canvas_db::default_shard_id(pool).await?),
+        ..Default::default()
+    };
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(())
 }
 
 fn find_setting<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
@@ -2114,10 +2170,6 @@ pub(super) fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
     crate::api::raised::yaml_json(v)
 }
 
-fn fmt_iso(dt: NaiveDateTime) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
-
 fn resolve_as_json_tz(
     call: &Call,
     row: &AccountFullRow,
@@ -2131,21 +2183,14 @@ fn resolve_as_json_tz(
     let Some(tz) = raw else {
         return Ok(None);
     };
-    if let Some(iana) = rails_tz_to_iana(tz) {
-        return Ok(Some(iana.to_string()));
-    }
-    if tz == "Lima" {
-        return Ok(Some("America/Lima".to_string()));
-    }
-    if tz.contains('/') {
-        return Ok(Some(tz.to_string()));
-    }
-    Err(Fallback("accounts#update as_json unmapped time zone"))
+    // `ActiveSupport::TimeZone#as_json`
+    Ok(Some(crate::time_parse::tzinfo_name(tz)?))
 }
 
 /// Renders `Account#as_json` (`{"account": {...}}`) matching Rails `format.json { render json: @account }`.
 fn render_account_as_json(
     call: &Call,
+    zone: &crate::routes::calendar::tz::CalTz,
     row: &AccountFullRow,
     parent_chain: &[AccountRow],
 ) -> Result<Value, Fallback> {
@@ -2174,14 +2219,15 @@ fn render_account_as_json(
         .or_else(|| parent_chain.iter().find_map(|a| a.default_group_storage_quota))
         .unwrap_or(DEFAULT_GROUP_STORAGE_QUOTA);
     let resolved_tz = resolve_as_json_tz(call, row, parent_chain)?;
+    let oj_time = crate::time_parse::oj_time;
 
     let mut acc = Map::new();
     acc.insert("id".into(), json!(row.id));
     acc.insert("name".into(), json!(row.name));
-    acc.insert("created_at".into(), json!(fmt_iso(row.created_at)));
-    acc.insert("updated_at".into(), json!(fmt_iso(row.updated_at)));
+    acc.insert("created_at".into(), json!(oj_time(zone, row.created_at)));
+    acc.insert("updated_at".into(), json!(oj_time(zone, row.updated_at)));
     acc.insert("workflow_state".into(), json!(row.workflow_state));
-    acc.insert("deleted_at".into(), json!(row.deleted_at.map(fmt_iso)));
+    acc.insert("deleted_at".into(), json!(row.deleted_at.map(|t| oj_time(zone, t))));
     acc.insert("parent_account_id".into(), json!(row.parent_account_id));
     acc.insert("sis_source_id".into(), json!(row.sis_source_id));
     acc.insert("sis_batch_id".into(), json!(row.sis_batch_id));

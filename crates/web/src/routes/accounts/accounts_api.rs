@@ -24,7 +24,7 @@ use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::routes::accounts::{
     Outcome, Perm, accept_language, apply_test_mode_default_tz, build_account_json, english,
     english_account, extract_includes, generate_uuid, ordinal_no_total_links,
-    paginate_bookmarked_accounts, param_to_bool, rails_tz_to_iana, reject_student_view,
+    paginate_bookmarked_accounts, param_to_bool, reject_student_view,
     require_user, resolve_account, ruby_array, status_json, strip_json, unauthorized,
     validate_time_zone, view,
 };
@@ -283,8 +283,8 @@ pub(super) async fn render_accounts_list(
 fn normalize_rails_tz_in_rows(rows: &mut Rows) {
     for a in rows.account_details.values_mut() {
         if let Some(ref tz) = a.default_time_zone {
-            if let Some(iana) = rails_tz_to_iana(tz) {
-                a.default_time_zone = Some(iana.into());
+            if let Ok(iana) = crate::time_parse::tzinfo_name(tz) {
+                a.default_time_zone = Some(iana);
             }
         }
     }

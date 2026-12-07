@@ -1227,7 +1227,15 @@ pub async fn update_account_web_row(
              turnitin_pledge = $19,
              turnitin_originality = $20,
              stuck_sis_fields = $21,
-             updated_at = $22
+             -- ActiveRecord skips the save (and the timestamp) when nothing changed
+             updated_at = CASE WHEN (name, sis_source_id, default_time_zone, default_locale, storage_quota,
+                 default_storage_quota, default_user_storage_quota, default_group_storage_quota,
+                 allowed_services, settings, course_template_id, allow_sis_import, integration_id,
+                 brand_config_md5, turnitin_account_id, turnitin_host, turnitin_comments,
+                 turnitin_pledge, turnitin_originality, stuck_sis_fields)
+               IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                 $17, $18, $19, $20, $21)
+               THEN $22 ELSE updated_at END
          WHERE id = $1",
     )
     .bind(id)
