@@ -6090,7 +6090,7 @@ pub async fn course_has_user_enrollment(
         "SELECT EXISTS(
             SELECT 1 FROM public.enrollments
             WHERE course_id = $1 AND user_id = $2
-              AND workflow_state NOT IN ('deleted', 'rejected')
+              AND workflow_state <> 'deleted'
          )",
     )
     .bind(course_id)
@@ -6110,7 +6110,7 @@ pub async fn set_user_enrollments_section_limit(
         "UPDATE public.enrollments
          SET limit_privileges_to_course_section = $1, updated_at = $2
          WHERE course_id = $3 AND user_id = $4
-           AND workflow_state NOT IN ('deleted', 'rejected')",
+           AND limit_privileges_to_course_section IS DISTINCT FROM $1",
     )
     .bind(limited)
     .bind(now)

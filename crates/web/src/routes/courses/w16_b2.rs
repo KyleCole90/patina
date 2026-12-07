@@ -247,7 +247,7 @@ async fn limit_user_action(
     };
     let pool = call.ctx.app.db.default_pool();
     if !cdb::course_has_user_enrollment(pool, course.id, uid).await? {
-        return Err(Fallback("courses#limit_user user not in course"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     }
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -340,7 +340,6 @@ pub(crate) async fn offline_web_export_enabled(
 }
 
 async fn offline_web_exports_page(req: Req, raw_course: String, headers: HeaderMap) -> Result<Response, Fallback> {
-    let referer = headers.contains_key(header::REFERER);
     // require_user (a logged-out viewer falls back here), then require_context
     let shell = Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
@@ -352,7 +351,7 @@ async fn offline_web_exports_page(req: Req, raw_course: String, headers: HeaderM
     let (acct_enabled, course_enabled) = offline_web_export_enabled(pool, cid, ctx.course.account_id).await?;
     let allow_user = ctx.can("participate_as_student") || ctx.can("read_as_admin");
     if !(acct_enabled && course_enabled && allow_user) {
-        return super::fuc_tail::render_404_message(&req, &shell, ctx, referer).await;
+        return super::fuc_tail::render_404_message(&req, &shell, ctx, &headers).await;
     }
     let title = "Exported Package History";
     let page = ctx.page(Page {

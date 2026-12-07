@@ -226,33 +226,15 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
 }
 
 /// `render status: :not_found, template: "shared/errors/404_message"` in
-/// the course layout, from inside an action.
+/// the course layout, from inside an action that set no `js_env`.
 pub(super) async fn render_404_message(
     req: &crate::page::Req,
     shell: &crate::page::Shell,
     ctx: crate::page::CourseShell,
-    referer: bool,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    // `send_broken_content!` reads the referer
-    if referer {
-        return Err(Fallback("404_message referer send_broken_content"));
-    }
-    let l = shell.locale.as_str();
-    let heading = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
-    let page = ctx.page(crate::page::Page {
-        title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
-        js_bundles: vec!["not_found_index"],
-        css_bundles: vec!["not_found_index"],
-        // the action renders before any `js_env`
-        js_env_from_view: true,
-        content: format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n</div>\n</div>"
-        ),
-        ..crate::page::Page::default()
-    });
-    let mut res = crate::page::render(req, shell, page).await?;
-    *res.status_mut() = axum::http::StatusCode::NOT_FOUND;
-    Ok(res)
+    let p = ctx.page(crate::page::Page { js_env_from_view: true, ..crate::page::Page::default() });
+    crate::page::error_pages::render_404_message(req, shell, headers, p).await
 }
 
 pub async fn start_offline_web_export(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
@@ -267,7 +249,6 @@ async fn start_offline_web_export_page(
     raw_course: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let referer = headers.contains_key(axum::http::header::REFERER);
     // require_user (a logged-out viewer falls back here), then require_context
     let shell = crate::page::Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
@@ -290,5 +271,5 @@ async fn start_offline_web_export_page(
     if acct_enabled && course_enabled && allow_user {
         return Err(Fallback("courses#start_offline_web_export create"));
     }
-    render_404_message(&req, &shell, ctx, referer).await
+    render_404_message(&req, &shell, ctx, &headers).await
 }
