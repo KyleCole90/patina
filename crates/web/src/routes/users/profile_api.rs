@@ -2114,6 +2114,8 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
         if db::user_has_profile_pic_attachments(pool, me).await? {
             return Err(Fallback("avatar attachment_json"));
         }
+        // `@user.profile_pics_folder` creates "my files" and "profile pictures"
+        canvas_db::users_rows::get_or_create_profile_pics_folder(pool, me, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
         let key = call.ctx.app.encryption_keys[0].as_str();
         let email = canvas_db::users::email(pool, me).await?;
         let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
@@ -2173,6 +2175,8 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
     if db::user_has_profile_pic_attachments(pool, target_id).await? {
         return Err(Fallback("avatar attachment_json"));
     }
+    // `@user.profile_pics_folder` creates "my files" and "profile pictures"
+    canvas_db::users_rows::get_or_create_profile_pics_folder(pool, target_id, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
     let key = call.ctx.app.encryption_keys[0].as_str();
     let email = canvas_db::users::email(pool, target_id).await?;
     let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
