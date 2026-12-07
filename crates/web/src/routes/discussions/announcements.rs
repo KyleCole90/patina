@@ -16,7 +16,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::discussion::{
     DiscussionNeed, DiscussionRows, DiscussionView, TopicArgs,
 };
-use chrono::{Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{Duration, NaiveDateTime, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{Outcome, english_context, ruby_array, unauthorized};
@@ -69,8 +69,9 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
 
     // 2. get_dates
     let now = call.ctx.clock.now_naive();
-    let start_date = if let Some(s) = call.params.get("start_date").filter(|s| !s.is_empty()) {
-        match parse_date_or_iso(s, false) {
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let start_date = if let Some(s) = call.params.get("start_date").filter(|s| !s.trim().is_empty()) {
+        match parse_date_or_iso(&zone, s, false, now)? {
             Some(dt) => dt,
             None => {
                 return Ok(call
@@ -79,13 +80,12 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
             }
         }
     } else {
-        (now - Duration::days(14))
-            .date()
-            .and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap())
+        // `14.days.ago.beginning_of_day`
+        zone.beginning_of_day_utc(zone.today(now) - Duration::days(14))
     };
 
-    let end_date = if let Some(s) = call.params.get("end_date").filter(|s| !s.is_empty()) {
-        match parse_date_or_iso(s, true) {
+    let end_date = if let Some(s) = call.params.get("end_date").filter(|s| !s.trim().is_empty()) {
+        match parse_date_or_iso(&zone, s, true, now)? {
             Some(dt) => dt,
             None => {
                 return Ok(call
@@ -94,7 +94,8 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
             }
         }
     } else {
-        start_date + Duration::days(28)
+        // `@start_date + 28.days`, the same wall time 28 days on
+        zone.local_to_utc(zone.utc_to_local(start_date) + Duration::days(28))
     };
 
     let available_after_raw = call.params.get("available_after");

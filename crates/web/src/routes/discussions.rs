@@ -39,7 +39,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::Policy;
 use canvas_serializers::discussion::ContextKind;
 use canvas_serializers::{Rows, View};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::NaiveDateTime;
 
 use super::courses::{accept_language, english, english_context, require_user};
 use super::ported;
@@ -1776,6 +1776,8 @@ pub(crate) struct DiscPerm<'a> {
     pub flags: PolicyFlags<'a>,
     pub env: Env<'a>,
     pub now: NaiveDateTime,
+    /// `Time.zone`, for the lock explanations the serializers print.
+    pub zone: crate::routes::calendar::tz::CalTz,
 }
 
 impl<'a> DiscPerm<'a> {
@@ -1817,6 +1819,7 @@ impl<'a> DiscPerm<'a> {
             .await?;
         }
         Ok(DiscPerm {
+            zone: crate::time_parse::request_zone(&call.ctx).await?,
             facts,
             flags: PolicyFlags::new(&app.flags),
             env: Env {
@@ -1831,10 +1834,14 @@ impl<'a> DiscPerm<'a> {
     }
 
     pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
-        let (facts, now) = (&self.facts, self.now);
+        let (facts, now, zone) = (&self.facts, self.now, &self.zone);
         Ok(self
             .flags
-            .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
+            .settle(&self.env, |features| {
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), || {
+                    ask(&Policy::new(facts, features, now))
+                })
+            })
             .await?)
     }
 }
@@ -1902,39 +1909,51 @@ pub(crate) fn include_list(params: &Params) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn parse_date_or_iso(raw: &str, end_of_day: bool) -> Option<NaiveDateTime> {
-    // Api::DATE_REGEX = /\A\d{4}-\d{1,2}-\d{1,2}\z/
-    let parts: Vec<&str> = raw.split('-').collect();
-    if parts.len() == 3 && parts[0].len() == 4 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-        let y: i32 = parts[0].parse().ok()?;
-        let m: u32 = parts[1].parse().ok()?;
-        let d: u32 = parts[2].parse().ok()?;
-        let date = NaiveDate::from_ymd_opt(y, m, d)?;
-        let time = if end_of_day {
-            NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999)?
-        } else {
-            NaiveTime::from_hms_opt(0, 0, 0)?
-        };
-        return Some(date.and_time(time));
+/// One date of `AnnouncementsApiController#get_dates`: `Api::DATE_REGEX` gives
+/// `Time.zone.parse(raw).beginning_of_day` (`end_of_day` for an end date),
+/// `Api::ISO8601_REGEX` gives `Time.zone.parse(raw)`, anything else `None`.
+pub(crate) fn parse_date_or_iso(
+    zone: &crate::routes::calendar::tz::CalTz,
+    raw: &str,
+    end_of_day: bool,
+    now: NaiveDateTime,
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ISO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let date = DATE.get_or_init(|| {
+        regex::Regex::new(r"^\d{4}[- /.](0[1-9]|1[012])[- /.](0[1-9]|[12][0-9]|3[01])$").expect("DATE_REGEX")
+    });
+    let iso = ISO.get_or_init(|| {
+        regex::Regex::new(
+            r"^[0-9]{4}-(1[0-2]|0[1-9])-(3[0-1]|0[1-9]|[1-2][0-9])T(2[0-3]|[0-1][0-9]):[0-5][0-9]:(60|[0-5][0-9])(\.[0-9]+)?(Z|[+-](2[0-3]|[0-1][0-9]):[0-5][0-9])?$",
+        )
+        .expect("ISO8601_REGEX")
+    });
+    if raw.contains('\n') {
+        // Ruby's `^`/`$` anchor lines
+        return Err(Fallback("announcements date param with a newline"));
     }
-    // Api::ISO8601_REGEX
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.naive_utc());
+    if date.is_match(raw) {
+        let Some(t) = crate::time_parse::zone_parse(zone, raw, now)? else { return Ok(None) };
+        let day = zone.utc_to_local(t).date();
+        return Ok(Some(if end_of_day { zone.end_of_day_utc(day) } else { zone.beginning_of_day_utc(day) }));
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt);
+    if iso.is_match(raw) {
+        return Ok(crate::time_parse::zone_parse(zone, raw, now)?);
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt);
-    }
-    None
+    Ok(None)
 }
 
+/// For handlers whose output meets `Time.zone` only in the serializers'
+/// lock explanations, which `DiscPerm::ask` scopes to the request zone.
 pub(crate) async fn check_prereqs(call: &Call, lang: Option<&str>) -> Result<Option<Response>, Fallback> {
-    check_prereqs_with(call, lang, false).await
+    check_no_method_override(call)?;
+    english(call, lang).await?;
+    require_user(call)
 }
 
-/// `check_prereqs` for a handler that is zone-safe when `user_zone_ok`.
+/// `check_prereqs` for a handler that parses dates, zone-safe only when
+/// `user_zone_ok`.
 pub(crate) async fn check_prereqs_with(call: &Call, lang: Option<&str>, user_zone_ok: bool) -> Result<Option<Response>, Fallback> {
     check_no_method_override(call)?;
     english(call, lang).await?;

@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::courses::{Outcome, unauthorized};
 use super::{
-    ContextParam, DiscPerm, ResolvedContext, check_prereqs, context_base_scope, context_can,
+    ContextParam, DiscPerm, ResolvedContext, check_prereqs, check_prereqs_with, context_base_scope, context_can,
     encryption_key, include_list, jwt_encryption_key, not_found_anonymous,
     page_offset, page_with_default_per_page, parse_local_id, resolve_context, view,
 };
@@ -574,7 +574,7 @@ pub(crate) async fn create(
     ctx_param: ContextParam,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+    if let Some(res) = check_prereqs_with(&call, lang.as_deref(), false).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -2577,7 +2577,7 @@ pub(crate) async fn duplicate(
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+    if let Some(res) = check_prereqs_with(&call, lang.as_deref(), false).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
