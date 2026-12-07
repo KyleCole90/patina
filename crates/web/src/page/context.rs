@@ -646,6 +646,19 @@ impl AccountShell {
         Self::load_with(req, shell, shell.site_admin, extra, true, true).await
     }
 
+    /// [`AccountShell::load`], or [`AccountShell::load_site_admin`] when `id`
+    /// is the Site Admin account: an `AccountsController` page whose action
+    /// and view treat Site Admin like any root account.
+    pub async fn load_or_site_admin(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        if id != shell.site_admin {
+            return Self::load(req, shell, id, extra).await;
+        }
+        if shell.fake_student() {
+            return Err(Fallback("student view user"));
+        }
+        Self::load_site_admin(req, shell, extra).await
+    }
+
     /// [`AccountShell::load`] for an account under another root account. Only
     /// for handlers that read the account's own root account (not `shell.root`).
     pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {

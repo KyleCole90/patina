@@ -150,9 +150,6 @@ async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http
         Err(res) => return Ok(res),
     };
     let account_id = acct_row.id;
-    if account_id == shell.site_admin {
-        return Err(Fallback("admin_tools on site_admin"));
-    }
 
     const EXTRA_RIGHTS: &[&str] = &[
         "view_statistics",
@@ -167,8 +164,10 @@ async fn admin_tools_page(mut req: Req, account_raw: String, headers: axum::http
         "view_bounced_emails",
         "read_messages",
     ];
-    let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
-    if !ctx
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    // `can_see_admin_tools_tab?` is false on Site Admin
+    if account_id == shell.site_admin
+        || !ctx
         .tabs()
         .iter()
         .any(|t| t.id == page::nav::TabId::Builtin(18))
@@ -446,9 +445,6 @@ async fn course_user_search_page(
         Err(res) => return Ok(res),
     };
     let account_id = acct_row.id;
-    if account_id == shell.site_admin {
-        return Err(Fallback("course_user_search on site_admin"));
-    }
 
     const EXTRA_RIGHTS: &[&str] = &[
         "read",
@@ -478,7 +474,11 @@ async fn course_user_search_page(
         "temporary_enrollments_edit",
         "temporary_enrollments_delete",
     ];
-    let ctx = AccountShell::load_any_root(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    let ctx = if account_id == shell.site_admin {
+        AccountShell::load_or_site_admin(&req, &shell, account_id, EXTRA_RIGHTS).await?
+    } else {
+        AccountShell::load_any_root(&req, &shell, account_id, EXTRA_RIGHTS).await?
+    };
     if !ctx.can("read") {
         return render_unauthorized_html(&req, &shell, ctx).await;
     }
@@ -486,11 +486,11 @@ async fn course_user_search_page(
     let can_read_roster = ctx.can("read_roster");
     if !can_read_course_list && !can_read_roster {
         if !is_users {
-            return Ok(redirect::found(&format!(
-                "{}/accounts/{}/settings",
-                req.base_url(),
-                account_id
-            )));
+            // `Account#to_param`
+            let param = if account_id == shell.site_admin { "site_admin".to_string() } else { account_id.to_string() };
+            // `set_no_cache_headers`: the cache buster runs on every HTML response
+            let to = format!("{}/accounts/{param}/settings", req.base_url());
+            return Ok(crate::routes::lti::ims_services::with_no_store(redirect::found(&to)));
         }
         return render_unauthorized_html(&req, &shell, ctx).await;
     }
@@ -678,10 +678,7 @@ async fn permissions_page(req: Req, account_raw: String, headers: axum::http::He
         Err(res) => return Ok(res),
     };
     let account_id = acct_row.id;
-    if account_id == shell.site_admin {
-        return Err(Fallback("permissions page on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["manage_role_overrides"]).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["manage_role_overrides"]).await?;
     if !ctx.can("manage_role_overrides") {
         return render_unauthorized_html(&req, &shell, ctx).await;
     }
@@ -741,10 +738,7 @@ async fn sub_accounts_page(mut req: Req, account_raw: String, headers: axum::htt
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if account_id == shell.site_admin {
-        return Err(Fallback("sub_accounts on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["manage_account_settings"]).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
@@ -812,10 +806,7 @@ async fn avatars_page(mut req: Req, account_raw: String, headers: axum::http::He
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if account_id == shell.site_admin {
-        return Err(Fallback("avatars on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["allow_course_admin_actions"]).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["allow_course_admin_actions"]).await?;
     if !ctx.can("allow_course_admin_actions") {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
@@ -1050,10 +1041,7 @@ async fn statistics_page(mut req: Req, account_raw: String, headers: axum::http:
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if account_id == shell.site_admin {
-        return Err(Fallback("statistics on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["view_statistics", "read_course_list", "read_roster"])
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["view_statistics", "read_course_list", "read_roster"])
         .await?;
     if !ctx.can("view_statistics") {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
@@ -1292,10 +1280,7 @@ async fn theme_editor_page(req: Req, account_raw: String, headers: axum::http::H
         Err(res) => return Ok(res),
     };
     let account_id = account.id;
-    if account_id == shell.site_admin {
-        return Err(Fallback("theme_editor on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["manage_account_settings"]).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["manage_account_settings"]).await?;
     if !ctx.can("manage_account_settings") {
         return Err(Fallback::unauthorized_at(ErrorAt { page_no_cache: true, ..ErrorAt::new("Account", account_id, None) }));
     }
@@ -1400,10 +1385,7 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
         Err(res) => return Ok(res),
     };
     let account_id = account.id;
-    if account_id == shell.site_admin {
-        return Err(Fallback("reports_tab on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["read_reports"]).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
@@ -1437,9 +1419,11 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
     if flag(root_id, "institutional_tags").await? {
         return Err(Fallback("reports_tab institutional tags"));
     }
+    // `Account#to_param`
+    let param = if account_id == shell.site_admin { "site_admin".to_string() } else { account_id.to_string() };
     let alert = if flag(account_id, "new_account_reports_ui").await? {
         format!(
-            "  <div class=\"alert alert-info\" style=\"margin-bottom: 1em;\">\n    <i class=\"icon-info\"></i>\n    Our new Reports page adds dynamic report progress and history.\n    <a href=\"/accounts/{account_id}/reports\">Go to the new Reports page</a>\n  </div>\n"
+            "  <div class=\"alert alert-info\" style=\"margin-bottom: 1em;\">\n    <i class=\"icon-info\"></i>\n    Our new Reports page adds dynamic report progress and history.\n    <a href=\"/accounts/{param}/reports\">Go to the new Reports page</a>\n  </div>\n",
         )
     } else {
         String::new()
@@ -1450,9 +1434,12 @@ async fn reports_tab_page(req: Req, account_raw: String, headers: axum::http::He
     }
     let html = html
         .replace("%%ALERT%%", &alert)
-        .replace("%%ACCOUNT%%", &account_id.to_string())
+        .replace("%%ACCOUNT%%", &param)
         .replace("%%TERM%%", &term_id.to_string());
-    Ok(axum::response::IntoResponse::into_response(axum::response::Html(html)))
+    // `set_no_cache_headers`: `render layout: false` keeps the cache buster
+    Ok(crate::routes::lti::ims_services::with_no_store(axum::response::IntoResponse::into_response(
+        axum::response::Html(html),
+    )))
 }
 
 /// One report row's `@last_complete_reports` / `@last_reports` state.
@@ -1502,7 +1489,7 @@ async fn report_history(req: &Req, shell: &Shell, account_id: i64) -> Result<Vec
                     let att = r.attachment_id.ok_or(Fallback("reports_tab complete report without attachment"))?;
                     cell.push_str(&format!(
                         "            <a aria-label=\"Download Report\" title=\"Download Report\" href=\"/accounts/{}/files/{att}/download?download_frd=1\"><i class='icon-download'></i></a>\n",
-                        r.account_id
+                        if r.account_id == shell.site_admin { "site_admin".to_string() } else { r.account_id.to_string() }
                     ));
                 }
                 Some(cell)

@@ -456,9 +456,6 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if account_id == shell.site_admin {
-        return Err(Fallback("accounts#settings on site_admin"));
-    }
 
     const EXTRA_RIGHTS: &[&str] = &[
         "read_as_admin",
@@ -482,8 +479,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         "manage_account_memberships",
         "manage_files_add",
         "manage_files_edit",
+        "manage_internal_settings",
     ];
-    let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
         return Err(match req.ctx.login { None => Fallback::LOGIN_REQUIRED, Some(_) => Fallback("accounts#settings unauthorized") });
     }
@@ -497,6 +495,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     let root_id = account.resolved_root_account_id();
     let is_root = account.is_root();
     let primary_settings_root = is_root;
+    let site_admin = account_id == shell.site_admin;
+    // `Account#to_param`
+    let account_param = if site_admin { "site_admin".to_string() } else { account_id.to_string() };
 
     let chain_settings: Vec<Vec<(Yaml, Yaml)>> = chain
         .iter()
@@ -551,7 +552,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 
     // The New Quizzes separators fieldset reads `settings[:provision]` only
     // behind this flag (and names `Account::SERVICE_IDS`, which Rails lacks)
-    if yget(root_settings, "provision").is_some_and(|v| !matches!(v, Yaml::Nil))
+    if !site_admin && yget(root_settings, "provision").is_some_and(|v| !matches!(v, Yaml::Nil))
         && fe(sa_target.clone(), "new_quizzes_separators").await?
     {
         return Err(Fallback("accounts#settings provisioned services"));
@@ -566,7 +567,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     let course_pace_ff = fe(root_target.clone(), "course_pace_enable_from_account_setting").await?;
     let obs_appt_ff = fe(sa_target.clone(), "observer_appointment_groups").await?;
     let gb_names_ff = fe(sa_target.clone(), "gradebook_show_first_last_names").await?;
-    let slack_ff = primary_settings_root && fe(acct_target.clone(), "slack_notifications").await?;
+    let slack_ff = !site_admin && primary_settings_root && fe(acct_target.clone(), "slack_notifications").await?;
     // `slack_api_key[0..3]` then a `*` per further character, else "****"
     let slack_masked = match yget(root_settings, "encrypted_slack_key") {
         Some(Yaml::Str(secret)) if slack_ff => {
@@ -593,13 +594,13 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         Some(_) if !slack_ff => "****".to_string(),
         Some(_) => return Err(Fallback("accounts#settings encrypted_slack_key")),
     };
-    let gdocs_ff = primary_settings_root
+    let gdocs_ff = !site_admin && primary_settings_root
         && fe(acct_target.clone(), "google_docs_domain_restriction").await?;
     let limited_access_ff = fe(root_target.clone(), "allow_limited_access_for_students").await?;
     let new_sis_ff = fe(acct_target.clone(), "new_sis_integrations").await?;
     let post_grades_allowed = fa(acct_target.clone(), "post_grades").await?;
-    let inbox_settings_ff = is_root && fe(sa_target.clone(), "inbox_settings").await?;
-    let emoji_allowed = primary_settings_root && fa(acct_target.clone(), "submission_comment_emojis").await?;
+    let inbox_settings_ff = !site_admin && is_root && fe(sa_target.clone(), "inbox_settings").await?;
+    let emoji_allowed = !site_admin && primary_settings_root && fa(acct_target.clone(), "submission_comment_emojis").await?;
     let create_subaccount_picker_ff =
         primary_settings_root && fe(acct_target.clone(), "create_course_subaccount_picker").await?;
     let smart_alerts_ff = fe(root_target.clone(), "smart_alerts").await?;
@@ -689,8 +690,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 
     // Account users (Admins tab)
     let mut admin_rows = edb::account_settings_admins(pool, account_id).await?;
-    let role_order: HashMap<i64, usize> = account_roles
+    // `available_account_roles`, unsorted: the custom account roles by id,
+    // then AccountAdmin
+    let role_order: HashMap<i64, usize> = custom_roles
         .iter()
+        .filter(|r| r.is_account_role())
+        .chain(built_in_roles.iter().filter(|r| r.name == "AccountAdmin"))
         .enumerate()
         .map(|(i, r)| (r.id, i))
         .collect();
@@ -718,7 +723,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     let has_delegated_auth = edb::has_non_canvas_auth_provider(pool, root_id).await?;
 
     // Terms of Service (when root && manage_site_settings)
-    let tos_row = if is_root && ctx.can("manage_site_settings") {
+    let tos_row = if !site_admin && is_root && ctx.can("manage_site_settings") {
         match canvas_db::auth_rows::find_terms_of_service(pool, account_id).await? {
             Some(t) => Some(t),
             None => {
@@ -764,7 +769,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     let can_set_token =
         ctx.can("manage_lti_add") || ctx.can("manage_lti_edit") || ctx.can("manage_lti_delete");
 
-    let course_creation_settings = if is_root {
+    let course_creation_settings = if is_root && !site_admin {
         json!({
             "teachers_can_create_courses": ybool(yget(acct_settings, "teachers_can_create_courses"), false),
             "students_can_create_courses": ybool(yget(acct_settings, "students_can_create_courses"), false),
@@ -793,7 +798,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     );
     env.insert(
         "LTI_LAUNCH_URL".into(),
-        json!(format!("/accounts/{account_id}/lti/tool_proxy_registration")),
+        json!(format!("/accounts/{account_param}/lti/tool_proxy_registration")),
     );
     env.insert(
         "EXTERNAL_TOOLS_CREATE_URL".into(),
@@ -931,7 +936,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 
     let mut acct_env = Map::new();
     acct_env.insert("id".into(), json!(account_id.to_string()));
-    acct_env.insert("site_admin".into(), json!(false));
+    acct_env.insert("site_admin".into(), json!(site_admin));
     acct_env.insert("root_account".into(), json!(is_root));
     if can_manage_quotas {
         acct_env.insert(
@@ -948,7 +953,10 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         );
     }
     env.insert("ACCOUNT".into(), Value::Object(acct_env));
-    env.insert("crowdsourced_locales".into(), json!(CROWDSOURCED_LOCALES));
+    if can_manage_settings {
+        // `shared/_locale_warning`, inside the settings form
+        env.insert("crowdsourced_locales".into(), json!(CROWDSOURCED_LOCALES));
+    }
     crate::page::rce::insert_rce_js_env(
         &mut env,
         &crate::page::rce::RceInputs {
@@ -966,7 +974,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     )
     .await?;
 
-    if can_manage_settings && primary_settings_root {
+    if can_manage_settings && primary_settings_root && !site_admin {
         let pronouns: Vec<String> = match yget(acct_settings, "pronouns") {
             Some(Yaml::Array(arr)) if !arr.is_empty() => arr
                 .iter()
@@ -992,7 +1000,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     if can_manage_settings && ms_sync_ff {
         tabs.push(json!({ "id": "integrations", "title": "Integrations", "contentMount": "tab-integrations-mount" }));
     }
-    if can_manage_settings && primary_settings_root {
+    if can_manage_settings && primary_settings_root && !site_admin {
         tabs.push(json!({ "id": "notifications", "title": "Notifications", "contentMount": "tab-notifications-mount" }));
     }
     tabs.push(json!({ "id": "users", "title": "Admins", "contentMount": "tab-users-mount" }));
@@ -1007,7 +1015,10 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
     if can_view_ff {
         tabs.push(json!({ "id": "features", "title": "Feature Options", "contentMount": "tab-features-mount" }));
     }
-    if csp_ff && can_manage_settings {
+    if site_admin && ctx.can("manage_internal_settings") {
+        tabs.push(json!({ "id": "internal-settings", "title": "Internal Settings", "contentMount": "tab-internal-settings-mount" }));
+    }
+    if csp_ff && can_manage_settings && !site_admin {
         tabs.push(json!({ "id": "security", "title": "Security", "contentMount": "tab-security-mount" }));
     }
     if horizon_ff {
@@ -1058,7 +1069,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             out,
             r#"  <div  tabindex="0" id="tab-settings-mount">
     <h2 class="screenreader-only">Account Settings</h2>
-    <form novalidate="novalidate" id="account_settings" class="account_settings" action="{base_url}/accounts/{account_id}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}
+    <form novalidate="novalidate" id="account_settings" class="account_settings" action="{base_url}/accounts/{account_param}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}
       <fieldset>
         <legend>Account Settings</legend>
         <table class="formtable narrow">
@@ -1131,6 +1142,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 "#,
         );
 
+        if !site_admin {
         // Default Due Time
         let parent_ddt = if chain_settings.len() > 1 {
             resolve_inheritable_str(&chain_settings[1..], "default_due_time")
@@ -1186,6 +1198,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 "#,
         );
 
+        }
         // Primary root account settings
         if primary_settings_root {
             // `time_zone_attribute` reads back `rails_preferred_zone`
@@ -1248,6 +1261,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 out.push('\n');
             }
 
+            if !site_admin {
             // Self-enrollment
             let self_enr = ystr(yget(acct_settings, "self_enrollment"));
             out.push_str(
@@ -1354,8 +1368,10 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             );
             out.push_str(r#" <label for="account_settings_restrict_quiz_questions">Restrict students from viewing quiz questions after course end date</label></td></tr>"#);
             out.push('\n');
+            }
         }
 
+        if !site_admin {
         // Inheritable settings table rows
         render_inheritable_rows(
             &mut out,
@@ -1515,6 +1531,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 let _ = writeln!(out, r#" <label for="{id}">{}</label></td></tr>"#, html_esc(label));
             }
         }
+        }
         out.push_str("        </table>\n      </fieldset>\n");
 
         // Slack API Key
@@ -1546,7 +1563,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 out.push_str(r#" <label for="account_settings_enable_profiles">Enable Profiles</label></div>"#);
                 out.push('\n');
             }
-            if is_root {
+            if !site_admin && is_root {
                 let en_pron = ybool(yget(acct_settings, "enable_name_pronunciation"), false);
                 out.push_str("        <div>");
                 render_checkbox(
@@ -1579,6 +1596,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 out.push_str("          </div>\n        </div>\n");
             }
 
+            if !site_admin {
             let can_add_pron = ybool(yget(acct_settings, "can_add_pronouns"), false);
             render_checkbox(
                 &mut out,
@@ -1609,6 +1627,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
 "#,
             );
 
+            }
             out.push_str("        <div>");
             render_checkbox(
                 &mut out,
@@ -1654,7 +1673,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         }
 
         // Content Privacy & Acceptable Use Policy (root && manage_site_settings)
-        if is_root && can_manage_site {
+        if !site_admin && is_root && can_manage_site {
             out.push_str("      <fieldset>\n        <legend>Content Privacy Settings</legend>\n");
             render_checkbox(
                 &mut out,
@@ -1763,6 +1782,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             );
         }
 
+        if !site_admin {
         // Quiz IP Address Filters
         let ip_filters_json = match yget(acct_settings, "ip_filters") {
             Some(Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h)) => {
@@ -1795,6 +1815,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
       </fieldset>"#,
             html_esc(&ip_filters_json)
         );
+        }
 
         // Features fieldset
         let k5 = resolve_inheritable_bool(&chain_settings, "enable_as_k5_account", false);
@@ -1845,6 +1866,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             if k5_disabled { r#" disabled="disabled""# } else { "" },
         );
 
+        if !site_admin {
         // Differentiation Tags
         let diff_tags =
             resolve_inheritable_bool(&chain_settings, "allow_assign_to_differentiation_tags", false);
@@ -1888,6 +1910,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             out.push('\n');
         }
         out.push_str("        </div>\n");
+        }
 
         if limited_access_ff {
             out.push_str("        <div>");
@@ -1910,13 +1933,28 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     ("admins_can_view_notifications", false, "Admins can view notifications"),
                     ("enable_eportfolios", true, "ePortfolios"),
                 ] {
+                    if site_admin && key == "enable_eportfolios" {
+                        continue;
+                    }
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
                     out.push_str("        <div>");
                     render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), default), false, "");
                     let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
+                    if key == "admins_can_view_notifications" {
+                        out.push_str("        <!-- The 'Prefer Office 365 file viewer' setting is disabled until we can get it working. See Content team. -->\n        <!-- <div>");
+                        render_checkbox(
+                            &mut out,
+                            "account[settings][canvadocs_prefer_office_online]",
+                            "account_settings_canvadocs_prefer_office_online",
+                            ybool(yget(acct_settings, "canvadocs_prefer_office_online"), false),
+                            false,
+                            "",
+                        );
+                        out.push_str(" <label for=\"account_settings_canvadocs_prefer_office_online\">Prefer Office 365 file viewer</label>\n        </div> -->\n");
+                    }
                 }
-                if !new_sis_ff {
+                if !site_admin && !new_sis_ff {
                     out.push_str("        <div id=\"old_sis_integrations\">");
                     render_checkbox(
                         &mut out,
@@ -1943,6 +1981,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     ("allow_invitation_previews", false, "Invitation Previews"),
                     ("enable_alerts", false, "Alerts (beta)"),
                 ] {
+                    if site_admin {
+                        break;
+                    }
                     let name = format!("account[settings][{key}]");
                     let id = format!("account_settings_{key}");
                     out.push_str("        <div>");
@@ -1958,7 +1999,12 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                     false,
                     "",
                 );
-                out.push_str(r#" <label for="account_settings_global_includes">Custom CSS/JavaScript overrides</label></div>"#);
+                out.push_str(concat!(
+                    r#" <label for="account_settings_global_includes">Custom CSS/JavaScript overrides</label>"#,
+                    "\n<div id=\"global_includes_warning_message\" class=\"account_settings__help-text\">\n<p>\n",
+                    "Custom CSS and Javascript may cause accessibility issues or conflicts with future Canvas updates!\n</p>\n<p>\n",
+                    "Before implementing custom CSS or Javascript,\nplease refer to <a href=\"https://community.canvaslms.com/t5/Admin-Guide/How-do-I-upload-custom-JavaScript-and-CSS-files-to-an-account/ta-p/253\" target=\"_blank\"> our documentation</a>.\n</p>\n</div>\n</div>",
+                ));
                 out.push('\n');
                 for &(key, default, label, wrapper_id) in &[
                     ("show_scheduler", false, "Enable Scheduler", Some("show_scheduler_checkbox")),
@@ -2062,6 +2108,9 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 ("enable_push_notifications", true, "Enable push notifications to mobile devices"),
                 ("kill_joy", false, "Remove hidden game from 404 page"),
             ] {
+                if site_admin && key == "kill_joy" {
+                    continue;
+                }
                 let name = format!("account[settings][{key}]");
                 let id = format!("account_settings_{key}");
                 out.push_str("        <div>");
@@ -2122,7 +2171,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
         out.push_str("      </fieldset>\n");
 
         // Suppress Notifications
-        if primary_settings_root {
+        if !site_admin && primary_settings_root {
             let cats = adb::notification_categories(pool).await?;
             let mut cat_objs: Vec<Value> = cats
                 .into_iter()
@@ -2162,6 +2211,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             );
         }
 
+        if !site_admin {
         // SIS Integration Settings
         if new_sis_ff {
             let sis_name = ystr(yget(acct_settings, "sis_name")).unwrap_or("");
@@ -2334,14 +2384,16 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
                 html_esc(url)
             );
         }
+        }
 
-        if primary_settings_root {
+        if primary_settings_root && !site_admin {
             out.push_str("      <div id=\"custom_help_link_settings\"></div>\n");
         }
         if nav_menu_ff {
             out.push_str("      <div id=\"nav_menu_links_settings\"></div>\n");
         }
 
+        if !site_admin {
         // Similarity Detection Platform
         let pledge = extras.turnitin_pledge.as_deref().unwrap_or("");
         let orig = extras.turnitin_originality.as_deref();
@@ -2381,6 +2433,7 @@ async fn settings_page(req: Req, account_raw: String, headers: axum::http::Heade
             let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
         }
         out.push_str("              </select>\n            </td>\n          </tr>\n        </table>\n      </fieldset>\n");
+        }
 
         if emoji_allowed {
             out.push_str("      <div id=\"emoji-deny-list\"></div>\n");
@@ -2493,7 +2546,7 @@ acknowledge that you have read and agreed to the
         );
 
         // Who Can Create New Courses
-        if primary_settings_root {
+        if primary_settings_root && !site_admin {
             out.push_str(
                 r#"      <fieldset>
         <h2 class="screenreader-only">Who Can Create New Courses</h2>
@@ -2565,7 +2618,7 @@ acknowledge that you have read and agreed to the
     }
 
     // ---- Tab 4: Notifications ----
-    if can_manage_settings && primary_settings_root {
+    if can_manage_settings && primary_settings_root && !site_admin {
         let custom_name = ystr(yget(acct_settings, "outgoing_email_default_name"));
         let notif_vals = serde_json::to_string(&json!({
             "externalWarning": yget(acct_settings, "external_notification_warning").map(|v| ybool(Some(v), false)),
@@ -2633,7 +2686,7 @@ acknowledge that you have read and agreed to the
         let _ = write!(
             out,
             r#"    <button type="button" class="add_users_link Button Button--primary"><i class="icon-plus"></i> Account Admins</button>
-    <form id="enroll_users_form" style="display: none;" action="{base_url}/accounts/{account_id}/account_users" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+    <form id="enroll_users_form" style="display: none;" action="{base_url}/accounts/{account_param}/account_users" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
       <h2>Add Account Admins</h2>
       <div style="margin-top: 5px;">
         <div>
@@ -2655,7 +2708,7 @@ acknowledge that you have read and agreed to the
             r#"          </select>
         </div>
         <div id="user_list_boxes">
-          <a id="user_lists_path" style="display:none;" href="/accounts/{account_id}/user_lists.json"></a>
+          <a id="user_lists_path" style="display:none;" href="/accounts/{account_param}/user_lists.json"></a>
           <div id="user_list_textarea_container" style="z-index: 2;">
             <input type="hidden" name="enrollment_type" value="StudentEnrollment" />
             <label for="user_list">
@@ -2689,12 +2742,21 @@ acknowledge that you have read and agreed to the
     // ---- Tab 6: Announcements ----
     out.push_str("  <div tabindex=\"0\" id=\"tab-announcements-mount\">\n    <h2>Global Announcements</h2>\n");
     if can_manage_alerts {
+        // `AccountNotification.default_months_in_display_cycle`
+        let sa_survey = if site_admin {
+            let months = canvas_db::settings::get(pool, "account_notification_default_months_in_display_cycle")
+                .await?
+                .map_or(9, |v| crate::api::paginate::ruby_to_i(&v));
+            site_admin_survey_field(months)
+        } else {
+            String::new()
+        };
         let _ = write!(
             out,
             r#"      <button id="add_announcement_button" class="Button Button--primary element_toggler add_notification_toggle_focus" title="Add New Announcement" aria-label="Add New Announcement">
         <i class="icon-plus"></i> New Announcement
       </button>
-      <form id="add_notification_form" class="hidden_form" role="region" action="{base_url}/accounts/{account_id}/account_notifications" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+      <form id="add_notification_form" class="hidden_form" role="region" action="{base_url}/accounts/{account_param}/account_notifications" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
 
         <div class="grid-row">
 
@@ -2732,10 +2794,10 @@ acknowledge that you have read and agreed to the
           <label class="ic-Label">Message</label>
           <textarea id="account_notification_message" class="alert_message" name="account_notification[message]">
 </textarea>
-        </div>
+{sa_message}        </div>
 
 
-        <div class="ic-Form-control">
+{sa_survey}        <div class="ic-Form-control">
           <div class="ic-Label">
             Show to
             {roles_message}
@@ -2746,6 +2808,8 @@ acknowledge that you have read and agreed to the
               <div class="ic-Checkbox-group" role="group" aria-labelledby="course-roles-label">
 "#,
             base_url = html_esc(&base_url),
+            sa_message = if site_admin { SITE_ADMIN_MESSAGE_HINTS } else { "" },
+            sa_survey = sa_survey,
             roles_message = if is_root {
                 "(If none are selected, show to everyone in the entire account)"
             } else {
@@ -2818,11 +2882,19 @@ acknowledge that you have read and agreed to the
 
         </div>
 
-          <div class="ic-Form-control ic-Form-control--checkbox">
+"#,
+        );
+        if !site_admin {
+            out.push_str(
+                r#"          <div class="ic-Form-control ic-Form-control--checkbox">
             <input name="account_notification[send_message]" type="hidden" value="0" autocomplete="off" /><input id="account_notification_send_message" type="checkbox" value="1" name="account_notification[send_message]" />
             <label class="ic-Label" for="account_notification_send_message">Send notification directly to users when announcement starts</label>
           </div>
-
+"#,
+            );
+        }
+        out.push_str(
+            r#"
         <div class="ic-Form-actions">
           <button type="button" class="element_toggler Button Button--secondary add_notification_cancel_focus" aria-controls="add_notification_form">
             Cancel
@@ -2847,7 +2919,7 @@ acknowledge that you have read and agreed to the
             account_id,
             account.name.as_deref().unwrap_or(""),
             is_root,
-            &base_url,
+            site_admin,
             &csrf_input,
             can_manage_alerts,
             &course_roles,
@@ -2869,19 +2941,25 @@ acknowledge that you have read and agreed to the
     if can_view_ff {
         out.push_str("  <div tabindex=\"0\" id=\"tab-features-mount\"></div>\n");
     }
-    if csp_ff && can_manage_settings {
+    if csp_ff && can_manage_settings && !site_admin {
         out.push_str("  <div tabindex=\"0\" id=\"tab-security-mount\"></div>\n");
+    }
+    if site_admin && ctx.can("manage_internal_settings") {
+        out.push_str("  <div  tabindex=\"0\" id=\"tab-internal-settings-mount\"></div>\n");
     }
     if horizon_ff {
         out.push_str("  <div tabindex=\"0\" id=\"tab-canvas-career-mount\"></div>\n");
     }
     out.push_str("</div>\n\n<div id=\"rqd_mount\"></div>\n");
 
-    let mut js_bundles = vec!["account_settings", "locale"];
-    if can_manage_settings && primary_settings_root {
+    let mut js_bundles = vec!["account_settings"];
+    if can_manage_settings {
+        js_bundles.push("locale");
+    }
+    if can_manage_settings && primary_settings_root && !site_admin {
         js_bundles.push("available_pronouns_list");
     }
-    if can_manage_settings && is_root && can_manage_site {
+    if can_manage_settings && !site_admin && is_root && can_manage_site {
         js_bundles.push("terms_of_service_modal");
     }
     if !available_roles_for_add.is_empty() {
@@ -2892,7 +2970,10 @@ acknowledge that you have read and agreed to the
         js_bundles.push("horizon_toggle");
     }
 
-    let mut css_bundles = vec!["account_settings", "reports", "tinymce", "locale"];
+    let mut css_bundles = vec!["account_settings", "reports", "tinymce"];
+    if can_manage_settings {
+        css_bundles.push("locale");
+    }
     if !available_roles_for_add.is_empty() {
         css_bundles.push("user_list_boxes");
     }
@@ -2910,6 +2991,37 @@ acknowledge that you have read and agreed to the
     });
     page::render(&req, &shell, page).await
 }
+/// The new-announcement form's message hints on Site Admin.
+const SITE_ADMIN_MESSAGE_HINTS: &str = r#"            <p>
+              Enter &quot;{{ACCOUNT_DOMAIN}}&quot; to substitute the user&#39;s root account domain
+            </p>
+            <p>
+              Enter &quot;{{CANVAS_USER_ID}}&quot; to substitute the user&#39;s unique Canvas ID
+            </p>
+"#;
+
+/// `_edit_account_notification`'s message hints on Site Admin.
+const EDIT_SITE_ADMIN_MESSAGE_HINTS: &str = r#"      <p>Enter &quot;{{ACCOUNT_DOMAIN}}&quot; to substitute the user&#39;s root account domain</p>
+      <p>Enter &quot;{{CANVAS_USER_ID}}&quot; to substitute the user&#39;s unique Canvas ID</p>
+"#;
+
+/// The survey checkbox the new-announcement form shows on Site Admin.
+fn site_admin_survey_field(months: i64) -> String {
+    format!(
+        r#"          <div class="ic-Checkbox-group">
+            <div class="ic-Form-control ic-Form-control--checkbox">
+              <div id="survey_announcement_field">
+                <input type="checkbox" name="account_notification[required_account_service]" id="account_notification_required_account_service" value="account_survey_notifications" />
+                <label class="ic-Label" for="account_notification_required_account_service">
+                  Site Admin Only. Send to 1 / <input value="{months}" disabled="disabled" type="text" name="account_notification[months_in_display_cycle]" id="account_notification_months_in_display_cycle" /> users in enabled accounts each month.
+                </label>
+              </div>
+            </div>
+          </div>
+"#
+    )
+}
+
 fn present_time_utc(dt: chrono::NaiveDateTime) -> String {
     use chrono::Timelike;
     let (is_pm, hour12) = dt.hour12();
@@ -3001,7 +3113,7 @@ fn render_announcement_item(
     account_id: i64,
     account_name: &str,
     is_root: bool,
-    _base_url: &str,
+    site_admin: bool,
     csrf_input: &str,
     can_manage_alerts: bool,
     course_roles: &[rdb::RoleRow],
@@ -3046,7 +3158,9 @@ fn render_announcement_item(
 "#,
     );
     if can_manage_alerts {
-        let del_url = html_esc(&format!("/accounts/{account_id}/account_notifications/{aid}"));
+        // `context_url(@account, ...)`: `Account#to_param`
+        let account_param = if site_admin { "site_admin".to_string() } else { account_id.to_string() };
+        let del_url = html_esc(&format!("/accounts/{account_param}/account_notifications/{aid}"));
         let _ = write!(
             out,
             r#"                    <div class="ic-notification__admin-actions">
@@ -3107,7 +3221,7 @@ fn render_announcement_item(
         r#"                </div>
               </div>
               <span class="notification_account_content_text">
-                  This is an announcement from <b>{acct_name}</b>
+                  This is an announcement from <b>{from_name}</b>
               </span>
             </div>
 
@@ -3122,7 +3236,7 @@ fn render_announcement_item(
               </div>
             </div>
 "#,
-        acct_name = html_esc(account_name),
+        from_name = if site_admin { "Canvas Administration".to_string() } else { html_esc(account_name) },
     );
     if let Some(ref svc) = ann.required_account_service {
         let svc_name = match svc.as_str() {
@@ -3206,7 +3320,7 @@ fn render_announcement_item(
     </label>
     <textarea id="account_notification_message_{aid}" class="alert_message edit_notification_form" name="account_notification[message]">
 {msg_esc}</textarea>
-  </div>
+{sa_hints}  </div>
 
   <div class="ic-Form-control">
     <div class="ic-Label">
@@ -3219,6 +3333,7 @@ fn render_announcement_item(
         <div class="ic-Checkbox-group" role="group" aria-labelledby="course-roles-label">
 "#,
             msg_esc = html_esc(raw_msg),
+            sa_hints = if site_admin { EDIT_SITE_ADMIN_MESSAGE_HINTS } else { "" },
         );
         let edit_role_cbx = |out: &mut String, rid_str: &str, checked: bool, lbl: &str, sr: &str| {
             let chk = if checked { r#" checked="checked""# } else { "" };
@@ -3291,6 +3406,17 @@ fn render_announcement_item(
         } else {
             "Send notification directly to users when announcement starts"
         };
+        let send_block = if site_admin {
+            String::new()
+        } else {
+            format!(
+                r#"    <div class="ic-Form-control ic-Form-control--checkbox">
+      <input name="account_notification[send_message]" type="hidden" value="0" autocomplete="off" /><input id="account_notification_send_message_{aid}" type="checkbox" value="1"{send_chk_attr} name="account_notification[send_message]" />
+      <label class="ic-Label" for="account_notification_send_message_{aid}">{send_label}</label>
+    </div>
+"#
+            )
+        };
         let _ = write!(
             out,
             r#"        </div>
@@ -3319,11 +3445,7 @@ fn render_announcement_item(
     </div>
   </div>
 
-    <div class="ic-Form-control ic-Form-control--checkbox">
-      <input name="account_notification[send_message]" type="hidden" value="0" autocomplete="off" /><input id="account_notification_send_message_{aid}" type="checkbox" value="1"{send_chk_attr} name="account_notification[send_message]" />
-      <label class="ic-Label" for="account_notification_send_message_{aid}">{send_label}</label>
-    </div>
-
+{send_block}
   <div class="ic-Form-actions">
     <button name="button" type="submit" class="element_toggler btn button-secondary edit_cancel_focus" aria-controls="edit_notification_form_{aid}" data-cancel-focus-id="{aid}">Cancel</button>
     <button name="button" type="submit" class="btn btn-primary">Save Changes</button>
