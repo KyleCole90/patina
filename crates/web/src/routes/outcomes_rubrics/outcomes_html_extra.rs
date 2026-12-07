@@ -1271,40 +1271,6 @@ async fn account_outcome_show_page(
         Some(id) => edb::find_linked_lo_in_context(pool, "Account", account_id, id).await?,
         None => None,
     };
-    // `linked_learning_outcomes.find` comes before `authorized_action`
-    let Some(outcome) = outcome else {
-        let mut env = Map::new();
-        insert_rce_js_env(
-            &mut env,
-            &RceInputs {
-                pool,
-                test_mode: req.ctx.app.test_mode,
-                domain: &req.host,
-                has_user: true,
-                context: RceContext::Account {
-                    account_id,
-                    can_upload_files: ctx.can("manage_files_add"),
-                    can_edit_files: ctx.can("manage_files_edit"),
-                },
-                account_chain: None,
-            },
-        )
-        .await?;
-        let p = ctx.page(Page { env, active_tab: Some("outcomes"), ..Page::default() });
-        return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
-    };
-    if !ctx.can("manage_outcomes") {
-        return Err(Fallback("account outcomes#show unauthorized"));
-    }
-    let alignments = edb::outcome_active_alignments_for_context(pool, outcome.id, "Account", account_id).await?;
-    let codes = if outcome.context_type.as_deref() == Some("Account") && outcome.context_id == Some(account_id) {
-        None
-    } else {
-        let cids = edb::account_all_course_ids(pool, account_id).await?;
-        Some(cids.into_iter().map(|id| format!("course_{id}")).collect::<Vec<_>>())
-    };
-    let results = edb::outcome_active_results_for_account(pool, outcome.id, codes.as_deref()).await?;
-
     let mut env = Map::new();
     insert_rce_js_env(
         &mut env,
@@ -1322,6 +1288,24 @@ async fn account_outcome_show_page(
         },
     )
     .await?;
+    // `linked_learning_outcomes.find` comes before `authorized_action`
+    let Some(outcome) = outcome else {
+        let p = ctx.page(Page { env, active_tab: Some("outcomes"), ..Page::default() });
+        return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
+    };
+    if !ctx.can("manage_outcomes") {
+        let gp = crate::routes::groups_collab::pages::render_unauthorized_in_account_env;
+        return gp(&req, &shell, &headers, ctx, env, Some("outcomes")).await;
+    }
+    let alignments = edb::outcome_active_alignments_for_context(pool, outcome.id, "Account", account_id).await?;
+    let codes = if outcome.context_type.as_deref() == Some("Account") && outcome.context_id == Some(account_id) {
+        None
+    } else {
+        let cids = edb::account_all_course_ids(pool, account_id).await?;
+        Some(cids.into_iter().map(|id| format!("course_{id}")).collect::<Vec<_>>())
+    };
+    let results = edb::outcome_active_results_for_account(pool, outcome.id, codes.as_deref()).await?;
+
     env.insert(
         "PERMISSIONS".into(),
         json!({ "manage_outcomes": ctx.can("manage_outcomes") }),

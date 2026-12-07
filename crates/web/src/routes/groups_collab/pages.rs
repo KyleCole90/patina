@@ -1376,6 +1376,24 @@ pub(crate) async fn render_unauthorized_in_account(
     unauthorized_page_inner(req, shell, headers, wrap, None, active_tab, false, true).await
 }
 
+/// [`render_unauthorized_in_account`] after the action (or a `before_action`)
+/// called `js_env`: the 401 page carries `env`.
+pub(crate) async fn render_unauthorized_in_account_env(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    account: AccountShell,
+    env: serde_json::Map<String, serde_json::Value>,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    let wrap = Box::new(move |p: Page| {
+        let mut p = account.page(p);
+        p.env.extend(env);
+        p
+    });
+    unauthorized_page_inner(req, shell, headers, wrap, None, active_tab, false, true).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn unauthorized_page_inner(
     req: &Req,

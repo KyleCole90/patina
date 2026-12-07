@@ -64,7 +64,8 @@ pub async fn course_outcomes_index(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_outcomes_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_outcomes_page(req, course_id, headers)).await
 }
 
 pub async fn account_outcomes_index(
@@ -72,7 +73,8 @@ pub async fn account_outcomes_index(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| account_outcomes_page(req, account_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| account_outcomes_page(req, account_id, headers)).await
 }
 
 pub async fn course_outcomes_show(
@@ -372,13 +374,35 @@ fn legacy_rubric_id(raw: &str, not_found: &'static str) -> Result<i64, Fallback>
     crate::api::find::plain_id(raw)?.ok_or(Fallback(not_found))
 }
 
-async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_outcomes_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let course_id = course_param(&req, &raw_course).await?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
+    let mut env = Map::new();
+    // before_action :rce_js_env
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool: req.ctx.app.db.default_pool(),
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: ctx.course.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(nav::TAB_FILES),
+            },
+            account_chain: None,
+        },
+    )
+    .await?;
+
     if !ctx.can("read") {
-        return Err(Fallback("outcomes#index unauthorized"));
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts { env, active_tab: Some("outcomes"), ..Default::default() };
+        return crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
     }
     if !ctx.tab_enabled(nav::TAB_OUTCOMES) {
         return Err(Fallback("outcomes tab disabled"));
@@ -392,27 +416,6 @@ async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Respon
         course_id,
         ctx.course.name.as_deref().unwrap_or("ROOT"),
         ctx.course.root_account_id,
-    )
-    .await?;
-
-    let mut env = Map::new();
-    // before_action :rce_js_env
-    insert_rce_js_env(
-        &mut env,
-        &RceInputs {
-            pool,
-            test_mode: req.ctx.app.test_mode,
-            domain: &req.host,
-            has_user: true,
-            context: RceContext::Course {
-                account_id: ctx.course.account_id,
-                can_upload_files: ctx.can("manage_files_add"),
-                can_edit_files: ctx.can("manage_files_edit"),
-                read_as_admin: ctx.can("read_as_admin"),
-                files_tab_enabled: ctx.tab_enabled(nav::TAB_FILES),
-            },
-            account_chain: None,
-        },
     )
     .await?;
 
@@ -521,13 +524,32 @@ async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Respon
     Ok(res)
 }
 
-async fn account_outcomes_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
+async fn account_outcomes_page(mut req: Req, raw_account: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let account_id = page::account_id_param(&req, &raw_account).await?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("account outcomes#index unauthorized"));
+        // `before_action :rce_js_env` ran first
+        let mut env = Map::new();
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool: req.ctx.app.db.default_pool(),
+                test_mode: req.ctx.app.test_mode,
+                domain: &req.host,
+                has_user: true,
+                context: RceContext::Account {
+                    account_id,
+                    can_upload_files: ctx.can("manage_files_add"),
+                    can_edit_files: ctx.can("manage_files_edit"),
+                },
+                account_chain: None,
+            },
+        )
+        .await?;
+        let gp = crate::routes::groups_collab::pages::render_unauthorized_in_account_env;
+        return gp(&req, &shell, &headers, ctx, env, Some("outcomes")).await;
     }
     let has_outcomes_tab = ctx.tabs().iter().any(|t| t.id == TabId::Builtin(nav::TAB_OUTCOMES));
     if !has_outcomes_tab && !ctx.can("manage_outcomes") {
@@ -2278,7 +2300,8 @@ async fn course_outcome_show_page(
         return page::error_pages::not_found_in_context(&req, &shell, &headers, p).await;
     };
     if !ctx.can("manage_outcomes") {
-        return Err(Fallback("outcomes#show unauthorized"));
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts { env, active_tab: Some("outcomes"), ..Default::default() };
+        return crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
     }
     let alignments = writes::outcome_active_alignments_for_course(pool, outcome.id, course_id).await?;
     let results = writes::outcome_active_results_for_course(pool, outcome.id, course_id).await?;
