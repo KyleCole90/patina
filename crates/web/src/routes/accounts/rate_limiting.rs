@@ -84,10 +84,7 @@ fn wants_json(req: &Request) -> bool {
     if path.ends_with(".json") {
         return true;
     }
-    req.headers()
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| {
+    crate::api::format::negotiated_accept(req.headers()).is_some_and(|a| {
             let first = a.split(',').next().unwrap_or("").trim();
             first.starts_with("application/json") || first.starts_with("text/json")
         })

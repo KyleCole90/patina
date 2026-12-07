@@ -47,10 +47,7 @@ fn wants_json(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
         return true;
     }
-    req.headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| {
+    crate::api::format::negotiated_accept(req.headers()).is_some_and(|a| {
             let lower = a.to_ascii_lowercase();
             lower.contains("application/json") && !lower.contains("text/html")
         })

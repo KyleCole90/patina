@@ -862,7 +862,7 @@ async fn close_action(
         Ok(v) => v,
         Err(res) => return Ok(res),
     };
-    if let Err(res) = check_conf_config(&call, crate::routes::modules::wants_json(headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok())), kind, ctx_id).await? {
+    if let Err(res) = check_conf_config(&call, crate::routes::modules::wants_json(crate::api::format::negotiated_accept(&headers)), kind, ctx_id).await? {
         return Ok(res);
     }
     let conf_id = local_id(&raw_id)?;

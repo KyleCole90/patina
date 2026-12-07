@@ -61,7 +61,7 @@ fn wants_json(headers: &HeaderMap, raw_id: &str, call: &Call) -> bool {
     if raw_id.ends_with(".json") || call.params.get("format") == Some("json") {
         return true;
     }
-    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+    let Some(accept) = crate::api::format::negotiated_accept(headers) else {
         return false;
     };
     let mut best_json: Option<f32> = None;

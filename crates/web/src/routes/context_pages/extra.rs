@@ -38,11 +38,7 @@ fn is_xhr(req: &Request) -> bool {
 
 fn wants_json(req: &Request) -> bool {
     req.uri().path().ends_with(".json")
-        || req
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("application/json"))
+        || crate::api::format::negotiated_accept(req.headers()).is_some_and(|a| a.contains("application/json"))
         || is_xhr(req)
 }
 

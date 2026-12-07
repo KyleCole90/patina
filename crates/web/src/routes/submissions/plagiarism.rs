@@ -54,7 +54,7 @@ fn wants_json(req: &Request) -> bool {
         return true;
     }
     crate::routes::modules::wants_json(
-        req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()),
+        crate::api::format::negotiated_accept(req.headers()),
     )
 }
 

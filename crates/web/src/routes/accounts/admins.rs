@@ -81,7 +81,7 @@ pub async fn remove_account_user(
 /// `respond_to` picks `format.json` for `.json`, a JSON or JavaScript
 /// Accept (jQuery's `ajaxJSON`), and `format.html` otherwise.
 fn wants_json(req: &Request, raw_id: &str) -> bool {
-    let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let accept = crate::api::format::negotiated_accept(req.headers()).unwrap_or("");
     raw_id.ends_with(".json") || accept.contains("application/json") || accept.contains("text/javascript")
 }
 

@@ -213,7 +213,7 @@ fn split_text_format(raw: String) -> (String, bool) {
 
 fn accepts_json(req: &Request) -> bool {
     crate::routes::modules::wants_json(
-        req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()),
+        crate::api::format::negotiated_accept(req.headers()),
     )
 }
 

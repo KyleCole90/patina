@@ -306,11 +306,9 @@ pub(crate) fn accept_language(req: &Request) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `Accept` Rails negotiates with ([`crate::api::format::negotiated_accept`]).
 pub(crate) fn accept_header(req: &Request) -> Option<String> {
-    req.headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+    crate::api::format::negotiated_accept(req.headers()).map(str::to_string)
 }
 
 pub(crate) fn wants_json(accept: Option<&str>) -> bool {

@@ -37,7 +37,7 @@ use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::redirect;
 
 fn wants_json(accept: Option<&str>, is_xhr: bool) -> bool {
-    if let Some(a) = accept {
+    if let Some(a) = accept.filter(|a| is_xhr || !crate::api::format::browser_like_accept(a)) {
         let lower = a.to_ascii_lowercase();
         if lower.contains("application/json") || lower.contains("+json") {
             return true;

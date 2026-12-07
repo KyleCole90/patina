@@ -98,15 +98,7 @@ fn wants_json(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
         return true;
     }
-    let accept = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    // Rails reads a browser-like `Accept` (`BROWSER_LIKE_ACCEPTS`) as HTML unless XHR
-    if !is_xhr(req) && crate::routes::files::browser_like_accept(accept) {
-        return false;
-    }
+    let accept = crate::api::format::negotiated_accept(req.headers()).unwrap_or("");
     let json_pos = accept.match_indices("application/json").find_map(|(i, m)| {
         let next = accept.as_bytes().get(i + m.len()).copied();
         (next != Some(b'+')).then_some(i)

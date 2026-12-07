@@ -34,11 +34,7 @@ fn wants_json(req: &Request) -> bool {
     if req.uri().path().ends_with(".json") {
         return true;
     }
-    let accept = req
-        .headers()
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let accept = crate::api::format::negotiated_accept(req.headers()).unwrap_or("");
     accept.contains("application/json") || accept.contains("text/javascript")
 }
 

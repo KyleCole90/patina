@@ -111,12 +111,7 @@ impl BankCtxPerms {
 }
 
 fn wants_json_req(req: &Request) -> bool {
-    let accept = req
-        .headers()
-        .get(ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let accept = crate::api::format::negotiated_accept(req.headers()).unwrap_or("").to_ascii_lowercase();
     if accept.contains("application/json") || accept.contains("+json") {
         return true;
     }
@@ -130,7 +125,7 @@ fn wants_json_req(req: &Request) -> bool {
 }
 
 fn wants_json_parts(accept: Option<&str>, is_xhr: bool) -> bool {
-    if let Some(a) = accept {
+    if let Some(a) = accept.filter(|a| is_xhr || !crate::api::format::browser_like_accept(a)) {
         let lower = a.to_ascii_lowercase();
         if lower.contains("application/json") || lower.contains("+json") {
             return true;
