@@ -1097,3 +1097,239 @@ fn new_discussion_topic(base: &str, course_id: i64, course_name: &str, topic_id:
         reply_to_name: None,
     }
 }
+
+/// `DelayedMessage#set_send_at` for one summary: daily at 6pm in the user's zone
+/// (Denver without one), weekly in the user's bucket of the 24 hours from
+/// Saturday midnight Eastern (`User#weekly_notification_time`).
+fn summary_send_at(
+    s: &ns::Summary,
+    shard_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<chrono::NaiveDateTime, crate::api::Fallback> {
+    use crate::routes::calendar::tz::CalTz;
+    use chrono::{Datelike, Duration, NaiveTime};
+    let six_pm = NaiveTime::from_hms_opt(18, 0, 0).unwrap_or_default();
+    let midnight = NaiveTime::from_hms_opt(0, 0, 0).unwrap_or_default();
+    if s.frequency == "weekly" {
+        let tz = CalTz::resolve(Some("America/New_York"))?;
+        let local = tz.utc_to_local(now).date();
+        let saturday = local + Duration::days(7 - local.weekday().num_days_from_monday() as i64) - Duration::days(2);
+        // `weekly_notification_bucket`
+        let account_bucket = (shard_id + s.pseudonym_account_id.unwrap_or(0)).rem_euclid(4);
+        let minutes = Duration::minutes(account_bucket * 360 + s.user_id.rem_euclid(360));
+        let mut target = tz.local_to_utc(saturday.and_time(midnight));
+        if target + minutes < now {
+            target = tz.local_to_utc((saturday + Duration::days(7)).and_time(midnight));
+        }
+        return Ok(target + minutes);
+    }
+    let tz = CalTz::resolve(Some(s.time_zone.as_deref().unwrap_or("America/Denver")))?;
+    let local = tz.utc_to_local(now).date();
+    let target = tz.local_to_utc(local.and_time(six_pm));
+    Ok(if target < now { tz.local_to_utc((local + Duration::days(1)).and_time(six_pm)) } else { target })
+}
+
+/// The assignment an assignment notification is about, as its templates read it.
+pub(crate) struct AssignmentMsg {
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub title: String,
+    pub due_at: Option<chrono::NaiveDateTime>,
+}
+
+/// Which assignment notification a [`AssignmentBroadcast`] sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignmentNote {
+    Created,
+    Changed,
+    DueDateChanged,
+}
+
+impl AssignmentNote {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Created => "Assignment Created",
+            Self::Changed => "Assignment Changed",
+            Self::DueDateChanged => "Assignment Due Date Changed",
+        }
+    }
+}
+
+/// An assignment broadcast to the course's participants (`AssignmentParticipants`),
+/// planned before the assignment's writes: immediate mail, daily or weekly
+/// summaries and dashboard items. Only the shape every recipient sees alike is
+/// modeled: no overrides, no observers, rendered in UTC and English.
+pub(crate) struct AssignmentBroadcast {
+    note: AssignmentNote,
+    n: Notification,
+    plan: Plan,
+    course_name: String,
+    course_code: String,
+    root_account_id: i64,
+}
+
+/// Plans `note` for an assignment with no overrides in an available course.
+/// `None` when Rails sends nothing (no such notification, or suppressed).
+pub(crate) async fn plan_assignment(
+    pool: &canvas_db::PgPool,
+    note: AssignmentNote,
+    course_id: i64,
+    root_account_id: i64,
+) -> Result<Option<AssignmentBroadcast>, crate::api::Fallback> {
+    use crate::api::Fallback;
+    let Some(n) = ns::notification_by_name(pool, note.name()).await? else {
+        return Ok(None);
+    };
+    if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
+        return Ok(None);
+    }
+    // `context_sendable?`: available (the caller checks) and not concluded
+    if canvas_db::assignments_store::course_may_be_concluded(pool, course_id).await? {
+        return Err(Fallback("notification: assignment in a concluded course"));
+    }
+    // `participants(include_observers: true, by_date: true)`
+    if ns::course_has_observers(pool, course_id).await? {
+        return Err(Fallback("notification: assignment observers"));
+    }
+    let users = ns::course_participants_by_date(pool, course_id).await?;
+    let plan = match ns::plan_with(pool, &n, &users, ns::PlanOpts { summaries: true, dashboard: true }).await? {
+        Ok(p) => p,
+        Err(why) => return Err(Fallback(why)),
+    };
+    let any = !(plan.deliveries.is_empty() && plan.summaries.is_empty() && plan.dashboard.is_empty());
+    if any && ns::course_locale_set(pool, course_id).await? {
+        return Err(Fallback("notification: assignment course locale"));
+    }
+    let (course_name, course_code) = ns::course_names(pool, course_id).await?;
+    Ok(Some(AssignmentBroadcast { note, n, plan, course_name, course_code, root_account_id }))
+}
+
+impl AssignmentBroadcast {
+    pub(crate) async fn send(
+        self,
+        pool: &canvas_db::PgPool,
+        base: &str,
+        a: &AssignmentMsg,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), crate::api::Fallback> {
+        let p = &self.plan;
+        if p.policies.is_empty() && p.deliveries.is_empty() && p.summaries.is_empty() && p.dashboard.is_empty() {
+            return Ok(());
+        }
+        // `parse!` renders in `user.time_zone || root_account.time_zone`
+        let root_zone = crate::time_parse::account_zone(ns::account_time_zone(pool, self.root_account_id).await?.as_deref());
+        let mut renders: std::collections::HashMap<String, (Rendered, String)> = std::collections::HashMap::new();
+        let mut render_for = |user_zone: Option<&str>| -> (Rendered, String) {
+            let zone = user_zone.and_then(crate::time_parse::known_zone).unwrap_or_else(|| root_zone.clone());
+            renders
+                .entry(zone.iana.clone())
+                .or_insert_with(|| assignment_message(base, self.note, &self.course_name, a, &zone, now))
+                .clone()
+        };
+        let mut email = Vec::with_capacity(p.deliveries.len());
+        for d in &p.deliveries {
+            email.push(render_for(ns::user_time_zone(pool, d.user_id).await?.as_deref()).0);
+        }
+        let shard_id = canvas_db::default_shard_id(pool).await?;
+        let mut summaries = Vec::with_capacity(p.summaries.len());
+        for s in &p.summaries {
+            let (r, summary) = render_for(s.time_zone.as_deref());
+            summaries.push(ns::SummaryText {
+                subject: r.subject,
+                url: r.url,
+                body: summary,
+                send_at: summary_send_at(s, shard_id, now)?,
+            });
+        }
+        let mut dashboard = Vec::with_capacity(p.dashboard.len());
+        for &u in &p.dashboard {
+            dashboard.push(render_for(ns::user_time_zone(pool, u).await?.as_deref()).0);
+        }
+        let stream = ns::StreamCtx { context_type: "Course", context_id: a.course_id, short_name: &self.course_code };
+        ns::write_full(
+            pool,
+            &self.n,
+            p,
+            "Assignment",
+            a.assignment_id,
+            Some(self.root_account_id),
+            &email,
+            &summaries,
+            &dashboard,
+            &stream,
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+const ASSIGNMENT_HR: &str = "<hr style=\"border: 0;\n    height: 1px;\n    background: #333;\n    background-image: -webkit-linear-gradient(left, #ddd, #aaa, #eee);\n    background-image:    -moz-linear-gradient(left, #ddd, #aaa, #eee);\n    background-image:     -ms-linear-gradient(left, #ddd, #aaa, #eee);\n    background-image:      -o-linear-gradient(left, #ddd, #aaa, #eee);\" />";
+
+/// `assignment_<note>.email.erb`, `.email.html.erb` and `.summary.erb` (its body)
+/// for an assignment without overrides, with dates in `zone`.
+fn assignment_message(
+    base: &str,
+    note: AssignmentNote,
+    course: &str,
+    a: &AssignmentMsg,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: chrono::NaiveDateTime,
+) -> (Rendered, String) {
+    let link = format!("{base}/courses/{}/assignments/{}", a.course_id, a.assignment_id);
+    let due = a
+        .due_at
+        .map(|d| canvas_serializers::locked_for::datetime_string_event(zone.utc_to_local(d), zone.utc_to_local(now)));
+    let title = &a.title;
+    let (subject, body, inner, footer_text, summary) = match note {
+        AssignmentNote::Created => {
+            let due_text = due.as_ref().map_or("due: No Due Date".to_string(), |d| format!("due: {d}"));
+            let sentence = format!("A new assignment has been created for your course, {course}");
+            (
+                format!("Assignment Created - {title}, {course}"),
+                format!("\n{sentence}\n\n{title}\n\n\n\n{due_text}\nClick here to view the assignment:\n{link}\n"),
+                format!(
+                    "\n<p>{}</p>\n\n{ASSIGNMENT_HR}\n\n<p style=\"font-weight: bold;\">{}</p>\n\n\n<p>\n  {}\n</p>\n",
+                    html_escape(&sentence),
+                    html_escape(title),
+                    html_escape(&due_text)
+                ),
+                "View the assignment",
+                format!("\n\n\n{due_text}\n"),
+            )
+        }
+        AssignmentNote::Changed => (
+            format!("Assignment Changed: {title}, {course}"),
+            format!("  \nThe assignment \"{title}\" for {course} has changed.  \n\nClick here to view the assignment: \n{link}"),
+            format!("  \n<p>{}</p>\n", html_escape(&format!("The assignment \"{title}\" for {course} has changed."))),
+            "Click here to view the assignment",
+            String::new(),
+        ),
+        AssignmentNote::DueDateChanged => {
+            let sentence = format!(
+                "The due date for the assignment, {title}, for the course, {course}, has changed to:"
+            );
+            let when = due.clone().unwrap_or_else(|| "No Due Date".to_string());
+            (
+                format!("Assignment Due Date Changed: {title}, {course}"),
+                format!("\n{sentence}\n\n  {when}\n\n\nClick here to view the assignment: \n{link}\n"),
+                format!("      \n<p>{}</p>\n\n<p>\n  {}\n</p>\n", html_escape(&sentence), html_escape(&when)),
+                "View the assignment",
+                match &due {
+                    Some(d) => format!("\n  due: {d}\n"),
+                    None => "\n  due: No Due Date\n".to_string(),
+                },
+            )
+        }
+    };
+    let footer = format!("<a href=\"{}\">\n    {footer_text}\n  </a>", html_escape(&link));
+    let r = Rendered {
+        subject,
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course.to_string()),
+        reply_to_name: None,
+    };
+    (r, summary)
+}

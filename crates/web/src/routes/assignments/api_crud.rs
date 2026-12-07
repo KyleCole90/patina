@@ -1447,9 +1447,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         return Err(Fallback("assignment create non-simple submission_types"));
     }
     // on a create only "Assignment Created" can broadcast; overrides notify 3 hours on
-    if store::assignment_created_may_dispatch(pool, &cmeta, published).await? {
-        return Err(Fallback("assignment create broadcast notifications"));
-    }
+    let created_may_dispatch = store::assignment_created_may_dispatch(pool, &cmeta, published).await?;
     let position = match ap.get("position").and_then(param_to_i32) {
         Some(p) => p,
         // `acts_as_list scope: :assignment_group` on the base class: every row in the group
@@ -1616,6 +1614,26 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         None
     };
 
+    // Assignment Created for a plain REST create seen alike by everyone; a topic's,
+    // checkpoints', peer reviews' or overrides' shapes aren't modeled
+    let created_broadcast = if created_may_dispatch {
+        if !matches!(caller, CreateCaller::Rest)
+            || ov_plan.is_some()
+            || pr_plan.is_some()
+            || ap.get("only_visible_to_overrides").is_some_and(param_to_bool)
+        {
+            return Err(Fallback("assignment create broadcast notifications"));
+        }
+        crate::notifications::plan_assignment(
+            pool,
+            crate::notifications::AssignmentNote::Created,
+            course.id,
+            course.root_account_id,
+        )
+        .await?
+    } else {
+        None
+    };
     let create_deprioritize_nonactive = if has_students && call.ctx.app.test_mode {
         if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
             return Err(Fallback("assignment create test_mode sync SLM edge case"));
@@ -1809,6 +1827,16 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         CreateCaller::Topic { .. } => if published { 2 } else { 0 },
     };
     super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
+    // `broadcast_notifications` after the save commits, before `SubmissionLifecycleManager.recompute`
+    if let Some(b) = created_broadcast {
+        let msg = crate::notifications::AssignmentMsg {
+            course_id: course.id,
+            assignment_id: new_id,
+            title: title.to_string(),
+            due_at,
+        };
+        b.send(pool, &crate::notifications::base_url(&call.ctx), &msg, now).await.map_err(Fallback::after_write)?;
+    }
 
     if bare {
         // the topic's sync save doesn't recompute submissions
@@ -2118,9 +2146,8 @@ async fn update_action_as(
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignment update grading periods"));
     }
-    if store::any_notifications_exist(pool).await? {
-        return Err(Fallback("assignment update broadcast notifications"));
-    }
+    // planned with the new values, before the save
+    let notifications_exist = store::any_notifications_exist(pool).await?;
     if !adb::active_plugin_names(pool, &["assignment_freezer"]).await?.is_empty() {
         return Err(Fallback("assignment update assignment_freezer"));
     }
@@ -2853,6 +2880,62 @@ async fn update_action_as(
             }),
         ));
     }
+    // `Assignment`'s broadcast policy on the save. Only a plain REST save is
+    // modeled: anything that saves other records (overrides, peer reviews,
+    // submissions, a topic or quiz, moderation, regrades) may broadcast too.
+    let update_broadcasts = if notifications_exist {
+        let plain = matches!(caller, UpdateCaller::Rest)
+            && linked.is_none()
+            && ov_plan.is_none()
+            && pr_plan.is_none()
+            && moderation.is_none()
+            && tool_tag_write.is_none()
+            && !points_resave
+            && !existing.has_sub_assignments
+            && !existing.peer_reviews
+            && !new_peer_reviews
+            && !existing.only_visible_to_overrides
+            && !new_only_visible
+            && new_group_id == existing.assignment_group_id
+            && new_grading_type == existing.grading_type.as_deref().unwrap_or("points")
+            && new_grading_standard_id == existing.grading_standard_id
+            && !canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, asg_id).await?;
+        if !plain {
+            return Err(Fallback("assignment update broadcast notifications"));
+        }
+        let published = new_workflow_state == "published";
+        let just_published = published && existing.workflow_state != "published";
+        // `context_sendable?`; `plan_assignment` refuses a concluded course
+        let sendable = cmeta.workflow_state == "available";
+        let mut notes = Vec::new();
+        if sendable
+            && published
+            && existing.workflow_state == "published"
+            && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
+                != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
+            && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
+        {
+            notes.push(crate::notifications::AssignmentNote::DueDateChanged);
+        }
+        if sendable
+            && published
+            && !existing.muted
+            && !just_published
+            && (new_points != existing.points_possible || ap.get("notify_of_update").is_some_and(param_to_bool))
+        {
+            notes.push(crate::notifications::AssignmentNote::Changed);
+        }
+        if sendable && just_published {
+            notes.push(crate::notifications::AssignmentNote::Created);
+        }
+        let mut out = Vec::new();
+        for note in notes {
+            out.extend(crate::notifications::plan_assignment(pool, note, course.id, course.root_account_id).await?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
     store::update_assignment(
         pool,
         &store::UpdateAssignmentRow {
@@ -3068,6 +3151,20 @@ async fn update_action_as(
         && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
     {
         canvas_db::quizzes_store::sync_due_date_smart_alert(pool, asg_id, new_due, now).await?;
+    }
+
+    // `broadcast_notifications` after the save commits, before `SubmissionLifecycleManager.recompute`
+    if !update_broadcasts.is_empty() {
+        let msg = crate::notifications::AssignmentMsg {
+            course_id: course.id,
+            assignment_id: asg_id,
+            title: new_title.clone(),
+            due_at: new_due,
+        };
+        let base = crate::notifications::base_url(&call.ctx);
+        for b in update_broadcasts {
+            b.send(pool, &base, &msg, now).await.map_err(Fallback::after_write)?;
+        }
     }
 
     if inline_slm {
