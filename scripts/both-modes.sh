@@ -50,3 +50,11 @@ for f in "$@"; do
     echo "$mode $f $(( $(date +%s) - start ))s ${counts:-no summary, see $log}"
   done
 done
+# The specs leave the Rails server caching special accounts (site admin, the
+# default account) by id. A gate-1 seed that recreates them under other ids
+# then made every request without X-Canvas-Test-Reset a 500 until a restart
+# (wave 18). One reset request empties those caches; health_check loads no
+# account, so they refill from the seeded rows.
+docker exec "${CANVAS_TEST_SERVER_NAME:-canvas-test-server}" curl -fs -m 30 -o /dev/null \
+  -H 'X-Canvas-Test-Reset: 1' http://localhost:3000/health_check ||
+  echo "both-modes: could not reset the Rails server's caches; restart it before gate 1" >&2
