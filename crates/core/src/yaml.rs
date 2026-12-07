@@ -2438,6 +2438,7 @@ impl Emitter {
         self.push_char('"');
         let bytes = s.as_bytes();
         let mut i = 0;
+        let mut spaces = false;
         while i < bytes.len() {
             let ch = s[i..].chars().next().unwrap();
             let clen = ch.len_utf8();
@@ -2469,13 +2470,26 @@ impl Emitter {
                 }
                 _ => None,
             };
+            // libyaml `yaml_emitter_write_double_quoted_scalar`: fold at the first
+            // space of a run once past the width (never the first or last
+            // character); a `\` keeps a following space from being folded away
             if let Some(esc) = escaped {
                 self.push_str(&esc);
-            } else if ch == ' ' && self.col > BEST_WIDTH && i + clen < bytes.len() && bytes[i + clen] != b' ' {
-                self.push_char('\n');
-                self.push_indent(wrap_indent);
+                spaces = false;
+            } else if ch == ' ' {
+                if !spaces && self.col > BEST_WIDTH && i != 0 && i + clen != bytes.len() {
+                    self.push_char('\n');
+                    self.push_indent(wrap_indent);
+                    if bytes[i + clen] == b' ' {
+                        self.push_char('\\');
+                    }
+                } else {
+                    self.push_char(ch);
+                }
+                spaces = true;
             } else {
                 self.push_char(ch);
+                spaces = false;
             }
             i += clen;
         }
