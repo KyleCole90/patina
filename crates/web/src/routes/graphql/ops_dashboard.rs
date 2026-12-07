@@ -34,7 +34,7 @@ use crate::routes::dashboard;
 use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, data_response, decode_cursor, encode_cursor,
-    encode_relay_id, iso8601_utc, opt_iso8601_utc, paginate_connection,
+    encode_relay_id, iso8601, opt_iso8601, paginate_connection,
     var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -1143,8 +1143,8 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
             "message".into(),
             Value::String(n.message.clone().unwrap_or_default()),
         );
-        obj.insert("startAt".into(), Value::String(iso8601_utc(n.start_at)));
-        obj.insert("endAt".into(), Value::String(iso8601_utc(n.end_at)));
+        obj.insert("startAt".into(), Value::String(iso8601(n.start_at)));
+        obj.insert("endAt".into(), Value::String(iso8601(n.end_at)));
         obj.insert("accountName".into(), account_name);
         obj.insert("siteAdmin".into(), Value::Bool(is_site_admin));
         obj.insert(
@@ -1904,7 +1904,7 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         );
-        asgn_obj.insert("dueAt".into(), opt_iso8601_utc(due_at));
+        asgn_obj.insert("dueAt".into(), opt_iso8601(due_at));
         asgn_obj.insert(
             "pointsPossible".into(),
             r.points_possible
@@ -1931,8 +1931,8 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
 
         let mut sub_obj = Map::new();
         sub_obj.insert("_id".into(), Value::String(r.id.to_string()));
-        sub_obj.insert("cachedDueDate".into(), opt_iso8601_utc(r.cached_due_date));
-        sub_obj.insert("submittedAt".into(), opt_iso8601_utc(r.submitted_at));
+        sub_obj.insert("cachedDueDate".into(), opt_iso8601(r.cached_due_date));
+        sub_obj.insert("submittedAt".into(), opt_iso8601(r.submitted_at));
         sub_obj.insert("late".into(), Value::Bool(is_late));
         sub_obj.insert("missing".into(), Value::Bool(is_missing));
         sub_obj.insert("excused".into(), Value::Bool(r.excused == Some(true)));
@@ -2630,7 +2630,7 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
             r.title.clone().map(Value::String).unwrap_or(Value::Null),
         );
         topic_obj.insert("message".into(), msg_val);
-        topic_obj.insert("createdAt".into(), Value::String(iso8601_utc(r.created_at)));
+        topic_obj.insert("createdAt".into(), Value::String(iso8601(r.created_at)));
         topic_obj.insert(
             "contextName".into(),
             r.course_name

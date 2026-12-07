@@ -17,7 +17,7 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, opt_iso8601_utc, parse_relay_or_legacy_id};
+use super::helpers::{data_response, opt_iso8601, parse_relay_or_legacy_id};
 use super::{GqlRequest, Outcome, flag_env};
 use super::variables::{invalid, required_variable};
 
@@ -648,7 +648,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
             em.insert(
                 "lastActivityAt".into(),
                 if can_see_activity {
-                    opt_iso8601_utc(e.last_activity_at)
+                    opt_iso8601(e.last_activity_at)
                 } else {
                     Value::Null
                 },

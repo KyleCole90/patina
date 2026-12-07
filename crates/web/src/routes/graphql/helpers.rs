@@ -65,9 +65,20 @@ pub fn root_field_pos(doc: &str, name: &str) -> Option<(usize, usize)> {
     field_path_pos(doc, &[name])
 }
 
-/// Position of the field at `path` (field names from the root) in `doc`.
+/// Position of the field at `path` (field names or aliases from the root,
+/// looking through inline fragments) in `doc`.
 pub fn field_path_pos(doc: &str, path: &[&str]) -> Option<(usize, usize)> {
-    use async_graphql_parser::types::{DocumentOperations, Selection};
+    use async_graphql_parser::Positioned;
+    use async_graphql_parser::types::{DocumentOperations, Field, Selection};
+    fn find<'a>(items: &'a [Positioned<Selection>], name: &str) -> Option<&'a Positioned<Field>> {
+        items.iter().find_map(|i| match &i.node {
+            Selection::Field(f) if f.node.name.node.as_str() == name || f.node.response_key().node.as_str() == name => {
+                Some(f)
+            }
+            Selection::InlineFragment(fr) => find(&fr.node.selection_set.node.items, name),
+            _ => None,
+        })
+    }
     let d = async_graphql_parser::parse_query(doc).ok()?;
     let op = match &d.operations {
         DocumentOperations::Single(op) => op,
@@ -76,14 +87,49 @@ pub fn field_path_pos(doc: &str, path: &[&str]) -> Option<(usize, usize)> {
     let mut items = &op.node.selection_set.node.items;
     let mut pos = None;
     for name in path {
-        let f = items.iter().find_map(|i| match &i.node {
-            Selection::Field(f) if f.node.name.node.as_str() == *name => Some((i.pos, f)),
-            _ => None,
-        })?;
-        pos = Some((f.0.line, f.0.column));
-        items = &f.1.node.selection_set.node.items;
+        let f = find(items, name)?;
+        pos = Some((f.pos.line, f.pos.column));
+        items = &f.node.selection_set.node.items;
     }
     pos
+}
+
+/// The `Invalid input` error an id argument's prepare raises on the field
+/// at `path` (that field is null).
+pub fn invalid_input_error(doc: &str, path: &[&str], raw: &str) -> Option<Value> {
+    let (line, column) = field_path_pos(doc, path)?;
+    Some(json!({"message": invalid_input_message(raw)?, "locations": [{"line": line, "column": column}], "path": path}))
+}
+
+/// One id in a list argument (`userIds: [$id]`) through
+/// `relay_or_legacy_ids_prepare_func(expected)`, as `where(id:)` and
+/// `Shard.global_id_for` read it.
+#[derive(Debug, PartialEq)]
+pub enum ListId {
+    /// The row id ([`NO_ROW`](crate::api::find::NO_ROW) for one no row has).
+    Id(i64),
+    /// A relay id of another type: [`prepared_list_error`]'s 500 once the
+    /// field runs.
+    WrongType,
+    /// Not base64: [`invalid_input_error`] on the field.
+    InvalidInput,
+}
+
+/// [`ListId`] for `raw`; an id `where` and `Shard.global_id_for` would
+/// read differently goes to Rails.
+pub fn list_id(raw: &str, expected: &str) -> Result<ListId, crate::api::Fallback> {
+    use crate::api::find::{NO_ROW, find_id, where_id};
+    Ok(match prepare_relay_or_legacy_id(raw, expected) {
+        Prepared::Id(t) => {
+            let id = where_id(&t);
+            if find_id(&t).ok().flatten() != id {
+                return Err(crate::api::Fallback("graphql: list id read two ways"));
+            }
+            ListId::Id(id.unwrap_or(NO_ROW))
+        }
+        Prepared::WrongType => ListId::WrongType,
+        Prepared::InvalidInput => ListId::InvalidInput,
+    })
 }
 
 /// `Invalid input` raised by an id argument's prepare on the field at
@@ -116,6 +162,18 @@ pub fn root_field_error(req: &super::GqlRequest, field: &str, message: &str) -> 
     Ok(req.call.json(execution_error_response(message, line, column, &[field], data)))
 }
 
+/// [`root_field_error`] with `I18n.t(default, vars)`, in the request's
+/// locale (`set_locale` with no context).
+pub async fn root_field_error_t(
+    req: &super::GqlRequest,
+    field: &str,
+    default: &str,
+    vars: &[(&str, &str)],
+) -> super::Outcome {
+    let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    root_field_error(req, field, &crate::i18n::t_inferred(&locale, default, vars))
+}
+
 /// `legacyNode(type: Module)` of an id with no row: `GraphQLNodeLoader`
 /// hands `nil` to `AssociationLoader`, which raises (Rails' 500).
 pub fn missing_module() -> crate::api::Fallback {
@@ -125,9 +183,53 @@ pub fn missing_module() -> crate::api::Fallback {
     })
 }
 
-/// graphql-ruby's answer when `node(id:)` gets an id that isn't base64.
-pub fn node_invalid_input(doc: &str, relay_id: &str) -> Option<Value> {
-    field_invalid_input(doc, "node", relay_id)
+/// `legacyNode(type: Discussion)` of an id with no row: `GraphQLNodeLoader`
+/// calls `topic.grants_right?` before any nil check (Rails' 500).
+pub fn missing_discussion() -> crate::api::Fallback {
+    crate::api::Fallback::nil_method("grants_right?")
+}
+
+/// The row id `legacyNode(_id: raw)` loads for a type whose
+/// `GraphQLNodeLoader` branch raises `missing` when nothing loads
+/// (a relay id, a non-numeric id, an id with no row is checked by the
+/// caller): [`missing_discussion`], [`missing_module`].
+pub fn node_row_id(raw: &str, missing: fn() -> crate::api::Fallback) -> Result<i64, crate::api::Fallback> {
+    loader_id(raw)?.ok_or_else(missing)
+}
+
+/// The row id `key: node(id: raw)` loads (`CanvasSchema.object_from_id`)
+/// in a document that reads it only as `... on <expected>`: `Ok(None)`
+/// where the field is null, else Rails' answer for an id that isn't
+/// base64 (`Invalid input` on the field) or names a type
+/// `GraphQLNodeLoader` doesn't know (a 500). A row of another known type
+/// goes to Rails.
+pub fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &str) -> Result<Option<i64>, super::Outcome> {
+    use crate::api::Fallback;
+    if relay_id_invalid_input(raw) {
+        return Err(field_invalid_input(&req.raw_query, key, raw)
+            .map(|b| req.call.json(b))
+            .ok_or(Fallback("graphql: node position")));
+    }
+    if relay_id_unsupported_type(raw) {
+        let ty = relay_id_type(raw).unwrap_or_default();
+        return Err(Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "GraphQLNodeLoader::UnsupportedTypeError",
+            message: format!("don't know how to load {}", String::from_utf8_lossy(&ty)),
+        })));
+    }
+    let mut s: String = raw.chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
+    while !s.ends_with('=') && s.len() % 4 != 0 {
+        s.push('=');
+    }
+    let bytes = STANDARD.decode(&s).map_err(|_| Err(Fallback("graphql: node id")))?;
+    let mut parts = bytes.splitn(2, |b| *b == b'-');
+    if parts.next() != Some(expected.as_bytes()) {
+        return Err(Err(Fallback("graphql: node of another type")));
+    }
+    match parts.next() {
+        None => Ok(None),
+        Some(id) => loader_id(std::str::from_utf8(id).map_err(|_| Err(Fallback("graphql: node id")))?).map_err(Err),
+    }
 }
 
 /// graphql-ruby's `Invalid input` error on root field `field`, which is null.
@@ -463,14 +565,29 @@ pub fn paginate_connection<'a, T>(
     }
 }
 
-/// Formats a UTC `NaiveDateTime` like `Types::DateTimeType.coerce_result` (`time.iso8601`).
-pub fn iso8601_utc(dt: NaiveDateTime) -> String {
-    dt.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+tokio::task_local! {
+    /// The request's `Time.zone` (`set_time_zone`), which every time a
+    /// resolver loads is in.
+    static TIME_ZONE: crate::routes::calendar::tz::CalTz;
 }
 
-pub fn opt_iso8601_utc(dt: Option<NaiveDateTime>) -> Value {
+/// Runs a request's resolvers in its `Time.zone`.
+pub async fn with_time_zone<F: std::future::Future>(zone: crate::routes::calendar::tz::CalTz, f: F) -> F::Output {
+    TIME_ZONE.scope(zone, f).await
+}
+
+/// A UTC `NaiveDateTime` as `Types::DateTimeType.coerce_result`
+/// (`time.iso8601`) prints it: in `Time.zone`, `Z` only for UTC (and
+/// outside a request).
+pub fn iso8601(dt: NaiveDateTime) -> String {
+    TIME_ZONE
+        .try_with(|zone| crate::time_parse::oj_time(zone, dt))
+        .unwrap_or_else(|_| dt.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+pub fn opt_iso8601(dt: Option<NaiveDateTime>) -> Value {
     match dt {
-        Some(t) => Value::String(iso8601_utc(t)),
+        Some(t) => Value::String(iso8601(t)),
         None => Value::Null,
     }
 }
@@ -582,7 +699,10 @@ mod tests {
         assert!(loader_id("12abc").is_err());
         assert!(!relay_id_unsupported_type("U3VibWlzc2lvbi00"));
         assert_eq!(relay_id_type("U3VibWlzc2lvbi00").as_deref(), Some(&b"Submission"[..]));
-        let r = node_invalid_input("query Q($id: ID!) {\n  node(id: $id) { id }\n}", "4").unwrap();
+        let r = field_invalid_input("query Q($id: ID!) {\n  node(id: $id) { id }\n}", "node", "4").unwrap();
+        let aliased = field_invalid_input("query Q($id: ID!) {\n  n: node(id: $id) { id }\n}", "n", "4").unwrap();
+        assert_eq!(aliased["errors"][0]["path"], json!(["n"]));
+        assert_eq!(aliased["errors"][0]["locations"], json!([{"line": 2, "column": 3}]));
         assert_eq!(
             r.to_string(),
             r#"{"errors":[{"message":"Invalid input: \"4\"","locations":[{"line":2,"column":3}],"path":["node"]}],"data":{"node":null}}"#

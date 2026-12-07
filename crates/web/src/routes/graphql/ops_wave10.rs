@@ -26,7 +26,7 @@ use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601_utc, var_id};
+use super::helpers::{data_response, encode_relay_id, root_field_error, opt_iso8601, var_id};
 use super::variables::required_variable;
 use super::ops_discussions::{resolve_topic_context, view_entries};
 use super::ops_wave7::{build_topic_stream_item_yaml_ext, parse_id_var, safe_entry_html};
@@ -3304,14 +3304,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("published".into(), Value::Bool(fresh.workflow_state != "unpublished"));
     dt.insert("requireInitialPost".into(), Value::Bool(fresh.require_initial_post));
     dt.insert("anonymousState".into(), json!(fresh.anonymous_state));
-    dt.insert("delayedPostAt".into(), opt_iso8601_utc(fresh.unlock_at.or(fresh.delayed_post_at)));
-    dt.insert("lockAt".into(), opt_iso8601_utc(fresh.lock_at));
+    dt.insert("delayedPostAt".into(), opt_iso8601(fresh.unlock_at.or(fresh.delayed_post_at)));
+    dt.insert("lockAt".into(), opt_iso8601(fresh.lock_at));
     dt.insert("discussionType".into(), json!(fresh.discussion_type));
     dt.insert("isAnonymousAuthor".into(), Value::Bool(fresh.is_anonymous_author));
     dt.insert("allowRating".into(), Value::Bool(fresh.allow_rating));
     dt.insert("onlyGradersCanRate".into(), Value::Bool(fresh.only_graders_can_rate));
     dt.insert("onlyVisibleToOverrides".into(), Value::Bool(fresh.only_visible_to_overrides));
-    dt.insert("todoDate".into(), opt_iso8601_utc(fresh.todo_date));
+    dt.insert("todoDate".into(), opt_iso8601(fresh.todo_date));
     dt.insert("podcastEnabled".into(), Value::Bool(fresh.podcast_enabled));
     dt.insert("podcastHasStudentPosts".into(), Value::Bool(fresh.podcast_has_student_posts));
     dt.insert("isAnnouncement".into(), Value::Bool(fresh.is_announcement()));

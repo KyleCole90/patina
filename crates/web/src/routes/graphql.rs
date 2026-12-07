@@ -247,6 +247,8 @@ async fn execute_action(
         return Ok(res);
     }
 
+    // `set_time_zone`: `Types::DateTimeType` prints times in `Time.zone`
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let gql = GqlRequest {
         call,
         op_name,
@@ -259,11 +261,14 @@ async fn execute_action(
     // 3. Per-operation dispatch (checks BOTH operationName and normalized
     // document hash), then any other document over the fields those
     // documents resolve.
-    match dispatch(&gql).await {
-        // write-safety: a dispatcher gives this only before its resolver runs
-        Err(Fallback(UNPORTED)) => run_projection(gql).await,
-        res => res,
-    }
+    helpers::with_time_zone(zone, async {
+        match dispatch(&gql).await {
+            // write-safety: a dispatcher gives this only before its resolver runs
+            Err(Fallback(UNPORTED)) => run_projection(gql).await,
+            res => res,
+        }
+    })
+    .await
 }
 
 const UNPORTED: &str = "graphql: unported operation";

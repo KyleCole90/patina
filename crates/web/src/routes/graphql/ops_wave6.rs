@@ -50,7 +50,7 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{prepared_find_id, prepared_root_id, 
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, root_field_error, iso8601_utc, opt_iso8601_utc,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, root_field_error, iso8601, opt_iso8601,
     paginate_connection, var_bool, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
@@ -1997,8 +1997,8 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
         sub_obj.insert("score".into(), f64_val(r.score));
         sub_obj.insert("grade".into(), opt_str(r.grade.clone()));
         sub_obj.insert("excused".into(), Value::Bool(r.excused));
-        sub_obj.insert("submittedAt".into(), opt_iso8601_utc(r.submitted_at));
-        sub_obj.insert("gradedAt".into(), opt_iso8601_utc(r.graded_at));
+        sub_obj.insert("submittedAt".into(), opt_iso8601(r.submitted_at));
+        sub_obj.insert("gradedAt".into(), opt_iso8601(r.graded_at));
         sub_obj.insert("state".into(), Value::String(r.workflow_state.clone()));
         sub_obj.insert("assignment".into(), Value::Object(asgn_obj));
         add_typename(&mut sub_obj, include_typename, "Submission");
@@ -2454,7 +2454,7 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
                 let mut mm = Map::new();
                 mm.insert("_id".into(), Value::String(m.id.to_string()));
                 mm.insert("body".into(), Value::String(m.body.clone().unwrap_or_default()));
-                mm.insert("createdAt".into(), opt_iso8601_utc(m.created_at));
+                mm.insert("createdAt".into(), opt_iso8601(m.created_at));
                 mm.insert("author".into(), author_v);
                 add_typename(&mut mm, include_typename, "ConversationMessage");
                 msg_nodes.push(Value::Object(mm));
@@ -2466,7 +2466,7 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
             let mut cm = Map::new();
             cm.insert("_id".into(), Value::String(conv.id.to_string()));
             cm.insert("subject".into(), opt_str(conv.subject.clone()));
-            cm.insert("updatedAt".into(), opt_iso8601_utc(conv.updated_at));
+            cm.insert("updatedAt".into(), opt_iso8601(conv.updated_at));
             cm.insert("conversationMessagesConnection".into(), Value::Object(msgs_conn));
             cm.insert("conversationParticipantsConnection".into(), Value::Object(parts_conn));
             add_typename(&mut cm, include_typename, "Conversation");
@@ -4122,7 +4122,7 @@ async fn handle_create_student_submission_comment(
     c_obj.insert("htmlComment".into(), Value::String(comment.to_string()));
     c_obj.insert("mediaObject".into(), Value::Null);
     c_obj.insert("read".into(), Value::Bool(true));
-    c_obj.insert("updatedAt".into(), Value::String(iso8601_utc(updated_at)));
+    c_obj.insert("updatedAt".into(), Value::String(iso8601(updated_at)));
     add_typename(&mut c_obj, include_typename, "SubmissionComment");
 
     let mut payload = Map::new();
@@ -4328,7 +4328,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
         cm.insert("comment".into(), Value::String(body.clone()));
         cm.insert("htmlComment".into(), Value::String(body));
         cm.insert("author".into(), author_val);
-        cm.insert("createdAt".into(), Value::String(iso8601_utc(c.created_at)));
+        cm.insert("createdAt".into(), Value::String(iso8601(c.created_at)));
         add_typename(&mut cm, include_typename, "SubmissionComment");
         comment_nodes.push(Value::Object(cm));
     }

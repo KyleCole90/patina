@@ -1136,7 +1136,7 @@ pub(super) async fn graded_topic_assignment_json(
             Value::String(crate::user_content::rewrite(&req.call, d, &c).await?)
         }
     };
-    let iso = |t: Option<NaiveDateTime>| super::helpers::opt_iso8601_utc(t);
+    let iso = |t: Option<NaiveDateTime>| super::helpers::opt_iso8601(t);
     let grading_standard = a
         .grading_standard_id
         .map_or(Value::Null, |g| json!({"_id": g.to_string(), "__typename": "GradingStandard"}));
@@ -1369,7 +1369,7 @@ pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemov
             .and_then(|d| d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)),
         _ => None,
     };
-    let due = super::helpers::opt_iso8601_utc(base_due);
+    let due = super::helpers::opt_iso8601(base_due);
     let api = json!({
         "due_at": due,
         "can_duplicate": true,

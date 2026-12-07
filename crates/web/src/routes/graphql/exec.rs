@@ -735,6 +735,13 @@ fn map_path(groups: &[Group], path: &[Value]) -> Option<Vec<Value>> {
     Some(out)
 }
 
+/// Whether each pair of errors keeps its location order once mapped.
+fn same_order(known: &[Value], mapped: &[Value]) -> bool {
+    let pos = |e: &Value| (e["locations"][0]["line"].as_u64(), e["locations"][0]["column"].as_u64());
+    let (k, m): (Vec<_>, Vec<_>) = known.iter().map(pos).zip(mapped.iter().map(pos)).unzip();
+    (0..k.len()).all(|i| (i + 1..k.len()).all(|j| k[i].cmp(&k[j]) == m[i].cmp(&m[j])))
+}
+
 impl Plan {
     /// graphql-ruby's answer to the incoming document, from the known one's.
     pub(super) fn reshape(&self, body: &Value) -> Result<Value, Miss> {
@@ -748,6 +755,11 @@ impl Plan {
                         if let Some(e) = self.map_error(e)? {
                             errs.push(e);
                         }
+                    }
+                    // graphql-ruby reports field errors as it runs the fields, in
+                    // the incoming document's order: one this reorders is unknown
+                    if !self.mutation && !same_order(v.as_array().unwrap_or(&Vec::new()), &errs) {
+                        return Err(Miss("errors in another order"));
                     }
                     out.insert(k.clone(), Value::Array(errs));
                 }
@@ -886,6 +898,14 @@ mod tests {
         let p = plan(q, "GetCourseName", &vars(), &known(), None).expect("plan");
         assert_eq!(p.reshape(&answer()).unwrap(), json!({"data": {"legacyNode": {"name": "Bio"}}}));
         assert_eq!(p.reshape(&json!({"data": {"legacyNode": {}}})).unwrap(), json!({"data": {"legacyNode": {}}}));
+    }
+
+    #[test]
+    fn errors_a_reorder_swaps_are_another_order() {
+        let at = |line, column| json!({"locations": [{"line": line, "column": column}]});
+        let known = [at(4, 7), at(31, 7)];
+        assert!(same_order(&known, &[at(1, 9), at(1, 700)]));
+        assert!(!same_order(&known, &[at(1, 751), at(1, 102)]));
     }
 
     #[test]
