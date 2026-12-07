@@ -376,3 +376,98 @@ pub async fn restore_control(
     .await?;
     Ok(r.rows_affected())
 }
+
+/// `ContextExternalTool#destroy`'s `Lti::ContextControl.where(deployment_id:)
+/// .update_all(workflow_state: "deleted")`: every state, no `updated_at`.
+pub async fn delete_deployment_controls(db: &mut sqlx::PgConnection, deployment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_context_controls SET workflow_state = 'deleted' WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The `save!` inside `ContextExternalTool#destroy` when the tool wasn't
+/// deleted yet: the state, the recomputed identity hash and `updated_at`.
+pub async fn mark_tool_deleted(
+    db: &mut sqlx::PgConnection,
+    id: i64,
+    identity_hash: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.context_external_tools SET workflow_state = 'deleted', updated_at = $3, identity_hash = $2 WHERE id = $1")
+        .bind(id)
+        .bind(identity_hash)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// An `lti_overlay_versions` row (`diff` as its jsonb text).
+#[derive(Debug, sqlx::FromRow)]
+pub struct OverlayVersionRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub lti_overlay_id: i64,
+    pub created_by_id: Option<i64>,
+    pub diff: String,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+    pub root_account_id: i64,
+    pub caused_by_reset: bool,
+}
+
+/// `overlay.lti_overlay_versions.limit(n)` (no order, as `overlay_history`
+/// sends it), or `.order(created_at: :desc).limit(n)` for the registration
+/// JSON's `versions`.
+pub async fn overlay_versions(pool: &PgPool, overlay_id: i64, newest_first: bool, limit: i64) -> Result<Vec<OverlayVersionRow>, sqlx::Error> {
+    let order = if newest_first { " ORDER BY created_at DESC" } else { "" };
+    sqlx::query_as(&format!(
+        "SELECT id, account_id, lti_overlay_id, created_by_id, diff::text AS diff, created_at, updated_at, root_account_id, caused_by_reset \
+         FROM public.lti_overlay_versions WHERE lti_overlay_id = $1{order} LIMIT $2"
+    ))
+    .bind(overlay_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Lti::Overlay#create_version`'s `lti_overlay_versions.create!` for a
+/// reset (`caused_by_reset: true`).
+pub async fn insert_reset_version(
+    db: &mut sqlx::PgConnection,
+    account_id: i64,
+    overlay_id: i64,
+    created_by_id: i64,
+    diff: &str,
+    root_account_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.lti_overlay_versions (account_id, lti_overlay_id, created_by_id, diff, created_at, updated_at, root_account_id, caused_by_reset) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $5, $6, TRUE)",
+    )
+    .bind(account_id)
+    .bind(overlay_id)
+    .bind(created_by_id)
+    .bind(diff)
+    .bind(now)
+    .bind(root_account_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// `overlay.update!(data: {}, updated_by:)`: the changed columns and
+/// `updated_at`.
+pub async fn reset_overlay(db: &mut sqlx::PgConnection, id: i64, clear_data: bool, updated_by_id: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    let data = if clear_data { ", data = '{}'" } else { "" };
+    sqlx::query(&format!("UPDATE public.lti_overlays SET updated_by_id = $2{data}, updated_at = $3 WHERE id = $1"))
+        .bind(id)
+        .bind(updated_by_id)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}

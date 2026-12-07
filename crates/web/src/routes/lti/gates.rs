@@ -205,7 +205,6 @@ macro_rules! account_routes {
 
 account_routes! {
     registrations_plain, Family::Registrations(None), "lti registrations action";
-    registrations_next, Family::Registrations(Some("lti_registrations_next")), "lti registrations next action";
     registrations_history, Family::Registrations(Some("lti_registrations_history")), "lti registrations history";
     registrations_unbind, Family::Registrations(Some("lti_deactivate_registrations")), "lti registrations unbind";
     controls, Family::Controls, "lti context controls or deployments action";

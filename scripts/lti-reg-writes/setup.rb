@@ -18,7 +18,12 @@ end
   seq = ActiveRecord::Base.connection.select_value("SELECT pg_get_serial_sequence('public.#{t}', 'id')")
   ActiveRecord::Base.connection.execute("SELECT setval('#{seq}', GREATEST(nextval('#{seq}'), #{(i + 1) * 100_000}))")
 end
+# a spec run can leave Site Admin and the default key recreated under new
+# ids: drop the cached ones, and keep the default key on for the tokens
+Account.clear_special_account_cache!(force: true)
+DeveloperKey.instance_variable_set(:@special_keys, {})
 sa = Account.site_admin
+DeveloperKeyAccountBinding.find_or_create_by!(developer_key: DeveloperKey.default, account: sa) { |b| b.workflow_state = "on" }.update!(workflow_state: "on")
 sa_admin = User.find_by(name: "LRW Site Admin") || person.call("LRW Site Admin").tap { |u| sa.account_users.create!(user: u) }
 config = lambda do |title, domain|
   { title:, description: "LRW", target_link_uri: "https://#{domain}/launch",
@@ -85,6 +90,9 @@ out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA all
     del_ctl = Lti::ContextControlService.create_or_update({ account_id: sub2.id, deployment_id: reg.deployments.first.id, registration_id: reg.id,
                                                             available: true, workflow_state: :active, created_by: admin, updated_by: admin })
     del_ctl.destroy
+    ov = Lti::Overlay.create!(registration: reg, account: root, updated_by: admin, data: { title: "LRW ov", description: "first" })
+    ov.update!(data: { title: "LRW ov2", description: "second", privacy_level: "public" }, updated_by: admin)
+    ov.update!(data: { title: "LRW ov3", privacy_level: "public" }, updated_by: teacher)
   end
   # root turns the allowed Site Admin template on for itself
   Lti::AccountBindingService.call(account: root, user: admin, registration: sa_regs["LRW SA allow"], workflow_state: :on) if ENV["INHERIT"] == "1"
@@ -92,6 +100,6 @@ out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA all
                 admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
                 tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id,
-                reg: reg.id, reg2: reg2.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id }
+                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id }
 end
 puts JSON.generate(out)

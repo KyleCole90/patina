@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::dev_keys_lti;
 use canvas_db::lti_gates_rows::{self as rows, BindingRow, OverlayRow, RegistrationFull, RegistrationParts};
+use canvas_db::lti_reg_rows::OverlayVersionRow;
 use canvas_db::lti_rows::AccountRow;
 use canvas_policy::ids::{AccountId, UserId};
 use chrono::NaiveDateTime;
@@ -276,6 +277,31 @@ async fn overlay_json(e: &Env<'_>, o: &OverlayRow, account_id: i64) -> Result<Va
     Ok(Value::Object(m))
 }
 
+const OVERLAY_VERSION_DEFAULT_LIMIT: i64 = 5;
+
+/// `lti_overlay_versions_json`: `api_json(only: JSON_ATTRS)` in
+/// `JSON_ATTRS` order, then `created_by`.
+async fn overlay_versions_json(e: &Env<'_>, vs: &[OverlayVersionRow], account_id: i64) -> Result<Value, Fallback> {
+    let mut out = Vec::with_capacity(vs.len());
+    for v in vs {
+        let mut m = Map::new();
+        m.insert("id".into(), json!(v.id));
+        m.insert("account_id".into(), json!(v.account_id));
+        m.insert("root_account_id".into(), json!(v.root_account_id));
+        m.insert("lti_overlay_id".into(), json!(v.lti_overlay_id));
+        m.insert("created_at".into(), t(v.created_at));
+        m.insert("updated_at".into(), t(v.updated_at));
+        let diff: Value = serde_json::from_str(&v.diff).map_err(|_| Fallback("lti overlay version diff that isn't JSON"))?;
+        m.insert("diff".into(), diff);
+        m.insert("caused_by_reset".into(), json!(v.caused_by_reset));
+        if let Some(by) = by_user(e, v.created_by_id, account_id).await? {
+            m.insert("created_by".into(), by);
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(Value::Array(out))
+}
+
 /// `lti_registration_json(registration, ..., @context, includes:,
 /// account_binding:, overlay:, pending_update:)`.
 pub(crate) async fn registration_json(
@@ -353,10 +379,12 @@ pub(crate) async fn registration_json(
     }
     if has("overlay") {
         if let Some(o) = overlay {
+            let mut oj = overlay_json(e, o, acc.id).await?;
             if has("overlay_versions") {
-                return Err(Fallback("lti registration overlay versions"));
+                let vs = canvas_db::lti_reg_rows::overlay_versions(e.pool, o.id, true, OVERLAY_VERSION_DEFAULT_LIMIT).await?;
+                oj["versions"] = overlay_versions_json(e, &vs, acc.id).await?;
             }
-            m.insert("overlay".into(), overlay_json(e, o, acc.id).await?);
+            m.insert("overlay".into(), oj);
         }
     }
     m.insert("pending_update".into(), json!(pending_update.map(|id| id.to_string())));
@@ -414,6 +442,80 @@ async fn key_registration(e: &Env<'_>, raw: &str) -> Result<Result<Option<i64>, 
         Some(r) => Ok(Ok(r)),
     }
 }
+
+// `overlay_history`: the overlay's versions in table order, up to `limit`
+handler!(overlay_history, Some("lti_registrations_next"), |e, acc, p| {
+    let Some(id) = int_id(&e, param(&p, "id"))? else {
+        return e.render(ApiError::NotFound);
+    };
+    let Some(reg) = rows::active_registration_full(e.pool, id).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    if let Some(res) = wrong_account(&e, &reg, &acc) {
+        return Ok(res);
+    }
+    let Some(o) = overlay_for(&e, reg.id, acc.id).await? else {
+        return Ok(e.call.json(json!([])));
+    };
+    // `validate_limit_param`: its error renders, then the action renders
+    // again (a 500)
+    let limit = match e.call.params.value("limit") {
+        None | Some(Param::Null) => api::paginate::PER_PAGE,
+        Some(Param::Str(s)) if s.trim().is_empty() => api::paginate::PER_PAGE,
+        Some(Param::Str(s) | Param::Num(s)) => api::paginate::ruby_to_i(s),
+        Some(_) => return Err(Fallback("lti overlay history limit that isn't a scalar")),
+    };
+    if limit <= 0 || limit > api::paginate::MAX_PER_PAGE {
+        return Err(Fallback("lti overlay history with an invalid limit"));
+    }
+    let vs = canvas_db::lti_reg_rows::overlay_versions(e.pool, o.id, false, limit).await?;
+    Ok(e.call.json(overlay_versions_json(&e, &vs, acc.id).await?))
+});
+
+// `reset`: `overlay_for(@context)&.update!(data: {}, updated_by:)`, then
+// the registration with its overlay and versions
+handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
+    let Some(id) = int_id(&e, param(&p, "id"))? else {
+        return e.render(ApiError::NotFound);
+    };
+    let Some(reg) = rows::active_registration_full(e.pool, id).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    // `require_manage_lti_registrations_in_registrations_account`
+    if reg.account_id != acc.id {
+        return Ok(e.call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": "registration does not belong to account" })));
+    }
+    if acc.id == e.site_admin {
+        return Err(Fallback("lti registration reset in Site Admin"));
+    }
+    let user = e.user_id().ok_or(Fallback("lti registration reset without a user"))?;
+    let inc: Vec<String> = ["overlaid_configuration", "overlay", "overlay_versions"].map(String::from).to_vec();
+    let l = load(&e, reg).await?;
+    let overlay = overlay_for(&e, l.reg.id, acc.id).await?;
+    if let Some(o) = &overlay {
+        let data = overlay_data(o)?;
+        // the response with the reset overlay must render before writing
+        let reset = OverlayRow { data: "{}".into(), updated_by_id: Some(user), ..o.clone() };
+        registration_json(&e, &l, &acc, &inc, None, Some(&reset), None).await?;
+        // `create_version`: `Hashdiff.diff(data_was, {})`, deleted keys
+        // sorted by name
+        let mut keys: Vec<&String> = data.keys().collect();
+        keys.sort();
+        let diff = Value::Array(keys.iter().map(|k| json!(["-", k, data[k.as_str()]])).collect());
+        if !data.is_empty() || o.updated_by_id != Some(user) {
+            let now = e.call.ctx.clock.now_naive();
+            let mut tx = e.pool.begin().await?;
+            if !data.is_empty() {
+                canvas_db::lti_reg_rows::insert_reset_version(&mut *tx, o.account_id, o.id, user, &diff.to_string(), acc.id, now).await?;
+            }
+            canvas_db::lti_reg_rows::reset_overlay(&mut *tx, o.id, !data.is_empty(), user, now).await?;
+            tx.commit().await?;
+        }
+    }
+    let overlay = overlay_for(&e, l.reg.id, acc.id).await.map_err(Fallback::after_write)?;
+    let body = registration_json(&e, &l, &acc, &inc, None, overlay.as_ref(), None).await.map_err(Fallback::after_write)?;
+    Ok(e.call.json(body))
+});
 
 handler!(show_by_client_id, None, |e, acc, p| {
     let reg_id = match key_registration(&e, param(&p, "client_id")).await? {

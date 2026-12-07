@@ -28,6 +28,7 @@ mod context_controls;
 mod context_search;
 mod controls_json;
 mod control_writes;
+mod deployment_writes;
 mod deployments;
 mod domain_duplicates;
 mod gates;

@@ -13,6 +13,10 @@ def rename(x, ids):
         return x
     if isinstance(x, int):
         return ids.get(x, x)
+    if isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x):
+        return "SHA256"
+    if isinstance(x, str):
+        return re.sub(r"\bat=\d+;", "at=TOKEN;", x)
     if isinstance(x, list):
         return [rename(v, ids) for v in x]
     if isinstance(x, dict):
@@ -50,7 +54,9 @@ def run(cases, rails, rust, setup):
             tb = re.sub(r'TOOL_?:[0-9a-f]{40}|(?<=:)[0-9a-f]{40}(?=")', "HASH", text(tb))
             for v in sorted(new_ids, key=lambda v: -len(str(v))):
                 tb = re.sub(rf"(?<![\d.\w]){v}(?![\d])", new_ids[v], tb)
-            tb = re.sub(r'"id":3\d{5}\b', '"id":SETUP_CTL', tb)
+            # setup's own rows (each table's ids start at a multiple of
+            # 100000), once named and new rows are renamed
+            tb = re.sub(r'"(\w*id)":([1-9]\d{5})\b', r'"\1":SETUP_ROW', tb)
             res.append((st, ct, cc, text(str(link)), tb))
             writes.append(rename(gate.walk(norm, text), new_ids))
         diffs = d.diff(writes[0], writes[1])
@@ -134,6 +140,42 @@ ctlc = [
     ("controls after create", "GET", CTL, None, "admin_tok"),
 ]
 
-sets = {"dup": dup, "ctl": ctl, "ctlc": ctlc}
+DEP = REGS + "/{reg}/deployments"
+dep = [
+    ("destroy teacher", "DELETE", DEP + "/{tool}", None, "teacher_tok"),
+    ("destroy logged out", "DELETE", DEP + "/{tool}", None, None),
+    ("destroy sub-account", "DELETE", "/api/v1/accounts/{sub}/lti_registrations/{reg}/deployments/{tool}", None, "admin_tok"),
+    ("destroy wrong reg", "DELETE", REGS + "/{reg2}/deployments/{tool}", None, "admin_tok"),
+    ("destroy missing", "DELETE", DEP + "/999999999", None, "admin_tok"),
+    ("destroy missing reg", "DELETE", REGS + "/999999999/deployments/{tool}", None, "admin_tok"),
+    ("destroy", "DELETE", DEP + "/{tool}", None, "admin_tok"),
+    ("destroy again", "DELETE", DEP + "/{tool}", None, "admin_tok"),
+    ("destroy reg2", "DELETE", REGS + "/{reg2}/deployments/{tool2}", None, "admin_tok"),
+    ("controls after destroy", "GET", REGS + "/{reg}/controls", None, "admin_tok"),
+]
+
+OVH = REGS + "/{reg}/overlay_history"
+ov = [
+    ("overlay history", "GET", OVH, None, "admin_tok"),
+    ("overlay history limit 1", "GET", OVH + "?limit=1", None, "admin_tok"),
+    ("overlay history limit blank", "GET", OVH + "?limit=", None, "admin_tok"),
+    ("overlay history limit 0", "GET", OVH + "?limit=0", None, "admin_tok"),
+    ("overlay history limit 101", "GET", OVH + "?limit=101", None, "admin_tok"),
+    ("overlay history no overlay", "GET", REGS + "/{reg2}/overlay_history", None, "admin_tok"),
+    ("overlay history other root", "GET", "/api/v1/accounts/{troot}/lti_registrations/{reg}/overlay_history", None, "admin_tok"),
+    ("overlay history missing", "GET", REGS + "/999999999/overlay_history", None, "admin_tok"),
+    ("overlay history teacher", "GET", OVH, None, "teacher_tok"),
+    ("overlay history logged out", "GET", OVH, None, None),
+    ("show with versions", "GET", REGS + "/{reg}?include[]=overlay&include[]=overlay_versions", None, "admin_tok"),
+    ("reset teacher", "PUT", REGS + "/{reg}/reset", None, "teacher_tok"),
+    ("reset other root", "PUT", "/api/v1/accounts/{troot}/lti_registrations/{reg}/reset", None, "admin_tok"),
+    ("reset missing", "PUT", REGS + "/999999999/reset", None, "admin_tok"),
+    ("reset", "PUT", REGS + "/{reg}/reset", None, "admin_tok"),
+    ("reset again", "PUT", REGS + "/{reg}/reset", None, "admin_tok"),
+    ("reset no overlay", "PUT", REGS + "/{reg2}/reset", None, "admin_tok"),
+    ("overlay history after reset", "GET", OVH, None, "admin_tok"),
+]
+
+sets = {"dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

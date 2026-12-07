@@ -1660,7 +1660,7 @@ fn normalize_and_infer_settings(settings: &mut Map<String, Value>, tool_url: Opt
     }
 }
 
-fn validate_tool(
+pub(super) fn validate_tool(
     name: &str,
     consumer_key: &str,
     shared_secret: &str,
