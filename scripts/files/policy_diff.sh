@@ -10,11 +10,11 @@ db=canvas_policy_files
 psql() { docker exec -i "$pg" psql -U postgres -v ON_ERROR_STOP=1 -q "$@"; }
 psql -c "DROP DATABASE IF EXISTS $db" >/dev/null
 psql -c "CREATE DATABASE $db" >/dev/null
-docker exec "$pg" pg_dump -U postgres --schema-only canvas_test_8 | psql -1 -d "$db" >/dev/null
+docker exec "$pg" pg_dump -U postgres --schema-only canvas_test | psql -1 -d "$db" >/dev/null
 rails() {
-  docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e CANVAS_DATABASE_TEST=$db \
-    ${POLICY_SEED:+-e POLICY_SEED=$POLICY_SEED} "${@:2}" \
-    "$web" bash -c "cd /usr/src/app && bin/rails runner $1" 2>&1 |
+  cat rust/scripts/policy/frozen.rb "$1" | docker exec -i -e RAILS_ENV=test -e DISABLE_SPRING=1 \
+    -e CANVAS_DATABASE_TEST=$db ${POLICY_SEED:+-e POLICY_SEED=$POLICY_SEED} "${@:2}" \
+    "$web" bash -c "cd /usr/src/app && bin/rails runner -" 2>&1 |
     grep -v -e 'DEPRECATION WARNING' -e 'level=warning'
 }
 rails rust/scripts/files/world_policy.rb
@@ -32,5 +32,5 @@ ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}
 password=$(docker exec canvas-lms-postgres-1 printenv POSTGRES_PASSWORD)
 export CANVAS_POLICY_FILES_DATABASE_URL="postgres://postgres:$password@$ip:5432/$db"
 cd rust
-CARGO_TARGET_DIR=/scratch/cargo/files mise exec rust@stable -- \
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/scratch/cargo/files} mise exec rust@stable -- \
   cargo test -p canvas-policy --test differential_files -- --nocapture --test-threads=1

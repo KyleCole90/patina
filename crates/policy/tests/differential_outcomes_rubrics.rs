@@ -47,6 +47,9 @@ struct World {
     answers: Vec<(String, i64, i64, HashSet<String>)>,
     rights: BTreeMap<String, Vec<String>>,
     singles: Vec<(String, i64, i64, String, bool)>,
+    /// The instant Rails was frozen at while recording (`policy_clock`,
+    /// written by rust/scripts/policy/frozen.rb).
+    now: chrono::NaiveDateTime,
 }
 
 async fn world() -> World {
@@ -116,6 +119,10 @@ async fn world() -> World {
             .collect(),
         rights,
         singles,
+        now: sqlx::query_scalar("SELECT now FROM public.policy_clock")
+            .fetch_one(&pool)
+            .await
+            .expect("no policy_clock: rebuild the world (rust/scripts/policy/frozen.rb)"),
     }
 }
 
@@ -163,7 +170,7 @@ async fn matches_rails_outcomes_rubrics() {
         assert_eq!(rails_rights, &ours, "available_rights mismatch for {model}");
     }
 
-    let p = Policy::new(&w.facts, &w.features, chrono::Utc::now().naive_utc());
+    let p = Policy::new(&w.facts, &w.features, w.now);
     let mut triples = 0usize;
     let mut misses: BTreeMap<(String, String, bool), (usize, (i64, i64))> = BTreeMap::new();
     for (model, obj, uid, expected) in &w.answers {

@@ -61,7 +61,7 @@ static RULES: &[Rule<Group>] = &[
 
 ## The gate
 
-`rust/scripts/policy/world.sh` rebuilds `canvas_policy_test` from the canvas_test schema. It builds a seeded world (`world.rb`, `POLICY_SEED`, default 4242) and records Rails' `rights_status` for every (object, user) pair of the three models (`record.rb`, one process per model). `record.rb` also checks Rails against itself: `check_policy` on 10% of pairs and `grants_right?` on 2 sampled rights per pair. Then run:
+`rust/scripts/policy/world.sh` rebuilds `canvas_policy_test` from the canvas_test schema. It builds a seeded world (`world.rb`, `POLICY_SEED`, default 4242) and records Rails' `rights_status` for every (object, user) pair of the three models (`record.rb`, one process per model). `record.rb` also checks Rails against itself: `check_policy` on 10% of pairs and `grants_right?` on 2 sampled rights per pair. Every world and recorder runs behind `frozen.rb`, which freezes Rails' clock at one fixed instant and stores it in `policy_clock`; the tests use that instant as `now`, so dates like `2.days.ago` keep their answers. Then run:
 
 ```
 export CANVAS_POLICY_TEST_DATABASE_URL=...   # printed by world.sh

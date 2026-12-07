@@ -9,10 +9,14 @@ db=canvas_policy_outcomes_rubrics
 psql() { docker exec -i "$pg" psql -U postgres -v ON_ERROR_STOP=1 -q "$@"; }
 psql -c "DROP DATABASE IF EXISTS $db" >/dev/null
 psql -c "CREATE DATABASE $db" >/dev/null
-docker exec "$pg" pg_dump -U postgres --schema-only canvas_test_9 | psql -1 -d "$db" >/dev/null
+docker exec "$pg" pg_dump -U postgres --schema-only canvas_test | psql -1 -d "$db" >/dev/null
+# Compose runs from the shared checkout (its .env and project); the scripts
+# go over stdin, so a worktree's copies are the ones that run.
+shared=$(git rev-parse --path-format=absolute --git-common-dir)/..
 rails() {
-  docker compose run --rm -T -e RAILS_ENV=test -e DISABLE_SPRING=1 -e CANVAS_DATABASE_TEST=$db \
-    ${POLICY_SEED:+-e POLICY_SEED=$POLICY_SEED} "${@:2}" web bin/rails runner "$1" 2>&1 |
+  cat rust/scripts/policy/frozen.rb "$1" | (cd "$shared" && docker compose run --rm -T -e RAILS_ENV=test \
+    -e DISABLE_SPRING=1 -e CANVAS_DATABASE_TEST=$db ${POLICY_SEED:+-e POLICY_SEED=$POLICY_SEED} "${@:2}" \
+    web bin/rails runner -) 2>&1 |
     grep -v -e '^ Container ' -e 'DEPRECATION WARNING' -e 'level=warning'
 }
 rails rust/scripts/policy/world_outcomes_rubrics.rb

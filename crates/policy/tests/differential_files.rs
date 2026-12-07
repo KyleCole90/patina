@@ -42,6 +42,9 @@ struct World {
     answers: Vec<(String, i64, i64, HashSet<String>)>,
     rights: BTreeMap<String, Vec<String>>,
     singles: Vec<(String, i64, i64, String, bool)>,
+    /// The instant Rails was frozen at while recording (`policy_clock`,
+    /// written by rust/scripts/policy/frozen.rb).
+    now: chrono::NaiveDateTime,
 }
 
 async fn world() -> Option<World> {
@@ -117,6 +120,10 @@ async fn world() -> Option<World> {
             .collect(),
         rights,
         singles,
+        now: sqlx::query_scalar("SELECT now FROM public.policy_clock")
+            .fetch_one(&pool)
+            .await
+            .expect("no policy_clock: rebuild the world (rust/scripts/policy/frozen.rb)"),
     })
 }
 
@@ -150,7 +157,7 @@ fn answer(
 }
 
 fn compare(w: &World, facts: &Facts) -> Tally {
-    let now = chrono::Utc::now().naive_utc();
+    let now = w.now;
     let mut tally = Tally::default();
     for (model, object, user, granted) in &w.answers {
         let p = Policy::new(facts, &w.features, now);
@@ -199,7 +206,7 @@ async fn matches_rails() {
     report(&tally);
     assert_eq!(tally.missed(), 0, "policy mismatches");
 
-    let now = chrono::Utc::now().naive_utc();
+    let now = w.now;
     for (model, object, user, right, rails) in &w.singles {
         let p = Policy::new(&w.facts, &w.features, now);
         let user = (*user != 0).then_some(UserId(*user));

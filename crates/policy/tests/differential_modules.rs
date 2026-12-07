@@ -43,6 +43,9 @@ struct World {
     answers: Vec<(String, i64, i64, HashSet<String>)>,
     rights: BTreeMap<String, Vec<String>>,
     singles: Vec<(String, i64, i64, String, bool)>,
+    /// The instant Rails was frozen at while recording (`policy_clock`,
+    /// written by rust/scripts/policy/frozen.rb).
+    now: chrono::NaiveDateTime,
 }
 
 async fn world() -> World {
@@ -121,6 +124,10 @@ async fn world() -> World {
         answers,
         rights,
         singles,
+        now: sqlx::query_scalar("SELECT now FROM public.policy_clock")
+            .fetch_one(&pool)
+            .await
+            .expect("no policy_clock: rebuild the world (rust/scripts/policy/frozen.rb)"),
     }
 }
 
@@ -151,7 +158,7 @@ fn grants(p: &Policy<'_>, model: &str, id: i64, user: Option<UserId>, right: &st
 #[tokio::test]
 async fn matches_rails() {
     let w = world().await;
-    let p = Policy::new(&w.facts, &w.features, chrono::Utc::now().naive_utc());
+    let p = Policy::new(&w.facts, &w.features, w.now);
 
     assert_eq!(
         ContextModule::rights()
