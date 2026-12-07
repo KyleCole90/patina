@@ -13,10 +13,17 @@ use regex::Regex;
 
 use crate::Unsupported;
 
+/// HTML void elements as Nokogiri's HTML5 serializer lists them.
 const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen",
+    "link", "meta", "param", "source", "track", "wbr",
 ];
+
+/// HTML elements whose text children serialize unescaped. Nokogiri writes
+/// `noscript` text raw even though Gumbo parsed its content as markup.
+const RAW_TEXT_ELEMENTS: &[&str] = &["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext", "noscript"];
+
+const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
 
 const IGNORE_CLOSING_TAGS: &[&str] = &[
     "/p", "/div", "/pre", "/span", "/td", "/th", "/tr", "/table", "/thead", "/tfoot", "/caption",
@@ -51,8 +58,12 @@ pub struct FileUrlMatch {
 
 enum FKind {
     Element {
+        /// The local name: Nokogiri's CSS selectors match it in any namespace.
         name: String,
+        /// Qualified attribute names (`xlink:href`), as Nokogiri serializes them.
         attrs: Vec<(String, String)>,
+        /// In the HTML namespace (not MathML or SVG): only these are void or raw text.
+        html: bool,
     },
     Text(String),
     Comment(String),
@@ -69,14 +80,21 @@ struct Frag {
 }
 
 impl Frag {
+    /// `Nokogiri::HTML5.fragment(html)`: Gumbo parses with scripting off and
+    /// keeps a template's contents as its children.
     fn parse(html: &str) -> Result<Frag, Unsupported> {
-        let context_name = QualName::new(
-            None,
-            Namespace::from("http://www.w3.org/1999/xhtml"),
-            LocalName::from("body"),
-        );
-        let rc = parse_fragment(RcDom::default(), Default::default(), context_name, vec![], false)
-            .one(html);
+        if crate::sanitize::has_select(html) {
+            return Err(Unsupported("select-element"));
+        }
+        let context_name = QualName::new(None, Namespace::from(HTML_NS), LocalName::from("body"));
+        let opts = html5ever::ParseOpts {
+            tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+                scripting_enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rc = parse_fragment(RcDom::default(), opts, context_name, vec![], false).one(html);
         // `parse_fragment` wraps fragment nodes inside `document -> html`.
         let html_el = rc
             .document
@@ -91,6 +109,7 @@ impl Frag {
                 kind: FKind::Element {
                     name: "body".into(),
                     attrs: vec![],
+                    html: true,
                 },
                 children: vec![],
             }],
@@ -101,7 +120,15 @@ impl Frag {
             if depth > MAX_DEPTH {
                 return Err(Unsupported("fragment-too-deep"));
             }
-            let kids = handle.children.borrow().clone();
+            let kids = match &handle.data {
+                NodeData::Element {
+                    template_contents, ..
+                } => match &*template_contents.borrow() {
+                    Some(contents) => contents.children.borrow().clone(),
+                    None => handle.children.borrow().clone(),
+                },
+                _ => handle.children.borrow().clone(),
+            };
             for kid in kids {
                 if let Some(kid_id) = frag.push(&kid)? {
                     frag.nodes[id].children.push(kid_id);
@@ -115,20 +142,31 @@ impl Frag {
     fn push(&mut self, handle: &Handle) -> Result<Option<usize>, Unsupported> {
         let kind = match &handle.data {
             NodeData::Element { name, attrs, .. } => {
-                if &*name.ns != "http://www.w3.org/1999/xhtml" {
-                    return Err(Unsupported("fragment-foreign-ns"));
-                }
+                let html = match &*name.ns {
+                    HTML_NS => true,
+                    "http://www.w3.org/1998/Math/MathML" | "http://www.w3.org/2000/svg" => false,
+                    _ => return Err(Unsupported("fragment-foreign-ns")),
+                };
                 let attrs = attrs.borrow();
                 if attrs.len() > MAX_ATTRIBUTES {
                     return Err(Unsupported("fragment-too-many-attrs"));
                 }
                 let mut pairs = Vec::with_capacity(attrs.len());
                 for a in attrs.iter() {
-                    pairs.push((a.name.local.to_string(), a.value.to_string()));
+                    let prefix = match &*a.name.ns {
+                        "" => "",
+                        "http://www.w3.org/1999/xlink" => "xlink:",
+                        "http://www.w3.org/XML/1998/namespace" => "xml:",
+                        "http://www.w3.org/2000/xmlns/" if &*a.name.local != "xmlns" => "xmlns:",
+                        "http://www.w3.org/2000/xmlns/" => "",
+                        _ => return Err(Unsupported("fragment-namespaced-attr")),
+                    };
+                    pairs.push((format!("{prefix}{}", a.name.local), a.value.to_string()));
                 }
                 FKind::Element {
                     name: name.local.to_string(),
                     attrs: pairs,
+                    html,
                 }
             }
             NodeData::Text { contents } => FKind::Text(contents.borrow().to_string()),
@@ -154,12 +192,18 @@ impl Frag {
     }
 
     fn write_node(&self, id: usize, out: &mut String) {
+        self.write_node_in(id, false, out);
+    }
+
+    /// `raw`: the parent is a raw text element, so text is written as is.
+    fn write_node_in(&self, id: usize, raw: bool, out: &mut String) {
         match &self.nodes[id].kind {
             FKind::Comment(c) => {
                 out.push_str("<!--");
                 out.push_str(c);
                 out.push_str("-->");
             }
+            FKind::Text(t) if raw => out.push_str(t),
             FKind::Text(t) => {
                 for ch in t.chars() {
                     match ch {
@@ -171,7 +215,7 @@ impl Frag {
                     }
                 }
             }
-            FKind::Element { name, attrs } => {
+            FKind::Element { name, attrs, html } => {
                 out.push('<');
                 out.push_str(name);
                 for (k, v) in attrs {
@@ -189,11 +233,12 @@ impl Frag {
                     out.push('"');
                 }
                 out.push('>');
-                if VOID_ELEMENTS.contains(&name.as_str()) {
+                if *html && VOID_ELEMENTS.contains(&name.as_str()) {
                     return;
                 }
+                let raw = *html && RAW_TEXT_ELEMENTS.contains(&name.as_str());
                 for &child in &self.nodes[id].children {
-                    self.write_node(child, out);
+                    self.write_node_in(child, raw, out);
                 }
                 out.push_str("</");
                 out.push_str(name);
@@ -225,6 +270,40 @@ fn toplevel_regex(ctx_table: &str, ctx_id: i64) -> Result<Regex, Unsupported> {
         r#"(https?://[\w-]+(?:\.[\w-]+)*(?::\d{{1,5}})?)?(?:/({ctx_table})/({ctx_id})|/(users|assessment_questions|groups|folders)/([^\s"<'?/]+))?/(\w+)(?:/([^\s"<'?/]*)([^\s"<']*))?"#
     );
     Regex::new(&pat).map_err(|_| Unsupported("toplevel-regex"))
+}
+
+/// `Nokogiri::HTML5.fragment(html, nil, max_tree_depth:).to_html`: the parse
+/// and serialize every rewrite here goes through.
+pub fn fragment_to_html(html: &str) -> Result<String, Unsupported> {
+    Ok(Frag::parse(html)?.to_html())
+}
+
+/// `replacement(url)`'s `home_link`: a URL holding `/courses/:id` drops its
+/// trailing slash before anything else looks at it.
+fn strip_home_link_slash(url: &str) -> &str {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"/courses/\d+(?:[^0-9A-Za-z_]|$)").unwrap());
+    match url.strip_suffix('/') {
+        Some(stripped) if re.is_match(url) => stripped,
+        _ => url,
+    }
+}
+
+/// The values of `attr` on every element that has it, in document order
+/// (`fragment.search("[attr]").pluck(attr)`).
+pub fn attribute_values(html: &str, attr: &str) -> Result<Vec<String>, Unsupported> {
+    let frag = Frag::parse(html)?;
+    let mut out = Vec::new();
+    let mut stack = vec![frag.root];
+    while let Some(id) = stack.pop() {
+        if let FKind::Element { attrs, .. } = &frag.nodes[id].kind {
+            if let Some(v) = get_attr(attrs, attr) {
+                out.push(v.to_string());
+            }
+        }
+        stack.extend(frag.nodes[id].children.iter().rev());
+    }
+    Ok(out)
 }
 
 /// A media comment anchor (`a.instructure_inline_media_comment`) found in stage 1.
@@ -271,13 +350,10 @@ fn prepare_api_user_content_inner(
 
     // Check for unsupported constructs and add `loading="lazy"` (`add_lazy_loading`).
     for node in &mut frag.nodes {
-        if let FKind::Element { name, attrs } = &mut node.kind {
-            // Raw-text and template contents serialize differently from Nokogiri's.
-            if matches!(name.as_str(), "script" | "style" | "template") {
-                return Err(Unsupported("api_user_content special element"));
-            }
+        if let FKind::Element { name, attrs, html } = &mut node.kind {
             if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
-                if !allow_media {
+                // `as_html5_node` would put an HTML `<video>` inside MathML or SVG
+                if !allow_media || !*html {
                     return Err(Unsupported("api_user_content media comment"));
                 }
                 if let Some(id_val) = get_attr(attrs, "id") {
@@ -357,6 +433,10 @@ fn prepare_api_user_content_inner(
         if obj_id <= 0 {
             continue;
         }
+        // The files handler parses the stripped URL; the resolver reads the raw one.
+        if strip_home_link_slash(full) != full {
+            return Err(Unsupported("api_user_content course link with a trailing slash"));
+        }
         let rest = cap.get(8).map(|m| m.as_str().to_string()).unwrap_or_default();
         matches.push(FileUrlMatch {
             raw_match: full.to_string(),
@@ -429,7 +509,7 @@ pub fn finish_api_user_content_full(
         replacements
             .get(full)
             .cloned()
-            .unwrap_or_else(|| full.replace("&amp;", "&"))
+            .unwrap_or_else(|| strip_home_link_slash(full).replace("&amp;", "&"))
     };
     let substituted = if precise {
         precise_translate(stage1, &re, &replace)?
@@ -454,8 +534,9 @@ pub fn substitute_file_urls_html(
         .replace_all(stage1, |caps: &regex::Captures<'_>| {
             let full = caps.get(0).unwrap().as_str();
             match replacements.get(full) {
-                Some(url) if !IGNORE_CLOSING_TAGS.contains(&full) => url.replace('&', "&amp;"),
-                _ => full.to_string(),
+                _ if IGNORE_CLOSING_TAGS.contains(&full) => full.to_string(),
+                Some(url) => url.replace('&', "&amp;"),
+                None => strip_home_link_slash(full).to_string(),
             }
         })
         .into_owned())
@@ -471,7 +552,7 @@ fn precise_translate(
     let mut frag = Frag::parse(stage1)?;
     let mut anchors_with_text_url = Vec::new();
     for (idx, node) in frag.nodes.iter_mut().enumerate() {
-        let FKind::Element { name, attrs } = &mut node.kind else {
+        let FKind::Element { name, attrs, .. } = &mut node.kind else {
             continue;
         };
         if !matches!(
@@ -535,7 +616,7 @@ fn finish_rewritten(
     let mut frag = Frag::parse(substituted)?;
     if let Some((m_table, m_id)) = media_ctx {
         for node in &mut frag.nodes {
-            if let FKind::Element { name, attrs } = &mut node.kind {
+            if let FKind::Element { name, attrs, .. } = &mut node.kind {
                 if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
                     let mid = get_attr(attrs, "id")
                         .and_then(|s| s.strip_prefix("media_comment_"))
@@ -579,7 +660,7 @@ fn finish_rewritten(
     }
     apply_user_content_attributes(&mut frag, sign)?;
     for node in &mut frag.nodes {
-        if let FKind::Element { name, attrs } = &mut node.kind {
+        if let FKind::Element { name, attrs, .. } = &mut node.kind {
             let url_attr = match name.as_str() {
                 "a" => Some("href"),
                 "img" | "iframe" | "embed" => Some("src"),
@@ -631,7 +712,7 @@ fn apply_user_content_attributes(frag: &mut Frag, sign: Option<&dyn Fn(&str) -> 
         let params: Vec<(Option<String>, Option<String>)> = descendants(frag, idx)
             .into_iter()
             .filter_map(|d| match &frag.nodes[d].kind {
-                FKind::Element { name, attrs } if name == "param" => {
+                FKind::Element { name, attrs, .. } if name == "param" => {
                     Some((get_attr(attrs, "key").map(str::to_string), get_attr(attrs, "value").map(str::to_string)))
                 }
                 _ => None,
@@ -1003,7 +1084,7 @@ pub fn process_incoming(
     }
     let mut frag = Frag::parse(html)?;
     for node in &mut frag.nodes {
-        let FKind::Element { name, attrs } = &mut node.kind else {
+        let FKind::Element { name, attrs, .. } = &mut node.kind else {
             continue;
         };
         if has_class(attrs, "instructure_inline_media_comment")
@@ -1151,6 +1232,32 @@ pub fn associable_links(html: &str) -> Result<Vec<(Option<String>, i64)>, Unsupp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribute_values_match_nokogiri_search() {
+        // `Nokogiri::HTML.fragment(clean).search("[data-mention]").pluck("data-mention")` in Rails
+        let cases: &[(&str, &[&str])] = &[
+            ("<p>data-mention=\"7\" text <span data-mention=\"8\">@x</span><span data-mention=\" 9x\">@y</span></p>", &["8", " 9x"]),
+            ("<p title=\"data-mention=&quot;4&quot;\">t</p><div data-mention=\"6\"><span data-mention=\"6\">x</span></div>", &["6", "6"]),
+            ("<math><mi data-mention=\"11\">x</mi></math><table><tbody><tr><td data-mention=\"12\">c</td></tr></tbody></table>", &["11", "12"]),
+            ("<span data-mention=\"13\">dup</span><b>&lt;span data-mention=\"15\"&gt;</b>", &["13"]),
+        ];
+        for (html, want) in cases {
+            assert_eq!(attribute_values(html, "data-mention").unwrap(), *want, "{html}");
+        }
+    }
+
+    #[test]
+    fn course_links_drop_their_trailing_slash() {
+        // `UserContent::HtmlRewriter#translate_content` in Rails, course 16278
+        let inp = "<a href=\"/courses/16278/\">x</a> /courses/7/ /courses/7/pages/ /courses/16278/assignments/ http://h/courses/9/?a=1 /courses/12/files/ a > b";
+        let (s1, m) = prepare_api_user_content(inp, "courses", 16278).unwrap();
+        assert!(m.is_empty());
+        assert_eq!(
+            substitute_file_urls_html(&s1, "courses", 16278, &HashMap::new()).unwrap(),
+            "<a href=\"/courses/16278\">x</a> /courses/7 /courses/7/pages /courses/16278/assignments http://h/courses/9/?a=1 /courses/12/files a &gt; b"
+        );
+    }
 
     #[test]
     fn matches_rails_probes() {

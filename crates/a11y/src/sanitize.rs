@@ -1313,13 +1313,17 @@ pub fn clean_default(html: &str) -> Result<String, Unsupported> {
     clean_with(html, true)
 }
 
+/// html5ever follows the newer `<select>` content model (it keeps `<a>`,
+/// `<div>` and friends inside a select); Gumbo still drops them.
+pub(crate) fn has_select(html: &str) -> bool {
+    html.len() >= 7 && html.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"<select"))
+}
+
 fn clean_with(html: &str, strip_all: bool) -> Result<String, Unsupported> {
     if html.is_empty() {
         return Ok(String::new());
     }
-    // html5ever follows the newer `<select>` content model (it keeps `<a>`,
-    // `<div>` and friends inside a select); Gumbo still drops them.
-    if html.len() >= 7 && html.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"<select")) {
+    if has_select(html) {
         return Err(Unsupported("select-element"));
     }
     let pre = preprocess(html);
