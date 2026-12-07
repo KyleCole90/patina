@@ -42,6 +42,20 @@ int main(int argc, char **argv) {
       for (int j = 0; j < l;) { UChar32 c; U16_NEXT(s, j, l, c); printf("%x ", c); }
       printf("\n");
     }
+  } else if (argc > 1 && !strcmp(argv[1], "strces")) {
+    // stdin: hex code points separated by spaces; stdout: the line, then CE halves
+    char line[4096];
+    while (fgets(line, sizeof line, stdin)) {
+      line[strcspn(line, "\n")] = 0;
+      UChar u[64]; int32_t ul = 0; char *p = line;
+      while (*p) { unsigned c = strtoul(p, &p, 16); U16_APPEND_UNSAFE(u, ul, c); while (*p == ' ') p++; }
+      UCollationElements *it = ucol_openElements(coll, u, ul, &st);
+      printf("%s |", line);
+      int32_t o;
+      while ((o = ucol_next(it, &st)) != UCOL_NULLORDER) printf(" %08x", (uint32_t)o);
+      printf("\n");
+      ucol_closeElements(it);
+    }
   } else if (argc > 1 && !strcmp(argv[1], "keys")) {
     // stdin: hex UTF-8 per line; stdout: hex key (without trailing 0)
     char line[65536];

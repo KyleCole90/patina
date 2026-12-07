@@ -28,6 +28,32 @@ pub fn encode64(bytes: &[u8]) -> String {
     out
 }
 
+/// Ruby's `Base64.decode64` (`unpack1("m")`) exactly: skips characters
+/// outside the alphabet, stops at `=`, and drops a trailing partial byte.
+pub fn ruby_decode64(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
 /// Ruby's `Base64.decode64`, which skips anything outside the alphabet.
 pub fn decode64(text: &str) -> Option<Vec<u8>> {
     let clean: String = text

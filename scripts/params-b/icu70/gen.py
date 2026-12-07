@@ -5,17 +5,18 @@
   docker exec canvas-lms-web-1 bash -c 'cd /tmp && gcc -O2 -o icudump icudump.c \
       -licui18n -licuuc -licudata && ./icudump ces > ces.txt && ./icudump contractions > con.txt'
   docker cp canvas-lms-web-1:/tmp/ces.txt . ; docker cp canvas-lms-web-1:/tmp/con.txt .
-  gen.py ces.txt con.txt COMPRESSIBLE_LEADS_HEX OUT.bin
+  docker exec -i canvas-lms-web-1 /tmp/icudump strces < con.txt > conces.txt
+  gen.py ces.txt conces.txt COMPRESSIBLE_LEADS_HEX OUT.bin
 
 Layout (little-endian u32s unless noted), read by icu_collation.rs:
-  magic "ICU70CE1", then counts: runs, singles, ces, palette, contractions, ccc, digits
+  magic "ICU70CE2", then counts: runs, singles, ces, palette, contractions, ccc, digits
   compressible lead-byte bitmap (8 u32)
   runs:    start, n | step << 20, first primary   (one common CE per code point,
            primary k = inc3(first, k * step))
   singles: cp | n_ces << 24
   ces:     primary u32, palette index u16
   palette: non-primary 32-bit weights
-  contractions: starter, next
+  contractions: starter, next, third (0: none), n_ces, then n_ces (primary, non-primary)
   ccc:     code points with a nonzero combining class
   digits:  cp | value << 24
 """
@@ -48,12 +49,18 @@ TABLE = {}; CCC = []; DIGIT = []
 for line in open(ces_path):
     a = line.split(); cp = int(a[0], 16); typ = int(a[1]); ccc = int(a[2]); dig = int(a[3])
     if ccc: CCC.append(cp)
-    # unassigned, private use, surrogates: callers get None
-    if typ in (0, 17, 18): continue
+    # unassigned and private use get unassignedPrimaryFromCodePoint, but for
+    # the two special noncharacters; surrogates never reach the collator
+    if typ == 18 or (typ in (0, 17) and cp not in (0xfffe, 0xffff)): continue
     if dig >= 0: DIGIT.append((cp, dig)); continue
     if 0xac00 <= cp <= 0xd7a3: continue  # Hangul syllables: L V T jamo
     TABLE[cp] = ces([int(x, 16) for x in a[4:]])
-CON = sorted(tuple(int(x, 16) for x in l.split()[:2]) for l in open(con_path))
+CON = []
+for l in open(con_path):
+    head, halves = l.split("|")
+    cps = [int(x, 16) for x in head.split()]
+    CON.append((cps + [0])[:3] + [ces([int(x, 16) for x in halves.split()])])
+CON.sort()
 COMP = set(int(x, 16) for x in comp_hex.split(','))
 
 def simple(c):
@@ -80,7 +87,7 @@ palette = sorted(set(lo for c in singles for _, lo in TABLE[c])); pidx = {lo: k 
 flat = [ce for c in singles for ce in TABLE[c]]
 bitmap = [0] * 8
 for b in COMP: bitmap[b >> 5] |= 1 << (b & 31)
-out = bytearray(b"ICU70CE1")
+out = bytearray(b"ICU70CE2")
 out += struct.pack("<7I", len(runs), len(singles), len(flat), len(palette), len(CON), len(CCC), len(DIGIT))
 out += struct.pack("<8I", *bitmap)
 for s, n, p, st in runs:
@@ -89,7 +96,9 @@ for s, n, p, st in runs:
 for c in singles: out += struct.pack("<I", c | len(TABLE[c]) << 24)
 for p, lo in flat: out += struct.pack("<IH", p, pidx[lo])
 for lo in palette: out += struct.pack("<I", lo)
-for a, b in CON: out += struct.pack("<2I", a, b)
+for a, b, c, cs in CON:
+    out += struct.pack("<4I", a, b, c, len(cs))
+    for p, lo in cs: out += struct.pack("<2I", p, lo)
 for c in CCC: out += struct.pack("<I", c)
 for c, d in DIGIT: out += struct.pack("<I", c | d << 24)
 open(out_path, "wb").write(out)

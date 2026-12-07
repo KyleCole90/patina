@@ -6,8 +6,9 @@
 //! code point, dumped with `ucol_next` (rust/scripts/params-b/icu70). Keys
 //! are written by a port of `CollationKeys::writeSortKeyUpToQuaternary` for
 //! these settings, and numeric digit runs by `appendNumericSegmentCEs`.
-//! Unassigned and private-use code points, and a contraction starter
-//! followed by its continuation or by a combining mark, give `None`.
+//! Contractions match longest-first over adjacent characters; a
+//! contraction that could continue past a combining mark (ICU's
+//! discontiguous matching) gives `None`.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -24,8 +25,9 @@ struct Table {
     // (start, n, step, first primary), sorted by start
     runs: Vec<(u32, u32, u32, u32)>,
     singles: HashMap<u32, Vec<(u32, u32)>>,
-    contractions: HashSet<(u32, u32)>,
-    starters: HashSet<u32>,
+    // contraction strings, and every proper prefix of one
+    contractions: HashMap<Vec<u32>, Vec<(u32, u32)>>,
+    prefixes: HashSet<Vec<u32>>,
     ccc: HashSet<u32>,
     digits: HashMap<u32, u8>,
 }
@@ -50,7 +52,7 @@ fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| {
         let mut r = Reader(include_bytes!("icu70_ces.bin"), 0);
-        assert_eq!(&r.take::<8>(), b"ICU70CE1");
+        assert_eq!(&r.take::<8>(), b"ICU70CE2");
         let [nruns, nsingles, nces, npal, ncon, nccc, ndig] = [(); 7].map(|_| r.u32());
         let compressible = [(); 8].map(|_| r.u32());
         let runs = (0..nruns)
@@ -62,7 +64,13 @@ fn table() -> &'static Table {
         let heads: Vec<u32> = (0..nsingles).map(|_| r.u32()).collect();
         let ces: Vec<(u32, u16)> = (0..nces).map(|_| (r.u32(), r.u16())).collect();
         let palette: Vec<u32> = (0..npal).map(|_| r.u32()).collect();
-        let contractions: HashSet<(u32, u32)> = (0..ncon).map(|_| (r.u32(), r.u32())).collect();
+        let contractions: HashMap<Vec<u32>, Vec<(u32, u32)>> = (0..ncon)
+            .map(|_| {
+                let cps = [r.u32(), r.u32(), r.u32()].into_iter().filter(|&c| c != 0).collect();
+                let n = r.u32();
+                (cps, (0..n).map(|_| (r.u32(), r.u32())).collect())
+            })
+            .collect();
         let ccc = (0..nccc).map(|_| r.u32()).collect();
         let digits = (0..ndig).map(|_| r.u32()).map(|v| (v & 0xff_ffff, (v >> 24) as u8)).collect();
         assert_eq!(r.1, r.0.len());
@@ -73,8 +81,8 @@ fn table() -> &'static Table {
             singles.insert(head & 0xff_ffff, ces[k..k + n].iter().map(|&(p, i)| (p, palette[i as usize])).collect());
             k += n;
         }
-        let starters = contractions.iter().map(|&(a, _)| a).collect();
-        Table { compressible, runs, singles, contractions, starters, ccc, digits }
+        let prefixes = contractions.keys().flat_map(|k| (1..k.len()).map(|n| k[..n].to_vec())).collect();
+        Table { compressible, runs, singles, contractions, prefixes, ccc, digits }
     })
 }
 
@@ -100,27 +108,28 @@ impl Table {
         self.compressible[(lead >> 5) as usize] & (1 << (lead & 31)) != 0
     }
 
-    fn push_char(&self, c: u32, out: &mut Vec<(u32, u32)>) -> Option<()> {
+    fn push_char(&self, c: u32, out: &mut Vec<(u32, u32)>) {
         if (0xac00..=0xd7a3).contains(&c) {
             let i = c - 0xac00;
-            self.push_char(0x1100 + i / 588, out)?;
-            self.push_char(0x1161 + (i % 588) / 28, out)?;
+            self.push_char(0x1100 + i / 588, out);
+            self.push_char(0x1161 + (i % 588) / 28, out);
             if i % 28 != 0 {
-                self.push_char(0x11a7 + i % 28, out)?;
+                self.push_char(0x11a7 + i % 28, out);
             }
-            return Some(());
-        }
-        if let Some(list) = self.singles.get(&c) {
+        } else if let Some(list) = self.singles.get(&c) {
             out.extend_from_slice(list);
-            return Some(());
+        } else if let Some(&(start, n, step, p)) =
+            self.runs.partition_point(|r| r.0 <= c).checked_sub(1).map(|k| &self.runs[k]).filter(|r| c < r.0 + r.1)
+        {
+            out.push((inc3(p, self.compressible(p >> 24), step * (c - start)), COMMON));
+        } else {
+            out.push((unassigned_primary(c), COMMON));
         }
-        let k = self.runs.partition_point(|r| r.0 <= c).checked_sub(1)?;
-        let (start, n, step, p) = self.runs[k];
-        if c >= start + n {
-            return None;
-        }
-        out.push((inc3(p, self.compressible(p >> 24), step * (c - start)), COMMON));
-        Some(())
+    }
+
+    // The longest contraction at `cps[0]`: its length and elements.
+    fn contraction(&self, cps: &[u32]) -> Option<(usize, &[(u32, u32)])> {
+        (2..=cps.len().min(3)).rev().find_map(|n| self.contractions.get(&cps[..n]).map(|ces| (n, ces.as_slice())))
     }
 
     fn elements(&self, s: &str) -> Option<Vec<(u32, u32)>> {
@@ -129,10 +138,22 @@ impl Table {
         let mut i = 0;
         while i < cps.len() {
             let c = cps[i];
-            if self.starters.contains(&c)
-                && cps.get(i + 1).is_some_and(|&n| self.contractions.contains(&(c, n)) || self.ccc.contains(&n))
-            {
-                return None;
+            if self.prefixes.contains(&cps[i..=i]) {
+                let (n, ces) = self.contraction(&cps[i..]).unwrap_or((1, &[]));
+                // a combining mark after the match that could extend it
+                let mut matched = cps[i..i + n].to_vec();
+                for &m in cps[i + n..].iter().take_while(|m| self.ccc.contains(m)) {
+                    matched.push(m);
+                    if self.prefixes.contains(&matched) || self.contractions.contains_key(&matched) {
+                        return None;
+                    }
+                    matched.pop();
+                }
+                if n > 1 {
+                    out.extend_from_slice(ces);
+                    i += n;
+                    continue;
+                }
             }
             if self.digits.contains_key(&c) {
                 let run: Vec<u8> = cps[i..].iter().map_while(|d| self.digits.get(d).copied()).collect();
@@ -140,11 +161,19 @@ impl Table {
                 numeric_ces(&run, &mut out);
                 continue;
             }
-            self.push_char(c, &mut out)?;
+            self.push_char(c, &mut out);
             i += 1;
         }
         Some(out)
     }
+}
+
+// `Collation::unassignedPrimaryFromCodePoint`
+fn unassigned_primary(c: u32) -> u32 {
+    let c = c + 1;
+    let p = 2 + (c % 18) * 14;
+    let c = c / 18;
+    0xfe00_0000 | ((4 + (c / 254) % 251) << 16) | ((2 + c % 254) << 8) | p
 }
 
 // `CollationIterator::appendNumericCEs` for one digit run
@@ -350,11 +379,9 @@ mod tests {
     }
 
     #[test]
-    fn refuses_contractions_and_unassigned() {
-        assert_eq!(super::collation_key("l\u{b7}"), None);
-        assert_eq!(super::collation_key("\u{438}\u{306}"), None);
-        assert_eq!(super::collation_key("\u{e000}"), None);
-        assert!(super::collation_key("Lola \u{439}").is_some());
+    fn refuses_discontiguous_contractions() {
+        assert_eq!(super::collation_key("\u{438}\u{301}\u{306}"), None);
+        assert!(super::collation_key("l\u{b7}\u{e000}\u{438}\u{306}").is_some());
     }
 
     fn hex(h: &str) -> Vec<u8> {
