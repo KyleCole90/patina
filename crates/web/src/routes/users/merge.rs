@@ -57,7 +57,7 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     if from_id == target_id {
-        return render(call, me, target_id, dest_account).await;
+        return render(call, me, target_id, dest_account).await?.ok_or(Fallback("user merge user"));
     }
     let from = db::merge_user(pool, from_id).await?.ok_or(Fallback("user merge from user"))?;
     let target = db::merge_user(pool, target_id).await?.ok_or(Fallback("user merge target user"))?;
@@ -142,7 +142,8 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
         enqueue(call, root_ids_job(target_id), 5).await?;
     }
     enqueue(call, root_ids_job(target_id), 5).await?;
-    render(call, me, target_id, dest_account).await
+    // the target was read before the writes; only a concurrent delete misses it
+    render(call, me, target_id, dest_account).await?.ok_or(Fallback::AFTER_WRITE)
 }
 
 /// `move_enrollments`, planned before any write. A conflict the source's row
@@ -194,10 +195,8 @@ async fn plan_enrollments(
 }
 
 /// `user_json(into_user, @current_user, session, %w[locale], destination_account)`.
-async fn render(call: &Call, me: i64, target_id: i64, dest_account: i64) -> Result<Value, Fallback> {
-    super::profile_api::user_json_value_by_id(call, me, target_id, dest_account, &["locale".to_string()])
-        .await?
-        .ok_or(Fallback("user merge user"))
+async fn render(call: &Call, me: i64, target_id: i64, dest_account: i64) -> Result<Option<Value>, Fallback> {
+    super::profile_api::user_json_value_by_id(call, me, target_id, dest_account, &["locale".to_string()]).await
 }
 
 /// `SplitUsers.split_db_users(user)` for one merge of logins and channels,

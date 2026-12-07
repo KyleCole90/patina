@@ -142,7 +142,9 @@ async fn action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<R
     // `request.url` with the root account's domain (the default host) as host
     let url = format!("{}://{}{}", call.scheme, host, call.full_url.split_once(&call.host_with_port).map_or("", |(_, rest)| rest));
     let base = format!("{}/api/lti/courses/{}/names_and_roles", call.origin, course.id);
-    let link = HeaderValue::from_str(&page.link_header(&base, &link_params)).map_err(|_| Fallback("link header"))?;
+    // `origin` is a `to_str` header (visible ASCII, ims_services.rs:183) and
+    // `link_header` CGI-escapes every param, so the value is always valid
+    let link = HeaderValue::from_str(&page.link_header(&base, &link_params)).expect("an ASCII Link header");
 
     // `Lti::V1p1::Asset.opaque_identifier_for`: the context id first, then
     // each member's, saved when unset
