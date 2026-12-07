@@ -19,6 +19,18 @@ pub struct Notification {
     pub delay_for: Option<i32>,
 }
 
+/// `effective_policy_for` runs again in `build_delayed_message_for` when the
+/// new default policy is not immediate; the preloaded policies miss the new
+/// row, so its second `create!` hits the unique index and is rescued, using
+/// up one id.
+async fn burn_duplicate_policy_id<'e, E: sqlx::PgExecutor<'e>>(ex: E, n: &Notification, freq: &str) -> Result<(), sqlx::Error> {
+    let summarizable = !matches!(n.category.as_deref(), Some("Registration" | "Migration"));
+    if freq != "immediately" && summarizable {
+        sqlx::query("SELECT nextval(pg_get_serial_sequence('public.notification_policies', 'id'))").execute(ex).await?;
+    }
+    Ok(())
+}
+
 /// `BroadcastPolicy.notification_finder.by_name(name)`.
 pub async fn notification_by_name(pool: &PgPool, name: &str) -> Result<Option<Notification>, sqlx::Error> {
     sqlx::query_as("SELECT id, name, category, delay_for FROM public.notifications WHERE name = $1 ORDER BY id LIMIT 1")
@@ -41,6 +53,40 @@ pub struct Plan {
     /// `(channel_id, frequency)` default policies to create, in order.
     pub policies: Vec<(i64, &'static str)>,
     pub deliveries: Vec<Delivery>,
+    /// `build_delayed_message_for`: daily or weekly summaries (only with
+    /// [`PlanOpts::summaries`]).
+    pub summaries: Vec<Summary>,
+    /// `build_dashboard_message_for`: users who get a dashboard stream item
+    /// (only with [`PlanOpts::dashboard`]).
+    pub dashboard: Vec<i64>,
+}
+
+/// The policy a summary hangs off: an existing row, or one this plan creates
+/// (an index into [`Plan::policies`]).
+#[derive(Clone, Copy, Debug)]
+pub enum PolicyRef {
+    Existing(i64),
+    New(usize),
+}
+
+/// One `DelayedMessage` to write.
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub user_id: i64,
+    pub channel_id: i64,
+    pub frequency: &'static str,
+    pub policy: PolicyRef,
+    /// What `set_send_at` reads: the user's zone, and `pseudonym.account_id`.
+    pub time_zone: Option<String>,
+    pub pseudonym_account_id: Option<i64>,
+}
+
+/// Which `create_message` branches the caller renders: summaries need the
+/// notification's `.summary.erb`, the dashboard its email render per user.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanOpts {
+    pub summaries: bool,
+    pub dashboard: bool,
 }
 
 /// `Notification.types_to_show_in_feed`: these build dashboard stream items.
@@ -78,6 +124,7 @@ struct UserRow {
     locale: Option<String>,
     root_account_ids: Option<Vec<i64>>,
     preferences: Option<String>,
+    time_zone: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -104,12 +151,24 @@ pub async fn heap_order(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Er
 }
 
 pub async fn plan(pool: &PgPool, n: &Notification, users: &[i64]) -> Result<Result<Plan, &'static str>, sqlx::Error> {
+    plan_with(pool, n, users, PlanOpts::default()).await
+}
+
+/// [`plan`], with summaries and dashboard items when the caller renders them.
+pub async fn plan_with(
+    pool: &PgPool,
+    n: &Notification,
+    users: &[i64],
+    opts: PlanOpts,
+) -> Result<Result<Plan, &'static str>, sqlx::Error> {
     let category = n.category.as_deref().unwrap_or("");
     if matches!(category, "Registration" | "Migration") {
         return Ok(Err("notification: registration or migration"));
     }
-    // `build_dashboard_message_for` writes stream items only for feed types
-    if FEED_TYPES.contains(&n.name.as_str()) && !matches!(category, "Summaries" | "Alert") {
+    // `build_dashboard_message_for`: `dashboard? && show_in_feed?`
+    let feed = (FEED_TYPES.contains(&n.name.as_str()) || category == "TestImmediately")
+        && !matches!(category, "Summaries" | "Alert");
+    if feed && !opts.dashboard {
         return Ok(Err("notification: dashboard feed type"));
     }
     // `DelayedNotification#iterate_to_list`: `User.where(id: slice)` per 100 keys,
@@ -127,7 +186,7 @@ pub async fn plan(pool: &PgPool, n: &Notification, users: &[i64]) -> Result<Resu
     let mut out = Plan::default();
     for &uid in &ordered {
         let Some(u) = sqlx::query_as::<_, UserRow>(
-            "SELECT workflow_state, locale, root_account_ids, preferences FROM public.users WHERE id = $1",
+            "SELECT workflow_state, locale, root_account_ids, preferences, time_zone FROM public.users WHERE id = $1",
         )
         .bind(uid)
         .fetch_optional(pool)
@@ -155,7 +214,8 @@ pub async fn plan(pool: &PgPool, n: &Notification, users: &[i64]) -> Result<Resu
         // `add_channel?`: active, not sms
         let active: Vec<&ChannelRow> =
             channels.iter().filter(|c| c.path_type != "sms" && c.workflow_state == "active").collect();
-        if active.is_empty() {
+        let dashboard = feed && u.workflow_state != "pre_registered";
+        if active.is_empty() && !dashboard {
             continue;
         }
         if u.locale.is_some() {
@@ -204,6 +264,18 @@ pub async fn plan(pool: &PgPool, n: &Notification, users: &[i64]) -> Result<Resu
         if recent >= 500 {
             return Ok(Err("notification: too many messages"));
         }
+        let pseudonym_account_id: Option<i64> = if opts.summaries {
+            // `user.pseudonym`: the first undeleted one by position
+            sqlx::query_scalar(
+                "SELECT account_id FROM public.pseudonyms WHERE user_id = $1 AND workflow_state <> 'deleted' \
+                 ORDER BY position, id LIMIT 1",
+            )
+            .bind(uid)
+            .fetch_optional(pool)
+            .await?
+        } else {
+            None
+        };
         for c in active {
             if c.path_type != "email" {
                 return Ok(Err("notification: non-email channel"));
@@ -216,38 +288,56 @@ pub async fn plan(pool: &PgPool, n: &Notification, users: &[i64]) -> Result<Resu
                 return Ok(Err("notification: bouncing channel"));
             }
             // `effective_policy_for`
-            let existing: Option<String> = sqlx::query_scalar(
-                "SELECT frequency FROM public.notification_policies \
+            let existing: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, frequency FROM public.notification_policies \
                  WHERE communication_channel_id = $1 AND notification_id = $2 ORDER BY id LIMIT 1",
             )
             .bind(c.id)
             .bind(n.id)
             .fetch_optional(pool)
             .await?;
-            let freq: Option<&str> = match existing.as_deref() {
-                Some("immediately") => Some("immediately"),
-                Some("daily") => Some("daily"),
-                Some("weekly") => Some("weekly"),
-                Some(_) => Some("never"),
+            let (freq, policy): (Option<&'static str>, Option<PolicyRef>) = match &existing {
+                Some((id, f)) => (
+                    Some(match f.as_str() {
+                        "immediately" => "immediately",
+                        "daily" => "daily",
+                        "weekly" => "weekly",
+                        _ => "never",
+                    }),
+                    Some(PolicyRef::Existing(*id)),
+                ),
                 None if Some(c.id) == email_channel && !user_has_policy => {
                     let f = default_frequency(category);
                     out.policies.push((c.id, f));
-                    Some(f)
+                    (Some(f), Some(PolicyRef::New(out.policies.len() - 1)))
                 }
-                None => None,
+                None => (None, None),
             };
-            if u.workflow_state == "pre_registered" {
-                // not immediate: `build_delayed_message_for` summarizes daily/weekly
-                if matches!(freq, Some("daily" | "weekly")) {
+            // not immediate for a pre_registered user: `build_delayed_message_for`
+            let summary = match freq {
+                Some("immediately") if u.workflow_state != "pre_registered" => {
+                    out.deliveries.push(Delivery { user_id: uid, channel_id: c.id, to: c.path.clone() });
+                    None
+                }
+                Some(f @ ("daily" | "weekly")) => Some(f),
+                _ => None,
+            };
+            if let (Some(frequency), Some(policy)) = (summary, policy) {
+                if !opts.summaries {
                     return Ok(Err("notification: summary message"));
                 }
-                continue;
+                out.summaries.push(Summary {
+                    user_id: uid,
+                    channel_id: c.id,
+                    frequency,
+                    policy,
+                    time_zone: u.time_zone.clone(),
+                    pseudonym_account_id,
+                });
             }
-            match freq {
-                Some("immediately") => out.deliveries.push(Delivery { user_id: uid, channel_id: c.id, to: c.path.clone() }),
-                Some("daily" | "weekly") => return Ok(Err("notification: summary message")),
-                _ => {}
-            }
+        }
+        if dashboard {
+            out.dashboard.push(uid);
         }
     }
     Ok(Ok(out))
@@ -263,6 +353,185 @@ pub struct Rendered {
     pub from_name: Option<String>,
     /// `Messages::NameHelper#reply_to_name` (for user-sourced notifications).
     pub reply_to_name: Option<String>,
+}
+
+/// A summary's rendered parts (`parse!("summary")`) and its `set_send_at` time.
+#[derive(Clone, Debug)]
+pub struct SummaryText {
+    pub subject: String,
+    pub url: Option<String>,
+    pub body: String,
+    pub send_at: NaiveDateTime,
+}
+
+/// What a dashboard message's stream item says about its context
+/// (`StreamItem#generate_data` for a `Message`).
+#[derive(Clone, Debug)]
+pub struct StreamCtx<'a> {
+    /// `message.context_context`: the course of an assignment.
+    pub context_type: &'a str,
+    pub context_id: i64,
+    /// `context.short_name`.
+    pub short_name: &'a str,
+}
+
+/// `Notification#display_category`.
+pub fn display_category(category: &str) -> &str {
+    match category {
+        "Student Appointment Signups" | "Appointment Availability" | "Appointment Signups"
+        | "Appointment Cancelations" => "Calendar",
+        c => c,
+    }
+}
+
+/// The unsaved dashboard `Message`'s attributes as `StreamItem#generate_data`
+/// stores them.
+#[allow(clippy::too_many_arguments)]
+fn dashboard_data(
+    n: &Notification,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    user_id: i64,
+    user_short_name: &str,
+    r: &Rendered,
+    stream: &StreamCtx<'_>,
+) -> String {
+    use canvas_core::yaml::Value as V;
+    let s = |x: &str| V::Str(x.to_string());
+    let opt = |x: &Option<String>| x.as_deref().map_or(V::Nil, s);
+    let pairs: Vec<(&str, V)> = vec![
+        ("id", V::Nil),
+        ("to", s("dashboard")),
+        ("from", V::Nil),
+        ("subject", s(&r.subject)),
+        ("body", s(&r.body)),
+        ("delay_for", V::Int(n.delay_for.unwrap_or(120) as i64)),
+        ("dispatch_at", V::Nil),
+        ("sent_at", V::Nil),
+        ("workflow_state", V::Nil),
+        ("transmission_errors", V::Nil),
+        ("is_bounced", V::Nil),
+        ("notification_id", V::Int(n.id)),
+        ("communication_channel_id", V::Nil),
+        ("context_id", V::Int(context_id)),
+        ("context_type", s(context_type)),
+        ("user_id", V::Int(user_id)),
+        ("created_at", V::Nil),
+        ("updated_at", V::Nil),
+        ("notification_name", s(&n.name)),
+        ("url", opt(&r.url)),
+        ("path_type", s("summary")),
+        ("from_name", opt(&r.from_name)),
+        ("to_email", V::Nil),
+        ("html_body", s(&r.html_body)),
+        ("root_account_id", root_account_id.map_or(V::Nil, V::Int)),
+        ("reply_to_name", opt(&r.reply_to_name)),
+        ("notification_category", n.category.as_deref().map_or(V::Nil, |c| s(display_category(c)))),
+        ("context_short_name", s(stream.short_name)),
+        ("type", s("Message")),
+        ("user_short_name", s(user_short_name)),
+    ];
+    canvas_core::yaml::encode(&V::Hash(pairs.into_iter().map(|(k, v)| (s(k), v)).collect()))
+}
+
+/// [`write`] plus the summaries and dashboard items a [`plan_with`] plan holds:
+/// `summaries` lines up with `plan.summaries`, `dashboard` with `plan.dashboard`.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_full(
+    pool: &PgPool,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    summaries: &[SummaryText],
+    dashboard: &[Rendered],
+    stream: &StreamCtx<'_>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    // `effective_policy_for` creates the default policies, and in test
+    // `build_summary_for` saves each delayed message as it goes
+    let mut policy_ids = Vec::with_capacity(plan.policies.len());
+    for (cc, freq) in &plan.policies {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $4) RETURNING id",
+        )
+        .bind(n.id)
+        .bind(cc)
+        .bind(freq)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+        policy_ids.push(id);
+        burn_duplicate_policy_id(pool, n, freq).await?;
+    }
+    for (sm, t) in plan.summaries.iter().zip(summaries) {
+        let policy_id = match sm.policy {
+            PolicyRef::Existing(id) => id,
+            PolicyRef::New(i) => policy_ids[i],
+        };
+        sqlx::query(
+            "INSERT INTO public.delayed_messages (notification_id, notification_policy_id, context_id, context_type, \
+               communication_channel_id, frequency, workflow_state, created_at, updated_at, send_at, link, name_of_topic, \
+               summary, root_account_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(n.id)
+        .bind(policy_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(sm.channel_id)
+        .bind(sm.frequency)
+        .bind(now)
+        .bind(t.send_at)
+        .bind(&t.url)
+        .bind(&t.subject)
+        .bind(&t.body)
+        .bind(root_account_id)
+        .execute(pool)
+        .await?;
+    }
+    let immediate = Plan { policies: Vec::new(), deliveries: plan.deliveries.clone(), ..Plan::default() };
+    let ids = write(pool, n, &immediate, context_type, context_id, root_account_id, rendered, now).await?;
+    // `dispatch_dashboard_messages`: one `StreamItem` per message, then its instance
+    // and the user touch (`StreamItem.generate_all`)
+    for (&uid, r) in plan.dashboard.iter().zip(dashboard) {
+        let short: String = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await?
+        .unwrap_or_default();
+        let data = dashboard_data(n, context_type, context_id, root_account_id, uid, &short, r, stream);
+        let category = n.category.as_deref().map(display_category);
+        let si: i64 = sqlx::query_scalar(
+            "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id, \
+               notification_category) VALUES ($1, $2, $2, $3, $4, 'Message', NULL, $5) RETURNING id",
+        )
+        .bind(&data)
+        .bind(now)
+        .bind(stream.context_type)
+        .bind(stream.context_id)
+        .bind(category)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
+             VALUES ($1, $2, false, NULL, $3, $4)",
+        )
+        .bind(si)
+        .bind(uid)
+        .bind(stream.context_type)
+        .bind(stream.context_id)
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2").bind(now).bind(uid).execute(pool).await?;
+    }
+    Ok(ids)
 }
 
 /// Writes `plan`: the default policies, then each delivery's staged message
@@ -291,6 +560,7 @@ pub async fn write(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        burn_duplicate_policy_id(&mut *tx, n, freq).await?;
     }
     let iso = now.date().iso_week();
     let table = format!("messages_{}_{:02}", iso.year(), iso.week());
@@ -696,4 +966,47 @@ pub async fn course_forum_readers(pool: &PgPool, course_id: i64, users: &[i64]) 
     .fetch_all(pool)
     .await?;
     Ok(users.iter().copied().filter(|u| ok.contains(u)).collect())
+}
+
+/// Whether `infer_locale` could pick a locale other than the default for a
+/// message in this course: a course locale, or any account default locale.
+pub async fn course_locale_set(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = $1 AND locale IS NOT NULL AND locale <> '') \
+         OR EXISTS (SELECT 1 FROM public.accounts WHERE default_locale IS NOT NULL AND default_locale <> '')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// A course's `name` and `course_code` (`short_name`).
+pub async fn course_names(pool: &PgPool, course_id: i64) -> Result<(String, String), sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT name, course_code FROM public.courses WHERE id = $1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?;
+    let (name, code) = row.unwrap_or_default();
+    Ok((name.unwrap_or_default(), code.unwrap_or_default()))
+}
+
+/// `users.time_zone` as stored.
+pub async fn user_time_zone(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT time_zone FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+        .map(|z| z.filter(|z| !z.is_empty()))
+}
+
+/// An account's stored `default_time_zone`.
+pub async fn account_time_zone(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT default_time_zone FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+        .map(|z| z.filter(|z| !z.is_empty()))
 }
