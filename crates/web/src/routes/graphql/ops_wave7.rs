@@ -1731,49 +1731,57 @@ fn sanitize_entry_html(s: &str, req_host: &str) -> Result<String, Fallback> {
     crate::user_content::sanitize(s)
 }
 
-/// Extracts `data-mention="<user_id>"` values from `clean_canvas` output
-/// (`Nokogiri::HTML.fragment(message).search("[data-mention]").pluck("data-mention")`).
+/// `Nokogiri::HTML.fragment(message).search("[data-mention]").pluck("data-mention")`
+/// on the sanitized message, as `User.where(id:)` casts them: a value that
+/// doesn't start like a number, or is past the integer range, matches no user.
 fn extract_data_mention_ids(sanitized_html: &str) -> Result<Vec<i64>, Fallback> {
     if !sanitized_html.contains("data-mention") {
         return Ok(Vec::new());
     }
+    let values = canvas_a11y::user_content::attribute_values(sanitized_html, "data-mention")
+        .map_err(|_| Fallback("graphql: CreateDiscussionEntry mention parse"))?;
     let mut ids = Vec::new();
-    let mut rest = sanitized_html;
-    while let Some(pos) = rest.find("data-mention") {
-        let after = &rest[pos + "data-mention".len()..];
-        let trimmed = after.trim_start();
-        if let Some(after_eq) = trimmed.strip_prefix('=') {
-            let val_part = after_eq.trim_start();
-            let (raw, advance) = if let Some(q) = val_part.strip_prefix('"') {
-                let Some(end) = q.find('"') else {
-                    return Err(Fallback("graphql: CreateDiscussionEntry mention parse"));
-                };
-                (&q[..end], end + 1)
-            } else if let Some(q) = val_part.strip_prefix('\'') {
-                let Some(end) = q.find('\'') else {
-                    return Err(Fallback("graphql: CreateDiscussionEntry mention parse"));
-                };
-                (&q[..end], end + 1)
-            } else {
-                return Err(Fallback("graphql: CreateDiscussionEntry mention parse"));
-            };
-            let trimmed_raw = raw.trim();
-            if !trimmed_raw.is_empty() && trimmed_raw.bytes().all(|b| b.is_ascii_digit()) {
-                let uid = trimmed_raw
-                    .parse::<i64>()
-                    .map_err(|_| Fallback("graphql: CreateDiscussionEntry mention parse"))?;
-                if !ids.contains(&uid) {
-                    ids.push(uid);
-                }
-            } else if !trimmed_raw.is_empty() {
-                return Err(Fallback("graphql: CreateDiscussionEntry mention non-int"));
+    for v in values {
+        if v.contains('~') {
+            // a shard-relative id Switchman would translate
+            return Err(Fallback("graphql: CreateDiscussionEntry mention shard id"));
+        }
+        if let Some(uid) = ruby_integer_cast(&v) {
+            if !ids.contains(&uid) {
+                ids.push(uid);
             }
-            rest = &val_part[advance..];
-        } else {
-            rest = after;
         }
     }
     Ok(ids)
+}
+
+/// `ActiveModel::Type::Integer` on a string: `nil` unless it matches
+/// `/\A\s*[+-]?\d/`, else `String#to_i` (digits with single underscores);
+/// out of range is `nil` too.
+fn ruby_integer_cast(s: &str) -> Option<i64> {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (neg, t) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let b = t.as_bytes();
+    if !b.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut digits = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            digits.push(b[i] as char);
+        } else if b[i] == b'_' && b.get(i + 1).is_some_and(u8::is_ascii_digit) && b[i - 1].is_ascii_digit() {
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let n: i128 = digits.parse().ok()?;
+    i64::try_from(if neg { -n } else { n }).ok()
 }
 
 fn build_entry_stream_item_yaml(
@@ -3149,4 +3157,22 @@ async fn my_sub_assignment_submissions(
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::ruby_integer_cast;
+
+    #[test]
+    fn integer_cast_matches_active_model() {
+        // `User.where(id: [...]).to_sql` in Rails: IN (8, 9, 1000, -3, 0, 7, 12, 1, 3, 1)
+        let got: Vec<Option<i64>> = ["8", " 9x", "1_000", "-3", "abc", "", "99999999999999999999", "0x1A", "+7", " \t12", "1__2", "3.9", "1e3"]
+            .iter()
+            .map(|s| ruby_integer_cast(s))
+            .collect();
+        assert_eq!(
+            got,
+            [Some(8), Some(9), Some(1000), Some(-3), None, None, None, Some(0), Some(7), Some(12), Some(1), Some(3), Some(1)]
+        );
+    }
 }
