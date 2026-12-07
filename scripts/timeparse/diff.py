@@ -78,6 +78,8 @@ def send(base, s, c):
 def norm(b):
     b = re.sub(r'(csrf|nonce|request_id|session_id|authenticity_token|page_view_id)(\\?"?\s*[:=]?\s*\\?"?)[A-Za-z0-9._~+/=%-]{5,}', r'\1 U', b)
     b = re.sub(r'content="[A-Za-z0-9+/=%_-]{40,}"', 'content="TOKEN"', b)
+    # a JWT over a random page view id
+    b = re.sub(r'page_view_token=[A-Za-z0-9._-]+', 'page_view_token=JWT', b)
     # the seed runs on the real clock and is redone before each side of a write
     b = re.sub(SEED_DAY + r'[T ][0-9:.]+Z?', 'SEEDTIME', b)
     b = re.sub(r'Unexpected error, ID: \d+', 'Unexpected error, ID: N', b)
