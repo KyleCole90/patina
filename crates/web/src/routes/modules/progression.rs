@@ -304,8 +304,13 @@ async fn trigger_dependent_reevaluation(
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let active_mods = mdb::course_modules(pool, course.id, false).await?;
-    let mut dependents: Vec<(&ContextModuleRow, ProgressionRow)> = Vec::new();
+    // `find_or_create_progressions_for_user`: every active module, in order
+    let mut progs = Vec::with_capacity(active_mods.len());
     for m in &active_mods {
+        progs.push(find_or_create_progression(pool, perm, course, m, uid, now).await?);
+    }
+    let mut dependents: Vec<(&ContextModuleRow, ProgressionRow)> = Vec::new();
+    for (m, prog) in active_mods.iter().zip(progs) {
         if m.id == cm.id || dependent_module_to_skip == Some(m.id) {
             continue;
         }
@@ -316,7 +321,7 @@ async fn trigger_dependent_reevaluation(
         if !is_prereq {
             continue;
         }
-        if let Some(p) = find_or_create_progression(pool, perm, course, m, uid, now).await? {
+        if let Some(p) = prog {
             dependents.push((m, p));
         }
     }
@@ -346,7 +351,13 @@ pub(crate) async fn filter_tags_for_da(
     tags: &mut Vec<ContentTagRow>,
     require_module_vis: bool,
 ) -> Result<(), Fallback> {
-    if tags.is_empty() || !mdb::course_has_selective_release_overrides(pool, course_id).await? {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    // with no overrides every published item is visible, but only to students
+    if !mdb::course_has_selective_release_overrides(pool, course_id).await?
+        && mdb::any_visibility_student(pool, course_id, da_users).await?
+    {
         return Ok(());
     }
     let has_asg = tags.iter().any(|t| t.content_type_str() == "Assignment");
@@ -458,7 +469,7 @@ async fn load_student_tags_for_module(
                 .cloned()
                 .collect();
             let mut visible = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;
-            filter_tags_for_da(pool, course.id, &[uid], &mut visible, false).await?;
+            filter_student_tags(pool, perm, course, uid, &mut visible).await?;
             for t in visible {
                 if !out.iter().any(|o| o.id == t.id) {
                     out.push(t);
@@ -469,8 +480,24 @@ async fn load_student_tags_for_module(
     }
 
     let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;
-    filter_tags_for_da(pool, course.id, &[uid], &mut tags, false).await?;
+    filter_student_tags(pool, perm, course, uid, &mut tags).await?;
     Ok(tags)
+}
+
+/// `DifferentiableAssignment.filter(tags, user, ignore_observer_logic: true)`:
+/// teachers and users outside the course see every tag, anyone else (an
+/// observer too) only what is visible to them.
+async fn filter_student_tags(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    uid: i64,
+    tags: &mut Vec<ContentTagRow>,
+) -> Result<(), Fallback> {
+    if super::teacher_or_public_user(pool, perm, course, uid).await? {
+        return Ok(());
+    }
+    filter_tags_for_da(pool, course.id, &[uid], tags, false).await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -976,6 +976,21 @@ pub async fn visible_module_ids_for_students(
 
 /// Checks if a course has any active `assignment_overrides` on modules, assignments,
 /// wiki pages, quizzes, or discussions (fast-path check for DA filtering).
+/// Whether any of `user_ids` has the student enrollment the
+/// `visible_*_ids_for_students` queries see: without one, nothing is visible.
+pub async fn any_visibility_student(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments e
+                        WHERE e.course_id = $1 AND e.user_id = ANY($2)
+                          AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                          AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive'))",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn course_has_selective_release_overrides(
     pool: &PgPool,
     course_id: i64,
@@ -3610,8 +3625,8 @@ pub async fn create_progression_if_missing(
     .fetch_optional(pool)
     .await?;
 
+    // `create_and_ignore_on_duplicate` runs create callbacks only: no `after_save :touch_user`
     if let Some(row) = inserted {
-        touch_user(pool, user_id, now).await?;
         return Ok(row);
     }
     find_progression(pool, module_id, user_id)
