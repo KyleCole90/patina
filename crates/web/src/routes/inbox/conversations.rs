@@ -1027,8 +1027,9 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
     let Some(conv) = inbox_store::find_conversation(pool, conv_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if !call.params.has("conversation") {
-        return Err(Fallback("missing conversation param on update"));
+    // `params.require(:conversation)`
+    if let Err(e) = call.params.require("conversation") {
+        return Ok(call.error(e));
     }
 
     let old_ws = cp.workflow_state.clone();

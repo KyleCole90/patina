@@ -134,7 +134,10 @@ async fn scope_redirect(State(app): State<AppState>, req: Request, scope: &'stat
             return Ok(res);
         }
         if r.params.get("filter_mode").is_some_and(|m| m != "or" && m != "and") {
-            return Err(Fallback("conversations#index invalid filter_mode"));
+            // `infer_scope`'s `render_error("filter_mode", "invalid")`, a
+            // before_action that halts ahead of `cache_buster`
+            let body = json!([{ "attribute": "filter_mode", "message": "invalid" }]);
+            return Ok(crate::api::Encoding::default().render(StatusCode::BAD_REQUEST, body));
         }
         // `conversations_path(scope: params[:redirect_scope])`: the route's
         // `redirect_scope` default isn't a query value, so Rails drops it
