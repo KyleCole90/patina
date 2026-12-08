@@ -1059,6 +1059,12 @@ async fn tcp_show_action(
     ))
 }
 
+/// `Lti::VariableExpander.expansion_keys`: the capabilities after the 11
+/// fixed ones `DEFAULT_CAPABILITIES` starts with.
+pub(crate) fn expansion_keys() -> Vec<String> {
+    default_tcp_capabilities().split_off(11)
+}
+
 /// `Lti::ToolConsumerProfile::DEFAULT_CAPABILITIES`
 fn default_tcp_capabilities() -> Vec<String> {
     vec![

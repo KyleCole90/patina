@@ -25,11 +25,28 @@ pub fn jwt_encryption_keys_or_none() -> &'static [String] {
 
 fn configured() -> &'static Result<Vec<String>, &'static str> {
     static KEYS: OnceLock<Result<Vec<String>, &'static str>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        let text = std::fs::read_to_string(std::path::Path::new(&root).join("config/security.yml")).unwrap_or_default();
-        jwt_keys_from(&text, &rails_env())
-    })
+    KEYS.get_or_init(|| jwt_keys_from(&yml_text(), &rails_env()))
+}
+
+fn yml_text() -> String {
+    let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+    std::fs::read_to_string(std::path::Path::new(&root).join("config/security.yml")).unwrap_or_default()
+}
+
+/// `CanvasSecurity.config["lti_iss"]`, read once.
+pub fn lti_iss() -> Option<&'static str> {
+    static ISS: OnceLock<Option<String>> = OnceLock::new();
+    ISS.get_or_init(|| lti_iss_from(&yml_text(), &rails_env())).as_deref()
+}
+
+fn lti_iss_from(yml: &str, env: &str) -> Option<String> {
+    let doc = YamlLoader::load_from_str(yml).ok().and_then(|d| d.into_iter().next()).unwrap_or(Yaml::Null);
+    lookup(&doc[env], "lti_iss").and_then(scalar)
+}
+
+/// `Rails.env.local?`: development or test.
+pub fn rails_env_local() -> bool {
+    matches!(rails_env().as_str(), "development" | "test")
 }
 
 /// `CanvasSecurity.jwt_encryption_key`.
@@ -94,6 +111,13 @@ mod tests {
         assert_eq!(jwt_keys_from(&yml, "test").unwrap(), vec![KEY.to_string()]);
         let own = format!("production:\n  jwt_encryption_keys: [{KEY}]\ntest:\n  jwt_encryption_keys: '{}'\n", "b".repeat(64));
         assert_eq!(jwt_keys_from(&own, "test").unwrap(), vec!["b".repeat(64)]);
+    }
+
+    #[test]
+    fn reads_lti_iss_through_merges() {
+        let yml = "production: &default\n  lti_iss: 'https://canvas.instructure.com'\ntest:\n  <<: *default\n";
+        assert_eq!(lti_iss_from(yml, "test").as_deref(), Some("https://canvas.instructure.com"));
+        assert_eq!(lti_iss_from("test:\n  a: 1\n", "test"), None);
     }
 
     #[test]

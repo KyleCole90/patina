@@ -50,7 +50,7 @@ async fn developer_keys(State(app): State<AppState>, Path(account): Path<String>
 }
 
 /// `TokenScopes::LTI_SCOPES`, in order.
-const LTI_SCOPES: &[(&str, &str)] = &[
+pub(crate) const LTI_SCOPES: &[(&str, &str)] = &[
     ("https://purl.imsglobal.org/spec/lti-reg/scope/registration.readonly", "Can view LTI registrations associated with the tool."),
     ("https://purl.imsglobal.org/spec/lti-reg/scope/registration", "Can send automatic updates to be approved by an Administrator."),
     ("https://purl.imsglobal.org/spec/lti-ags/scope/lineitem", "Can create and view assignment data in the gradebook associated with the tool."),
@@ -70,7 +70,7 @@ const LTI_SCOPES: &[(&str, &str)] = &[
 ];
 
 /// `SCOPES_MADE_VISIBLE_BY_FEATURE_FLAG[:lti_asset_processor]`.
-const ASSET_PROCESSOR_SCOPES: &[&str] = &[
+pub(crate) const ASSET_PROCESSOR_SCOPES: &[&str] = &[
     "https://purl.imsglobal.org/spec/lti/scope/asset.readonly",
     "https://purl.imsglobal.org/spec/lti/scope/report",
     "https://purl.imsglobal.org/spec/lti/scope/eula/deployment",
@@ -83,7 +83,17 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
     let shell = Shell::load(&req).await?;
     // account_context: the domain root, or site admin with its own tabs
     let site_admin = account == shell.site_admin && account != shell.root.id;
+    // `require_manage_developer_keys`: `account_context` is the domain root
+    // when the param names it, else site admin
+    let permission_denied = || {
+        let msg = crate::i18n::t(&shell.locale, "application.errors.permission_denied", "You don't have permission to access that page", &[]);
+        crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false)
+    };
     if account != shell.root.id && !site_admin {
+        let admin = AccountShell::load_site_admin(&req, &shell, &[]).await?;
+        if !admin.can("manage_developer_keys") {
+            return permission_denied();
+        }
         return Err(Fallback("developer keys of another account"));
     }
     let ctx = if site_admin {
@@ -91,9 +101,8 @@ async fn developer_keys_page(mut req: Req, account: String) -> Result<Response, 
     } else {
         AccountShell::load(&req, &shell, account, &[]).await?
     };
-    // require_manage_developer_keys
     if !ctx.can("manage_developer_keys") {
-        return Err(Fallback("not authorized"));
+        return permission_denied();
     }
     let pool = req.ctx.app.db.default_pool();
     let asset_processor = shell.flag(Owner::Root, "lti_asset_processor");
