@@ -813,6 +813,21 @@ pub async fn assert_folder_path(
     path: &str,
     now: NaiveDateTime,
 ) -> Result<FolderRow, sqlx::Error> {
+    assert_folder_path_hidden(pool, context_type, context_id, root_account_id, path, false, now).await
+}
+
+/// `Folder.assert_path(path, context) { |f| f.hidden = true }` when
+/// `hidden`: the block marks each folder it creates.
+// write-safety: a lazy find-or-create; Rails' rerun finds the row
+pub async fn assert_folder_path_hidden(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    path: &str,
+    hidden: bool,
+    now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
     let mut current =
         get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
     let mut parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -844,7 +859,7 @@ pub async fn assert_folder_path(
                 current.full_name.as_deref().unwrap_or("")
             );
             let pos = next_folder_position(pool, current.id).await?;
-            let ws = if current.workflow_state == "hidden" {
+            let ws = if hidden || current.workflow_state == "hidden" {
                 "hidden"
             } else {
                 "visible"
@@ -852,8 +867,8 @@ pub async fn assert_folder_path(
             current = sqlx::query_as::<_, FolderRow>(&format!(
                 "INSERT INTO public.folders
                     (name, full_name, context_type, context_id, parent_folder_id,
-                     workflow_state, locked, position, root_account_id, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, false, $7, $8, $9, $9)
+                     workflow_state, position, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
                  RETURNING {FOLDER_COLS}"
             ))
             .bind(&name)
@@ -867,6 +882,8 @@ pub async fn assert_folder_path(
             .bind(now)
             .fetch_one(pool)
             .await?;
+            // `after_save :touch_context`
+            touch_context(pool, context_type, context_id, now).await?;
         }
     }
     Ok(current)
