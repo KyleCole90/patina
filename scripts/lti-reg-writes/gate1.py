@@ -191,6 +191,111 @@ hist = [
     ("history logged out", "GET", HIST, None, None),
 ]
 
-sets = {"dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
+VAL = REGS + "/configuration/validate"
+LC = {"title": "V", "description": "D", "target_link_uri": "https://v.example.com/launch", "oidc_initiation_url": "https://v.example.com/login",
+      "custom_fields": {"a": "b"}, "scopes": ["https://purl.imsglobal.org/spec/lti-ags/scope/score"],
+      "extensions": [{"platform": "canvas.instructure.com", "domain": "v.example.com", "privacy_level": "public",
+                      "settings": {"text": "S", "icon_url": "https://v.example.com/i.png", "selection_height": 1.5, "course_navigation": {"text": "legacy"},
+                                   "placements": [{"placement": "course_navigation", "message_type": "LtiResourceLinkRequest", "enabled": True}]}},
+                     {"platform": "vendor.example.com", "settings": {"x": 1, "placements": []}}]}
+val = [
+    ("validate neither", "POST", VAL, {}, "admin_tok"),
+    ("validate both", "POST", VAL, {"lti_configuration": LC, "url": "https://v.example.com/c.json"}, "admin_tok"),
+    ("validate config", "POST", VAL, {"lti_configuration": LC}, "admin_tok"),
+    ("validate config redirect string", "POST", VAL, {"lti_configuration": dict(LC, redirect_uris="https://v.example.com/r")}, "admin_tok"),
+    ("validate config redirect hash", "POST", VAL, {"lti_configuration": dict(LC, redirect_uris={"a": 1})}, "admin_tok"),
+    ("validate config no extensions", "POST", VAL, {"lti_configuration": {k: v for k, v in LC.items() if k != "extensions"}}, "admin_tok"),
+    ("validate config errors", "POST", VAL, {"lti_configuration": dict(LC, title=None, scopes=["nope"], public_jwk="x")}, "admin_tok"),
+    ("validate config form", "POST", VAL, form("lti_configuration[title]=T&lti_configuration[description]=D&lti_configuration[target_link_uri]=x&lti_configuration[oidc_initiation_url]=y&lti_configuration[extensions][][platform]=canvas.instructure.com&lti_configuration[extensions][][settings][placements][][placement]=course_navigation"), "admin_tok", F),
+    ("validate config form errors", "POST", VAL, form("lti_configuration[title]=T&lti_configuration[custom_fields]=a&lti_configuration[scopes][]=x"), "admin_tok", F),
+    ("validate url unresolvable", "POST", VAL, {"url": "https://nope.invalid/config.json"}, "admin_tok"),
+    ("validate url blocked", "POST", VAL, {"url": "http://127.0.0.1:1/config.json"}, "admin_tok"),
+    ("validate teacher", "POST", VAL, {"lti_configuration": LC}, "teacher_tok"),
+    ("validate logged out", "POST", VAL, {"lti_configuration": LC}, None),
+    ("validate sub-account", "POST", "/api/v1/accounts/{sub}/lti_registrations/configuration/validate", {"lti_configuration": LC}, "admin_tok"),
+]
+
+UR = REGS + "/{ims_reg}/update_requests/{ims_ur}"
+ur = [
+    ("ur show ims", "GET", UR, None, "admin_tok"),
+    ("ur show manual", "GET", REGS + "/{reg}/update_requests/{manual_ur}", None, "admin_tok"),
+    ("ur show wrong reg", "GET", REGS + "/{reg}/update_requests/{ims_ur}", None, "admin_tok"),
+    ("ur show missing", "GET", REGS + "/{reg}/update_requests/999999999", None, "admin_tok"),
+    ("ur show missing reg", "GET", REGS + "/999999999/update_requests/{ims_ur}", None, "admin_tok"),
+    ("ur show other root", "GET", "/api/v1/accounts/{troot}/lti_registrations/{ims_reg}/update_requests/{ims_ur}", None, "admin_tok"),
+    ("ur show teacher", "GET", UR, None, "teacher_tok"),
+    ("ur show logged out", "GET", UR, None, None),
+    ("ur show sub-account", "GET", "/api/v1/accounts/{sub}/lti_registrations/{ims_reg}/update_requests/{ims_ur}", None, "admin_tok"),
+    ("ur latest ims", "GET", REGS + "/{ims_reg}/latest_update_request", None, "admin_tok"),
+    ("ur latest manual", "GET", REGS + "/{reg}/latest_update_request", None, "admin_tok"),
+    ("ur latest none", "GET", REGS + "/{reg2}/latest_update_request", None, "admin_tok"),
+    ("ur latest other root", "GET", "/api/v1/accounts/{troot}/lti_registrations/{reg}/latest_update_request", None, "admin_tok"),
+    ("ur latest missing", "GET", REGS + "/999999999/latest_update_request", None, "admin_tok"),
+]
+
+IC = {"title": "I", "target_link_uri": "https://i.example.com/l", "oidc_initiation_url": "https://i.example.com/o",
+      "redirect_uris": ["https://i.example.com/l"], "scopes": [], "placements": [{"placement": "course_navigation"}], "launch_settings": {}}
+werr = [
+    ("create teacher", "POST", REGS, {"configuration": IC}, "teacher_tok"),
+    ("create logged out", "POST", REGS, {"configuration": IC}, None),
+    ("create sub-account", "POST", "/api/v1/accounts/{sub}/lti_registrations", {"configuration": IC}, "admin_tok"),
+    ("create allow", "POST", REGS, {"configuration": IC, "workflow_state": "allow"}, "admin_tok"),
+    ("create bogus state", "POST", REGS, {"configuration": IC, "workflow_state": "bogus"}, "admin_tok"),
+    ("create config string", "POST", REGS, {"configuration": "x"}, "admin_tok"),
+    ("create overlay list", "POST", REGS, {"configuration": IC, "overlay": [1]}, "admin_tok"),
+    ("create config errors", "POST", REGS, {"configuration": dict(IC, title=3, redirect_uris=[]), "overlay": {"placements": {"nope": {}}}}, "admin_tok"),
+    ("create ext errors", "POST", REGS, {"configuration": {"title": "x", "extensions": [{"platform": "canvas.instructure.com"}]}}, "admin_tok"),
+    ("create no config", "POST", REGS, {"name": "x"}, "admin_tok"),
+    ("create config empty", "POST", REGS, {"configuration": {}}, "admin_tok"),
+    ("update missing", "PUT", REGS + "/999999999", {"name": "x"}, "admin_tok"),
+    ("update other root", "PUT", "/api/v1/accounts/{troot}/lti_registrations/{reg}", {"name": "x"}, "admin_tok"),
+    ("update teacher", "PUT", REGS + "/{reg}", {"name": "x"}, "teacher_tok"),
+    ("update sub-account", "PUT", "/api/v1/accounts/{sub}/lti_registrations/{reg}", {"name": "x"}, "admin_tok"),
+    ("update ims config", "PUT", REGS + "/{ims_reg}", {"configuration": IC}, "admin_tok"),
+    ("update allow", "PUT", REGS + "/{reg}", {"workflow_state": "allow"}, "admin_tok"),
+    ("update config errors", "PUT", REGS + "/{reg}", {"configuration": {"title": 1}}, "admin_tok"),
+    ("destroy missing", "DELETE", REGS + "/999999999", None, "admin_tok"),
+    ("destroy other root", "DELETE", "/api/v1/accounts/{troot}/lti_registrations/{reg}", None, "admin_tok"),
+    ("destroy teacher", "DELETE", REGS + "/{reg}", None, "teacher_tok"),
+    ("bind off template", "POST", REGS + "/{sa_off}/bind", {"workflow_state": "on"}, "admin_tok"),
+    ("bind dynamic", "POST", REGS + "/{ims_reg}/bind", {"workflow_state": "off"}, "admin_tok"),
+    ("bind missing", "POST", REGS + "/999999999/bind", {"workflow_state": "on"}, "admin_tok"),
+    ("bind other root", "POST", "/api/v1/accounts/{troot}/lti_registrations/{reg}/bind", {"workflow_state": "on"}, "admin_tok"),
+    ("bind teacher", "POST", REGS + "/{sa_on}/bind", {"workflow_state": "on"}, "teacher_tok"),
+    ("bind allow", "POST", REGS + "/{sa_on}/bind", {"workflow_state": "allow"}, "admin_tok"),
+    ("unbind own", "DELETE", REGS + "/{reg}/bind", None, "admin_tok"),
+    ("unbind no binding", "DELETE", REGS + "/{sa_off}/bind", None, "admin_tok"),
+    ("unbind missing", "DELETE", REGS + "/999999999/bind", None, "admin_tok"),
+    ("unbind teacher", "DELETE", REGS + "/{sa_on}/bind", None, "teacher_tok"),
+    ("unbind logged out", "DELETE", REGS + "/{sa_on}/bind", None, None),
+    ("install off template", "POST", REGS + "/{sa_off}/install_from_template", {}, "admin_tok"),
+    ("install dynamic", "POST", REGS + "/{ims_reg}/install_from_template", {}, "admin_tok"),
+    ("install missing", "POST", REGS + "/999999999/install_from_template", {}, "admin_tok"),
+    ("install sub-account", "POST", "/api/v1/accounts/{sub}/lti_registrations/{sa_on}/install_from_template", {}, "admin_tok"),
+    ("apply no accepted", "PUT", UR + "/apply", {}, "admin_tok"),
+    ("apply accepted request", "PUT", REGS + "/{reg}/update_requests/{manual_ur}/apply", {"accepted": False}, "admin_tok"),
+    ("apply other root", "PUT", "/api/v1/accounts/{troot}/lti_registrations/{ims_reg}/update_requests/{ims_ur}/apply", {"accepted": False}, "admin_tok"),
+    ("apply teacher", "PUT", UR + "/apply", {"accepted": False}, "teacher_tok"),
+    ("apply reject", "PUT", UR + "/apply", {"accepted": False}, "admin_tok"),
+    ("apply reject again", "PUT", UR + "/apply", {"accepted": False}, "admin_tok"),
+    ("ur show after reject", "GET", UR, None, "admin_tok"),
+]
+
+lst = [
+    ("list", "GET", REGS, None, "admin_tok"),
+    ("list name asc", "GET", REGS + "?sort=name&dir=asc", None, "admin_tok"),
+    ("list on", "GET", REGS + "?sort=on", None, "admin_tok"),
+    ("list updated_by", "GET", REGS + "?sort=installed_by&dir=asc", None, "admin_tok"),
+    ("list overlay", "GET", REGS + "?include[]=overlay&include[]=overlay_versions", None, "admin_tok"),
+    ("list query", "GET", REGS + "?query=lrw%20sa", None, "admin_tok"),
+    ("list per_page", "GET", REGS + "?per_page=2&page=2", None, "admin_tok"),
+    ("show sa on", "GET", REGS + "/{sa_on}?include[]=overlay", None, "admin_tok"),
+    ("show sa allow", "GET", REGS + "/{sa_allow}?include[]=overlay&include[]=overlaid_configuration", None, "admin_tok"),
+    ("show sa off", "GET", REGS + "/{sa_off}", None, "admin_tok"),
+    ("by client id sa", "GET", "/api/v1/accounts/{root}/lti_registration_by_client_id/{sa_allow_key}", None, "admin_tok"),
+    ("overlay history sa", "GET", REGS + "/{sa_on}/overlay_history", None, "admin_tok"),
+]
+
+sets = {"lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

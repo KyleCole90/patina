@@ -68,9 +68,6 @@ pub(crate) struct Loaded {
 }
 
 pub(crate) async fn load(e: &Env<'_>, reg: RegistrationFull) -> Result<Loaded, Fallback> {
-    if reg.account_id == e.site_admin {
-        return Err(Fallback("lti registration owned by Site Admin"));
-    }
     let parts = rows::registration_parts(e.pool, reg.id).await?;
     if parts.developer_keys.len() > 1 || parts.ims.len() > 1 || parts.manual.len() > 1 {
         return Err(Fallback("lti registration with two has_one rows"));
@@ -201,18 +198,37 @@ fn icon_url(config: &Map<String, Value>) -> Result<Value, Fallback> {
     }
 }
 
-/// `overlay_for(context)`: the root account's overlay (Site Admin's
-/// only for its own registrations, which fall back).
-async fn overlay_for(e: &Env<'_>, reg_id: i64, root_account_id: i64) -> Result<Option<OverlayRow>, Fallback> {
+/// `overlay_for(context)`: the root account's overlay, else Site Admin's
+/// for a Site Admin registration (`Lti::Overlay.find_in_site_admin`, whose
+/// `MultiCache` is the null store in tests and holds the same row
+/// otherwise).
+async fn overlay_for(e: &Env<'_>, reg_id: i64, reg_account: i64, root_account_id: i64) -> Result<Option<OverlayRow>, Fallback> {
     let mut o = rows::overlays_for(e.pool, reg_id, root_account_id).await?;
     if o.len() > 1 {
         return Err(Fallback("lti registration with two overlays in an account"));
     }
+    if o.is_empty() && reg_account == e.site_admin && root_account_id != e.site_admin {
+        o = rows::overlays_for(e.pool, reg_id, e.site_admin).await?;
+        if o.len() > 1 {
+            return Err(Fallback("lti registration with two overlays in an account"));
+        }
+    }
     Ok(o.pop())
 }
 
-/// `account_binding_for(account)` on a root account.
-async fn binding_for(e: &Env<'_>, reg_id: i64, root_account_id: i64) -> Result<Option<BindingRow>, Fallback> {
+/// `account_binding_for(account)` on a root account: Site Admin's binding
+/// (not `allow`) for a Site Admin registration (`find_in_site_admin`,
+/// `MultiCache` as in [`overlay_for`]), else the account's own.
+async fn binding_for(e: &Env<'_>, reg_id: i64, reg_account: i64, root_account_id: i64) -> Result<Option<BindingRow>, Fallback> {
+    if reg_account == e.site_admin {
+        let mut sa = rows::bindings_for(e.pool, reg_id, e.site_admin, false).await?;
+        if sa.len() > 1 {
+            return Err(Fallback("lti registration with two bindings in an account"));
+        }
+        if let Some(b) = sa.pop().filter(|b| b.workflow_state != "allow") {
+            return Ok(Some(b));
+        }
+    }
     let mut b = rows::bindings_for(e.pool, reg_id, root_account_id, false).await?;
     if b.len() > 1 {
         return Err(Fallback("lti registration with two bindings in an account"));
@@ -221,7 +237,7 @@ async fn binding_for(e: &Env<'_>, reg_id: i64, root_account_id: i64) -> Result<O
 }
 
 /// `Account.site_admin.grants_right?(user, :read)` ? "Instructure" : `user_json`.
-async fn by_user(e: &Env<'_>, uid: Option<i64>, account_id: i64) -> Result<Option<Value>, Fallback> {
+pub(super) async fn by_user(e: &Env<'_>, uid: Option<i64>, account_id: i64) -> Result<Option<Value>, Fallback> {
     let Some(uid) = uid else { return Ok(None) };
     if !rows::user_exists(e.pool, uid).await? {
         return Ok(None);
@@ -353,18 +369,24 @@ pub(crate) async fn registration_json(
     };
     m.insert("reinstall_disabled".into(), reinstall_disabled);
     m.insert("manual_configuration_id".into(), json!(l.parts.manual.first()));
-    if let Some(v) = by_user(e, r.created_by_id, acc.id).await? {
-        m.insert("created_by".into(), v);
-    }
-    if let Some(v) = by_user(e, r.updated_by_id, acc.id).await? {
-        m.insert("updated_by".into(), v);
+    // `registration.site_admin?`: "Instructure" whoever wrote it
+    if r.account_id == e.site_admin {
+        m.insert("created_by".into(), json!("Instructure"));
+        m.insert("updated_by".into(), json!("Instructure"));
+    } else {
+        if let Some(v) = by_user(e, r.created_by_id, acc.id).await? {
+            m.insert("created_by".into(), v);
+        }
+        if let Some(v) = by_user(e, r.updated_by_id, acc.id).await? {
+            m.insert("updated_by".into(), v);
+        }
     }
     if has("configuration") {
         m.insert("configuration".into(), Value::Object(base.clone()));
     }
     if has("overlaid_configuration") || has("overlaid_legacy_configuration") {
         // `internal_lti_configuration(context:)`: the context's own overlay
-        let ctx_overlay = overlay_for(e, r.id, acc.id).await?;
+        let ctx_overlay = overlay_for(e, r.id, r.account_id, acc.id).await?;
         let data = ctx_overlay.as_ref().map(overlay_data).transpose()?;
         let overlaid = apply_overlay(data.as_ref(), base.clone())?;
         if has("overlaid_configuration") {
@@ -427,8 +449,8 @@ handler!(show, None, |e, acc, p| {
     let l = load(&e, reg).await?;
     let mut inc = vec!["account_binding".to_string(), "configuration".to_string()];
     inc.extend(includes(&e)?);
-    let binding = binding_for(&e, l.reg.id, acc.id).await?;
-    let overlay = if inc.iter().any(|i| i == "overlay") { overlay_for(&e, l.reg.id, acc.id).await? } else { None };
+    let binding = binding_for(&e, l.reg.id, l.reg.account_id, acc.id).await?;
+    let overlay = if inc.iter().any(|i| i == "overlay") { overlay_for(&e, l.reg.id, l.reg.account_id, acc.id).await? } else { None };
     let pending = pending_update(&e, &acc, l.reg.id).await?;
     Ok(e.call.json(registration_json(&e, &l, &acc, &inc, binding.as_ref(), overlay.as_ref(), pending).await?))
 });
@@ -456,7 +478,7 @@ handler!(overlay_history, Some("lti_registrations_next"), |e, acc, p| {
     if let Some(res) = wrong_account(&e, &reg, &acc) {
         return Ok(res);
     }
-    let Some(o) = overlay_for(&e, reg.id, acc.id).await? else {
+    let Some(o) = overlay_for(&e, reg.id, reg.account_id, acc.id).await? else {
         return Ok(e.call.json(json!([])));
     };
     // `validate_limit_param`: its error renders, then the action renders
@@ -493,7 +515,7 @@ handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
     let user = e.user_id().ok_or(Fallback("lti registration reset without a user"))?;
     let inc: Vec<String> = ["overlaid_configuration", "overlay", "overlay_versions"].map(String::from).to_vec();
     let l = load(&e, reg).await?;
-    let overlay = overlay_for(&e, l.reg.id, acc.id).await?;
+    let overlay = overlay_for(&e, l.reg.id, l.reg.account_id, acc.id).await?;
     if let Some(o) = &overlay {
         let data = overlay_data(o)?;
         // the response with the reset overlay must render before writing
@@ -514,7 +536,7 @@ handler!(reset, Some("lti_registrations_next"), |e, acc, p| {
             tx.commit().await?;
         }
     }
-    let overlay = overlay_for(&e, l.reg.id, acc.id).await.map_err(Fallback::after_write)?;
+    let overlay = overlay_for(&e, l.reg.id, l.reg.account_id, acc.id).await.map_err(Fallback::after_write)?;
     let body = registration_json(&e, &l, &acc, &inc, None, overlay.as_ref(), None).await.map_err(Fallback::after_write)?;
     Ok(e.call.json(body))
 });
@@ -666,9 +688,21 @@ handler!(show_by_client_id, None, |e, acc, p| {
     let full = rows::active_registration_full(e.pool, reg.id).await?.ok_or(Fallback("lti registration changed"))?;
     let l = load(&e, full).await?;
     let inc: Vec<String> = ["account_binding", "configuration", "overlaid_configuration"].map(String::from).to_vec();
-    let binding = binding_for(&e, l.reg.id, acc.id).await?;
+    let binding = binding_for(&e, l.reg.id, l.reg.account_id, acc.id).await?;
     Ok(e.call.json(registration_json(&e, &l, &acc, &inc, binding.as_ref(), None, None).await?))
 });
+
+/// `render json: lti_registration_json(registration, ..., includes:,
+/// account_binding: registration.account_binding_for(@context), overlay:
+/// registration.overlay_for(@context))` in a root account.
+pub(super) async fn registration_reply(e: &Env<'_>, acc: &AccountRow, reg_id: i64, inc: &[&str]) -> Outcome {
+    let full = rows::active_registration_full(e.pool, reg_id).await?.ok_or(Fallback("lti registration changed"))?;
+    let l = load(e, full).await?;
+    let inc: Vec<String> = inc.iter().map(|s| s.to_string()).collect();
+    let binding = binding_for(e, l.reg.id, l.reg.account_id, acc.id).await?;
+    let overlay = overlay_for(e, l.reg.id, l.reg.account_id, acc.id).await?;
+    Ok(e.call.json(registration_json(e, &l, acc, &inc, binding.as_ref(), overlay.as_ref(), None).await?))
+}
 
 /// `@context.feature_enabled?(:lti_registrations_templates)` else 404.
 async fn templates_or_404(e: &Env<'_>, acc: &AccountRow) -> Result<Option<Response>, Fallback> {
@@ -816,14 +850,16 @@ handler!(list, None, |e, acc, _p| {
     let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
     let mut regs = rows::account_registrations_full(e.pool, acc.id, templates).await?;
     if !templates {
-        if rows::site_admin_forced_on(e.pool, e.site_admin).await? {
-            return Err(Fallback("lti registrations list with Site Admin registrations forced on"));
-        }
-        let own: Vec<i64> = regs.iter().map(|r| r.id).collect();
+        // `forced_on_in_site_admin`, then `inherited_on_registrations`
+        // (consortia add none: a root account is its own settings root)
+        let forced = rows::site_admin_forced_on_registrations(e.pool, e.site_admin).await?;
+        let mut exclude: Vec<i64> = regs.iter().chain(&forced).map(|r| r.id).collect();
+        exclude.dedup();
         let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
-        if !rows::inherited_binding_registration_ids(e.pool, acc.id, &own, deactivate).await?.is_empty() {
-            return Err(Fallback("lti registrations list with inherited registrations"));
-        }
+        let inherited_ids = rows::inherited_binding_registration_ids(e.pool, acc.id, &exclude, deactivate).await?;
+        let inherited = rows::active_registrations_full(e.pool, &inherited_ids).await?;
+        regs.extend(forced);
+        regs.extend(inherited);
     }
     if let Some(terms) = &terms {
         let mut kept = Vec::with_capacity(regs.len());
@@ -839,8 +875,28 @@ handler!(list, None, |e, acc, _p| {
         regs = kept;
     }
     let ids: Vec<i64> = regs.iter().map(|r| r.id).collect();
-    let overlays = rows::overlays_for_list(e.pool, acc.id, &ids).await?;
-    let bindings = rows::bindings_for_list(e.pool, acc.id, &ids).await?;
+    let mut overlays = rows::overlays_for_list(e.pool, acc.id, &ids).await?;
+    let mut bindings = rows::bindings_for_list(e.pool, acc.id, &ids).await?;
+    if !templates {
+        // `find_all_in_site_admin` for the Site Admin registrations
+        // (`MultiCache`: the null store in tests, the same rows otherwise),
+        // after the account's own: `group_by(...).first` keeps the own
+        let sa_ids: Vec<i64> = regs.iter().filter(|r| r.account_id == e.site_admin).map(|r| r.id).collect();
+        if !sa_ids.is_empty() {
+            let sa_overlays = rows::overlays_for_list(e.pool, e.site_admin, &sa_ids).await?;
+            let sa_bindings = rows::site_admin_bindings_for_list(e.pool, e.site_admin, &sa_ids).await?;
+            for o in sa_overlays {
+                if !overlays.iter().any(|x| x.registration_id == o.registration_id) {
+                    overlays.push(o);
+                }
+            }
+            for b in sa_bindings {
+                if !bindings.iter().any(|x| x.registration_id == b.registration_id) {
+                    bindings.push(b);
+                }
+            }
+        }
+    }
     let one = |n: usize, what: &'static str| if n > 1 { Err(Fallback(what)) } else { Ok(()) };
     let mut overlay_by: HashMap<i64, OverlayRow> = HashMap::new();
     for o in overlays {

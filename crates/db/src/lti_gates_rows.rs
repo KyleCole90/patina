@@ -960,3 +960,42 @@ pub async fn account_chains(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64,
     .fetch_all(pool)
     .await
 }
+
+/// `forced_on_in_site_admin`: `Lti::Registration.active.joins(:lti_registration_account_bindings)
+/// .where(account: Account.site_admin).where(bindings: {workflow_state: "on", account_id: site_admin})`.
+pub async fn site_admin_forced_on_registrations(pool: &PgPool, site_admin: i64) -> Result<Vec<RegistrationFull>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {REG_FULL_COLS} FROM public.lti_registrations r
+         INNER JOIN public.lti_registration_account_bindings b ON b.registration_id = r.id
+         WHERE r.workflow_state <> 'deleted' AND r.account_id = $1 AND b.workflow_state = 'on' AND b.account_id = $1"
+    ))
+    .bind(site_admin)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Lti::Registration.active.where(id: ids)`.
+pub async fn active_registrations_full(pool: &PgPool, ids: &[i64]) -> Result<Vec<RegistrationFull>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(&format!("SELECT {REG_FULL_COLS} FROM public.lti_registrations r WHERE r.workflow_state <> 'deleted' AND r.id = ANY($1)"))
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// `Lti::RegistrationAccountBinding.find_all_in_site_admin(registrations)`:
+/// `where.not(workflow_state: :allow).where(account: Account.site_admin, registration:)`.
+pub async fn site_admin_bindings_for_list(pool: &PgPool, site_admin: i64, ids: &[i64]) -> Result<Vec<BindingRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, registration_id, account_id, created_by_id, updated_by_id, workflow_state, root_account_id,
+           created_at, updated_at
+         FROM public.lti_registration_account_bindings
+         WHERE workflow_state <> 'allow' AND account_id = $1 AND registration_id = ANY($2)",
+    )
+    .bind(site_admin)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}

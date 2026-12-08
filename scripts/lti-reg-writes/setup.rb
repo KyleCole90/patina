@@ -48,6 +48,10 @@ sa_regs.each_value { |r| r.manual_configuration.update_column(:domain, "dup.lrw.
 Lti::AccountBindingService.call(account: sa, user: sa_admin, registration: sa_regs["LRW SA allow"], workflow_state: :allow)
 Lti::AccountBindingService.call(account: sa, user: sa_admin, registration: sa_regs["LRW SA off"], workflow_state: :off)
 Lti::AccountBindingService.call(account: sa, user: sa_admin, registration: sa_regs["LRW SA on"], workflow_state: ENV["SA_ON"] == "1" ? :on : :allow)
+Lti::Overlay.find_or_create_by!(registration: sa_regs["LRW SA on"], account: sa) do |o|
+  o.data = { title: "LRW SA ov", description: "sa overlay" }
+  o.updated_by = sa_admin
+end
 out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA allow"].id, sa_off: sa_regs["LRW SA off"].id,
         sa_allow_key: sa_regs["LRW SA allow"].developer_key.global_id }
 %w[rails rust].each do |side|
@@ -94,12 +98,30 @@ out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA all
     ov.update!(data: { title: "LRW ov2", description: "second", privacy_level: "public" }, updated_by: admin)
     ov.update!(data: { title: "LRW ov3", privacy_level: "public" }, updated_by: teacher)
   end
+  # update requests: a pending Dynamic Registration one, then an older
+  # accepted manual one
+  ims_ur = Lti::RegistrationUpdateRequest.create!(root_account: root, lti_registration: ims.lti_registration, created_by: admin, updated_by: teacher,
+                                                  uuid: SecureRandom.uuid, comment: "ims ur",
+                                                  lti_ims_registration: { client_name: "LRW ims v2", jwks_uri: "https://ims.lrw.example.com/jwks2",
+                                                                          initiate_login_uri: "https://ims.lrw.example.com/login2",
+                                                                          redirect_uris: ["https://ims.lrw.example.com/launch"], scopes: [], logo_uri: "https://ims.lrw.example.com/logo.png",
+                                                                          lti_tool_configuration: { claims: [], domain: "ims.lrw.example.com", target_link_uri: "https://ims.lrw.example.com/launch",
+                                                                                                    "https://canvas.instructure.com/lti/tool_id": "lrw-ims",
+                                                                                                    messages: [{ type: "LtiResourceLinkRequest", label: "Nav", placements: ["course_navigation"],
+                                                                                                                 "https://canvas.instructure.com/lti/launch_width": "400" },
+                                                                                                               { type: "LtiEulaRequest", target_link_uri: "https://ims.lrw.example.com/eula" }] } })
+  manual_ur = Lti::RegistrationUpdateRequest.create!(root_account: root, lti_registration: reg, created_by: admin, accepted_at: Time.zone.now, created_at: 1.day.ago,
+                                                     canvas_lti_configuration: { title: "LRW v2", target_link_uri: "https://x.lrw.example.com/launch",
+                                                                                 extensions: [{ platform: "canvas.instructure.com", privacy_level: "anonymous",
+                                                                                                settings: { text: "s", course_navigation: { text: "legacy" }, placements: [{ placement: "course_navigation" }] } },
+                                                                                              { platform: "other.example.com", settings: {} }] })
+  Lti::Overlay.create!(registration: sa_regs["LRW SA allow"], account: root, updated_by: admin, data: { title: "LRW root ov of SA allow" }) if ENV["INHERIT"] == "1"
   # root turns the allowed Site Admin template on for itself
   Lti::AccountBindingService.call(account: root, user: admin, registration: sa_regs["LRW SA allow"], workflow_state: :on) if ENV["INHERIT"] == "1"
   out[side] = { root: root.id, troot: troot.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
                 admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
                 tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id, ttool: treg.deployments.first&.id,
-                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id }
+                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id, ims_dk: dk.id, ims_ur: ims_ur.id, manual_ur: manual_ur.id }
 end
 puts JSON.generate(out)

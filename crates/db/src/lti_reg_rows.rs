@@ -508,3 +508,72 @@ pub async fn history_entries(pool: &PgPool, registration_id: i64, templates: boo
     .fetch_all(pool)
     .await
 }
+
+#[derive(sqlx::FromRow, Clone, Debug)]
+pub struct UpdateRequestRow {
+    pub id: i64,
+    pub root_account_id: i64,
+    pub lti_registration_id: i64,
+    pub uuid: Option<String>,
+    pub reinstall: bool,
+    pub tool_initiated: bool,
+    pub comment: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
+    pub updated_at: chrono::NaiveDateTime,
+    pub accepted_at: Option<chrono::NaiveDate>,
+    pub rejected_at: Option<chrono::NaiveDate>,
+    pub lti_ims_registration: Option<String>,
+    pub canvas_lti_configuration: Option<String>,
+    pub created_by_id: Option<i64>,
+    pub updated_by_id: Option<i64>,
+}
+
+const UPDATE_REQUEST_COLS: &str = "id, root_account_id, lti_registration_id, uuid::text AS uuid, reinstall, tool_initiated, comment, \
+     created_at, updated_at, accepted_at, rejected_at, lti_ims_registration::text AS lti_ims_registration, \
+     canvas_lti_configuration::text AS canvas_lti_configuration, created_by_id, updated_by_id";
+
+/// `Lti::RegistrationUpdateRequest.find_by(id:, lti_registration:)`; with
+/// `active` only the pending ones.
+pub async fn update_request(pool: &PgPool, id: i64, registration_id: Option<i64>, active: bool) -> Result<Option<UpdateRequestRow>, sqlx::Error> {
+    let pending = if active { " AND accepted_at IS NULL AND rejected_at IS NULL" } else { "" };
+    sqlx::query_as(&format!(
+        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE id = $1 AND ($2::bigint IS NULL OR lti_registration_id = $2){pending} LIMIT 1"
+    ))
+    .bind(id)
+    .bind(registration_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `where(lti_registration_id:).order(created_at: :desc)`, the first two
+/// (to see a tie).
+pub async fn newest_update_requests(pool: &PgPool, registration_id: i64) -> Result<Vec<UpdateRequestRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {UPDATE_REQUEST_COLS} FROM public.lti_registration_update_requests WHERE lti_registration_id = $1 ORDER BY created_at DESC LIMIT 2"
+    ))
+    .bind(registration_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Lti::RegistrationAccountBinding.active.find_by(account:, registration:)` exists.
+pub async fn active_binding_exists(pool: &PgPool, registration_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.lti_registration_account_bindings WHERE account_id = $1 AND registration_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(account_id)
+    .bind(registration_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `update!(rejected_at: Time.current)`: the date in the request's zone.
+pub async fn reject_update_request(pool: &PgPool, id: i64, today: chrono::NaiveDate, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_registration_update_requests SET rejected_at = $1, updated_at = $2 WHERE id = $3")
+        .bind(today)
+        .bind(now)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}

@@ -31,24 +31,24 @@ pub fn routes() -> Router<AppState> {
         .route("/users/{user_id}/external_content/success/{service}", ported(get(ec::user_success).post(ec::user_success)))
         .route("/users/{user_id}/external_content/success/{service}/{id}", ported(get(ec::user_success_id).post(ec::user_success_id)))
         // `Lti::RegistrationsController` (`GET .../lti_registrations` is `registrations::list`)
-        .route("/api/v1/accounts/{account_id}/lti_registrations", post(g::registrations_plain))
+        .route("/api/v1/accounts/{account_id}/lti_registrations", post(super::registration_writes::create))
         .route("/api/v1/accounts/{account_id}/lti_registrations/check_domain_duplicates", ported(get(super::domain_duplicates::check_domain_duplicates)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/configuration/validate", ported(post(g::registrations_plain)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/configuration/validate", ported(post(super::registration_writes::validate)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/install_status/{client_id}", ported(get(rg::install_status)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/by_utid/{utid}", ported(get(rg::show_by_utid)))
         .route("/api/v1/accounts/{account_id}/lti_registration_by_client_id/{client_id}", ported(get(rg::show_by_client_id)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations/{id}",
-            ported(get(rg::show).put(g::registrations_plain).delete(g::registrations_plain)),
+            ported(get(rg::show).put(super::registration_writes::update).delete(super::registration_writes::destroy)),
         )
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/bind", ported(post(g::registrations_plain).delete(g::registrations_unbind)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/bind", ported(post(super::registration_writes::bind).delete(super::registration_writes::unbind)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/history", ported(get(rg::history)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/overlay_history", ported(get(super::registrations::overlay_history)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/reset", ported(put(super::registrations::reset)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/install_from_template", ported(post(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/latest_update_request", ported(get(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}", ported(get(g::registrations_plain)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}/apply", ported(put(g::registrations_plain)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/install_from_template", ported(post(super::registration_writes::install_from_template)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/latest_update_request", ported(get(super::update_requests::latest)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}", ported(get(super::update_requests::show)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}/apply", ported(put(super::registration_writes::apply_update_request)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/context_search", ported(get(cs::context_search).post(cs::context_search)))
         // `Lti::ContextControlsController` and `Lti::DeploymentsController`
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls", ported(get(cc::index).post(super::control_writes::create)))

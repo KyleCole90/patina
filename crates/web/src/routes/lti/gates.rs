@@ -53,6 +53,10 @@ pub(super) enum Family {
     /// `Lti::RegistrationsController`: sub-accounts need a flag; some
     /// actions need their own flag (404 in `render_error`'s shape).
     Registrations(Option<&'static str>),
+    /// `Registrations` for an action that serves sub-accounts too:
+    /// `require_root_account_instrumented_or_sub_account_and_feature_flag`
+    /// lets one through under `canvas_apps_sub_account_access`.
+    RegistrationsAnyAccount(Option<&'static str>),
     /// `Lti::ContextControlsController` and `Lti::DeploymentsController`:
     /// a root account, then `lti_registrations_next` (404 `{error:}`).
     Controls,
@@ -96,9 +100,15 @@ pub(super) async fn account_checks<'a>(
     let root_id = if root { acc.id } else { acc.root_account_id.unwrap_or(acc.id) };
     let done = |r: Outcome| -> Result<Gate<'a, canvas_db::lti_rows::AccountRow>, Fallback> { Ok(Gate::Done(r?)) };
     match family {
-        Family::Registrations(flag) => {
+        Family::Registrations(flag) | Family::RegistrationsAnyAccount(flag) => {
             if !root {
-                return Err(Fallback("lti registrations in a sub-account"));
+                if matches!(family, Family::Registrations(_)) {
+                    return Err(Fallback("lti registrations in a sub-account"));
+                }
+                // `raise ActiveRecord::RecordNotFound`
+                if !e.account_flag(root_id, "canvas_apps_sub_account_access").await? {
+                    return done(e.render(ApiError::NotFound));
+                }
             }
             if let Some(flag) = flag {
                 if !e.account_flag(root_id, flag).await? {
@@ -204,8 +214,6 @@ macro_rules! account_routes {
 }
 
 account_routes! {
-    registrations_plain, Family::Registrations(None), "lti registrations action";
-    registrations_unbind, Family::Registrations(Some("lti_deactivate_registrations")), "lti registrations unbind";
     controls, Family::Controls, "lti context controls or deployments action";
     tii_migrations_root, Family::TiiMigrations { root: true }, "tii migrations action";
     tii_migrations_any, Family::TiiMigrations { root: false }, "tii migrations create";
