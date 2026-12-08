@@ -10,7 +10,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
-use canvas_flags::{Env, Target};
+use canvas_db::feature_flags::ContextRef;
 use serde_json::json;
 
 use super::ported;
@@ -111,16 +111,5 @@ async fn action(
 }
 
 async fn flag(call: &Call, account_id: i64, name: &str) -> Result<bool, Fallback> {
-    let app = &call.ctx.app;
-    let pool = app.db.default_pool();
-    let site_admin = canvas_db::accounts::special(pool, "site_admin").await.map_err(api::raised::db_err)?.ok_or(Fallback("no site admin"))?.id;
-    let env = Env {
-        pool,
-        registry: &app.flags,
-        site_admin_id: Some(site_admin),
-        domain_root_account_id: Some(call.ctx.domain_root_account.id),
-        local: app.test_mode,
-    };
-    let target = Target::account(&env, account_id).await.map_err(api::raised::db_err)?;
-    env.feature_enabled(&target, name).await.map_err(api::raised::db_err)
+    crate::policy_flags::enabled(&call.ctx, ContextRef::Account(account_id), name).await
 }
