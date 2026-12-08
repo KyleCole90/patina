@@ -85,6 +85,27 @@ impl Request<'_> {
     }
 }
 
+/// A `CanvasSecurity::ServicesJwt`, as standard base64 of a compact token:
+/// Canvas' own (a JWE, `alg: "dir"`) or canvas-rce-api's wrapper around one
+/// (a JWS, `alg: "HS256"`). Access tokens (`id~random`) never decode to one.
+fn is_services_jwt(tok: &str) -> bool {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let Ok(compact) = STANDARD.decode(tok) else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = compact.split(|&b| b == b'.').collect();
+    let Some(alg) = URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .ok()
+        .and_then(|h| serde_json::from_slice::<serde_json::Value>(&h).ok())
+        .and_then(|h| h["alg"].as_str().map(str::to_string))
+    else {
+        return false;
+    };
+    matches!((parts.len(), alg.as_str()), (5, "dir") | (3, "HS256"))
+}
+
 fn unauthorized(message: &str) -> CtxError {
     CtxError::Unauthorized {
         body: json!({ "errors": [{ "message": message }] }),
@@ -103,6 +124,10 @@ pub async fn load_user(
     let mut login = match req.access_token().filter(|_| req.api) {
         Some(tok) => match crate::inst_access::load_login(app, clock, root, &tok).await? {
             Some(l) => Some(l),
+            // `load_pseudonym_from_jwt` tries `CanvasSecurity::ServicesJwt`
+            // (canvas-rce-api's callbacks) before access tokens; Rust can't
+            // decrypt one yet
+            None if is_services_jwt(&tok) => return Err(CtxError::Unsupported("services JWT auth")),
             None => Some(token_login(app, pool, clock, root, &tok, req).await?),
         },
         None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
@@ -609,6 +634,24 @@ async fn masquerade(
 mod tests {
     use super::*;
     use crate::api::Params;
+
+    #[test]
+    fn services_jwt_shape() {
+        let tok = crate::page::services_jwt::encode_services_jwt(
+            &json!({ "sub": "1" }),
+            b"astringthatisactually32byteslong",
+            b"astringthatisactually32byteslong",
+            Some("test"),
+        );
+        assert!(super::is_services_jwt(&tok));
+        // canvas-rce-api's `Token#wrap`: base64 of an HS256 JWS
+        use base64::Engine;
+        let b64 = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        let jws = format!("{}.{}.sig", b64(r#"{"alg":"HS256"}"#), b64(r#"{"user_token":"x"}"#));
+        assert!(super::is_services_jwt(&base64::engine::general_purpose::STANDARD.encode(jws)));
+        assert!(!super::is_services_jwt("1~headertok"));
+        assert!(!super::is_services_jwt("not base64!"));
+    }
 
     #[test]
     fn access_token_reads_bearer_query_form_and_json() {
