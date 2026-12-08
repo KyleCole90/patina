@@ -53,7 +53,10 @@ pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) 
     }
     // write-safety: a raise is noted before any write (check.py flags `Fallback::raised` after one)
     if why == crate::api::Fallback::RAISED.0 {
-        return Box::pin(crate::page::error_pages::raised(app, parts, body)).await;
+        return Box::pin(crate::page::error_pages::raised(app, parts, body, true)).await;
+    }
+    if why == crate::api::Fallback::TEMPLATE_ERROR.0 {
+        return Box::pin(crate::page::error_pages::raised(app, parts, body, false)).await;
     }
     if let Some(why) = crate::page::error_pages::rescued(why) {
         return Box::pin(crate::page::error_pages::rescue(app, parts, body, why)).await;

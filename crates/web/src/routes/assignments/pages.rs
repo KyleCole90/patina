@@ -1131,7 +1131,7 @@ async fn peer_reviews_classic(
             csrf_input => &csrf_input,
             pagination => will_paginate(&base, page_no, total_pages),
         })
-        .map_err(|_| Fallback("peer_reviews template render"))?;
+        .map_err(|e| Fallback::template_error("peer_reviews", &e))?;
     let right_side = template("peer_reviews_sidebar.html")
         .render(context! {
             course_id => course_id,
@@ -1143,7 +1143,7 @@ async fn peer_reviews_classic(
             peer_review_count => meta.peer_review_count.unwrap_or(0),
             csrf_input => &csrf_input,
         })
-        .map_err(|_| Fallback("peer_reviews_sidebar template render"))?;
+        .map_err(|e| Fallback::template_error("peer_reviews_sidebar", &e))?;
 
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -3212,7 +3212,7 @@ async fn show_assignment_inner(
                 has_active_rubric => has_active_rubric,
                 locale => l,
             })
-            .map_err(|_| Fallback("rubrics_component render"))?
+            .map_err(|e| Fallback::template_error("rubrics_component", &e))?
     } else {
         String::new()
     };
@@ -3263,7 +3263,7 @@ async fn show_assignment_inner(
             submit_disabled => submit_disabled,
             ..submit.as_ref().map(|f| f.ctx.clone()).unwrap_or_default()
         })
-        .map_err(|_| Fallback("show_teacher render"))?;
+        .map_err(|e| Fallback::template_error("show_teacher", &e))?;
 
     let ajax_loader_small_url = if show_download_submissions {
         assets::get()
@@ -3291,7 +3291,7 @@ async fn show_assignment_inner(
             show_crs_graphs => ctx.can("view_all_grades") && triggers_mastery_paths,
             locale => l,
         })
-        .map_err(|_| Fallback("show_sidebar render"))?;
+        .map_err(|e| Fallback::template_error("show_sidebar", &e))?;
 
     let (mut js_bundles, mut css_bundles) = if enhanced_rubrics {
         (vec!["assignment_show"], vec!["assignments"])
@@ -4282,7 +4282,7 @@ async fn show_classic_student_view(
             active_rubric_html => &active_rubric_html,
             has_active_rubric => has_active_rubric,
         })
-        .map_err(|_| Fallback("rubrics_component render"))?;
+        .map_err(|e| Fallback::template_error("rubrics_component", &e))?;
 
     let content = template("show_student.html")
         .render(context! {
@@ -4324,7 +4324,7 @@ async fn show_classic_student_view(
             legacy_rubrics_html => &legacy_rubrics_html,
             ..submit.as_ref().map(|f| f.ctx.clone()).unwrap_or_default()
         })
-        .map_err(|_| Fallback("show_student render"))?;
+        .map_err(|e| Fallback::template_error("show_student", &e))?;
 
     // Sidebar (`_assignment_sidebar` + `_submission_sidebar`)
     let mut emit_progress_pill_bundle = false;
@@ -4465,11 +4465,11 @@ async fn show_classic_student_view(
                 hide_grade => hide_grade,
                 comments => comments_json,
             })
-            .map_err(|_| Fallback("submission_sidebar render"))?
+            .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
     } else {
         template("submission_sidebar.html")
             .render(context! { has_submission => false })
-            .map_err(|_| Fallback("submission_sidebar render"))?
+            .map_err(|e| Fallback::template_error("submission_sidebar", &e))?
     };
 
     let mut js_bundles: Vec<&'static str> = Vec::new();
@@ -5698,7 +5698,7 @@ async fn render_classic_edit_or_new(
             add_after => minijinja::Value::from_safe_string(add_after.clone()),
             to_range => &to_range,
         })
-        .map_err(|_| Fallback("edit.html render"))?;
+        .map_err(|e| Fallback::template_error("edit.html", &e))?;
 
     let create_title = crate::i18n::t_inferred(l, "Create Assignment", &[]);
     let page_title = match asg_id {
@@ -6092,7 +6092,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
                 },
             })
         })
-        .map_err(|_| Fallback("syllabus template"))?;
+        .map_err(|e| Fallback::template_error("syllabus", &e))?;
     let right_side = if k5 {
         None
     } else {
@@ -6112,7 +6112,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
                         total_weight_display => percentage(tally),
                     })
                 })
-                .map_err(|_| Fallback("syllabus right side template"))?,
+                .map_err(|e| Fallback::template_error("syllabus right side", &e))?,
         )
     };
 

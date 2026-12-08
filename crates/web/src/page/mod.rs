@@ -282,6 +282,11 @@ where
     F: FnOnce(Req) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
+    // the 500 page renders the same layout: a template error there answers
+    // the plain 500 instead of raising the page again
+    let handler = move |req| async move {
+        handler(req).await.map_err(|f| if f.0 == Fallback::TEMPLATE_ERROR.0 { Fallback::AFTER_WRITE } else { f })
+    };
     serve_parts(app, parts, axum::body::Body::from(body), Some(axum::body::Bytes::new()), true, handler).await
 }
 

@@ -1645,7 +1645,7 @@ async fn course_show_page(
                     submit_btn_text => "Update Syllabus",
                 })
             })
-            .map_err(|_| Fallback("courses#show syllabus template"))?;
+            .map_err(|e| Fallback::template_error("courses#show syllabus", &e))?;
         let s_right = tpl
             .get_template("syllabus_right_side.html")
             .and_then(|t| {
@@ -1662,7 +1662,7 @@ async fn course_show_page(
                     total_weight_display => syl_percentage(tally),
                 })
             })
-            .map_err(|_| Fallback("courses#show syllabus right template"))?;
+            .map_err(|e| Fallback::template_error("courses#show syllabus right", &e))?;
         syllabus_html = Some(s_content);
         syllabus_right_html = Some(s_right);
 

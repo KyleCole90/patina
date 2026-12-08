@@ -164,12 +164,15 @@ pub async fn exception_page(
 
 /// [`crate::api::Fallback::RAISED`]: the 500 Rails answers for the exception
 /// the handler noted, `rescue_action_in_api`'s on /api/, else the page's.
-pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body) -> Response {
+/// `context_to_rails`: a page in a context goes to Rails, whose 500 page
+/// carries the context's `js_env`; false for an error Rails can't have
+/// ([`crate::api::Fallback::TEMPLATE_ERROR`]), which gets the plain page.
+pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body, context_to_rails: bool) -> Response {
     let raise = crate::after_write::page_raise(&parts);
     let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
         return crate::after_write::respond(app, &parts, body).await;
     };
-    if raise.in_context && !is_xhr(&parts.headers) {
+    if context_to_rails && raise.in_context && !is_xhr(&parts.headers) {
         // the page carries the context's `js_env`, which this one lacks
         return crate::proxy::forward_parts(app, parts, body, "500 page in a context").await;
     }

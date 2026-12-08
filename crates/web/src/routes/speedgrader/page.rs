@@ -706,7 +706,7 @@ async fn speed_grader_page_action(
             let dialog = templates()
                 .get_template("rubric_dialog.html")
                 .and_then(|t| t.render(context! {}))
-                .map_err(|_| Fallback("rubric_dialog template error"))?;
+                .map_err(|e| Fallback::template_error("rubric_dialog", &e))?;
             (full, summary, dialog)
         } else {
             (String::new(), String::new(), String::new())
@@ -821,10 +821,7 @@ async fn speed_grader_page_action(
                 discussion_checkpoints_enabled => discussion_checkpoints,
             })
         })
-        .map_err(|e| {
-            tracing::error!("speed_grader template: {e:#}");
-            Fallback("speed_grader template error")
-        })?;
+        .map_err(|e| Fallback::template_error("speed_grader", &e))?;
 
     let mut page = course_shell.page(Page {
         title: Some(format!("{assignment_title}, SpeedGrader, {course_name}")),
@@ -1180,7 +1177,7 @@ pub(crate) fn render_rubric_dialog() -> Result<String, Fallback> {
     templates()
         .get_template("rubric_dialog.html")
         .and_then(|t| t.render(context! {}))
-        .map_err(|_| Fallback("rubric_dialog template error"))
+        .map_err(|e| Fallback::template_error("rubric_dialog", &e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1323,10 +1320,7 @@ fn render_rubric_full_inner(
                 criteria => criteria_tpl,
             })
         })
-        .map_err(|e| {
-            tracing::error!("rubric_full template: {e:#}");
-            Fallback("rubric_full template error")
-        })
+        .map_err(|e| Fallback::template_error("rubric_full", &e))
 }
 
 fn render_rubric_summary(rubric: &db::SgRubric, checkpointed: bool) -> Result<String, Fallback> {
@@ -1395,10 +1389,7 @@ fn render_rubric_summary(rubric: &db::SgRubric, checkpointed: bool) -> Result<St
                 criteria => criteria_tpl,
             })
         })
-        .map_err(|e| {
-            tracing::error!("rubric_summary template: {e:#}");
-            Fallback("rubric_summary template error")
-        })
+        .map_err(|e| Fallback::template_error("rubric_summary", &e))
 }
 
 fn extract_rubric_outcome_ids(raw_yaml: Option<&str>) -> Vec<i64> {

@@ -477,7 +477,7 @@ pub(super) async fn render_active_rubric_html(
             points_possible_rounded => points_possible_rounded,
             criteria => criteria_ctx,
         })
-        .map_err(|_| Fallback("rubric_full render"))
+        .map_err(|e| Fallback::template_error("rubric_full", &e))
 }
 
 pub(super) struct PartialDialogParams<'a> {
@@ -508,7 +508,7 @@ pub(super) fn render_rubric_dialog_response(
                 course_id => p.course_id,
                 assignment_id => p.assignment_id,
             })
-            .map_err(|_| Fallback("rubric_dialog render"))?
+            .map_err(|e| Fallback::template_error("rubric_dialog", &e))?
     } else {
         String::new()
     };
@@ -516,7 +516,7 @@ pub(super) fn render_rubric_dialog_response(
         .get_template("rubric_criterion_dialog.html")
         .expect("registered in templates()")
         .render(context! {})
-        .map_err(|_| Fallback("rubric_criterion_dialog render"))?;
+        .map_err(|e| Fallback::template_error("rubric_criterion_dialog", &e))?;
     let empty_rubric_html = env_tpl
         .get_template("rubric_empty.html")
         .expect("registered in templates()")
@@ -529,7 +529,7 @@ pub(super) fn render_rubric_dialog_response(
             non_scoring_rubrics => p.non_scoring_rubrics,
             show_grading => p.show_grading,
         })
-        .map_err(|_| Fallback("rubric_empty render"))?;
+        .map_err(|e| Fallback::template_error("rubric_empty", &e))?;
     let pts_str = p
         .points_possible
         .map(format_rubric_num)
@@ -550,7 +550,7 @@ pub(super) fn render_rubric_dialog_response(
             rubric_png => p.rubric_png,
             root_outcome_group_json => p.root_outcome_group_json,
         })
-        .map_err(|_| Fallback("assignment_rubric_dialog render"))?;
+        .map_err(|e| Fallback::template_error("assignment_rubric_dialog", &e))?;
 
     Ok((
         StatusCode::OK,

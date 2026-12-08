@@ -881,11 +881,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 help_link_name => Tpl::from_safe_string(super::nav::esc(&shell.help_link_name)),
             })
         })
-        .map_err(|e| {
-            tracing::error!("layout template: {e:#}");
-            // write-safety: the compiled-in template, the same for every request
-            Fallback("layout template error")
-        })?;
+        .map_err(|e| Fallback::template_error(template_name, &e))?;
     // `set_badge_counts_for` in the application layout: the request's last
     // fallback is behind it
     if let Some(w) = badge_write {

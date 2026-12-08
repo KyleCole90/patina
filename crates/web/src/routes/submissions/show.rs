@@ -1630,10 +1630,7 @@ async fn submission_show_action(
                 grade_as_group => grade_as_group(&asg),
             })
         })
-        .map_err(|e| {
-            tracing::error!("submissions show template: {e:#}");
-            Fallback("submissions#show template error")
-        })?;
+        .map_err(|e| Fallback::template_error("submissions#show", &e))?;
 
     // Breadcrumbs: Assignments -> Assignment Title -> user_crumb_name
     // Note: in Rails `SubmissionsController#show`, `@user` is nil so `user_crumb_name`

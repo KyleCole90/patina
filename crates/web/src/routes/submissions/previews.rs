@@ -1012,10 +1012,7 @@ async fn preview_show_action(
                 media_comment_type,
             })
         })
-        .map_err(|e| {
-            tracing::error!("show_preview template: {e:#}");
-            Fallback("submissions/previews#show template error")
-        })?;
+        .map_err(|e| Fallback::template_error("submissions/previews#show", &e))?;
 
     let asg_title = asg.title.as_deref().unwrap_or("");
     let mut page = course_shell.page(Page {
@@ -1666,8 +1663,5 @@ pub(crate) fn render_preview_body(m: &PreviewMode, locale: &str) -> Result<Strin
                 t_no_submission,
             })
         })
-        .map_err(|e| {
-            tracing::error!("show_preview template: {e:#}");
-            Fallback("submissions/previews#show template error")
-        })
+        .map_err(|e| Fallback::template_error("submissions/previews#show", &e))
 }

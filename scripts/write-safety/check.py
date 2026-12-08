@@ -57,7 +57,7 @@ IMPL = re.compile(r'^\s*impl\b(?:\s*<[^{]*?>)?\s+(?:[\w:<>, ]+\s+for\s+)?(?:[\w]
 OK = 'write-safety:'
 RESET = 'write-safety-reset:'
 ANSWERED = 'write-safety-answered:'
-AW = ('Fallback::AFTER_WRITE', 'Fallback::after_write')
+AW = ('Fallback::AFTER_WRITE', 'Fallback::after_write', 'Fallback::TEMPLATE_ERROR', 'Fallback::template_error')
 
 STR = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 TX = re.compile(r'&mut \*?\w*tx\b|\(tx\b|\btx\.')

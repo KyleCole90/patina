@@ -186,7 +186,7 @@ pub(super) async fn render(
             active_rubric_html => "",
             has_active_rubric => false,
         })
-        .map_err(|_| Fallback("rubrics_component render"))?;
+        .map_err(|e| Fallback::template_error("rubrics_component", &e))?;
     if !p.quiz_lti {
         html.push_str(&rubrics);
     }

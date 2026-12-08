@@ -152,6 +152,9 @@ impl Fallback {
     /// Rails raises here before any write ([`Fallback::raised`]).
     pub const RAISED: Fallback = Fallback("raised before a write");
 
+    /// A Rust page template failed to render ([`Fallback::template_error`]).
+    pub const TEMPLATE_ERROR: Fallback = Fallback("page template error");
+
     /// An exception Rails raises on the same input, before any write:
     /// `rescue_action_in_public`'s `ErrorReport` and 500, answered by Rust
     /// (`rescue_action_in_api` on /api/, else `render_rescue_action`).
@@ -160,6 +163,20 @@ impl Fallback {
         let e = crate::after_write::RubyError { class, message };
         crate::after_write::note_error(&e, &e);
         Fallback::RAISED
+    }
+
+    /// A compiled-in page template that failed to render. Rails' own
+    /// template would not, so this is a Rust bug: Rust answers Rails' 500
+    /// page (`ActionView::Template::Error`) and its `ErrorReport` itself,
+    /// in or out of a context, rather than redo the request in Rails.
+    pub fn template_error(template: &str, e: &minijinja::Error) -> Fallback {
+        tracing::error!(template, error = %format!("{e:#}"), "page template error");
+        let e = crate::after_write::RubyError {
+            class: "ActionView::Template::Error",
+            message: e.to_string(),
+        };
+        crate::after_write::note_error(&e, &e);
+        Fallback::TEMPLATE_ERROR
     }
 
     /// Ruby calling `method` on `nil` (a missing param), before any write.
