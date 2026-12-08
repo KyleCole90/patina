@@ -49,6 +49,9 @@ pub(crate) mod lti;
 mod gradebook;
 pub(crate) mod raw_request;
 mod microfrontends;
+mod misc;
+mod bookmarks;
+mod gated;
 
 use axum::Router;
 use axum::routing::{MethodRouter, get};
@@ -113,6 +116,9 @@ pub fn table() -> Router<AppState> {
         .merge(lti::routes())
         .merge(gradebook::routes())
         .merge(microfrontends::routes())
+        .merge(misc::routes())
+        .merge(bookmarks::routes())
+        .merge(gated::routes())
         .merge(respondus::routes())
 }
 
