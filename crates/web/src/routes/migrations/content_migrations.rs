@@ -1005,7 +1005,9 @@ async fn finish_update_migration(
     }
 
     // Validate `date_shift_options`
-    if let Some(RubyValue::Hash(ds_entries)) = hash_get(&ms, "date_shift_options") {
+    if let Some(RubyValue::Hash(ds_entries) | RubyValue::HashWithIndifferentAccess(ds_entries)) =
+        hash_get(&ms, "date_shift_options")
+    {
         let shift = ruby_truthy(hash_get(ds_entries, "shift_dates"));
         let remove = ruby_truthy(hash_get(ds_entries, "remove_dates"));
         let send_notifs = ruby_truthy(hash_get(&ms, "send_item_notifications"));

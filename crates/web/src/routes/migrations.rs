@@ -715,11 +715,10 @@ pub(crate) fn yval_to_ruby(v: &YVal) -> RubyValue {
         YVal::Date(d) => RubyValue::Str(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)),
         YVal::Time(t) | YVal::DateTime(t) => RubyValue::Time(*t),
         YVal::Array(a) => RubyValue::Array(a.iter().map(yval_to_ruby).collect()),
-        YVal::Hash(entries) | YVal::HashWithIndifferentAccess(entries) => RubyValue::Hash(
-            entries
-                .iter()
-                .map(|(k, v)| (yval_to_ruby(k), yval_to_ruby(v)))
-                .collect(),
+        YVal::Hash(entries) => RubyValue::Hash(entries.iter().map(|(k, v)| (yval_to_ruby(k), yval_to_ruby(v))).collect()),
+        // a stored HWIA (`settings[:k] = {...}` converts nested hashes) stays one
+        YVal::HashWithIndifferentAccess(entries) => RubyValue::HashWithIndifferentAccess(
+            entries.iter().map(|(k, v)| (yval_to_ruby(k), yval_to_ruby(v))).collect(),
         ),
         YVal::Object { class, ivars } => RubyValue::Object {
             class: class.clone(),
@@ -1001,7 +1000,19 @@ pub(crate) async fn queue_content_migration(
     root_account_settings: Option<&str>,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
+    queue_content_migration_at(pool, call.ctx.clock.now_naive(), cm, plugin, root_account_settings).await
+}
+
+/// [`queue_content_migration`] for a caller without an API [`Call`] (the
+/// Respondus SOAP endpoint). `cm.migration_type` is the effective type
+/// (`super || migration_settings["migration_type"]`).
+pub(crate) async fn queue_content_migration_at(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    cm: &mut ContentMigrationRow,
+    plugin: MigrationPluginDef,
+    root_account_settings: Option<&str>,
+) -> Result<(), Fallback> {
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
 
@@ -1066,7 +1077,9 @@ pub(crate) async fn queue_content_migration(
                     PerformableMethod::on_record("ContentMigration", cm.id, "queue_migration")
                         .arg(RubyValue::Nil)
                         .kwarg("retry_count", RubyValue::Int(1))
-                        .kwarg("expires_at", ruby_jobs::naive_utc_to_time_with_zone(expires_at)),
+                        .kwarg("expires_at", ruby_jobs::naive_utc_to_time_with_zone(expires_at))
+                        // `delay` inside the migration's own method
+                        .sender(ruby_jobs::Sender::SelfObject),
                 );
                 let opts = RubyOptions {
                     priority: priority::NORMAL,
