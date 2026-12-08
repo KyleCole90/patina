@@ -46,6 +46,8 @@ pub struct Ctx {
     pub(crate) session_writes: Option<crate::session_sync::UserIdSlot>,
     /// The `unsupported_browser_dismissed` cookie is set.
     pub(crate) unsupported_browser_dismissed: bool,
+    /// A `k5_observed_user_for_<id>` cookie (the observer picker) is set.
+    pub(crate) observed_user_cookie: bool,
     /// The page handler renders its own strings in the page's locale
     /// (through [`crate::i18n`]), so [`crate::page::Shell`] may load in a
     /// locale other than `en`. Set before the shell loads; any other page
@@ -505,6 +507,13 @@ impl Ctx {
             page_view: parts.extensions.get::<crate::page_view::Slot>().cloned(),
             session_writes: parts.extensions.get::<crate::session_sync::UserIdSlot>().cloned(),
             unsupported_browser_dismissed: cookie(&parts.headers, "unsupported_browser_dismissed").is_some_and(|v| !v.is_empty()),
+            observed_user_cookie: parts
+                .headers
+                .get_all(header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(';'))
+                .any(|pair| pair.trim().starts_with("k5_observed_user_for_")),
             native_app: parts
                 .headers
                 .get(axum::http::header::USER_AGENT)
