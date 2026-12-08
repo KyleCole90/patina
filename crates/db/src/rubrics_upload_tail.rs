@@ -318,3 +318,97 @@ pub async fn update_version_yaml(
         .await?;
     Ok(())
 }
+
+/// A `rubric_assessment_imports` row, columns in table order.
+#[derive(Clone, Debug, FromRow)]
+pub struct RubricAssessmentImportRow {
+    pub id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub user_id: Option<i64>,
+    pub assignment_id: i64,
+    pub attachment_id: Option<i64>,
+    pub course_id: i64,
+    pub progress: i32,
+    pub error_count: i32,
+    pub error_data_text: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+const RAI_COLS: &str = "id, root_account_id, workflow_state, user_id, assignment_id, attachment_id, course_id, \
+     progress, error_count, error_data::text AS error_data_text, created_at, updated_at";
+
+/// `RubricAssessmentImport.find(id)`.
+pub async fn rubric_assessment_import(pool: &PgPool, id: i64) -> Result<Option<RubricAssessmentImportRow>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {RAI_COLS} FROM public.rubric_assessment_imports WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `RubricAssessmentImport.create!(.., workflow_state: :initializing)`.
+pub async fn create_rubric_assessment_import(
+    pool: &PgPool,
+    root_account_id: i64,
+    user_id: Option<i64>,
+    assignment_id: i64,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<RubricAssessmentImportRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.rubric_assessment_imports \
+             (root_account_id, workflow_state, user_id, assignment_id, course_id, progress, error_count, error_data, \
+              created_at, updated_at) \
+         VALUES ($1, 'initializing', $2, $3, $4, 0, 0, '[]'::json, $5, $5) RETURNING {RAI_COLS}"
+    ))
+    .bind(root_account_id)
+    .bind(user_id)
+    .bind(assignment_id)
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `import.attachment = att; import.workflow_state = :created; import.save!`.
+pub async fn finalize_rubric_assessment_import(
+    pool: &PgPool,
+    id: i64,
+    attachment_id: i64,
+    now: NaiveDateTime,
+) -> Result<RubricAssessmentImportRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.rubric_assessment_imports SET attachment_id = $2, workflow_state = 'created', updated_at = $3 \
+         WHERE id = $1 RETURNING {RAI_COLS}"
+    ))
+    .bind(id)
+    .bind(attachment_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `assignment.rubric_association`: the first grading association by
+/// `created_at`, in any workflow state, as (id, context_type, context_id).
+pub async fn assignment_grading_rubric_association(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<(i64, String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id FROM public.rubric_associations \
+         WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading' \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// An attachment's `id`, `filename` and `size`.
+pub async fn attachment_slice(pool: &PgPool, id: i64) -> Result<Option<(i64, Option<String>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, filename, size FROM public.attachments WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

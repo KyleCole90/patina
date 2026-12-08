@@ -1428,10 +1428,12 @@ async fn user_outcomes_page(
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if !writes::user_exists_by_id(pool, target_uid).await? {
-        return Err(Fallback("user outcomes 404"));
+        // gone since `require_context` found it
+        return Err(Fallback::NOT_FOUND);
     }
+    // `User` `:manage` is granted to the user alone
     if target_uid != shell.user.id {
-        return Err(Fallback("user outcomes unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("User", target_uid, Some("outcomes"))));
     }
     // `OutcomesController#user_outcome_results` line 150 calls `LearningOutcome.has_result_for(@user)`,
     // which does not exist and raises `NoMethodError`.

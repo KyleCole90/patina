@@ -994,11 +994,12 @@ async fn user_rubrics_page(
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(_target_user) = canvas_db::outcomes_rubrics_writes::find_user_basic(pool, target_uid).await? else {
-        return Err(Fallback("user rubrics 404"));
+        // gone since `require_context` found it
+        return Err(Fallback::NOT_FOUND);
     };
-    // `User` `:manage` permission: self only (account admins fall back if ever needed)
+    // `User` `:manage` is granted to the user alone
     if target_uid != shell.user.id {
-        return Err(Fallback("user rubrics HTML unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("User", target_uid, Some("rubrics"))));
     }
 
     let fenv = flag_env(&req, &shell);

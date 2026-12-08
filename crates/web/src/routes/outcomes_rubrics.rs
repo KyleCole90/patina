@@ -12,6 +12,7 @@
 //! - `LiveAssessments::{Assessments,Results}Controller` (`index`, `create`)
 
 mod academic_benchmark;
+mod assessment_imports;
 pub(crate) mod common;
 pub(crate) mod html;
 mod live_assessments;
@@ -49,6 +50,15 @@ pub fn routes() -> Router<AppState> {
     use rubrics_writes as rw;
 
     Router::new()
+        // RubricAssessmentImportsController (`GET .../imports` is `rubric_assessments#show`: ActionNotFound)
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric/assessments/imports",
+            ported(post(assessment_imports::create).get(super::chrome::routing_not_found_route)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric/assessments/imports/{id}",
+            ported(get(assessment_imports::show)),
+        )
         // OutcomeResultsController (6 actions + CSV format route, 390 reqs)
         .route("/api/v1/courses/{course_id}/outcome_rollups", ported(get(or::rollups_api)))
         .route("/courses/{course_id}/outcome_rollups", ported(get(or::rollups_html_route)))
@@ -124,7 +134,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/outcome_groups/{id}/import", ported(post(og::account_import)))
         .route("/api/v1/global/outcome_groups/{id}/import", ported(post(og::global_import)))
         // OutcomesApiController (3 actions, 95 reqs)
-        .route("/api/v1/outcomes/{id}", ported(get(oa::show).put(oa::update)))
+        // `outcomes_api#destroy` is ActionNotFound
+        .route("/api/v1/outcomes/{id}", ported(get(oa::show).put(oa::update).delete(super::chrome::routing_not_found_route)))
+        // `outcomes#edit` is ActionNotFound
+        .route("/courses/{course_id}/outcomes/{id}/edit", ported(get(super::chrome::routing_not_found_route)))
+        .route("/accounts/{account_id}/outcomes/{id}/edit", ported(get(super::chrome::routing_not_found_route)))
         .route("/api/v1/courses/{course_id}/outcome_alignments", ported(get(oa::outcome_alignments)))
         // OutcomeImportsApiController (create + show + created_group_ids)
         .route("/api/v1/accounts/{account_id}/outcome_imports", ported(post(oi::account_create)))

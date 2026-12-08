@@ -172,4 +172,60 @@ pub fn routes() -> Router<AppState> {
         .route("/users/{user_id}/files", post(nf))
         // folders#edit
         .route("/users/{user_id}/folders/{id}/edit", ported(get(nf)))
+        // rubric_assessments#index ("new" and "show" match the `{id}` routes)
+        .route("/courses/{course_id}/assignments/{assignment_id}/rubric/assessments", get(nf))
+        // rubric_assessments#show
+        .route("/courses/{course_id}/assignments/{assignment_id}/rubric/assessments/{id}", get(nf))
+        // rubric_associations#index
+        .route("/courses/{course_id}/rubric_associations", get(nf))
+        // rubric_associations#show
+        .route("/courses/{course_id}/rubric_associations/{id}", get(nf))
+        // rubric_assessments#index
+        .route("/courses/{course_id}/rubric_associations/{rubric_association_id}/assessments", get(nf))
+        // rubric_assessments#show
+        .route("/courses/{course_id}/rubric_associations/{rubric_association_id}/assessments/{id}", get(nf))
+        // rubric_associations#index
+        .route("/users/{user_id}/rubric_associations", get(nf))
+        // rubric_associations#show
+        .route("/users/{user_id}/rubric_associations/{id}", get(nf))
+        // rubric_assessments#index
+        .route("/users/{user_id}/rubric_associations/{rubric_association_id}/assessments", get(nf))
+        // rubric_assessments#show
+        .route("/users/{user_id}/rubric_associations/{rubric_association_id}/assessments/{id}", get(nf))
+        // rubric_associations#index
+        .route("/accounts/{account_id}/rubric_associations", get(nf))
+        // rubric_associations#show
+        .route("/accounts/{account_id}/rubric_associations/{id}", get(nf))
+        // rubric_assessments#index
+        .route("/accounts/{account_id}/rubric_associations/{rubric_association_id}/assessments", get(nf))
+        // rubric_assessments#show
+        .route("/accounts/{account_id}/rubric_associations/{rubric_association_id}/assessments/{id}", get(nf))
+        // rubric_associations#edit
+        .route("/courses/{course_id}/rubric_associations/{id}/edit", ported(get(nf)))
+        // rubric_assessments#edit
+        .route("/courses/{course_id}/rubric_associations/{rubric_association_id}/assessments/{id}/edit", ported(get(nf)))
+        // rubrics#edit
+        .route("/courses/{course_id}/rubrics/{id}/edit", ported(get(nf)))
+        // rubric_associations#edit
+        .route("/users/{user_id}/rubric_associations/{id}/edit", ported(get(nf)))
+        // rubric_assessments#edit
+        .route("/users/{user_id}/rubric_associations/{rubric_association_id}/assessments/{id}/edit", ported(get(nf)))
+        // rubrics#edit
+        .route("/users/{user_id}/rubrics/{id}/edit", ported(get(nf)))
+        // rubric_associations#edit
+        .route("/accounts/{account_id}/rubric_associations/{id}/edit", ported(get(nf)))
+        // rubric_assessments#edit
+        .route("/accounts/{account_id}/rubric_associations/{rubric_association_id}/assessments/{id}/edit", ported(get(nf)))
+        // rubrics#edit
+        .route("/accounts/{account_id}/rubrics/{id}/edit", ported(get(nf)))
+        // rubric_assessments#edit
+        .route("/courses/{course_id}/assignments/{assignment_id}/rubric/assessments/{id}/edit", ported(get(nf)))
+        // rubric_associations#edit
+        .route("/courses/{course_id}/assignments/{assignment_id}/rubric/edit", ported(get(nf)))
+        // rubric_associations#new
+        .route("/courses/{course_id}/assignments/{assignment_id}/rubric/new", ported(get(nf)))
+        // rubrics#edit
+        .route("/rubrics/{id}/edit", ported(get(nf)))
+        // rubric_assessments#edit
+        .route("/rubrics/{rubric_id}/assessments/{id}/edit", ported(get(nf)))
 }
