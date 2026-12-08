@@ -214,6 +214,9 @@ pub struct Page {
     /// `layout: "borderless_lti"`: renders `layouts/borderless_lti.html.erb`
     /// (`_head`, `yield`, `_foot` — no `<body>` or `#application` chrome).
     pub borderless_lti: bool,
+    /// `active_path?` is false for every global nav link: the
+    /// `external_tools` controller with an account `@context`.
+    pub account_external_tool: bool,
     /// `layout: "mobile_embed"`: renders `layouts/mobile_embed.html.erb`
     /// (`_head`, notices, minimal `<body>` with `#content`, `_foot`).
     pub mobile_embed: bool,

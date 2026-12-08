@@ -687,6 +687,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         })
         .collect();
     let path = shell.fullpath.as_str();
+    // `active_path?`: never true for an account's external tool page
+    let nav_path = if page.account_external_tool { "" } else { path };
+    let active_path = |prefix: &str| nav_path.starts_with(prefix);
     let title = page.title.unwrap_or_else(|| crate::i18n::t(locale, "layouts.head.default_page_title", "Canvas LMS", &[]));
     let header_title = page.header_title.unwrap_or_else(|| title.clone());
     // write-safety: `preflight`
@@ -828,8 +831,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 group_switch => group.is_some_and(|g| g.group_information.is_some()),
                 term_subtitle => page.term_subtitle,
-                nav_name => crate::i18n::t_inferred(locale, nav::nav_name(path), &[]),
-                hide_menu_text => crate::i18n::t_inferred(locale, if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) }, &[]),
+                nav_name => crate::i18n::t_inferred(locale, nav::nav_name(nav_path), &[]),
+                hide_menu_text => crate::i18n::t_inferred(locale, if collapse_course_menu { nav::show_menu_text(nav_path) } else { nav::hide_menu_text(nav_path) }, &[]),
                 locale,
                 dir => if crate::i18n::rtl(locale) { "rtl" } else { "ltr" },
                 dir_left => crate::i18n::direction(locale, "left"),
@@ -868,14 +871,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 global_nav_tools => &shell.global_nav_tools,
                 page_view_id => pv_record.as_ref().map(|(id, _)| id.as_str()),
                 active => context! {
-                    profile => path.starts_with("/profile"),
-                    accounts => path.starts_with("/accounts"),
+                    profile => active_path("/profile"),
+                    accounts => active_path("/accounts"),
                     dashboard => req.path == "/",
-                    courses => path.starts_with("/courses"),
-                    groups => path.starts_with("/groups"),
-                    calendar => path.starts_with("/calendar"),
-                    conversations => path.starts_with("/conversations"),
-                    history => path.starts_with("/history"),
+                    courses => active_path("/courses"),
+                    groups => active_path("/groups"),
+                    calendar => active_path("/calendar"),
+                    conversations => active_path("/conversations"),
+                    history => active_path("/history"),
                 },
                 svg => svgs(shell.help_link_icon),
                 help_link_name => Tpl::from_safe_string(super::nav::esc(&shell.help_link_name)),
