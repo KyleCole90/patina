@@ -635,7 +635,7 @@ async fn submit_first_entry(
 }
 
 /// `DiscussionEntry` `after_save :update_materialized_view` (as `CreateDiscussionEntry` enqueues it).
-async fn enqueue_create_materialized_view(
+pub(crate) async fn enqueue_create_materialized_view(
     pool: &canvas_db::PgPool,
     topic_id: i64,
     now: chrono::NaiveDateTime,

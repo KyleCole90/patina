@@ -1695,6 +1695,7 @@ pub(crate) async fn update(
     let mut new_ws = topic.workflow_state.clone();
     let mut new_locked = topic.locked;
     let mut new_posted_at = topic.posted_at;
+    let mut new_last_reply_at: Option<chrono::NaiveDateTime> = None;
 
     let effective_delayed = new_unlock_at.or(new_delayed_post_at);
     let should_not_post_yet = effective_delayed.is_some_and(|d| d > now);
@@ -1767,9 +1768,9 @@ pub(crate) async fn update(
                 } else {
                     "active".to_string()
                 };
-                if new_posted_at.is_none() {
-                    new_posted_at = Some(now);
-                }
+                // `publish` stamps both
+                new_posted_at = Some(now);
+                new_last_reply_at = Some(now);
             } else if can_moderate {
                 new_ws = "unpublished".to_string();
             } else {
@@ -2100,6 +2101,7 @@ pub(crate) async fn update(
             lock_at: new_lock_at,
             todo_date: new_todo_date,
             posted_at: new_posted_at,
+            last_reply_at: new_last_reply_at,
             editor_id: new_editor_id,
             edited_at: new_edited_at,
             podcast_enabled: new_podcast_enabled,

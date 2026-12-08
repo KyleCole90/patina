@@ -2626,17 +2626,32 @@ async fn create_discussion_entry_as(req: &GqlRequest, apollo: bool, page_view: b
     } else {
         None
     };
-    let notif_names: &[&str] = if mentioned_user_ids.is_empty() {
-        &["New Discussion Entry", "Announcement Reply"]
-    } else {
-        &["New Discussion Entry", "Announcement Reply", "Discussion Mention"]
-    };
-    if gw7::has_any_notification(pool, notif_names)
-        .await
-        .map_err(db_err)?
+    // `subscribers - [user] - mentioned_users` and Discussion Mention aren't
+    // modeled with mentions
+    if !mentioned_user_ids.is_empty()
+        && gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply", "Discussion Mention"])
+            .await
+            .map_err(db_err)?
     {
-        return Err(Fallback("graphql: CreateDiscussionEntry broadcast notification"));
+        return Err(Fallback("graphql: CreateDiscussionEntry mention notification"));
     }
+    let broadcast = crate::notifications::plan_entry(
+        pool,
+        &crate::notifications::EntryFacts {
+            topic_id: topic.id,
+            topic_user_id: topic.user_id,
+            title: topic.title.as_deref().unwrap_or(""),
+            is_announcement: topic.is_announcement(),
+            anonymous: topic.anonymous_state.is_some(),
+            context_type: &topic.context_type,
+            context_id: topic.context_id,
+            graded: effective_assignment_id.is_some(),
+            root_account_id: topic.root_account_id,
+            author: req.user_id,
+            message: &cleaned_message,
+        },
+    )
+    .await?;
     if dstore::find_materialized_view(pool, topic.id)
         .await
         .map_err(db_err)?
@@ -2783,28 +2798,9 @@ async fn create_discussion_entry_as(req: &GqlRequest, apollo: bool, page_view: b
     }
 
     // Post-commit side effects: enqueue DiscussionTopic::MaterializedView#update_materialized_view.
-    {
-        let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
-        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-            canvas_jobs::ruby::PerformableMethod::on_record(
-                "DiscussionTopic::MaterializedView",
-                topic.id,
-                "update_materialized_view",
-            )
-            .kwargs(vec![
-                ("xlog_location".into(), canvas_jobs::ruby::RubyValue::Nil),
-            ]),
-        );
-        let opts = canvas_jobs::ruby::RubyOptions {
-            singleton: Some(format!("materialized_discussion:{}", topic.id)),
-            shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-            ..canvas_jobs::ruby::RubyOptions::default()
-        };
-        let mut conn = pool.acquire().await.map_err(db_err)?;
-        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-            .await
-            .map_err(Fallback::after_write)?;
-    }
+    crate::routes::discussions::entry_create::enqueue_create_materialized_view(pool, topic.id, now)
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
 
     let sub_hold = topic.is_announcement()
         || compute_subscription_hold(pool, &topic, req.user_id, false).await.map_err(crate::api::Fallback::after_write)?;
@@ -2987,6 +2983,13 @@ async fn create_discussion_entry_as(req: &GqlRequest, apollo: bool, page_view: b
         )
         .await
         .map_err(crate::api::Fallback::after_write)?;
+    }
+
+    // `has_a_broadcast_policy`'s `after_transaction_commit`
+    if let Some(b) = broadcast {
+        b.send(pool, &crate::notifications::base_url(&req.call.ctx), entry_id, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
     }
 
     // `prep_page_view_for_create_discussion_entry`: an answer without errors

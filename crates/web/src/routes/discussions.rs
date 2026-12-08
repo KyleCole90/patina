@@ -11,7 +11,7 @@ mod group_edit;
 mod group_show;
 pub(crate) mod llm_summary;
 pub(crate) mod module_action;
-mod entry_create;
+pub(crate) mod entry_create;
 pub(crate) mod topic_stream;
 pub(crate) mod entries;
 mod external_feeds;

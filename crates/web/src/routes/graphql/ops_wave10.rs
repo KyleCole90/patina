@@ -1406,16 +1406,35 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     } else if is_announcement && context_type == "Course" {
         // a post_delayed (or unpublished) announcement isn't new yet: no broadcast
         None
+    } else if !is_announcement {
+        None
     } else {
-        let names: &[&str] = if is_announcement {
-            &["New Announcement", "Announcement Created By You"]
-        } else {
-            &["New Discussion Topic", "New Announcement", "Announcement Created By You"]
-        };
-        if gw7::has_any_notification(pool, names).await.map_err(db_err)? {
+        if gw7::has_any_notification(pool, &["New Announcement", "Announcement Created By You"]).await.map_err(db_err)? {
             return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
         }
         None
+    };
+    // `DiscussionTopic`'s policy: New Discussion Topic for a new active topic in
+    // an available context, to `users_with_permissions(active_participants_with_visibility)`
+    let topic_broadcast = if is_announcement
+        || final_ws != "active"
+        || !gw7::has_any_notification(pool, &["New Discussion Topic"]).await.map_err(db_err)?
+    {
+        None
+    } else if context_type == "Course"
+        && !should_lock_yet
+        && graded_input.is_none()
+        && group_category_id.is_none()
+        && create_overrides.is_none()
+        && !is_section_specific
+    {
+        if canvas_db::notify_store::course_available(pool, context_id).await.map_err(db_err)? {
+            crate::notifications::plan_new_topic(pool, context_id, root_account_id, req.user_id, stored_message).await?
+        } else {
+            None
+        }
+    } else {
+        return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
     };
     if is_announcement
         && context_type == "Course"
@@ -1679,7 +1698,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                     ctx_short_name,
                     None,
                     att_row.as_ref().map(|a| (a.id, a.display_name.as_deref())),
-                    if zone.is_utc() { crate::routes::graphql::StreamTimes::Plain } else { crate::routes::graphql::StreamTimes::Fresh(&zone) },
+                    crate::routes::graphql::StreamTimes::Fresh(&zone),
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic_id, &stream_recips)
                     .await
@@ -1703,6 +1722,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     if let Some(b) = ann_broadcast {
         let base = crate::notifications::base_url(&req.call.ctx);
         b.send(pool, &base, topic_id, stored_title, stored_message, now).await?;
+    }
+    if let Some(b) = topic_broadcast {
+        let base = crate::notifications::base_url(&req.call.ctx);
+        b.send(pool, &base, topic_id, stored_title, stored_message, now).await.map_err(Fallback::after_write)?;
     }
 
     // 11. Build GraphQL response.

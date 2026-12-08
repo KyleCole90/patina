@@ -3965,6 +3965,8 @@ pub struct UpdateTopicInput<'a> {
     pub lock_at: Option<NaiveDateTime>,
     pub todo_date: Option<NaiveDateTime>,
     pub posted_at: Option<NaiveDateTime>,
+    /// Set when `Some` (`publish` stamps it); kept otherwise.
+    pub last_reply_at: Option<NaiveDateTime>,
     pub editor_id: Option<i64>,
     pub edited_at: Option<NaiveDateTime>,
     pub podcast_enabled: bool,
@@ -4002,7 +4004,7 @@ pub async fn update_discussion_topic(
            allow_rating = $18, only_graders_can_rate = $19, sort_by_rating = $20, \
            sort_order = $21, sort_order_locked = $22, expanded = $23, expanded_locked = $24, \
            anonymous_state = $25, is_section_specific = $26, \
-           updated_at = $27 \
+           updated_at = $27, last_reply_at = COALESCE($29, last_reply_at) \
          WHERE id = $28",
     )
     .bind(inp.title)
@@ -4033,6 +4035,7 @@ pub async fn update_discussion_topic(
     .bind(inp.is_section_specific)
     .bind(inp.now)
     .bind(inp.id)
+    .bind(inp.last_reply_at)
     .execute(&mut *tx)
     .await?;
 
