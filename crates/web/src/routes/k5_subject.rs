@@ -687,7 +687,7 @@ pub(crate) async fn course_show_k5_subject(
     if needs_student_prog_eval {
         for cm in &course_mods {
             let root_acc = cm.root_account_id.unwrap_or(course.root_account_id);
-            let _ = mdb::create_progression_if_missing(pool, cm.id, me, root_acc, now).await;
+            let _ = mdb::create_progression_if_missing(pool, cm.id, me, root_acc).await;
         }
     }
     // `log_asset_access` needs a user

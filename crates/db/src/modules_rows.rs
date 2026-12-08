@@ -3595,18 +3595,19 @@ pub async fn find_progression(
     .await
 }
 
+/// `create_and_ignore_on_duplicate`, which writes `NOW()` (the database's
+/// clock, not the request's) into both timestamps.
 pub async fn create_progression_if_missing(
     pool: &PgPool,
     module_id: i64,
     user_id: i64,
     root_account_id: i64,
-    now: NaiveDateTime,
 ) -> Result<ProgressionRow, sqlx::Error> {
     let inserted: Option<ProgressionRow> = sqlx::query_as(
         "INSERT INTO public.context_module_progressions \
             (context_module_id, user_id, workflow_state, created_at, updated_at, \
              lock_version, root_account_id) \
-         VALUES ($1, $2, 'locked', $3, $3, 0, $4) \
+         VALUES ($1, $2, 'locked', now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', 0, $3) \
          ON CONFLICT (user_id, context_module_id) DO NOTHING \
          RETURNING id, context_module_id, user_id, requirements_met, workflow_state, \
                    created_at, updated_at, collapsed, current_position, completed_at, \
@@ -3614,7 +3615,6 @@ pub async fn create_progression_if_missing(
     )
     .bind(module_id)
     .bind(user_id)
-    .bind(now)
     .bind(root_account_id)
     .fetch_optional(pool)
     .await?;

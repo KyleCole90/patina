@@ -853,7 +853,7 @@ async fn item_redirect_action(
             let mods = mdb::course_modules(pool, course.id, true).await?;
             // `available_for?`'s `find_or_create_progression`
             for m in lock.created.iter().filter_map(|id| mods.iter().find(|m| m.id == *id)) {
-                super::progression::find_or_create_progression(pool, &mut perm, &course, m, uid, now)
+                super::progression::find_or_create_progression(pool, &mut perm, &course, m, uid)
                     .await
                     .map_err(Fallback::after_write)?;
             }

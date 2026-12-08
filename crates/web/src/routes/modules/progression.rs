@@ -23,7 +23,6 @@ pub(crate) async fn find_or_create_progression(
     course: &CourseRow,
     cm: &ContextModuleRow,
     user_id: i64,
-    now: NaiveDateTime,
 ) -> Result<Option<ProgressionRow>, Fallback> {
     if let Some(existing) = mdb::find_progression(pool, cm.id, user_id).await? {
         return Ok(Some(existing));
@@ -52,7 +51,7 @@ pub(crate) async fn find_or_create_progression(
 
     let root_account_id = cm.root_account_id.unwrap_or(course.root_account_id);
     // write-safety: create_progression_if_missing; Rails' rerun finds it
-    let row = mdb::create_progression_if_missing(pool, cm.id, user_id, root_account_id, now)
+    let row = mdb::create_progression_if_missing(pool, cm.id, user_id, root_account_id)
         .await?;
     Ok(Some(row))
 }
@@ -66,7 +65,7 @@ pub(crate) async fn evaluate_for(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<ProgressionRow>, Fallback> {
-    let Some(prog) = find_or_create_progression(pool, perm, course, cm, user_id, now).await?
+    let Some(prog) = find_or_create_progression(pool, perm, course, cm, user_id).await?
     else {
         return Ok(None);
     };
@@ -261,7 +260,7 @@ async fn check_prerequisites(
                 // `find_or_create_progressions_for_user`: a progression for every active module.
                 let mut related: HashMap<i64, ProgressionRow> = HashMap::new();
                 for m in &active_mods {
-                    if let Some(p) = find_or_create_progression(pool, perm, course, m, uid, now).await? {
+                    if let Some(p) = find_or_create_progression(pool, perm, course, m, uid).await? {
                         related.insert(m.id, p);
                     }
                 }
@@ -307,7 +306,7 @@ async fn trigger_dependent_reevaluation(
     // `find_or_create_progressions_for_user`: every active module, in order
     let mut progs = Vec::with_capacity(active_mods.len());
     for m in &active_mods {
-        progs.push(find_or_create_progression(pool, perm, course, m, uid, now).await?);
+        progs.push(find_or_create_progression(pool, perm, course, m, uid).await?);
     }
     let mut dependents: Vec<(&ContextModuleRow, ProgressionRow)> = Vec::new();
     for (m, prog) in active_mods.iter().zip(progs) {
@@ -963,7 +962,7 @@ async fn tag_locks(
             loaded = Some((course, ModPerm::load_ctx(ctx, scope, None, &all_ids, &[]).await?));
         }
         let (course, perm) = loaded.as_mut().expect("loaded above");
-        let prog = find_or_create_progression(pool, perm, course, cm, user_id, now).await?;
+        let prog = find_or_create_progression(pool, perm, course, cm, user_id).await?;
         let mut avail = open(&prog, t, cm);
         if !avail && deep {
             // `deep_check_if_needed`: evaluate the progression and look again.
