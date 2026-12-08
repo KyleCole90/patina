@@ -54,3 +54,84 @@ pub async fn submission(pool: &PgPool, assignment_id: i64, user_id: i64, all: bo
     .fetch_optional(pool)
     .await
 }
+
+/// What `submission.submission_comments.create!(comment:)` reads for the
+/// comment `handle_replace_result` leaves when the assignment has no points.
+#[derive(Clone, Debug, FromRow)]
+pub struct NoPointsComment {
+    pub course_id: i64,
+    pub root_account_id: i64,
+    /// `infer_details`: `submission.assignment.anonymous_peer_reviews`
+    pub anonymous: bool,
+    /// `Assignment#auditable?`: the comment would write an audit event
+    pub auditable: bool,
+    /// `ContentParticipation.content_posted?`
+    pub content_posted: bool,
+    /// a `Submission Comment` notification the broadcast policy could send
+    pub notifies: bool,
+}
+
+pub async fn no_points_comment(pool: &PgPool, assignment_id: i64, submission_id: i64) -> Result<Option<NoPointsComment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id AS course_id, c.root_account_id,
+           COALESCE(a.anonymous_peer_reviews, false) AS anonymous,
+           (COALESCE(a.anonymous_grading, false) OR COALESCE(a.moderated_grading, false)) AS auditable,
+           (NOT COALESCE(
+              (SELECT pp.post_manually FROM public.post_policies pp WHERE pp.assignment_id = a.id LIMIT 1),
+              (SELECT pp.post_manually FROM public.post_policies pp
+                WHERE pp.course_id = c.id AND pp.assignment_id IS NULL LIMIT 1),
+              false)
+            OR s.posted_at IS NOT NULL) AS content_posted,
+           EXISTS(SELECT 1 FROM public.notifications WHERE name = 'Submission Comment') AS notifies
+         FROM public.assignments a
+         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         JOIN public.submissions s ON s.id = $2
+         WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The author-less comment: `author_name` is `t(:unknown_author, "Someone")`,
+/// and `update_submission` recounts the visible comments.
+pub async fn insert_no_points_comment(
+    pool: &PgPool,
+    submission_id: i64,
+    facts: &NoPointsComment,
+    comment: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.submission_comments (
+           submission_id, context_id, context_type, root_account_id, author_id, author_name,
+           comment, hidden, draft, created_at, updated_at, anonymous, cached_attachments, workflow_state
+         ) VALUES ($1, $2, 'Course', $3, NULL, 'Someone', $4, false, false, $5, $5, $6, E'--- []\\n', 'active')
+         RETURNING id",
+    )
+    .bind(submission_id)
+    .bind(facts.course_id)
+    .bind(facts.root_account_id)
+    .bind(comment)
+    .bind(now)
+    .bind(facts.anonymous)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// `Submission#read_state` right after a participation write: unread if any
+/// of the user's items is.
+pub async fn participation_unread(pool: &PgPool, submission_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(bool_or(workflow_state = 'unread'), false) FROM public.content_participations
+         WHERE content_type = 'Submission' AND content_id = $1 AND user_id = $2",
+    )
+    .bind(submission_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

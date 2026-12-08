@@ -27,6 +27,26 @@ pub async fn send_to_stream(
     if !sends_to_stream(sub, now) {
         return Ok(());
     }
+    generate_all(pool, sub, leading, now).await
+}
+
+/// A new `SubmissionComment`'s `on_create_send_to_streams { submission.user_id }`
+/// (an author other than the student, no provisional grade): the stream
+/// item is the reloaded submission's (`StreamItem.root_object`).
+pub async fn send_comment_to_stream(pool: &PgPool, submission_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    match crate::submissions_grading::load_submission_by_id(pool, submission_id).await? {
+        Some(sub) => generate_all(pool, &sub, &[], now).await,
+        None => Ok(()),
+    }
+}
+
+/// `StreamItem.generate_all(submission, [submission.user_id])`.
+async fn generate_all(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    leading: &[&str],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let course_id = sub.course_id;
     let (data, suppress_assignment) = stream_data(pool, sub, leading, course_id).await?;
 

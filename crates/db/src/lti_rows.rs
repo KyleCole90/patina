@@ -1683,9 +1683,29 @@ pub async fn increment_enrollment_activity_time(
 }
 
 // write-safety: deferred until Rust answers (`asset_access::after_answer`)
+#[allow(clippy::too_many_arguments)]
 pub async fn log_asset_user_access(
     pool: &PgPool,
     user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_group_code: &str,
+    asset_category: &str,
+    display_name: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    log_asset_user_access_in(pool, user_id, "Course", course_id, root_account_id, asset_code, asset_group_code, asset_category, display_name, now)
+        .await
+}
+
+/// [`log_asset_user_access`] in any context (`Account`, `User`).
+// write-safety: deferred until Rust answers (`asset_access::after_answer`)
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_user_access_in(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &'static str,
     course_id: i64,
     root_account_id: i64,
     asset_code: &str,
@@ -1707,15 +1727,16 @@ pub async fn log_asset_user_access(
         let display_name = display_name.as_deref();
         // `AssetUserAccess#log`'s `membership_type ||=` from `@context_membership`
         let membership_type =
-            crate::calendar_web_rows::context_membership_type(pool, "Course", course_id, user_id).await?;
+            crate::calendar_web_rows::context_membership_type(pool, context_type, course_id, user_id).await?;
         let existing: Option<(i64,)> = sqlx::query_as(
             "SELECT id FROM public.asset_user_accesses
-             WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2
+             WHERE user_id = $1 AND context_type = $4 AND context_id = $2
                AND asset_code = $3 LIMIT 1",
         )
         .bind(user_id)
         .bind(course_id)
         .bind(asset_code)
+        .bind(context_type)
         .fetch_optional(pool)
         .await?;
 
@@ -1740,7 +1761,7 @@ pub async fn log_asset_user_access(
                  (user_id, context_type, context_id, root_account_id, asset_code,
                   asset_group_code, asset_category, view_score, participate_score,
                   last_access, created_at, updated_at, action_level, membership_type, display_name)
-                 VALUES ($1, 'Course', $2, $3, $4, $5, $6, 1, NULL, $7, $7, $7, 'view', $8, $9) RETURNING id",
+                 VALUES ($1, $10, $2, $3, $4, $5, $6, 1, NULL, $7, $7, $7, 'view', $8, $9) RETURNING id",
             )
             .bind(user_id)
             .bind(course_id)
@@ -1751,6 +1772,7 @@ pub async fn log_asset_user_access(
             .bind(now)
             .bind(membership_type.as_deref())
             .bind(display_name)
+            .bind(context_type)
             .fetch_one(pool)
             .await
             .map(|id| crate::asset_access::record(id, false))?;
@@ -2311,4 +2333,33 @@ pub async fn tool_model_row(pool: &PgPool, id: i64) -> Result<Option<ToolModelRo
     .bind(id)
     .fetch_optional(pool)
     .await
+}
+
+/// What a public 1.1 launch reads from the user beyond its name:
+/// `avatar_image_url`, `avatar_image_source`, and the login's `sis_user_id`
+/// (`LtiUserCreator`'s `sis_source_id`).
+pub async fn user_public_launch_facts(
+    pool: &PgPool,
+    user_id: i64,
+    pseudonym_id: Option<i64>,
+) -> Result<(Option<String>, Option<String>, Option<String>), sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT u.avatar_image_url, u.avatar_image_source,
+                (SELECT p.sis_user_id FROM public.pseudonyms p WHERE p.id = $2)
+         FROM public.users u WHERE u.id = $1",
+    )
+    .bind(user_id)
+    .bind(pseudonym_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or((None, None, None)))
+}
+
+/// `account.sis_source_id` for `$Canvas.account.sisSourceId`.
+pub async fn account_sis_source_id(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT sis_source_id FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
 }
