@@ -333,8 +333,10 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
             }
             return front_page_unauthorized(req, cid, course, &wiki, headers).await;
         }
-        if !super::is_pages_tab_enabled(&PageContext::Course(course.clone()), rad)? {
-            return Err(Fallback("pages tab disabled"));
+        if !super::is_pages_tab_enabled(pool, &PageContext::Course(course.clone()), rad).await? {
+            // `render_tab_disabled`
+            let base = req.base_url();
+            return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &base, cid);
         }
         let loc = format!("{}/courses/{}/pages", req.base_url(), course.id);
         let xhr = crate::page::error_pages::is_xhr(&headers);

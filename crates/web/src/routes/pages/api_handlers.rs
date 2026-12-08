@@ -188,7 +188,7 @@ pub(crate) async fn index(
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    if !is_pages_tab_enabled(&ctx, read_as_admin)? {
+    if !is_pages_tab_enabled(call.ctx.app.db.default_pool(), &ctx, read_as_admin).await? {
         return Ok(tab_disabled_response(&call, &ctx));
     }
 
@@ -2123,7 +2123,7 @@ pub(crate) async fn check_title_availability(
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    if !is_pages_tab_enabled(&ctx, read_as_admin)? {
+    if !is_pages_tab_enabled(call.ctx.app.db.default_pool(), &ctx, read_as_admin).await? {
         return Ok(tab_disabled_response(&call, &ctx));
     }
     let Some(title) = call.params.get("title").filter(|t| !t.trim().is_empty()) else {

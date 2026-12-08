@@ -164,6 +164,17 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sq
     .await
 }
 
+/// `wiki_pages.active.exists?` (`Context#active_record_types`' `pages`).
+pub async fn course_has_active_pages(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.wiki_pages
+                        WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<GroupRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, context_type, context_id, name, workflow_state,

@@ -710,8 +710,7 @@ fn course_tabs_full(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
         (TAB_ASSIGNMENTS, content.assignments),
         (TAB_ANNOUNCEMENTS, content.announcements),
         (TAB_OUTCOMES, content.outcomes),
-        // `allow_student_wiki_edits` is unset on a loaded course
-        (TAB_PAGES, content.pages),
+        (TAB_PAGES, content.pages || content.student_wiki_edits),
         (TAB_CONFERENCES, can("create_conferences")),
         (TAB_DISCUSSIONS, content.discussions || c.allow_student_discussion_topics),
     ];
@@ -956,7 +955,7 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
         (TAB_ASSIGNMENTS, content.assignments),
         (TAB_ANNOUNCEMENTS, content.announcements),
         (TAB_OUTCOMES, content.outcomes),
-        (TAB_PAGES, content.pages),
+        (TAB_PAGES, content.pages || content.student_wiki_edits),
         (TAB_CONFERENCES, can("create_conferences")),
         (TAB_DISCUSSIONS, content.discussions || c.allow_student_discussion_topics),
     ];

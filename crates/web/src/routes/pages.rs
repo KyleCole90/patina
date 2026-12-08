@@ -440,13 +440,6 @@ impl PageContext {
         }
     }
 
-    pub fn tab_configuration(&self) -> Option<&str> {
-        match self {
-            PageContext::Course(c) => c.tab_configuration.as_deref(),
-            PageContext::Group(_) => None,
-        }
-    }
-
     pub fn course(&self) -> Option<&CourseRow> {
         match self {
             PageContext::Course(c) => Some(c),
@@ -636,13 +629,31 @@ impl<'a> WikiPerm<'a> {
 
 /// Checks `tab_enabled?(@context.class::TAB_PAGES)` for Course/Group.
 /// Returns `Ok(true)` if enabled, `Ok(false)` if disabled (404).
-pub(crate) fn is_pages_tab_enabled(ctx: &PageContext, read_as_admin: bool) -> Result<bool, Fallback> {
-    let Some(raw) = ctx.tab_configuration().filter(|t| !t.trim().is_empty()) else {
+/// `Course#tabs_available` drops the Pages tab for a non-admin when the
+/// teacher hid it or when it is `hidden_unused`: the course has no active
+/// page and students can't edit the wiki.
+pub(crate) async fn is_pages_tab_enabled(
+    pool: &canvas_db::PgPool,
+    ctx: &PageContext,
+    read_as_admin: bool,
+) -> Result<bool, Fallback> {
+    let Some(course) = ctx.course() else {
         return Ok(true);
     };
     if read_as_admin {
         return Ok(true);
     }
+    if pages_tab_hidden(course.tab_configuration.as_deref())? {
+        return Ok(false);
+    }
+    Ok(course.allow_student_wiki_edits == Some(true) || db::course_has_active_pages(pool, course.id).await?)
+}
+
+/// Whether `tab_configuration` marks the Pages tab `hidden`.
+fn pages_tab_hidden(tab_configuration: Option<&str>) -> Result<bool, Fallback> {
+    let Some(raw) = tab_configuration.filter(|t| !t.trim().is_empty()) else {
+        return Ok(false);
+    };
     let doc = yaml_rust2::YamlLoader::load_from_str(raw).map_err(|_| Fallback("tab_configuration yaml"))?;
     let Some(Yaml::Array(items)) = doc.into_iter().next() else {
         return Err(Fallback("tab_configuration shape"));
@@ -654,11 +665,10 @@ pub(crate) fn is_pages_tab_enabled(ctx: &PageContext, read_as_admin: bool) -> Re
                 .or_else(|| h.get(&Yaml::String(k.into())))
         };
         if matches!(key("id"), Some(Yaml::Integer(2))) {
-            let hidden = !matches!(key("hidden"), None | Some(Yaml::Null) | Some(Yaml::Boolean(false)));
-            return Ok(!hidden);
+            return Ok(!matches!(key("hidden"), None | Some(Yaml::Null) | Some(Yaml::Boolean(false))));
         }
     }
-    Ok(true)
+    Ok(false)
 }
 
 pub(crate) fn tab_disabled_response(call: &Call, ctx: &PageContext) -> Response {

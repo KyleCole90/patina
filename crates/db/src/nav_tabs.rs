@@ -99,6 +99,9 @@ pub struct CourseContent {
     pub quizzes: bool,
     pub assignments: bool,
     pub pages: bool,
+    /// The course's `allow_student_wiki_edits` column (set on save from
+    /// `default_wiki_editing_roles`): the Pages tab's `additional_check`.
+    pub student_wiki_edits: bool,
     pub announcements: bool,
     pub outcomes: bool,
     pub discussions: bool,
@@ -135,6 +138,7 @@ pub async fn course_content(pool: &PgPool, course: i64) -> Result<CourseContent,
                          AND a.submission_types = 'external_tool' AND t.tool_id = 'Quizzes 2')) AS quizzes,
            EXISTS (SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted') AS assignments,
            EXISTS (SELECT 1 FROM public.wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active') AS pages,
+           COALESCE((SELECT allow_student_wiki_edits FROM public.courses WHERE id = $1), false) AS student_wiki_edits,
            EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type = 'Announcement' AND workflow_state <> 'deleted') AS announcements,
            EXISTS (SELECT 1 FROM public.content_tags ct JOIN public.learning_outcomes o ON o.id = ct.content_id WHERE ct.context_type = 'Course' AND ct.context_id = $1 AND ct.tag_type = 'learning_outcome_association' AND ct.workflow_state <> 'deleted' AND ct.content_type = 'LearningOutcome') AS outcomes,
            EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type IS NULL AND workflow_state <> 'deleted') AS discussions,
