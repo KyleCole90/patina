@@ -650,13 +650,11 @@ async fn handle_polls_create(e: &Env<'_>) -> Outcome {
     if !poll_grants(e, &dummy, "create").await? {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
+    let errors = text_errors(&[("question", question.as_deref(), true), ("description", description.as_deref(), false)]);
+    if !errors.is_empty() {
+        return invalid(e, &errors).await;
+    }
     let q = question.as_deref().unwrap_or("");
-    if q.trim().is_empty() || q.chars().count() > 255 {
-        return Err(Fallback("poll validation"));
-    }
-    if description.as_deref().is_some_and(|d| d.chars().count() > 255) {
-        return Err(Fallback("poll validation"));
-    }
     let poll = db::create_poll(
         e.pool,
         e.user_id,
@@ -688,11 +686,9 @@ async fn handle_polls_update(e: &Env<'_>, id_raw: &str) -> Outcome {
         Some(p) => Some(p.text().unwrap_or("").to_string()),
         None => poll.description.clone(),
     };
-    if question.as_deref().unwrap_or("").trim().is_empty()
-        || question.as_deref().is_some_and(|q| q.chars().count() > 255)
-        || description.as_deref().is_some_and(|d| d.chars().count() > 255)
-    {
-        return Err(Fallback("poll validation"));
+    let errors = text_errors(&[("question", question.as_deref(), true), ("description", description.as_deref(), false)]);
+    if !errors.is_empty() {
+        return invalid(e, &errors).await;
     }
     let updated = db::update_poll(
         e.pool,
@@ -785,8 +781,9 @@ async fn handle_poll_choices_create(e: &Env<'_>, poll_id_raw: &str) -> Outcome {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
     let text = item.get("text").and_then(Param::text).unwrap_or("");
-    if text.trim().is_empty() || text.chars().count() > 255 {
-        return Err(Fallback("poll_choice validation"));
+    let errors = text_errors(&[("text", item.get("text").and_then(Param::text), true)]);
+    if !errors.is_empty() {
+        return invalid(e, &errors).await;
     }
     let is_correct = match item.get("is_correct") {
         p if is_blank_param(p) => false,
@@ -835,10 +832,9 @@ async fn handle_poll_choices_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &str
         Some(p) => Some(p.text().unwrap_or("").to_string()),
         None => choice.text.clone(),
     };
-    if text.as_deref().unwrap_or("").trim().is_empty()
-        || text.as_deref().is_some_and(|t| t.chars().count() > 255)
-    {
-        return Err(Fallback("poll_choice validation"));
+    let errors = text_errors(&[("text", text.as_deref(), true)]);
+    if !errors.is_empty() {
+        return invalid(e, &errors).await;
     }
     let is_correct = match item.get("is_correct") {
         None | Some(Param::Null) => choice.is_correct,
@@ -997,17 +993,20 @@ async fn handle_poll_sessions_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &st
         return Ok(e.call.error(ApiError::Unauthorized));
     }
     let item = first_item_hash(e.call, "poll_sessions")?;
+    // `validates :course, presence: true`: a blank or unknown course_id
+    // leaves no course (a list or hash isn't permitted, so it's kept)
     let course_id = match item.get("course_id") {
-        None => session.course_id,
-        Some(Param::Null) => return Err(Fallback("poll_session validation")),
+        None | Some(Param::List(_) | Param::Hash(_)) => Some(session.course_id),
+        Some(Param::Null) => None,
         Some(p) => match p.text() {
-            Some(s) if !s.trim().is_empty() => parse_id(s)?,
-            _ => return Err(Fallback("poll_session validation")),
+            Some(s) if !s.trim().is_empty() => Some(parse_id(s)?),
+            _ => None,
         },
     };
-    if db::find_course(e.pool, course_id).await?.is_none() {
-        return Err(Fallback("poll_session validation"));
-    }
+    let course_id = match course_id {
+        Some(id) if db::find_course(e.pool, id).await?.is_some() => id,
+        _ => return invalid(e, &[("course", "can't be blank", "blank")]).await,
+    };
     let course_section_id = match item.get("course_section_id") {
         None => session.course_section_id,
         Some(Param::Null) => None,
@@ -1017,8 +1016,14 @@ async fn handle_poll_sessions_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &st
         },
     };
     if let Some(sid) = course_section_id {
-        if !db::course_section_belongs_to_course(e.pool, course_id, sid).await? {
-            return Err(Fallback("poll_session validation"));
+        match db::course_section_course_id(e.pool, sid).await? {
+            // `belongs_to` finds no section, and the save hits the foreign key
+            None => return Err(Fallback("poll_session unknown course_section_id")),
+            Some(c) if c != course_id => {
+                let msg = "That course section does not belong to the existing course.";
+                return invalid(e, &[("base", msg, msg)]).await;
+            }
+            Some(_) => {}
         }
     }
     let has_public_results = match item.get("has_public_results") {
@@ -1163,7 +1168,9 @@ async fn handle_poll_submissions_create(
         return Ok(e.call.error(ApiError::Unauthorized));
     }
     if db::poll_session_has_submission_from(e.pool, session.id, e.user_id).await? {
-        return Err(Fallback("poll_submission uniqueness validation"));
+        // `validates :user_id, uniqueness: { scope: :poll_session_id, message: ... }`
+        let msg = "can only submit one choice per poll session.";
+        return invalid(e, &[("user_id", msg, "taken")]).await;
     }
     let sub = db::create_poll_submission(
         e.pool,
@@ -1176,4 +1183,26 @@ async fn handle_poll_submissions_create(
     .await?;
     let json = serialize_poll_submission(&sub);
     Ok(e.call.json(wrap_collection("poll_submissions", vec![json], None)))
+}
+
+/// `render json: record.errors, status: :bad_request`, in English only:
+/// the messages are translated.
+async fn invalid(e: &Env<'_>, errors: &[api::error::RecordError<'_>]) -> Outcome {
+    api::locale::english(&e.call.ctx, api::locale::Context::None).await?;
+    Ok(e.call.error(ApiError::Json(StatusCode::BAD_REQUEST, api::error::record_errors(errors))))
+}
+
+/// The polling models' `validates attr, presence: true` (when `required`)
+/// and `length: { maximum: 255, allow_nil: true }`, in declaration order:
+/// every presence check, then every length check.
+fn text_errors<'a>(fields: &[(&'a str, Option<&str>, bool)]) -> Vec<api::error::RecordError<'a>> {
+    let blank = fields
+        .iter()
+        .filter(|(_, v, required)| *required && v.is_none_or(|v| v.trim().is_empty()))
+        .map(|(attr, _, _)| (*attr, "can't be blank", "blank"));
+    let long = fields
+        .iter()
+        .filter(|(_, v, _)| v.is_some_and(|v| v.chars().count() > 255))
+        .map(|(attr, _, _)| (*attr, "is too long (maximum is 255 characters)", "too_long"));
+    blank.chain(long).collect()
 }

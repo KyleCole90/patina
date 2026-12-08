@@ -561,6 +561,14 @@ pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, Er
     .await
 }
 
+/// The course of section `section_id`; `None` when there's no such section.
+pub async fn course_section_course_id(pool: &PgPool, section_id: i64) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar("SELECT course_id FROM course_sections WHERE id = $1")
+        .bind(section_id)
+        .fetch_optional(pool)
+        .await
+}
+
 pub async fn course_section_belongs_to_course(
     pool: &PgPool,
     course_id: i64,
