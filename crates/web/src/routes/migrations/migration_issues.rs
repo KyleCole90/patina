@@ -2,6 +2,8 @@
 //! - `GET /api/v1/{courses,accounts,groups,users}/:context_id/content_migrations/:content_migration_id/migration_issues`
 //! - `GET /api/v1/{courses,accounts,groups,users}/:context_id/content_migrations/:content_migration_id/migration_issues/:id`
 //! - `PUT /api/v1/{courses,accounts,groups,users}/:context_id/content_migrations/:content_migration_id/migration_issues/:id`
+//! - `POST .../migration_issues`: the route names a `create` the controller
+//!   lacks, so Rails raises `ActionNotFound` and renders the 404 page
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -19,13 +21,14 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call};
+use crate::routes::chrome::action_not_found_route as nf;
 use crate::routes::ported;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/v1/courses/{course_id}/content_migrations/{content_migration_id}/migration_issues",
-            ported(get(course_index)),
+            ported(get(course_index).post(nf)),
         )
         .route(
             "/api/v1/courses/{course_id}/content_migrations/{content_migration_id}/migration_issues/{id}",
@@ -33,7 +36,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/accounts/{account_id}/content_migrations/{content_migration_id}/migration_issues",
-            ported(get(account_index)),
+            ported(get(account_index).post(nf)),
         )
         .route(
             "/api/v1/accounts/{account_id}/content_migrations/{content_migration_id}/migration_issues/{id}",
@@ -41,7 +44,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/groups/{group_id}/content_migrations/{content_migration_id}/migration_issues",
-            ported(get(group_index)),
+            ported(get(group_index).post(nf)),
         )
         .route(
             "/api/v1/groups/{group_id}/content_migrations/{content_migration_id}/migration_issues/{id}",
@@ -49,7 +52,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/users/{user_id}/content_migrations/{content_migration_id}/migration_issues",
-            ported(get(user_index)),
+            ported(get(user_index).post(nf)),
         )
         .route(
             "/api/v1/users/{user_id}/content_migrations/{content_migration_id}/migration_issues/{id}",

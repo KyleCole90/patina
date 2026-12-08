@@ -50,7 +50,12 @@ pub(super) async fn reorder(
     }
     let folder_id = parse_numeric_id(call.params.get("folder_id").unwrap_or(""))?;
     let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, folder_id).await? else {
-        return Err(Fallback("files#reorder folder not found"));
+        // `@context.folders.active.find` raises RecordNotFound
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx: Some((ctx_type, cid)),
+            tab: Some("files"),
+            ..Default::default()
+        }));
     };
     let mut scope = FilesScope { users: vec![UserId(me)], ..FilesScope::default() };
     let fctx = match ctx_type {

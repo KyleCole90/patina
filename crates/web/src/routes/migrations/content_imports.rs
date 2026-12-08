@@ -1,6 +1,8 @@
 //! `ContentImportsController`:
 //! - `GET /api/v1/courses/:course_id/course_copy/:id` (`copy_course_status`)
 //! - `POST /api/v1/courses/:course_id/course_copy` (`copy_course_content`)
+//! - `GET /courses/:course_id/imports` (`intro`) and `/imports/list`
+//!   (`index`): deprecated, both redirect to the content migrations page
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -53,6 +55,35 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/course_copy/{id}",
             ported(get(copy_course_status)),
         )
+        .route("/courses/{course_id}/imports", ported(get(imports_redirect)))
+        .route("/courses/{course_id}/imports/list", ported(get(imports_redirect)))
+}
+
+/// `intro` and `index`: `require_user`, `require_context`, then
+/// `redirect_to course_content_migrations_url(@context)`.
+async fn imports_redirect(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| async move {
+        let Some(login) = &req.ctx.login else {
+            let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+            return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie);
+        };
+        if login.pseudonym.is_none() {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        // `api_find(Course.active, params[:course_id])`
+        let pool = req.ctx.app.db.default_pool();
+        let id = parse_id(&course_id)?;
+        let course = canvas_db::nav_tabs::course(pool, id).await?.filter(|c| c.workflow_state != "deleted");
+        let Some(course) = course else {
+            let nf = crate::page::error_pages::NotFound::default();
+            return crate::page::error_pages::render_not_found(&req, None, &headers, nf).await;
+        };
+        let to = format!("{}://{}/courses/{}/content_migrations", req.scheme, req.host, course.id);
+        let xhr = crate::page::error_pages::is_xhr(&headers);
+        Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&to)))
+    })
+    .await
 }
 
 async fn copy_course_status(

@@ -984,6 +984,17 @@ async fn unknown_bearer(app: &AppState, headers: &axum::http::HeaderMap) -> Resu
 }
 
 pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Request) -> Response {
+    no_route(app, req, false).await
+}
+
+/// `AbstractController::ActionNotFound`: a route to an action its
+/// controller lacks. The same page as [`routing_not_found_route`], but no
+/// `js_env` runs first (no `SENTRY_BOOT_MESSAGE`).
+pub(crate) async fn action_not_found_route(State(app): State<AppState>, req: Request) -> Response {
+    no_route(app, req, true).await
+}
+
+async fn no_route(app: AppState, req: Request, action_missing: bool) -> Response {
     let xhr = req
         .headers()
         .get("x-requested-with")
@@ -1017,10 +1028,11 @@ pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Re
     // Rails takes the format from a registered path extension
     // (`File.extname`) before the Accept header
     let ext = parts.uri.path().rsplit('/').next().and_then(|seg| seg.rsplit_once('.')).map(|(_, e)| e.to_string());
-    let sentry_boot = match ext.as_deref().map(crate::api::format::mime_symbol) {
-        Some(sym) if !sym.is_empty() => sym == "html",
-        _ => accept.contains("text/html") || accept.contains("*/*"),
-    };
+    let sentry_boot = !action_missing
+        && match ext.as_deref().map(crate::api::format::mime_symbol) {
+            Some(sym) if !sym.is_empty() => sym == "html",
+            _ => accept.contains("text/html") || accept.contains("*/*"),
+        };
     // a `.json` GET goes to Rails from `page::serve`, which must still see
     // the browser's Accept to take the format from the path
     let keep_accept = parts.method == axum::http::Method::GET && ext.as_deref() == Some("json");

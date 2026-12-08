@@ -1,5 +1,6 @@
-//! `services_api#rce_config` (`GET /api/v1/services/rce_config`) and the
-//! logged-out refusal of `services_api#start_kaltura_session`.
+//! `services_api#rce_config` (`GET /api/v1/services/rce_config`) and
+//! `services_api#start_kaltura_session` without a Kaltura plugin (API and
+//! `/dashboard/comment_session`).
 //!
 //! `rce_config` is a projection of the page `js_env` for `@context` (none, or
 //! a course from `course_id`). A Kaltura session needs the Kaltura client,
@@ -45,6 +46,25 @@ pub(super) async fn start_kaltura_session(State(app): State<AppState>, req: Requ
             message: "undefined method '[]' for nil",
         };
         crate::rescue::api_error(&call, &facts, &act, &raised).await
+    })
+    .await
+}
+
+/// `POST /dashboard/comment_session`: the same action on a page route, so
+/// `require_user` sends a visitor to the login page and the `NoMethodError`
+/// renders the 500 page (JSON for an XHR).
+pub(super) async fn comment_session(State(app): State<AppState>, req: Request) -> Response {
+    crate::api::serve(app, req, |call| async move {
+        // `require_user`
+        if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        let pool = call.ctx.app.db.default_pool();
+        if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+            return Err(Fallback("kaltura startSession"));
+        }
+        // `CanvasKaltura::ClientV3.config` is nil without the plugin
+        Err(Fallback::raised("NoMethodError", "undefined method '[]' for nil".into()))
     })
     .await
 }

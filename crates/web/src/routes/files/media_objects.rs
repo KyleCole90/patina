@@ -973,14 +973,14 @@ async fn redirect_action(
         let att_id = parse_numeric_id(raw_att)?;
         if let Err(res) = check_attachment_media_perm(&call, att_id, "download").await? {
             if !json_req {
-                return Err(Fallback("media_object_redirect unauthorized HTML"));
+                return Err(media_unauthorized());
             }
             return Ok(res);
         }
     } else if let Some(ref mid) = media_object_id {
         if mdb::find_media_object_by_media_id(pool, mid).await?.is_none() {
             if !json_req {
-                return Err(Fallback("media_object_redirect unauthorized HTML"));
+                return Err(media_unauthorized());
             }
             return Ok(unauthorized(&call));
         }
@@ -1040,7 +1040,7 @@ async fn thumbnail_action(
         });
         if !valid {
             if !json_req {
-                return Err(Fallback("media_object_thumbnail unauthorized HTML"));
+                return Err(media_unauthorized());
             }
             return Ok(unauthorized(&call));
         }
@@ -1156,4 +1156,16 @@ async fn immersive_view_action(
     }
     // When enabled and rolling is true, `media_attachment_api_json` invokes Kaltura; fall back.
     Err(Fallback("immersive_view Kaltura media_attachment_api_json"))
+}
+
+/// `render_unauthorized_action` as HTML from a media controller's
+/// `before_action`: no `@context` and no active tab, so the 401 page in the
+/// plain layout (the login page with nobody logged in).
+pub(super) fn media_unauthorized() -> Fallback {
+    Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+        no_context: true,
+        js_env_from_view: true,
+        page_no_cache: true,
+        ..Default::default()
+    })
 }

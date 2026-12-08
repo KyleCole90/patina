@@ -668,6 +668,13 @@ pub struct ErrorAt {
     /// `@context` is nil (an action whose `get_context` found no context
     /// param): the 401 page has no context, rather than the viewer's.
     pub no_context: bool,
+    /// `files#show` sets `X-Robots-Tag: noindex, nofollow` before anything
+    /// can raise.
+    pub robots_noindex: bool,
+    /// `show_student_view_button?` for an action `STUDENT_VIEW_PAGES` lists
+    /// with no tab (`files#show`): a course page shows it to anyone who may
+    /// `use_student_view`.
+    pub student_view: bool,
     /// The controller's `add_crumb` under the context's crumb, which an
     /// explicit `404_message` render keeps ([`Fallback::not_found_message_at`]).
     pub crumb: Option<ErrorCrumb>,
@@ -812,7 +819,9 @@ async fn context_layout(
         None => None,
         Some(("Course", id)) => {
             let c = CourseShell::load_any_root(req, shell, id, &[]).await?;
-            Some(Box::new(move |p| c.page(p)))
+            let student_view_button =
+                (at.student_view && c.can("use_student_view")).then(|| format!("/courses/{id}/student_view/1"));
+            Some(Box::new(move |p| c.page(crate::page::Page { student_view_button, ..p })))
         }
         Some(("Group", id)) => {
             let g = GroupShell::load_any_root(req, shell, id, &[]).await?;
@@ -824,6 +833,22 @@ async fn context_layout(
         }
         // an XHR's error is JSON: no layout to build
         Some(_) if is_xhr(headers) => None,
+        // the viewer as `@context` (`get_context` on `/files/:id`), which
+        // `js_env` names as `current_context`
+        Some(("User", id)) if id == shell.user.id && !shell.anonymous => {
+            let current = serde_json::json!({
+                "id": id.to_string(),
+                "name": shell.user.name,
+                "type": "User",
+                "url": format!("{}/about/{id}", shell.base_url),
+            });
+            Some(Box::new(move |p| crate::page::Page {
+                user_current_context: Some(current),
+                context_asset: Some(format!("user_{id}")),
+                context_in_env: true,
+                ..p
+            }))
+        }
         Some(_) => return Err(Fallback("error page outside a known context")),
     })
 }
@@ -912,14 +937,19 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         }
     }
     crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
-        if not_found {
-            return render_not_found_at(&req, &headers, at).await;
+        let mut res = if not_found {
+            render_not_found_at(&req, &headers, at).await?
+        } else {
+            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
+            if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+                return Err(Fallback("unauthorized page format"));
+            }
+            render_unauthorized(req, &headers, at).await?
+        };
+        if at.robots_noindex {
+            res.headers_mut().insert("x-robots-tag", axum::http::HeaderValue::from_static("noindex, nofollow"));
         }
-        let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
-        if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
-            return Err(Fallback("unauthorized page format"));
-        }
-        render_unauthorized(req, &headers, at).await
+        Ok(res)
     })
     .await
 }

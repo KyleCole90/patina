@@ -295,7 +295,7 @@ async fn show_action(
         Ok(v) => v,
         Err(res) => {
             if !json_req {
-                return Err(Fallback("media_tracks show unauthorized HTML"));
+                return Err(super::media_objects::media_unauthorized());
             }
             return Ok(res);
         }
@@ -315,7 +315,8 @@ async fn show_action(
                 json!({ "errors": [{ "message": "The specified resource does not exist." }] }),
             )));
         }
-        return Err(Fallback("media_tracks show not found HTML"));
+        // `@media_object.media_tracks.find(params[:id])` raises RecordNotFound
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     };
     if looks_like_ttml(&track.content) {
         return Err(Fallback("media_tracks show invalid TTML"));

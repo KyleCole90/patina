@@ -169,12 +169,13 @@ async fn show_thumbnail_action(
     origin: Option<HeaderValue>,
 ) -> Result<Response, Fallback> {
     // `Thumbnail.find_by(id: params[:id])`; a missing one is the 404 page, in Rails
+    let not_found = || Fallback::not_found_at(crate::page::error_pages::ErrorAt { tab: Some("files"), ..Default::default() });
     let Some(tid) = crate::api::find::find_id(&raw_id)? else {
-        return Err(Fallback("files#show_thumbnail not found HTML"));
+        return Err(not_found());
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(thumb) = fdb::find_thumbnail_by_id(pool, tid).await? else {
-        return Err(Fallback("files#show_thumbnail not found HTML"));
+        return Err(not_found());
     };
     let Some(parent_id) = thumb.parent_id else {
         return Err(Fallback("files#show_thumbnail orphan"));
@@ -234,7 +235,14 @@ pub(super) async fn context_inline_view(
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(att) = fdb::attachment_or_replacement(pool, ctx_type, cid, fid).await? else {
-        return Err(Fallback("files#inline_view not found"));
+        // `attachment_or_replacement` raises RecordNotFound in the context
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx: Some((ctx_type, cid)),
+            tab: Some("files"),
+            robots_noindex: true,
+            student_view: true,
+            ..Default::default()
+        }));
     };
     if att.file_state.as_deref() == Some("deleted") {
         return Err(Fallback("files#inline_view deleted"));
@@ -305,7 +313,11 @@ pub(super) async fn web_folder_show_html_redirect(
     let fid = parse_numeric_id(&raw_fid)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(folder) = fdb::active_folder_in_context(pool, ctx_type, cid, fid).await? else {
-        return Err(Fallback("folders#show not found HTML"));
+        // `@context.folders.find` raises RecordNotFound (no active tab)
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx: Some((ctx_type, cid)),
+            ..Default::default()
+        }));
     };
     let viewer = call.ctx.login.as_ref().and_then(|l| match l.source {
         crate::Source::Session => Some(l.user.id),

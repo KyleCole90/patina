@@ -43,7 +43,13 @@ async fn show_json(call: Call, raw_uid: String, raw_id: String) -> Result<Respon
     }
     let pool = call.ctx.app.db.default_pool();
     let Some(att) = fdb::attachment_or_replacement(pool, "User", uid, id).await? else {
-        return Err(Fallback("files#show JSON file not found"));
+        // RecordNotFound outside the API renders the HTML 404 page
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx: Some(("User", uid)),
+            tab: Some("files"),
+            robots_noindex: true,
+            ..Default::default()
+        }));
     };
     if att.file_state.as_deref() == Some("deleted") {
         return Err(Fallback("files#show JSON deleted file"));

@@ -62,13 +62,13 @@ async fn action(
     let att = fdb::attachment_by_id(pool, id).await?;
     let Some(att) = att else {
         // `render_unauthorized_action unless @attachment&.media_entry_id`
-        return Err(Fallback("media player unauthorized"));
+        return Err(super::media_objects::media_unauthorized());
     };
     if att.file_state.as_deref() == Some("deleted") || att.workflow_state.as_deref() == Some("deleted") {
         return Err(Fallback("media player deleted attachment"));
     }
     let Some(media_id) = att.media_entry_id.clone() else {
-        return Err(Fallback("media player unauthorized"));
+        return Err(super::media_objects::media_unauthorized());
     };
     let has_media_object = canvas_db::media_services_rows::media_object_exists(pool, &media_id).await?;
     // the iframe renders the player page without a media object; `show` uses `MediaObject.new`

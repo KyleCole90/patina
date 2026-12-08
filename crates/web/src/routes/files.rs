@@ -185,7 +185,10 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/media_attachments/{attachment_id}/asr",
             ported(post(media_tracks::create_asr_by_attachment)),
         )
-        .route("/api/v1/canvadoc_session", ported(axum::routing::post(canvadoc_session::create)))
+        .route(
+            "/api/v1/canvadoc_session",
+            ported(get(canvadoc_session::show).post(canvadoc_session::create)),
+        )
         // ---- Folders ----
         .route(
             "/api/v1/courses/{course_id}/folders/by_path",
@@ -437,6 +440,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/services/kaltura_session",
             ported(post(services_api::start_kaltura_session)),
         )
+        .route("/dashboard/comment_session", ported(post(services_api::comment_session)))
         .route("/files_api", ported(post(files_api_upload)))
         .route("/files/pending", ported(post(files_create_pending)))
         .route("/files", ported(get(user_files_html::user_files_html)))
@@ -4086,7 +4090,8 @@ async fn course_files_html(
     req: Request,
 ) -> Response {
     let cookie = cookie_of(&req);
-    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie, headers)).await
 }
 
 /// The raw `Cookie` header, for the logged-out login redirect.
@@ -4100,13 +4105,15 @@ async fn course_files_html_path(
     req: Request,
 ) -> Response {
     let cookie = cookie_of(&req);
-    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie, headers)).await
 }
 
 async fn course_files_html_inner(
     mut req: crate::page::Req,
     raw_cid: String,
     cookie: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::login_redirect;
     use crate::page::env_helpers::{course_inherited_bool, insert_tutorial_js_env};
@@ -4141,8 +4148,18 @@ async fn course_files_html_inner(
     if !can_files && shell.anonymous {
         return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
     }
+    if !can_files {
+        // `authorized_action` -> `render_unauthorized_action`
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts {
+            active_tab: Some("files"),
+            js_env_from_view: true,
+            ..Default::default()
+        };
+        return crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
+    }
     if !authorized {
-        return Err(Fallback("files#react_files not authorized or tab disabled"));
+        // `tab_enabled?` -> `render_tab_disabled`
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, cid);
     }
 
     let files_a11y = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite");
@@ -5052,12 +5069,12 @@ pub(super) fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Op
 use crate::page::error_pages::ErrorAt as UnauthorizedPage;
 
 fn unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false, crumb: None })
+    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, ..Default::default() })
 }
 
 /// [`unauthorized_page_marker`] for `folders#show` (no active tab).
 fn folder_unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, page_no_cache: false, no_context: false, crumb: None })
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, ..Default::default() })
 }
 
 /// [`unauthorized_page_marker`] for an action outside `files` that refuses
@@ -5070,12 +5087,12 @@ pub(crate) fn unauthorized_page_marker_tab(
     tab: Option<&'static str>,
     login_no_store: bool,
 ) -> Response {
-    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, page_no_cache: false, no_context: false, crumb: None })
+    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, ..Default::default() })
 }
 
 /// [`unauthorized_page_marker_tab`] whose page is cached as `no-cache`.
 pub(crate) fn unauthorized_page_marker_no_cache(ctx: Option<(&'static str, i64)>) -> Response {
-    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true, no_context: false, crumb: None })
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true, ..Default::default() })
 }
 
 fn marker(page: UnauthorizedPage) -> Response {
@@ -5401,7 +5418,16 @@ async fn file_download_action(
                     .await?
                 {
                     Some(a) => a,
-                    None => return Err(Fallback("download file not found HTML")),
+                    // `attachment_or_replacement` raises RecordNotFound in the context
+                    None => {
+                        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                            ctx: ctx_spec_parsed,
+                            tab: Some("files"),
+                            robots_noindex: true,
+                            student_view: true,
+                            ..Default::default()
+                        }));
+                    }
                 }
             }
         }
@@ -5409,7 +5435,15 @@ async fn file_download_action(
             let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
             match fdb::attachment_by_id(pool, id).await? {
                 Some(a) => a,
-                None => return Err(Fallback("download file not found HTML")),
+                // `Attachment.find` raises RecordNotFound, the viewer as `@context`
+                None => {
+                    return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+                        ctx: viewer_id(&call).map(|me| ("User", me)),
+                        tab: Some("files"),
+                        robots_noindex: true,
+                        ..Default::default()
+                    }));
+                }
             }
         }
     };

@@ -1,15 +1,14 @@
 //! `GET /courses/:course_id/files/:id` as HTML (`files#show` -> `render_attachment`,
 //! `files/show.html.erb`) for course files the viewer can read and download.
 //!
-//! Inline content (an iframe on the safe files domain), media, Canvadocs and
-//! Google Docs previews, locked files, module item views and `study_assist`
+//! Media, Canvadocs, files locked by module prerequisites and `study_assist`
 //! go to Rails.
 
 use axum::extract::{Path, Request, State};
 use axum::http::HeaderValue;
 use axum::response::Response;
 use canvas_db::files_store as fdb;
-use canvas_policy::files_facts::FilesScope;
+use canvas_policy::files_facts::{AttachmentLock, FilesScope};
 use canvas_policy::ids::AccountId;
 
 use super::{FilePerm, check_attachment_access, google_docs_previewable, parse_numeric_id, viewer_id};
@@ -63,6 +62,14 @@ struct View {
     iframe: Option<String>,
     /// A Google Docs previewable file in a module: viewing it is a module read.
     module_read: bool,
+    /// `locked_for?`: the view explains the lock, with a 403.
+    lock: Option<Locked>,
+}
+
+enum Locked {
+    /// `@attachment.folder.locked?`: the folder's name.
+    Folder(String),
+    Item(AttachmentLock),
 }
 
 async fn show_page(req: Req, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
@@ -246,12 +253,32 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
     if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "read", domain_root, now).await? {
         return Err(Fallback("files#show HTML unauthorized"));
     }
-    // `locked_for?` renders the lock explanation with a 403
-    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "download", domain_root, now).await? {
-        return Err(Fallback("files#show HTML locked"));
+    // `locked_for?(@current_user, check_policies: true)`
+    let me = viewer.map(canvas_policy::ids::UserId);
+    let lock = perm
+        .ask(|p| p.facts.files.attachments.get(&att.id).and_then(|pa| p.attachment_locked_for(pa, me, true)))
+        .await?;
+    if matches!(lock, Some(AttachmentLock::ContextModule { complex: true, .. })) {
+        return Err(Fallback("files#show HTML locked by module prerequisites"));
     }
-    if owner == Owner::User && !inline_content {
-        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read }));
+    // `@attachment.folder.locked?` picks the view's message
+    let folder_locked = match att.folder_id {
+        Some(fid) if lock.is_some() => perm
+            .ask(|p| p.facts.files.folders.get(&fid).is_some_and(|f| p.folder_locked(f)))
+            .await?
+            .then_some(fid),
+        _ => None,
+    };
+    let lock = match (lock, folder_locked) {
+        (None, _) => None,
+        (Some(_), Some(fid)) => {
+            let name = fdb::folder_by_id(pool, fid).await?.and_then(|f| f.name).unwrap_or_default();
+            Some(Locked::Folder(name))
+        }
+        (Some(l), None) => Some(Locked::Item(l)),
+    };
+    if owner == Owner::User && (!inline_content || lock.is_some()) {
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read, lock }));
     }
     let course = if owner == Owner::User { None } else { Some(canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
         .await
@@ -261,6 +288,10 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
         if perm.env.feature_enabled(course, "study_assist").await.map_err(crate::api::raised::db_err)? {
             return Err(Fallback("files#show HTML study_assist"));
         }
+    }
+    if lock.is_some() {
+        // `render :show, status: :forbidden`, before the files domain redirect
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read, lock }));
     }
     if inline_content {
         let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
@@ -291,7 +322,7 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
                     },
                 )
                 .await?;
-                return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: Some(src), module_read }));
+                return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: Some(src), module_read, lock: None }));
             }
         };
         let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -315,7 +346,7 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
         }
         return Ok(Loaded::Redirect(url));
     }
-    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read }))
+    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read, lock: None }))
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
@@ -383,7 +414,31 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
         ),
         Owner::User => String::new(),
     };
-    let content = format!(
+    let mut js_bundles = vec!["module_sequence_footer"];
+    let content = if let Some(lock) = &v.lock {
+        let msg = match lock {
+            Locked::Folder(folder) => h(&format!("The folder \"{folder},\" which includes this file, has been locked.")),
+            Locked::Item(l) => {
+                let now = req.ctx.clock.now_naive();
+                let (info, module) = lock_info(att.id, l, now);
+                let course = (v.owner == Owner::Course).then_some(v.cid);
+                let module = module.filter(|_| info.unlock_at.is_none());
+                if module.as_ref().is_some_and(|m| m != "unpublished") && course.is_some() {
+                    // `lock_explanation` adds `js_bundle :prerequisites_lookup`
+                    js_bundles.push("prerequisites_lookup");
+                }
+                let zone = shell.zone()?;
+                let text = canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
+                    canvas_serializers::locked_for::lock_explanation(&info, "file", course, &shell.base_url, now)
+                })
+                .map_err(|e| Fallback(e.0))?;
+                // only the module explanation is html_safe
+                if module.is_some() { text } else { h(&text) }
+            }
+        };
+        format!("<div style=\"margin: 10px 50px;\">\n{msg}\n</div>\n{footer}")
+    } else {
+        let content = format!(
         "<h2>{n}</h2>
 <div>
   <span style=\"font-size: 1.2em;\">
@@ -394,18 +449,19 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
 {footer}",
         n = h(&name),
     );
-    let mut js_bundles = vec!["module_sequence_footer"];
-    js_bundles.extend(bundle);
+        js_bundles.extend(bundle);
+        content
+    };
     let mut crumbs = vec![
         Crumb::link(crate::i18n::t(l, "crumbs.files", "Files", &[]), format!("/{prefix}/{}/files", v.cid)),
         Crumb::link(name.clone(), base.clone()),
     ];
     let page = match ctx {
         Some(ctx) => {
-            let title = crate::i18n::join_title(l, &[&name, ctx.course.name.as_deref().unwrap_or("")]);
-            let student_view_button = (ctx.can("use_student_view")
-                && !ctx.tab_hidden(crate::page::nav::TAB_FILES))
-            .then(|| format!("/courses/{}/student_view/1", v.cid));
+            // `provide :page_title do ... end` keeps the block's indent and newline
+            let title = format!("  {}\n", crate::i18n::join_title(l, &[&name, ctx.course.name.as_deref().unwrap_or("")]));
+            // `STUDENT_VIEW_PAGES["files#show"]` is nil: no tab check
+            let student_view_button = ctx.can("use_student_view").then(|| format!("/courses/{}/student_view/1", v.cid));
             ctx.page(Page {
                 title: Some(title),
                 js_bundles,
@@ -433,7 +489,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
                 }),
             );
             Page {
-                title: Some(crate::i18n::join_title(l, &[&name, shell.user.name.as_deref().unwrap_or("")])),
+                title: Some(format!("  {}\n", crate::i18n::join_title(l, &[&name, shell.user.name.as_deref().unwrap_or("")]))),
                 js_bundles,
                 crumbs,
                 active_tab: Some("files".into()),
@@ -448,8 +504,46 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
         }
     };
     let mut res = page::render(req, &shell, page).await?;
+    if v.lock.is_some() {
+        *res.status_mut() = axum::http::StatusCode::FORBIDDEN;
+    }
     res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
     Ok(res)
+}
+
+/// The hash `Attachment#locked_for?` returns, and the locking module's
+/// `workflow_state` when a module locks it.
+fn lock_info(att_id: i64, l: &AttachmentLock, now: chrono::NaiveDateTime) -> (canvas_serializers::locked_for::LockInfo, Option<String>) {
+    use canvas_serializers::locked_for::{ContextModuleLock, LockInfo};
+    let mut info = LockInfo {
+        asset_string: format!("attachment_{att_id}"),
+        unlock_at: None,
+        lock_at: None,
+        can_view: None,
+        context_module: None,
+        manually_locked: None,
+        missing_permission: None,
+    };
+    let mut module = None;
+    match l {
+        AttachmentLock::ManuallyLocked => info.manually_locked = Some(true),
+        AttachmentLock::UnlockAt(t) => info.unlock_at = Some(*t),
+        AttachmentLock::LockAt(t) => info.lock_at = Some(*t),
+        AttachmentLock::ContextModule { id, name, context_type, context_id, workflow_state, unlock_at, .. } => {
+            info.context_module = Some(ContextModuleLock {
+                id: *id,
+                name: name.clone(),
+                context_type: (*context_type).to_string(),
+                context_id: *context_id,
+                workflow_state: workflow_state.clone(),
+                unlock_at: *unlock_at,
+            });
+            // `locked[:unlock_at] = ...` when the module unlocks later
+            info.unlock_at = unlock_at.filter(|t| *t > now);
+            module = Some(workflow_state.clone());
+        }
+    }
+    (info, module)
 }
 
 /// `CGI.escape` for a query value.
@@ -479,9 +573,15 @@ pub(super) async fn bare_file_show_html(
         }
     }
     let id = parse_numeric_id(&raw_id)?;
-    let att = fdb::attachment_by_id(req.ctx.app.db.default_pool(), id)
-        .await?
-        .ok_or(Fallback("files#show bare HTML not found"))?;
+    // `Attachment.find` raises RecordNotFound, the viewer as `@context`
+    let Some(att) = fdb::attachment_by_id(req.ctx.app.db.default_pool(), id).await? else {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            ctx: req.ctx.login.as_ref().map(|l| ("User", l.user.id)),
+            tab: Some("files"),
+            robots_noindex: true,
+            ..Default::default()
+        }));
+    };
     if att.file_state.as_deref() == Some("deleted") {
         return Err(Fallback("files#show bare HTML deleted file"));
     }
