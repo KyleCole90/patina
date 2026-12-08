@@ -1,0 +1,183 @@
+[
+{
+"name": "openid ok",
+"path": "/api/lti/security/openid-configuration?registration_token={jwt}",
+"accept": "application/json"
+},
+{
+"name": "openid missing token",
+"path": "/api/lti/security/openid-configuration",
+"accept": "application/json"
+},
+{
+"name": "openid expired",
+"path": "/api/lti/security/openid-configuration?registration_token={jwt_expired}",
+"accept": "application/json"
+},
+{
+"name": "openid unknown account",
+"path": "/api/lti/security/openid-configuration?registration_token={jwt_missing}",
+"accept": "application/json"
+},
+{
+"name": "openid string id",
+"path": "/api/lti/security/openid-configuration?registration_token={jwt_strid}",
+"accept": "application/json"
+},
+{
+"name": "openid garbage",
+"path": "/api/lti/security/openid-configuration?registration_token=abc",
+"accept": "application/json"
+},
+{
+"name": "terms_of_use",
+"path": "/terms_of_use"
+},
+{
+"name": "terms_of_use xhr",
+"path": "/terms_of_use",
+"headers": {
+"X-Requested-With": "XMLHttpRequest"
+}
+},
+{
+"name": "privacy_policy",
+"path": "/privacy_policy",
+"who": "admin_pid"
+},
+{
+"name": "equation plain",
+"path": "/equation_images/x%5E2%20%2B1"
+},
+{
+"name": "equation escaped",
+"path": "/equation_images/a%2520b?scale=2"
+},
+{
+"name": "equation format",
+"path": "/equation_images/a.png"
+},
+{
+"name": "equation unicode",
+"path": "/equation_images/%E2%88%91x"
+},
+{
+"name": "equation slash",
+"path": "/equation_images/a/b+c"
+},
+{
+"name": "nf assoc new",
+"path": "/courses/{course}/rubric_associations/new",
+"who": "tpid"
+},
+{
+"name": "nf assoc index",
+"path": "/courses/{course}/rubric_associations",
+"who": "tpid"
+},
+{
+"name": "nf assoc show logged out",
+"path": "/courses/{course}/rubric_associations/5"
+},
+{
+"name": "nf assoc edit",
+"path": "/accounts/{root}/rubric_associations/5/edit",
+"who": "admin_pid"
+},
+{
+"name": "nf assessments index",
+"path": "/users/{teacher}/rubric_associations/5/assessments",
+"who": "tpid"
+},
+{
+"name": "nf assignment rubric new",
+"path": "/courses/{course}/assignments/5/rubric/new",
+"who": "tpid"
+},
+{
+"name": "nf rubrics edit",
+"path": "/rubrics/5/edit",
+"who": "tpid"
+},
+{
+"name": "nf course rubrics edit",
+"path": "/courses/{course}/rubrics/5/edit",
+"who": "tpid"
+},
+{
+"name": "nf json",
+"path": "/courses/{course}/rubric_associations/5",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "user rubrics other user",
+"path": "/users/{student}/rubrics",
+"who": "tpid"
+},
+{
+"name": "user outcomes other user",
+"path": "/users/{student}/outcomes",
+"who": "tpid"
+},
+{
+"name": "undelete unauthorized",
+"method": "POST",
+"path": "/courses/{course}/undelete/group_category_{gc}",
+"who": "spid",
+"form": "authenticity_token=x"
+},
+{
+"name": "undelete missing item",
+"method": "POST",
+"path": "/courses/{course}/undelete/assignment_group_999999",
+"who": "tpid"
+},
+{
+"name": "undelete missing course",
+"method": "POST",
+"path": "/courses/999999/undelete/assignment_group_1",
+"who": "tpid"
+},
+{
+"name": "undelete no underscore",
+"method": "POST",
+"path": "/courses/{course}/undelete/abc",
+"who": "tpid"
+},
+{
+"name": "undelete ag",
+"method": "POST",
+"path": "/courses/{course}/undelete/assignment_group_{ag}",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "usage missing course",
+"path": "/courses/999999/users/{student}/usage",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "group usage missing",
+"path": "/groups/999999/users/{student}/usage",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "dev keys teacher",
+"path": "/accounts/{root}/developer_keys",
+"who": "tpid"
+},
+{
+"name": "dev keys subadmin",
+"path": "/accounts/{sub}/developer_keys",
+"who": "subadmin_pid"
+},
+{
+"name": "discovery admin unset",
+"path": "/api/v1/discovery_pages",
+"who": "admin_pid",
+"accept": "application/json"
+}
+]

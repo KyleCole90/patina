@@ -1,0 +1,634 @@
+[
+{
+"name": "bk index",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk index slash",
+"path": "/api/v1/users/self/bookmarks/",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk index page2",
+"path": "/api/v1/users/self/bookmarks?per_page=2&page=2",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk index bad page",
+"path": "/api/v1/users/self/bookmarks?page=0",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk index logged out",
+"path": "/api/v1/users/self/bookmarks",
+"accept": "application/json"
+},
+{
+"name": "bk show",
+"path": "/api/v1/users/self/bookmarks/{bk2}",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk show other user's",
+"path": "/api/v1/users/self/bookmarks/{bko}",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk show garbage",
+"path": "/api/v1/users/self/bookmarks/abc",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk show missing",
+"path": "/api/v1/users/self/bookmarks/99999999",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk create",
+"method": "POST",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"name": "four",
+"url": "/four",
+"data": {
+"k": [
+1,
+"x",
+{
+"z": null
+}
+],
+"h": "a&b"
+}
+}
+},
+{
+"name": "bk create pos 1",
+"method": "POST",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"name": "five",
+"url": "/five",
+"position": 1
+}
+},
+{
+"name": "bk create form pos",
+"method": "POST",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json",
+"form": "name=six&url=%2Fsix&position=3&data[q]=1"
+},
+{
+"name": "bk create data false",
+"method": "POST",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"name": "seven",
+"url": "/seven",
+"data": false,
+"position": null
+}
+},
+{
+"name": "bk create num name",
+"method": "POST",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"name": 5,
+"url": "/n",
+"data": "str"
+}
+},
+{
+"name": "bk update move down",
+"method": "PUT",
+"path": "/api/v1/users/self/bookmarks/{bk1}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"position": 4
+}
+},
+{
+"name": "bk update move up",
+"method": "PUT",
+"path": "/api/v1/users/self/bookmarks/{bk3}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"name": "three!",
+"position": "2"
+}
+},
+{
+"name": "bk update data",
+"method": "PUT",
+"path": "/api/v1/users/self/bookmarks/{bk2}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"data": [
+"x"
+],
+"url": "/2"
+}
+},
+{
+"name": "bk update same pos",
+"method": "PUT",
+"path": "/api/v1/users/self/bookmarks/{bk2}",
+"who": "tpid",
+"accept": "application/json",
+"form": "position=abc"
+},
+{
+"name": "bk update other's",
+"method": "PUT",
+"path": "/api/v1/users/self/bookmarks/{bko}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"name": "hijack"
+}
+},
+{
+"name": "bk destroy",
+"method": "DELETE",
+"path": "/api/v1/users/self/bookmarks/{bk3}",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk destroy missing",
+"method": "DELETE",
+"path": "/api/v1/users/self/bookmarks/{bk3}",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk index after",
+"path": "/api/v1/users/self/bookmarks",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "bk index student",
+"path": "/api/v1/users/self/bookmarks",
+"who": "spid",
+"accept": "application/json"
+},
+{
+"name": "imp show",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports/{imp}",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "imp show student",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports/{imp}",
+"who": "spid",
+"accept": "application/json"
+},
+{
+"name": "imp show logged out",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports/{imp}",
+"accept": "application/json"
+},
+{
+"name": "imp show logged out html",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports/{imp}"
+},
+{
+"name": "imp show missing",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports/99999999",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "imp show missing html",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports/99999999",
+"who": "tpid"
+},
+{
+"name": "imp index nf",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "imp create no file",
+"method": "POST",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports",
+"who": "tpid",
+"accept": "application/json",
+"body": {}
+},
+{
+"name": "imp create bare",
+"method": "POST",
+"path": "/courses/{course}/assignments/{bare}/rubric/assessments/imports",
+"who": "tpid",
+"accept": "application/json",
+"raw": {
+"type": "multipart/form-data; boundary=XBOUNDARY",
+"data": "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"up.csv\"\r\nContent-Type: text/csv\r\n\r\nStudent Name,Student ID\r\n\r\n--XBOUNDARY--\r\n"
+}
+},
+{
+"name": "imp create anon",
+"method": "POST",
+"path": "/courses/{course}/assignments/{anon}/rubric/assessments/imports",
+"who": "tpid",
+"accept": "application/json",
+"raw": {
+"type": "multipart/form-data; boundary=XBOUNDARY",
+"data": "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"up.csv\"\r\nContent-Type: text/csv\r\n\r\nStudent Name,Student ID\r\n\r\n--XBOUNDARY--\r\n"
+}
+},
+{
+"name": "imp create student",
+"method": "POST",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports",
+"who": "spid",
+"accept": "application/json",
+"raw": {
+"type": "multipart/form-data; boundary=XBOUNDARY",
+"data": "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"up.csv\"\r\nContent-Type: text/csv\r\n\r\nStudent Name,Student ID\r\n\r\n--XBOUNDARY--\r\n"
+}
+},
+{
+"name": "imp create missing asg",
+"method": "POST",
+"path": "/courses/{course}/assignments/99999999/rubric/assessments/imports",
+"who": "tpid",
+"accept": "application/json",
+"raw": {
+"type": "multipart/form-data; boundary=XBOUNDARY",
+"data": "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"up.csv\"\r\nContent-Type: text/csv\r\n\r\nStudent Name,Student ID\r\n\r\n--XBOUNDARY--\r\n"
+}
+},
+{
+"name": "imp create",
+"method": "POST",
+"path": "/courses/{course}/assignments/{asg}/rubric/assessments/imports",
+"who": "tpid",
+"accept": "application/json",
+"raw": {
+"type": "multipart/form-data; boundary=XBOUNDARY",
+"data": "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"up.csv\"\r\nContent-Type: text/csv\r\n\r\nStudent Name,Student ID\r\n\r\n--XBOUNDARY--\r\n"
+}
+},
+{
+"name": "poll create blank",
+"method": "POST",
+"path": "/api/v1/polls",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"polls": [
+{
+"question": "  ",
+"description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+]
+}
+},
+{
+"name": "poll create long",
+"method": "POST",
+"path": "/api/v1/polls",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"polls": [
+{
+"question": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+]
+}
+},
+{
+"name": "poll update blank",
+"method": "PUT",
+"path": "/api/v1/polls/{poll}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"polls": [
+{
+"question": ""
+}
+]
+}
+},
+{
+"name": "choice create blank",
+"method": "POST",
+"path": "/api/v1/polls/{poll}/poll_choices",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"poll_choices": [
+{
+"text": ""
+}
+]
+}
+},
+{
+"name": "choice update long",
+"method": "PUT",
+"path": "/api/v1/polls/{poll}/poll_choices/{choice}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"poll_choices": [
+{
+"text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+]
+}
+},
+{
+"name": "psess update no course",
+"method": "PUT",
+"path": "/api/v1/polls/{poll}/poll_sessions/{psess}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"poll_sessions": [
+{
+"course_id": ""
+}
+]
+}
+},
+{
+"name": "psess update null course",
+"method": "PUT",
+"path": "/api/v1/polls/{poll}/poll_sessions/{psess}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"poll_sessions": [
+{
+"course_id": null
+}
+]
+}
+},
+{
+"name": "psess update missing course",
+"method": "PUT",
+"path": "/api/v1/polls/{poll}/poll_sessions/{psess}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"poll_sessions": [
+{
+"course_id": "99999999"
+}
+]
+}
+},
+{
+"name": "psess update other section",
+"method": "PUT",
+"path": "/api/v1/polls/{poll}/poll_sessions/{psess}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"poll_sessions": [
+{
+"course_section_id": "{osec}"
+}
+]
+}
+},
+{
+"name": "psub duplicate",
+"method": "POST",
+"path": "/api/v1/polls/{poll}/poll_sessions/{psess}/poll_submissions",
+"who": "spid",
+"accept": "application/json",
+"body": {
+"poll_submissions": [
+{
+"poll_choice_id": "{choice}"
+}
+]
+}
+},
+{
+"name": "ada logged out",
+"path": "/ada_chat_popup"
+},
+{
+"name": "ada teacher",
+"path": "/ada_chat_popup",
+"who": "tpid"
+},
+{
+"name": "study_assist student",
+"method": "POST",
+"path": "/api/v1/courses/{course}/study_assist",
+"who": "spid",
+"accept": "application/json",
+"body": {
+"prompt": "x"
+}
+},
+{
+"name": "study_assist missing course",
+"method": "POST",
+"path": "/api/v1/courses/99999999/study_assist",
+"who": "spid",
+"accept": "application/json",
+"body": {}
+},
+{
+"name": "study_assist logged out",
+"method": "POST",
+"path": "/api/v1/courses/{course}/study_assist",
+"accept": "application/json",
+"body": {}
+},
+{
+"name": "career enabled",
+"path": "/api/v1/career/enabled",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "career enabled logged out",
+"path": "/api/v1/career/enabled",
+"accept": "application/json"
+},
+{
+"name": "career ux create",
+"method": "POST",
+"path": "/api/v1/career/user_experiences",
+"who": "tpid",
+"accept": "application/json",
+"body": {}
+},
+{
+"name": "career ux destroy",
+"method": "DELETE",
+"path": "/api/v1/career/user_experiences",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "group usage teacher",
+"path": "/groups/{grp}/users/{student}/usage",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "group usage teacher page",
+"path": "/groups/{grp}/users/{student}/usage?per_page=1&page=2",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "group usage nonmember",
+"path": "/groups/{grp}/users/{teacher}/usage",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "group usage garbage user",
+"path": "/groups/{grp}/users/abc/usage",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "group usage student",
+"path": "/groups/{grp}/users/{student}/usage",
+"who": "spid",
+"accept": "application/json"
+},
+{
+"name": "group usage xhr",
+"path": "/groups/{grp}/users/{student}/usage",
+"who": "tpid",
+"accept": "application/json",
+"headers": {
+"X-Requested-With": "XMLHttpRequest"
+}
+},
+{
+"name": "conv update no param",
+"method": "PUT",
+"path": "/api/v1/conversations/{conv}",
+"who": "tpid",
+"accept": "application/json",
+"body": {}
+},
+{
+"name": "conv update blank param",
+"method": "PUT",
+"path": "/api/v1/conversations/{conv}",
+"who": "tpid",
+"accept": "application/json",
+"form": "conversation="
+},
+{
+"name": "conv update ok",
+"method": "PUT",
+"path": "/api/v1/conversations/{conv}",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"conversation": {
+"starred": true
+}
+}
+},
+{
+"name": "conversations scope bad filter_mode",
+"path": "/conversations/sent?filter_mode=xor",
+"who": "tpid"
+},
+{
+"name": "conversations scope filter_mode ok",
+"path": "/conversations/sent?filter_mode=and",
+"who": "tpid"
+},
+{
+"name": "discovery admin",
+"path": "/api/v1/discovery_pages",
+"who": "admin_pid",
+"accept": "application/json"
+},
+{
+"name": "discovery subadmin",
+"path": "/api/v1/discovery_pages",
+"who": "subadmin_pid",
+"accept": "application/json"
+},
+{
+"name": "discovery teacher",
+"path": "/api/v1/discovery_pages",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "discovery logged out",
+"path": "/api/v1/discovery_pages",
+"accept": "application/json"
+},
+{
+"name": "plugins api teacher",
+"path": "/api/v1/plugins/canvadocs",
+"who": "tpid",
+"accept": "application/json"
+},
+{
+"name": "plugins api logged out",
+"path": "/api/v1/plugins/canvadocs",
+"accept": "application/json"
+},
+{
+"name": "plugins api put teacher",
+"method": "PUT",
+"path": "/api/v1/plugins/canvadocs",
+"who": "tpid",
+"accept": "application/json",
+"body": {
+"plugin_setting": {
+"disabled": true
+}
+}
+},
+{
+"name": "plugins index teacher",
+"path": "/plugins",
+"who": "tpid"
+},
+{
+"name": "plugins index root admin",
+"path": "/plugins",
+"who": "admin_pid"
+}
+]
