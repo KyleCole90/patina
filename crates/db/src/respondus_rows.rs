@@ -1,4 +1,4 @@
-//! Reads for the Respondus SOAP endpoint
+//! Reads and the QTI import writes for the Respondus SOAP endpoint
 //! (`gems/plugins/respondus_soap_endpoint`), in the SQL Rails issues.
 
 use chrono::NaiveDateTime;
@@ -175,4 +175,84 @@ pub async fn content_migration(pool: &PgPool, id: i64) -> Result<Option<(String,
         .bind(id)
         .fetch_optional(pool)
         .await
+}
+
+/// `Course.where(id:).first`'s `root_account_id`, for `do_import`.
+pub async fn course_root_account_id(pool: &PgPool, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `ContentMigration.new(context: course, user:)` with its settings,
+/// `save!`: the columns Rails inserts (`migration_type` stays NULL; it lives
+/// in the settings).
+// write-safety: do_import's first write; the caller answers AFTER_WRITE past it
+pub async fn insert_import_migration(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: Option<i64>,
+    settings: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.content_migrations
+            (context_id, user_id, workflow_state, migration_settings, created_at, updated_at, context_type, root_account_id)
+         VALUES ($1, $2, 'created', $3, $4, $4, 'Course', $5) RETURNING id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(settings)
+    .bind(now)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The QTI upload: `Attachment.new(context: migration, uploaded_data:,
+/// filename: "qti_import.zip").save!`, as its row ends up (`processed`).
+pub struct ImportAttachment<'a> {
+    pub migration_id: i64,
+    pub size: i64,
+    pub content_type: &'a str,
+    pub uuid: &'a str,
+    pub namespace: &'a str,
+    pub md5: &'a str,
+    pub root_account_id: i64,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_import_attachment(pool: &PgPool, a: &ImportAttachment<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.attachments
+            (context_id, context_type, size, content_type, filename, uuid, display_name, created_at, updated_at,
+             workflow_state, locked, file_state, namespace, md5, modified_at, root_account_id, category,
+             visibility_level, only_visible_to_overrides)
+         VALUES ($1, 'ContentMigration', $2, $3, 'qti_import.zip', $4, 'qti_import.zip', $5, $5,
+                 'processed', false, 'available', $6, $7, $5, $8, 'uncategorized', 'inherit', false)
+         RETURNING id",
+    )
+    .bind(a.migration_id)
+    .bind(a.size)
+    .bind(a.content_type)
+    .bind(a.uuid)
+    .bind(a.now)
+    .bind(a.namespace)
+    .bind(a.md5)
+    .bind(a.root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The attachment's `touch_context`, then `migration.attachment = ...; save!`.
+pub async fn set_migration_attachment(pool: &PgPool, id: i64, attachment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.content_migrations SET attachment_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(attachment_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
 }

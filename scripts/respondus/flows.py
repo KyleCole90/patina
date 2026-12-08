@@ -154,6 +154,12 @@ def compare(a, b):
 
 
 s = seed()
+# the seed replaced rows Rails caches (special accounts): one reset request
+# clears them before the SOAP flows, which carry no reset header
+try:
+    urllib.request.urlopen(urllib.request.Request(RAILS + "/", headers={"X-Canvas-Test-Reset": "1"}), timeout=120)
+except urllib.error.HTTPError:
+    pass
 flows = C.flows(s)
 if os.environ.get("ONLY"):
     flows = [f for f in flows if re.search(os.environ["ONLY"], f[0])]

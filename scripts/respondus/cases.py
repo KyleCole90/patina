@@ -5,6 +5,18 @@ SU, SP = "student@example.com", "studpass1"
 OA = "oauth_access_token"
 
 
+def _zip(name):
+    import base64, io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(name, "<questestinterop/>")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+# a QTI package, and one libmagic names as an OOXML document
+ZIP, DOCX = _zip("quiz.xml"), _zip("[Content_Types].xml")
+
+
 def creds(u, p, c):
     return [("userName", u), ("password", p), ("context", c)]
 
@@ -156,5 +168,8 @@ def flows(s):
     add("publish no selection", lambda d: pub(d, "", data="zip"))
     add("publish nul without pending", lambda d: pub(d, selected(d), ty="bogus"))
     add("publish import", lambda d: pub(d, selected(d), data="pretend this is a zip file"))
+    add("publish import qdb", lambda d: pub(d, selected(d), ty="qdb", data="pretend this is a zip file"))
+    add("publish import zip", lambda d: pub(d, selected(d), data=("xsd:base64Binary", ZIP)))
+    add("publish import docx-like zip", lambda d: pub(d, selected(d), data=("xsd:base64Binary", DOCX)))
     add("publish wrong arity", lambda d: d.call("PublishServerItem", creds(U, P, "") + [("itemType", "quiz")]))
     return F

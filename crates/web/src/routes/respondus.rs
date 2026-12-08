@@ -7,7 +7,8 @@
 //! login count, the user's time zone, the token's `last_used_at`), then the
 //! session, then runs the method. Here every read and every reason to fall
 //! back comes first; the login writes come last, so a fallback never
-//! follows a write. QTI imports (`do_import` past its checks) stay in Rails.
+//! follows a write. A QTI import (`do_import` past its checks) is decided
+//! with the reads and written after the login holds.
 
 mod context;
 mod soap;
@@ -146,6 +147,57 @@ fn other(s: &str) -> Result_ {
     vec![Some(Out::Str(s.into())), Some(Out::Str(String::new()))]
 }
 
+/// `do_import`'s folder name (`ATTACHMENT_FOLDER_NAME`).
+const ATTACHMENT_FOLDER_NAME: &str = "imported qti files";
+
+/// What `with_session` decided.
+enum Step {
+    Done(Result_),
+    /// A QTI import whose writes wait for the login's.
+    Import(Box<PendingImport>),
+}
+
+/// `make_call`'s outcome before the login writes.
+enum Outcome {
+    Done(Result_),
+    Import(Box<PendingImport>, Session),
+}
+
+/// `do_import` before or past its checks.
+enum Imported {
+    Done(Done),
+    Pending(Box<PendingImport>),
+}
+
+/// A QTI import past every check: what its writes need.
+struct PendingImport {
+    course: i64,
+    root: i64,
+    qdb: bool,
+    item_type: SStr,
+    data: Vec<u8>,
+    content_type: &'static str,
+    md5: String,
+    namespace: String,
+    store: crate::file_store::LocalStore,
+    qti: super::migrations::MigrationPluginDef,
+    root_settings: Option<String>,
+}
+
+/// `File.mime_type(StringIO)` (libmagic's `file --mime`) for the uploads
+/// it is sure of: a plain zip, or short English text. `None` otherwise.
+fn sniff_mime(data: &[u8]) -> Option<&'static str> {
+    if let Some(rest) = data.strip_prefix(b"PK\x03\x04") {
+        // libmagic names OOXML, ODF, EPUB and JAR zips by their first entry
+        let name_len = u16::from_le_bytes([*rest.get(22)?, *rest.get(23)?]) as usize;
+        let name = rest.get(26..26 + name_len)?;
+        let special = [&b"mimetype"[..], b"[Content_Types].xml", b"META-INF/", b"_rels/", b"word/", b"xl/", b"ppt/"];
+        return (!special.iter().any(|p| name.starts_with(p))).then_some("application/zip");
+    }
+    let prose = |b: &u8| b.is_ascii_alphanumeric() || b" .,!?'-".contains(b);
+    (!data.is_empty() && data[0].is_ascii_alphabetic() && data.iter().all(prose)).then_some("text/plain")
+}
+
 /// A method's outcome before the session is dumped.
 enum Done {
     Ok(Vec<Option<Out>>),
@@ -188,9 +240,10 @@ impl Api<'_> {
         let outcome = match (&auth, loaded) {
             (Auth::Raised, _) => None,
             (Auth::Password { pw_ok: false, .. } | Auth::Refused | Auth::TokenRefused, _) => None,
-            (_, Loaded::Invalid) => Some(status("Invalid context")),
+            (_, Loaded::Invalid) => Some(Outcome::Done(status("Invalid context"))),
             (_, Loaded::Session(mut session)) => match self.with_session(call, user, &mut session).await {
-                Ok(r) => Some(r),
+                Ok(Step::Done(r)) => Some(Outcome::Done(r)),
+                Ok(Step::Import(p)) => Some(Outcome::Import(p, session)),
                 Err(f) => {
                     // Rails loads the user before it gets this far; the next
                     // IdentifyServer here must see that load too
@@ -253,7 +306,13 @@ impl Api<'_> {
                 "Invalid credentials"
             }));
         }
-        outcome.ok_or(Fallback::AFTER_WRITE)
+        match outcome.ok_or(Fallback::AFTER_WRITE)? {
+            Outcome::Done(r) => Ok(r),
+            Outcome::Import(p, mut session) => {
+                let done = self.write_import(user, p, &mut session).await.map_err(Fallback::after_write)?;
+                Ok(self.finish(done, &session))
+            }
+        }
     }
 
     /// `load_user`, minus its writes.
@@ -365,12 +424,12 @@ impl Api<'_> {
     }
 
     /// `load_session`'s user check, the method, and `dump_session`.
-    async fn with_session(&self, call: &Call, user: Option<i64>, session: &mut Session) -> Result<Result_, Fallback> {
+    async fn with_session(&self, call: &Call, user: Option<i64>, session: &mut Session) -> Result<Step, Fallback> {
         if let Some(uid) = user {
             match session.get("user_id") {
                 Some(v) if v.truthy() => {
                     if *v != SVal::Int(uid) {
-                        return Ok(status("Invalid context"));
+                        return Ok(Step::Done(status("Invalid context")));
                     }
                 }
                 _ => session.set("user_id", SVal::Int(uid)),
@@ -379,7 +438,7 @@ impl Api<'_> {
         let args = &call.args;
         if args.len() != call.op.arity {
             // `send(:"_#{method}", ...)` raises ArgumentError
-            return Ok(status("Server failure"));
+            return Ok(Step::Done(status("Server failure")));
         }
         let done = match call.op.name {
             "IdentifyServer" => Done::Ok(vec![Some(Out::Str(IDENTIFICATION.into()))]),
@@ -389,7 +448,10 @@ impl Api<'_> {
                 Err(e) => Done::Err(e),
             },
             "SelectServerItem" => self.select(user, session, args).await?,
-            "PublishServerItem" => self.import(session, None, args, 5).await?,
+            "PublishServerItem" => match self.import(session, None, args, 5).await? {
+                Imported::Done(d) => d,
+                Imported::Pending(p) => return Ok(Step::Import(p)),
+            },
             "ReplaceServerItem" => {
                 let ty = arg_str(args, 3);
                 match self.scope(session, ty).await? {
@@ -400,7 +462,10 @@ impl Api<'_> {
                         if !id.is_some_and(|id| items.iter().any(|(i, _)| *i == id)) {
                             Done::Err(status("Item cannot be replaced"))
                         } else {
-                            self.import(session, id, args, 5).await?
+                            match self.import(session, id, args, 5).await? {
+                                Imported::Done(d) => d,
+                                Imported::Pending(p) => return Ok(Step::Import(p)),
+                            }
                         }
                     }
                 }
@@ -408,7 +473,12 @@ impl Api<'_> {
             // `raise NotImplementedError` is a ScriptError: soap4r answers a fault
             _ => return Err(Fallback("respondus method not implemented")),
         };
-        Ok(match done {
+        Ok(Step::Done(self.finish(done, session)))
+    }
+
+    /// The method's answer, with the session dumped into a new context.
+    fn finish(&self, done: Done, session: &Session) -> Result_ {
+        match done {
             Done::Err(e) => e,
             Done::Ok(rest) => {
                 let mut out = vec![
@@ -419,7 +489,7 @@ impl Api<'_> {
                 out.extend(rest);
                 out
             }
-        })
+        }
     }
 
     /// `getServerItems`: the list, or the error it raises.
@@ -550,29 +620,146 @@ impl Api<'_> {
         Ok(Done::Ok(vec![]))
     }
 
-    /// `do_import`'s checks and `poll_for_completion`; the import itself
-    /// (folders, a migration, its attachment, a job) stays in Rails.
-    async fn import(&self, session: &Session, _item: Option<i64>, args: &[Arg], upload_at: usize) -> Result<Done, Fallback> {
+    /// `do_import`'s checks and `poll_for_completion`. An import past the
+    /// checks comes back as [`Imported::Pending`], every reason to fall back
+    /// already decided, for [`Api::write_import`].
+    async fn import(&self, session: &Session, item: Option<i64>, args: &[Arg], upload_at: usize) -> Result<Imported, Fallback> {
         let file_data = arg_str(args, upload_at + 2);
         let pending = session.get("pending_migration_id").filter(|v| v.truthy());
         if file_data.is_some_and(|d| d.bytes == b"\0") && let Some(pending) = pending {
-            return self.poll(session, pending).await;
+            return Ok(Imported::Done(self.poll(session, pending).await?));
         }
         if !(arg_is(args, 3, "quiz") || arg_is(args, 3, "qdb")) {
-            return Ok(Done::Err(other("Invalid item type")));
+            return Ok(Imported::Done(Done::Err(other("Invalid item type"))));
         }
         if !arg_is(args, upload_at, "zipPackage") {
-            return Ok(Done::Err(other("Invalid upload type")));
+            return Ok(Imported::Done(Done::Err(other("Invalid upload type"))));
         }
         let selection = selection_state(session)?;
         let course = match selection.first() {
             Some(id) => self.selected_course(id).await?,
             None => None,
         };
-        if course.is_none() {
-            return Ok(Done::Err(other("Item type incompatible with selection state")));
+        let Some(course) = course else {
+            return Ok(Imported::Done(Done::Err(other("Item type incompatible with selection state"))));
+        };
+        if item.is_some() {
+            // `item.clear_for_replacement` rewrites the quiz or bank first
+            return Err(Fallback("respondus QTI replace"));
         }
-        Err(Fallback("respondus QTI import"))
+        // `StringIO.new(fileData)` raises on nil, after the folder is made
+        let Some(data) = file_data else { return Err(Fallback("respondus QTI import without data")) };
+        let Some(content_type) = sniff_mime(&data.bytes) else {
+            return Err(Fallback("respondus QTI import content type"));
+        };
+        let qti = super::migrations::find_migration_plugin("qti_converter").ok_or(Fallback("respondus qti_converter plugin"))?;
+        let pool = self.pool();
+        let root = rdb::course_root_account_id(pool, course)
+            .await
+            .map_err(db_err)?
+            .ok_or(Fallback("respondus QTI import course row"))?;
+        let namespace = format!("account_{root}");
+        let md5 = crate::file_store::md5_hex(&data.bytes);
+        // `find_existing_attachment_for_md5` would make it a child of a stored twin
+        if !canvas_db::discussions_uploads::md5_root_candidates(pool, &md5, &namespace, content_type)
+            .await
+            .map_err(db_err)?
+            .is_empty()
+        {
+            return Err(Fallback("respondus QTI import duplicate file"));
+        }
+        let store = crate::file_store::LocalStore::from_env(self.app.test_mode)?;
+        let root_settings = canvas_db::migrations_rows::account_by_id(pool, root).await.map_err(db_err)?.and_then(|a| a.settings);
+        let item_type = arg_str(args, 3).map(SStr::of).ok_or(Fallback("respondus item type"))?;
+        Ok(Imported::Pending(Box::new(PendingImport {
+            course,
+            root,
+            qdb: arg_is(args, 3, "qdb"),
+            item_type,
+            data: data.bytes.clone(),
+            content_type,
+            md5,
+            namespace,
+            store,
+            qti,
+            root_settings,
+        })))
+    }
+
+    /// The rest of `do_import`, after `load_user`'s writes: the hidden
+    /// folder, the migration and its upload, `export_content`, then
+    /// `poll_for_completion`. Every error here is past a write.
+    async fn write_import(&self, user: Option<i64>, p: Box<PendingImport>, session: &mut Session) -> Result<Done, Fallback> {
+        use canvas_core::yaml::RubyValue as R;
+        let pool = self.pool();
+        let now = self.now;
+        let s = |k: &str| R::Str(k.into());
+        // `Folder.assert_path(ATTACHMENT_FOLDER_NAME, course) { |f| f.hidden = true }`
+        canvas_db::files_store::assert_folder_path_hidden(pool, "Course", p.course, p.root, ATTACHMENT_FOLDER_NAME, true, now)
+            .await
+            .map_err(db_err)?;
+        let mut settings = vec![
+            (s("migration_type"), s("qti_converter")),
+            (s("apply_respondus_settings_file"), R::Bool(!p.qdb)),
+            (s("skip_import_notification"), R::Bool(true)),
+            (s("files_import_allow_rename"), R::Bool(true)),
+            (s("files_import_root_path"), s(ATTACHMENT_FOLDER_NAME)),
+            (s("flavor"), s("respondus")),
+        ];
+        if p.qdb {
+            // `migration_ids_to_import=`: HWIA converts the nested hashes
+            let copy = R::HashWithIndifferentAccess(vec![
+                (s("all_quizzes"), R::Bool(false)),
+                (s("all_assessment_question_banks"), R::Bool(true)),
+            ]);
+            settings.push((s("migration_ids_to_import"), R::HashWithIndifferentAccess(vec![(s("copy"), copy)])));
+        }
+        let yaml = super::migrations::encode_hwia(settings);
+        let cm_id = rdb::insert_import_migration(pool, p.course, user, &yaml, p.root, now).await.map_err(db_err)?;
+        let uuid = crate::file_store::generate_uuid();
+        let att = rdb::insert_import_attachment(
+            pool,
+            &rdb::ImportAttachment {
+                migration_id: cm_id,
+                size: p.data.len() as i64,
+                content_type: p.content_type,
+                uuid: &uuid,
+                namespace: &p.namespace,
+                md5: &p.md5,
+                root_account_id: p.root,
+                now,
+            },
+        )
+        .await
+        .map_err(db_err)?;
+        p.store.write(att, "qti_import.zip", &p.data).map_err(Fallback::after_write)?;
+        if p.content_type.contains("text") {
+            // `delay.infer_encoding`
+            let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att, "infer_encoding")
+                    .sender(canvas_jobs::ruby::Sender::SelfObject),
+            );
+            let opts = canvas_jobs::ruby::RubyOptions {
+                shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await.map_err(db_err)?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        rdb::set_migration_attachment(pool, cm_id, att, now).await.map_err(db_err)?;
+        let mut cm = canvas_db::migrations_rows::find_content_migration(pool, "Course", p.course, cm_id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| Fallback::after_write("respondus QTI import migration row"))?;
+        // `migration_type` reads the settings when the column is NULL
+        cm.migration_type = Some("qti_converter".into());
+        super::migrations::queue_content_migration_at(pool, now, &mut cm, p.qti, p.root_settings.as_deref()).await?;
+        session.set("pending_migration_id", SVal::Int(cm_id));
+        session.set("pending_migration_itemType", SVal::Str(p.item_type));
+        self.poll(session, &SVal::Int(cm_id)).await
     }
 
     /// `poll_for_completion`.
