@@ -757,6 +757,21 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
     if error_map.get("id").and_then(Param::text).is_some_and(|s| !s.trim().is_empty()) {
         return Err(Fallback("existing error_report id"));
     }
+    // `session[:last_error_id].present?`: Rails adds to that report and
+    // deletes the key
+    {
+        use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+        let now = ctx.clock.now().timestamp();
+        let sess = SessionHash::from_headers_with_expiry(&ctx.app.cookie_key, &parts.headers, now, ctx.session_expire_after);
+        let present = match sess.get("last_error_id") {
+            None | Some(SessionVal::Nil | SessionVal::Bool(false)) => false,
+            Some(v @ SessionVal::Str(..)) => v.as_str().is_some_and(|s| !s.trim().is_empty()),
+            Some(_) => true,
+        };
+        if present {
+            return Err(Fallback("error report for session last_error_id"));
+        }
+    }
     let reporter_id = match &ctx.login {
         Some(login) => {
             let (prefs, sv) = chrome_counts::fake_student_facts(pool, login.user.id).await?;
