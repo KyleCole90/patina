@@ -2672,6 +2672,7 @@ async fn show_assignment_inner(
         let page = tool_page::ToolPage {
             course_id,
             assignment_id: asg_id,
+            assignment_group_id: a_row.assignment_group_id,
             title: &title,
             points_possible: a_row.points_possible,
             lti_context_id: a_row.lti_context_id.as_deref(),
@@ -3952,6 +3953,7 @@ async fn show_classic_student_view(
         let page = tool_page::ToolPage {
             course_id,
             assignment_id: asg_id,
+            assignment_group_id: a_row.assignment_group_id,
             title: &title,
             points_possible: a_row.points_possible,
             lti_context_id: a_row.lti_context_id.as_deref(),

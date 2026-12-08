@@ -72,7 +72,7 @@ async fn jwt_token(e: &Env<'_>, course: db::CourseRow) -> Outcome {
     // `@return_url ||= url_for(@context)`
     let return_url = format!("{}/courses/{}", call.origin, course.id);
     let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: None };
-    let params = lti1_html_params(&lr, &course, &tool, &settings, &effective_url, &link_code, &return_url, &shape, e.shard).await?;
+    let params = lti1_html_params(&lr, LtiContext::Course(&course), &tool, &settings, &effective_url, &link_code, &return_url, &shape, e.shard).await?;
     let disable_post_only = e.account_flag(course.root_account_id, "disable_lti_post_only").await?
         || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
     let now = call.ctx.clock.now().timestamp();

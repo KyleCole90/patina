@@ -91,7 +91,10 @@ async fn finished(mut req: page::Req, kind: Ctx, raw_id: String) -> Result<Respo
             if req.ctx.login.is_none() {
                 return Err(Fallback::LOGIN_REQUIRED);
             }
-            AccountShell::load(&req, &shell, id, &[]).await?.page(page)
+            // `active_path?` is false under `external_tools` in an account
+            let mut page = AccountShell::load(&req, &shell, id, &[]).await?.page(page);
+            page.account_external_tool = true;
+            page
         }
         Ctx::Group => {
             let gs = GroupShell::load_any_root(&req, &shell, id, &["read"]).await?;

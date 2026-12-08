@@ -594,7 +594,27 @@ async fn replace_result(
     let submitted_at = submitted_at.unwrap_or(now);
 
     if !res.failure() && !pass_fail && asg.points_possible.is_none() {
-        return Err(Fallback("grade_passback no points possible (creates a submission and comment)"));
+        // `Submission.create!` unless one exists, then a comment saying so
+        let Some(sub) = &existing else {
+            return Err(Fallback("grade_passback no points possible without a submission"));
+        };
+        let facts = lgp::no_points_comment(&call.pool, asg.id, sub.id).await?.ok_or(Fallback::NOT_FOUND)?;
+        if facts.notifies {
+            return Err(Fallback("grade_passback no points comment notification"));
+        }
+        if facts.auditable {
+            return Err(Fallback("grade_passback no points comment audit event"));
+        }
+        let comment = format!(
+            "An external tool attempted to grade this assignment as {}, but was unable\nto because the assignment has no points possible.",
+            grade.as_deref().unwrap_or("")
+        );
+        lgp::insert_no_points_comment(&call.pool, sub.id, &facts, &comment, now).await?;
+        *wrote = true;
+        no_points_comment_side_effects(call, sub.id, user, &facts, now).await.map_err(Fallback::after_write)?;
+        res.report_failure("no_points_possible", "Assignment has no points possible.");
+        res.body = Some("<replaceResultResponse/>".into());
+        return Ok(());
     }
     if !res.failure() {
         // `create_homework_submission`
@@ -871,4 +891,24 @@ mod tests {
         assert_eq!(underscore("readHTMLResult"), "read_html_result");
         assert_eq!(underscore("delete-result"), "delete_result");
     }
+}
+
+/// The new comment's `update_participation` (`mark_item_unread("comment")`
+/// and the stream item's read state) and `update_submission` (the count).
+async fn no_points_comment_side_effects(
+    call: &ServiceCall,
+    sub_id: i64,
+    user: i64,
+    facts: &lgp::NoPointsComment,
+    now: chrono::NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    use canvas_db::submissions_rows as sdb;
+    sdb::participate_submission(&call.pool, sub_id, facts.course_id, user, facts.root_account_id, "comment", "unread", facts.content_posted, now)
+        .await?;
+    let state = if lgp::participation_unread(&call.pool, sub_id, user).await? { "unread" } else { "read" };
+    sdb::update_stream_item_instances_read_state(&call.pool, sub_id, user, state).await?;
+    canvas_db::submission_callbacks::send_comment_to_stream(&call.pool, sub_id, now).await?;
+    // `after_commit :update_submission`
+    sdb::refresh_submission_comments_count(&call.pool, sub_id).await?;
+    Ok(())
 }

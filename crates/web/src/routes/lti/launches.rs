@@ -674,7 +674,7 @@ async fn external_tool_show_html_action(
 
     let html = render_lti_message_html(
         &resource_url,
-        &signed,
+        oauth_body_order(&signed),
         Some(&tool_form_id),
         &post_message_token,
         launch_type_attr,
@@ -764,6 +764,650 @@ async fn external_tool_show_html_action(
     }
     page.content = html;
 
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// `GET /accounts/{account_id}/external_tools/{id}` (HTML)
+// ============================================================================
+
+/// `ExternalToolsController#show` in an account for an LTI 1.1 tool
+/// (`account_navigation` unless a placement is named; `global_navigation`
+/// returns to the dashboard).
+pub(super) async fn account_show_html(req: page::Req, account_id: i64, raw_tool_id: String) -> Result<Response, Fallback> {
+    let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
+    let tid = parse_local_id(&raw_tool_id, shard)?;
+    for complex in [
+        "student_id",
+        "secure_params",
+        "resource_link_lookup_id",
+        "resource_link_lookup_uuid",
+        "resource_link_id",
+        "launch_token",
+        "parent_frame_context",
+        "selection",
+        "context_module_id",
+        "content_item_id",
+    ] {
+        if req.params.has(complex) {
+            return Err(Fallback("lti html show complex param"));
+        }
+    }
+    let shell = Shell::load(&req).await?;
+    if shell.root_settings.truthy("require_confirmed_email") {
+        return Err(Fallback("require_confirmed_email"));
+    }
+    let ashell = AccountShell::load(&req, &shell, account_id, &[]).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let account = db::find_account(pool, account_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let root_account_id = account.root_account_id.filter(|r| *r != 0).unwrap_or(account.id);
+    let base_url = req.base_url();
+    let back = format!("{base_url}/accounts/{account_id}");
+    let placement = req
+        .params
+        .get("placement")
+        .or_else(|| req.params.get("launch_type"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("account_navigation")
+        .to_string();
+    let placement = placement.as_str();
+    let chain = db::account_chain(pool, account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let tools = db::list_active_tools_for_contexts(pool, &[], &account_ids, &[]).await?;
+    let placement_rows = db::placements_for_tools(pool, &[tid]).await?;
+    let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
+    let tool = tools.into_iter().find(|t| t.id == tid).filter(|t| super::settings::ALL_PLACEMENTS.contains(&placement) && has_placement(t, &tp, placement));
+    let Some(tool) = tool else {
+        let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool_id", "Couldn't find valid settings for this tool", &[]);
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &back, "error", &msg, true);
+    };
+    if tool.lti_version == "1.3" {
+        return Err(Fallback("lti 1.3 html launch"));
+    }
+    let settings = parse_settings(tool.settings.as_deref())?;
+    if matches!(
+        extension_setting_prop(&tool, &settings, placement, "message_type").as_str(),
+        Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")
+    ) {
+        return Err(Fallback("lti content item html launch"));
+    }
+    if extension_setting_prop(&tool, &settings, placement, "required_permissions").as_str().is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("lti required_permissions"));
+    }
+    if has_unported_html_variables(&settings, Some(placement)) {
+        return Err(Fallback("lti custom variable expansion"));
+    }
+    if settings.get("environments").is_some() {
+        return Err(Fallback("lti retrieve environment overrides"));
+    }
+    if tool.tool_id.as_deref() == Some("quizzes-2") {
+        return Err(Fallback("lti quizzes_next borderless launch"));
+    }
+    let valid = |d: &str| {
+        matches!(
+            d,
+            "borderless" | "in_rce" | "full_width" | "in_context" | "in_nav_context" | "default" | "full_width_in_context" | "full_width_with_nav"
+        )
+    };
+    let configured = extension_setting_prop(&tool, &settings, placement, "display_type").as_str().map(str::to_string);
+    // `ContextExternalTool#display_type`: global navigation is full width
+    // unless the placement names a known template
+    let mut display_type = if placement == "global_navigation" {
+        let own = settings.get(placement).and_then(|p| p.get("display_type")).and_then(Value::as_str);
+        match own.filter(|d| valid(d)) {
+            Some(_) => configured.unwrap_or_else(|| "full_width".into()),
+            None => "full_width".into(),
+        }
+    } else {
+        configured.unwrap_or_else(|| "in_context".into())
+    };
+    if !valid(&display_type) {
+        display_type = "default".into();
+    }
+    if let Some(ov) = req.params.get("display").filter(|d| valid(d)) {
+        display_type = ov.to_string();
+    }
+    if display_type == "in_rce" {
+        return Err(Fallback("lti non-application display_type"));
+    }
+    let is_borderless = display_type == "borderless";
+
+    let preferred_url = req.params.get("launch_url").filter(|u| tool_matches_host(&tool, u)).map(str::to_string);
+    let placement_url = extension_setting_prop(&tool, &settings, placement, "url").as_str().map(str::to_string).filter(|s| !s.is_empty());
+    let effective_url = preferred_url
+        .or(placement_url)
+        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
+        .ok_or(Fallback("missing tool launch url"))?;
+    let return_url = format!("{base_url}/accounts/{account_id}/external_content/success/external_tool_redirect");
+    let key = req.ctx.app.encryption_keys.current();
+    let link_code = match account.lti_context_id.clone() {
+        Some(id) => id,
+        None => {
+            let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + account.id), key);
+            db::set_account_lti_context_id(pool, account.id, &computed, req.ctx.clock.now_naive()).await?;
+            computed
+        }
+    };
+    let lti_account = LtiAccount {
+        id: account.id,
+        name: account.name.clone(),
+        root_account_id,
+        sis_source_id: db::account_sis_source_id(pool, account.id).await?,
+    };
+    let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: Some(placement) };
+    let lti_params = lti1_html_params(
+        &LaunchReq::of(&req),
+        LtiContext::Account(&lti_account),
+        &tool,
+        &settings,
+        &effective_url,
+        &link_code,
+        &return_url,
+        &shape,
+        shard,
+    )
+    .await?;
+    let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
+        .await?
+        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+    let signed = sign_lti1_post_params(
+        lti_params,
+        &effective_url,
+        &tool.consumer_key,
+        &tool.shared_secret,
+        disable_post_only,
+        req.ctx.clock.now().timestamp(),
+        &random_hex(24),
+    )
+    .ok_or(Fallback("invalid lti launch url"))?;
+    let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let resource_url = if post_only && !disable_post_only {
+        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+    } else {
+        effective_url.clone()
+    };
+    if let Some(ref login) = req.ctx.login {
+        let _ = db::log_asset_user_access_in(
+            pool,
+            login.user.id,
+            "Account",
+            account.id,
+            root_account_id,
+            &format!("context_external_tool_{}", tool.id),
+            "external_tools",
+            "external_tools",
+            Some(tool.name.as_str()),
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    let label = label_for(&tool, &settings, Some(placement), "en");
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
+    let html = render_lti_message_html(
+        &resource_url,
+        oauth_body_order(&signed),
+        Some(&tool_form_id),
+        &random_uuid_v4(),
+        if is_borderless { "self" } else { "" },
+        &analytics_id,
+        &path_of_url(&resource_url),
+        "tool_launch",
+        &label,
+        "100%",
+        "100%",
+    );
+    let mut page = Page::default();
+    page.title = Some(label.clone());
+    page.crumbs.push(Crumb { name: label, url: None });
+    page.js_bundles.push("external_tools_show");
+    page.js_bundles.push("external_tool_redirect");
+    let enhanced_rubrics_assignments =
+        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(account.id), "enhanced_rubrics").await?;
+    if !enhanced_rubrics_assignments {
+        page.js_bundles.push("edit_rubric");
+    }
+    let mut tutorial_env = serde_json::Map::new();
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    crate::page::env_helpers::insert_tutorial_js_env(&mut tutorial_env, pool, &fenv, &shell, false, false).await?;
+    let mut page = ashell.page(page);
+    page.active_tab = Some(format!("context_external_tool_{}", tool.id).into());
+    page.account_external_tool = true;
+    if is_borderless {
+        page.borderless_lti = true;
+    } else {
+        match display_type.as_str() {
+            "full_width" => {
+                page.tabs = None;
+                page.crumbs.clear();
+                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            "full_width_in_context" | "in_nav_context" => {
+                page.body_classes.push("full-width");
+                page.css_bundles.push("external_tool_full_width_in_context");
+            }
+            "full_width_with_nav" => {
+                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            _ => page.body_classes.push("ic-framed-lti-tool"),
+        }
+    }
+    let success_url = if placement == "global_navigation" { format!("{base_url}/") } else { back.clone() };
+    page.env.insert("redirect_return_success_url".into(), json!(success_url));
+    page.env.insert("redirect_return_cancel_url".into(), json!(success_url));
+    page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
+    page.env.insert("LTI_LAUNCH_RESOURCE_URL".into(), json!(resource_url));
+    page.env.extend(tutorial_env);
+    if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
+        page.env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    page.content = html;
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// `GET /users/{user_id}/external_tools/{id}` (`UsersController#external_tool`)
+// ============================================================================
+
+pub async fn user_external_tool_html(
+    State(app): State<AppState>,
+    Path((_user_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| async move { user_external_tool_action(req, tool_id).await }).await
+}
+
+/// A `user_navigation` LTI 1.1 launch for the current user (the path's
+/// user is not read), in the domain root account's context.
+async fn user_external_tool_action(req: page::Req, raw_tool_id: String) -> Result<Response, Fallback> {
+    if req.ctx.login.is_none() {
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::default()));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shell = Shell::load(&req).await?;
+    let root = db::find_account(pool, shell.root.id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let placement = "user_navigation";
+    // `Lti::ToolFinder.from_id!`: a miss raises RecordNotFound
+    let Ok(tid) = parse_local_id(&raw_tool_id, shard) else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let chain = db::account_chain(pool, root.id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let tools = db::list_active_tools_for_contexts(pool, &[], &account_ids, &[]).await?;
+    let tp: Vec<String> = db::placements_for_tools(pool, &[tid]).await?.into_iter().map(|(_, p)| p).collect();
+    let Some(tool) = tools.into_iter().find(|t| t.id == tid && has_placement(t, &tp, placement)) else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    if tool.lti_version == "1.3" {
+        return Err(Fallback("lti 1.3 html launch"));
+    }
+    let settings = parse_settings(tool.settings.as_deref())?;
+    if has_unported_html_variables(&settings, Some(placement)) {
+        return Err(Fallback("lti custom variable expansion"));
+    }
+    if settings.get("environments").is_some() {
+        return Err(Fallback("lti retrieve environment overrides"));
+    }
+    let login = req.ctx.login.as_ref().ok_or(Fallback::NOT_FOUND)?;
+    let me = login.user.id;
+    let key = req.ctx.app.encryption_keys.current();
+    // `@tool.opaque_identifier_for(@current_user, context: @domain_root_account)`
+    let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + me), key);
+    let link_code = user_opaque_identifier(pool, me, "Account", root.id, computed, req.ctx.clock.now_naive()).await?;
+    let base_url = req.base_url();
+    let return_url = format!("{base_url}/users/{me}/external_content/success/external_tool_redirect");
+    let root_account_id = root.root_account_id.filter(|r| *r != 0).unwrap_or(root.id);
+    let context_id = match root.lti_context_id.clone() {
+        Some(id) => id,
+        None => {
+            let computed = hmac_sha1_hex(&format!("account_{}", shard * IDS_PER_SHARD + root.id), key);
+            db::set_account_lti_context_id(pool, root.id, &computed, req.ctx.clock.now_naive()).await?;
+            computed
+        }
+    };
+    let lti_account =
+        LtiAccount { id: root.id, name: root.name.clone(), root_account_id, sis_source_id: db::account_sis_source_id(pool, root.id).await? };
+    let launch_url = extension_setting_prop(&tool, &settings, placement, "url")
+        .as_str()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
+        .ok_or(Fallback("missing tool launch url"))?;
+    let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: Some(placement) };
+    let lti_params = lti1_html_params(
+        &LaunchReq::of(&req),
+        LtiContext::Account(&lti_account),
+        &tool,
+        &settings,
+        &launch_url,
+        &context_id,
+        &return_url,
+        &shape,
+        shard,
+    )
+    .await?;
+    let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
+        .await?
+        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+    let signed = sign_lti1_post_params(
+        lti_params,
+        &launch_url,
+        &tool.consumer_key,
+        &tool.shared_secret,
+        disable_post_only,
+        req.ctx.clock.now().timestamp(),
+        &random_hex(24),
+    )
+    .ok_or(Fallback("invalid lti launch url"))?;
+    let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let resource_url =
+        if post_only && !disable_post_only { launch_url.split('?').next().unwrap_or(&launch_url).to_string() } else { launch_url.clone() };
+    let valid = |d: &str| {
+        matches!(
+            d,
+            "borderless" | "in_rce" | "full_width" | "in_context" | "in_nav_context" | "default" | "full_width_in_context" | "full_width_with_nav"
+        )
+    };
+    let configured =
+        extension_setting_prop(&tool, &settings, placement, "display_type").as_str().map(str::to_string).unwrap_or_else(|| "in_context".into());
+    let mut display_type = if valid(&configured) { configured } else { "default".into() };
+    if extension_setting_prop(&tool, &settings, placement, "windowTarget").as_str() == Some("_blank") {
+        display_type = "borderless".into();
+    }
+    if display_type == "in_rce" {
+        return Err(Fallback("lti non-application display_type"));
+    }
+    let is_borderless = display_type == "borderless";
+    let label = label_for(&tool, &settings, Some(placement), "en");
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
+    let html = render_lti_message_html(
+        &resource_url,
+        oauth_body_order(&signed),
+        Some(&tool_form_id),
+        &random_uuid_v4(),
+        if is_borderless { "self" } else { "" },
+        &analytics_id,
+        &path_of_url(&resource_url),
+        "tool_launch",
+        &label,
+        "100%",
+        "100%",
+    );
+    let profile = format!("{base_url}/about/{me}");
+    let mut page = Page {
+        title: Some(label),
+        crumbs: vec![Crumb::link(shell.user.short_name().to_string(), format!("/about/{me}"))],
+        active_tab: Some(format!("context_external_tool_{}", tool.id).into()),
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: true,
+        // `@context = @current_user`
+        user_current_context: Some(json!({
+            "id": me.to_string(),
+            "name": shell.user.short_name(),
+            "type": "User",
+            "url": format!("{base_url}/about/{me}"),
+        })),
+        ..Page::default()
+    };
+    page.js_bundles.push("external_tools_show");
+    page.js_bundles.push("external_tool_redirect");
+    // `Rubric.enhanced_rubrics_assignments_enabled?(user)`: a user has no `enhanced_rubrics`
+    page.js_bundles.push("edit_rubric");
+    if is_borderless {
+        page.borderless_lti = true;
+    } else {
+        match display_type.as_str() {
+            "full_width" => {
+                page.tabs = None;
+                page.crumbs.clear();
+                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            "full_width_in_context" | "in_nav_context" => {
+                page.body_classes.push("full-width");
+                page.css_bundles.push("external_tool_full_width_in_context");
+            }
+            "full_width_with_nav" => {
+                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            _ => page.body_classes.push("ic-framed-lti-tool"),
+        }
+    }
+    page.env.insert("redirect_return_success_url".into(), json!(profile));
+    page.env.insert("redirect_return_cancel_url".into(), json!(profile));
+    page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
+    if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
+        page.env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    page.content = html;
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// `GET /courses/{course_id}/external_tools/retrieve`
+// ============================================================================
+
+pub async fn course_retrieve_html(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| async move { retrieve_html_action(req, course_id).await }).await
+}
+
+/// `ExternalToolsController#retrieve` in a course for an LTI 1.1 tool: the
+/// tool `Lti::ToolFinder.from_url` matches, launched at that url with no
+/// placement, returning to the course.
+async fn retrieve_html_action(req: page::Req, raw_course_id: String) -> Result<Response, Fallback> {
+    let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
+    let cid = parse_local_id(&raw_course_id, shard)?;
+    for complex in [
+        "resource_link_lookup_id",
+        "resource_link_lookup_uuid",
+        "resource_link_id",
+        "client_id",
+        "prefer_1_1",
+        "assignment_id",
+        "content_item_id",
+        "secure_params",
+        "selection",
+        "student_id",
+        "context_module_id",
+        "parent_frame_context",
+    ] {
+        if req.params.has(complex) {
+            return Err(Fallback("lti retrieve complex param"));
+        }
+    }
+    let shell = Shell::load(&req).await?;
+    let cshell = CourseShell::load(&req, &shell, cid, &["read"]).await?;
+    if !cshell.can("read") {
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new("Course", cid, None)
+        }));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = db::find_course(pool, cid).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
+    let chain = db::account_chain(pool, course.account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
+    let url = match req.params.value("url") {
+        None | Some(api::Param::Null) => None,
+        Some(api::Param::Str(u)) => Some(u.clone()),
+        Some(_) => return Err(Fallback("lti retrieve non-string url")),
+    };
+    let found = url.as_deref().filter(|u| !u.is_empty()).and_then(|u| find_tool_from_url(&tools, u, None));
+    let (Some(url), Some(tool)) = (url, found) else {
+        // `invalid_settings_error`, rescued as `InvalidSettingsError`
+        let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool", "Couldn't find valid settings for this link", &[]);
+        let to = format!("{}/courses/{}", req.base_url(), course.id);
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "error", &msg, true);
+    };
+    if tool.lti_version == "1.3" {
+        return Err(Fallback("lti 1.3 retrieve launch"));
+    }
+    let placement = req.params.get("placement").or_else(|| req.params.get("launch_type")).filter(|s| !s.is_empty()).map(str::to_string);
+    let placement = placement.as_deref();
+    let settings = parse_settings(tool.settings.as_deref())?;
+    let prop = |key: &str| match placement {
+        Some(p) => extension_setting_prop(&tool, &settings, p, key),
+        None => settings.get(key).filter(|v| !v.is_null() && **v != Value::Bool(false)).cloned().unwrap_or(Value::Null),
+    };
+    if matches!(prop("message_type").as_str(), Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")) {
+        return Err(Fallback("lti content item html launch"));
+    }
+    if prop("required_permissions").as_str().is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("lti required_permissions"));
+    }
+    if has_unported_html_variables(&settings, placement) {
+        return Err(Fallback("lti custom variable expansion"));
+    }
+    if settings.get("environments").is_some() {
+        return Err(Fallback("lti retrieve environment overrides"));
+    }
+    let is_valid_display = |d: &str| {
+        matches!(
+            d,
+            "borderless" | "in_rce" | "full_width" | "in_context" | "in_nav_context" | "default" | "full_width_in_context" | "full_width_with_nav"
+        )
+    };
+    let tool_display = prop("display_type").as_str().map(str::to_string).unwrap_or_else(|| "in_context".to_string());
+    let mut display_type = if is_valid_display(&tool_display) { tool_display } else { "default".to_string() };
+    let display_override = req.params.get("borderless").map(|_| "borderless").or_else(|| req.params.get("display"));
+    if let Some(ov) = display_override
+        && is_valid_display(ov)
+    {
+        display_type = ov.to_string();
+    }
+    if display_type == "in_rce" {
+        return Err(Fallback("lti non-application display_type"));
+    }
+    let is_borderless = display_type == "borderless";
+    if is_borderless && tool.tool_id.as_deref() == Some("quizzes-2") {
+        return Err(Fallback("lti quizzes_next borderless launch"));
+    }
+
+    let base_url = req.base_url();
+    // `@return_url ||= url_for(@context)`
+    let return_url = format!("{base_url}/courses/{}", course.id);
+    let key = req.ctx.app.encryption_keys.current();
+    let link_code = match course.lti_context_id.clone() {
+        Some(id) => id,
+        None => {
+            let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
+            computed
+        }
+    };
+    let shape = LaunchShape { resource_link_id: &link_code, resource_link_title: &tool.name, resource_type: placement };
+    let lti_params =
+        lti1_html_params(&LaunchReq::of(&req), LtiContext::Course(&course), &tool, &settings, &url, &link_code, &return_url, &shape, shard).await?;
+    let disable_post_only = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.root.id), "disable_lti_post_only")
+        .await?
+        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+    let nonce = random_hex(24);
+    let signed = sign_lti1_post_params(
+        lti_params,
+        &url,
+        &tool.consumer_key,
+        &tool.shared_secret,
+        disable_post_only,
+        req.ctx.clock.now().timestamp(),
+        &nonce,
+    )
+    .ok_or(Fallback("invalid lti launch url"))?;
+    let post_only = settings.get("post_only").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let resource_url =
+        if post_only && !disable_post_only { url.split('?').next().unwrap_or(&url).to_string() } else { url.clone() };
+    if let Some(ref login) = req.ctx.login {
+        let _ = db::log_asset_user_access(
+            pool,
+            login.user.id,
+            course.id,
+            course.root_account_id,
+            &format!("context_external_tool_{}", tool.id),
+            "external_tools",
+            "external_tools",
+            Some(tool.name.as_str()),
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    let label = label_for(&tool, &settings, placement, "en");
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
+    let html = render_lti_message_html(
+        &resource_url,
+        oauth_body_order(&signed),
+        Some(&tool_form_id),
+        &random_uuid_v4(),
+        if is_borderless { "self" } else { "" },
+        &analytics_id,
+        &path_of_url(&resource_url),
+        "tool_launch",
+        &label,
+        "100%",
+        "100%",
+    );
+    let mut page = Page::default();
+    page.title = Some(label);
+    // `add_crumb(@tool.name)`
+    page.crumbs.push(Crumb { name: tool.name.clone(), url: None });
+    page.js_bundles.push("external_tools_show");
+    let enhanced_rubrics_assignments =
+        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
+    if !enhanced_rubrics_assignments {
+        page.js_bundles.push("edit_rubric");
+    }
+    let mut page = cshell.page(page);
+    if is_borderless {
+        page.borderless_lti = true;
+    } else {
+        match display_type.as_str() {
+            "full_width" => {
+                page.tabs = None;
+                page.crumbs.clear();
+                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            "full_width_in_context" | "in_nav_context" => {
+                page.body_classes.push("full-width");
+                page.css_bundles.push("external_tool_full_width_in_context");
+            }
+            "full_width_with_nav" => {
+                page.body_classes.push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            _ => page.body_classes.push("ic-framed-lti-tool"),
+        }
+    }
+    page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
+    if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
+        page.env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    page.content = html;
     page::render(&req, &shell, page).await
 }
 
@@ -1252,7 +1896,8 @@ async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(dk) = db::last_developer_key_id(pool).await? else {
-        return Err(Fallback("mock_lti login without a developer key"));
+        // `DeveloperKey.last.global_id` on nil
+        return Err(Fallback::nil_method("global_id"));
     };
     let shard = canvas_db::default_shard_id(pool).await?;
     let client_id = shard * IDS_PER_SHARD + dk;
@@ -1674,7 +2319,7 @@ async fn build_lti1_html_params(
         resource_link_title: &tool.name,
         resource_type: Some(placement),
     };
-    lti1_html_params(&LaunchReq::of(req), course, tool, settings, effective_url, link_code, return_url, &shape, shard).await
+    lti1_html_params(&LaunchReq::of(req), LtiContext::Course(course), tool, settings, effective_url, link_code, return_url, &shape, shard).await
 }
 
 /// What a 1.1 launch reads from the request: the context, and
@@ -1703,18 +2348,74 @@ struct LaunchShape<'a> {
     resource_type: Option<&'a str>,
 }
 
+/// The context `LtiContextCreator#convert` describes to a 1.1 launch.
+#[derive(Clone, Copy)]
+pub(super) enum LtiContext<'a> {
+    Course(&'a db::CourseRow),
+    Account(&'a LtiAccount),
+}
+
+/// An account as `Lti::LtiAccountCreator` reads it.
+pub(super) struct LtiAccount {
+    pub id: i64,
+    pub name: String,
+    pub root_account_id: i64,
+    pub sis_source_id: Option<String>,
+}
+
+impl LtiContext<'_> {
+    fn id(self) -> i64 {
+        match self {
+            LtiContext::Course(c) => c.id,
+            LtiContext::Account(a) => a.id,
+        }
+    }
+    fn db_type(self) -> &'static str {
+        match self {
+            LtiContext::Course(_) => "Course",
+            LtiContext::Account(_) => "Account",
+        }
+    }
+    fn name(&self) -> &str {
+        match self {
+            LtiContext::Course(c) => &c.name,
+            LtiContext::Account(a) => &a.name,
+        }
+    }
+    fn course_id(self) -> Option<i64> {
+        match self {
+            LtiContext::Course(c) => Some(c.id),
+            LtiContext::Account(_) => None,
+        }
+    }
+    /// the account whose chain the roles read
+    fn account_id(self) -> i64 {
+        match self {
+            LtiContext::Course(c) => c.account_id,
+            LtiContext::Account(a) => a.id,
+        }
+    }
+    fn root_account_id(self) -> i64 {
+        match self {
+            LtiContext::Course(c) => c.root_account_id,
+            LtiContext::Account(a) => a.root_account_id,
+        }
+    }
+}
+
 /// `Lti::V1p1::Asset.opaque_identifier_for(user, context: course)`
 /// (`Lti::LtiUserCreator`): the user's past id in the course or the stored
 /// `lti_context_id`; with none stored, `computed` is saved and used.
 async fn user_opaque_identifier(
     pool: &canvas_db::PgPool,
     user_id: i64,
-    course_id: i64,
+    context_type: &str,
+    context_id: i64,
     computed: String,
     now: chrono::NaiveDateTime,
 ) -> Result<String, Fallback> {
     match db::user_lti_ids(pool, user_id).await?.1 {
-        Some(stored) => Ok(db::find_past_lti_id(pool, user_id, "Course", course_id).await?.unwrap_or(stored)),
+        Some(stored) => Ok(db::find_past_lti_id(pool, user_id, context_type, context_id).await?.unwrap_or(stored)),
         None => {
             db::set_user_lti_context_id(pool, user_id, &computed, now).await?;
             Ok(computed)
@@ -1725,7 +2426,7 @@ async fn user_opaque_identifier(
 #[allow(clippy::too_many_arguments)]
 async fn lti1_html_params(
     req: &LaunchReq<'_>,
-    course: &db::CourseRow,
+    lctx: LtiContext<'_>,
     tool: &ExternalToolRow,
     settings: &Map<String, Value>,
     effective_url: &str,
@@ -1736,7 +2437,7 @@ async fn lti1_html_params(
 ) -> Result<BTreeMap<String, String>, Fallback> {
     let mut out = BTreeMap::new();
     let pool = req.ctx.app.db.default_pool();
-    let root = db::find_account(pool, course.root_account_id)
+    let root = db::find_account(pool, lctx.root_account_id())
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let key = req
@@ -1749,8 +2450,10 @@ async fn lti1_html_params(
     out.insert("resource_link_id".into(), shape.resource_link_id.to_string());
     out.insert("resource_link_title".into(), shape.resource_link_title.to_string());
     out.insert("context_id".into(), context_id.to_string());
-    out.insert("context_title".into(), course.name.clone());
-    if let Some(code) = &course.course_code {
+    out.insert("context_title".into(), lctx.name().to_string());
+    if let LtiContext::Course(course) = lctx
+        && let Some(code) = &course.course_code
+    {
         out.insert("context_label".into(), code.clone());
     }
     // `HostUrl.outgoing_email_address` with no `outgoing_mail.yml`
@@ -1768,7 +2471,7 @@ async fn lti1_html_params(
         let user = &login.user;
         let uname = user.name.as_deref().unwrap_or("");
         let computed = hmac_sha1_hex(&format!("user_{}", shard * IDS_PER_SHARD + user.id), key);
-        let user_opaque = user_opaque_identifier(pool, user.id, course.id, computed, req.ctx.clock.now_naive()).await?;
+        let user_opaque = user_opaque_identifier(pool, user.id, lctx.db_type(), lctx.id(), computed, req.ctx.clock.now_naive()).await?;
         if privacy != "anonymous" || !effective_url.contains("edu-apps.org") {
             out.insert("user_id".into(), user_opaque);
         }
@@ -1784,33 +2487,54 @@ async fn lti1_html_params(
             }
         }
         if is_public {
+            let (avatar_url, avatar_source, sis_user_id) =
+                db::user_public_launch_facts(pool, user.id, login.pseudonym.as_ref().map(|p| p.id)).await?;
+            if avatar_url.is_some() || avatar_source.as_deref() == Some("gravatar") {
+                return Err(Fallback("lti public launch user avatar"));
+            }
+            if sis_user_id.is_some() {
+                return Err(Fallback("lti public launch lis_person_sourcedid"));
+            }
+            // `User#avatar_url` with no request: the fallback on `HostUrl.default_host`
+            let host = req.ctx.test_host.clone().unwrap_or_else(|| "localhost".into());
+            out.insert("user_image".into(), format!("http://{host}/images/messages/avatar-50.png"));
             out.insert("custom_canvas_user_id".into(), user.id.to_string());
             if let Some(ref p) = login.pseudonym {
                 out.insert("custom_canvas_user_login_id".into(), p.unique_id.clone());
             }
-            out.insert("custom_canvas_course_id".into(), course.id.to_string());
-            out.insert("custom_canvas_workflow_state".into(), course.workflow_state.clone());
-            let host = req
-                .host
-                .rsplit_once(':')
-                .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
-                .map(|(h, _)| h)
-                .unwrap_or(&req.host);
-            out.insert("custom_canvas_api_domain".into(), host.to_string());
+            match lctx {
+                LtiContext::Course(course) => {
+                    out.insert("custom_canvas_course_id".into(), course.id.to_string());
+                    out.insert("custom_canvas_workflow_state".into(), course.workflow_state.clone());
+                }
+                LtiContext::Account(a) => {
+                    out.insert("custom_canvas_account_id".into(), a.id.to_string());
+                    // `$Canvas.account.sisSourceId` stays as written when nil
+                    out.insert(
+                        "custom_canvas_account_sis_id".into(),
+                        a.sis_source_id.clone().unwrap_or_else(|| "$Canvas.account.sisSourceId".into()),
+                    );
+                }
+            }
+            // `$Canvas.api.domain`: `HostUrl.context_host`, the default host
+            out.insert("custom_canvas_api_domain".into(), host);
         }
         let computed = compute_lti_roles(
             pool,
             user.id,
-            Some(course.id),
-            course.account_id,
-            course.root_account_id,
+            lctx.course_id(),
+            lctx.account_id(),
+            lctx.root_account_id(),
         )
         .await?;
+        if is_public && computed.roles.contains("Mentor") {
+            return Err(Fallback("lti public launch role_scope_mentor"));
+        }
         out.insert("roles".into(), computed.roles);
         out.insert("ext_roles".into(), computed.ext_roles);
-        if let Some(state) = computed.enrollment_state {
-            out.insert("custom_canvas_enrollment_state".into(), state);
-        }
+        // an account context fails `COURSE_GUARD`: the variable stays as written
+        let state = computed.enrollment_state.unwrap_or_else(|| "$Canvas.enrollment.enrollmentState".into());
+        out.insert("custom_canvas_enrollment_state".into(), state);
     }
 
     if let Some(placement) = shape.resource_type {
@@ -1886,7 +2610,7 @@ pub(crate) async fn assignment_launch(
     req: &page::Req,
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
-) -> Result<AssignmentLaunch, Fallback> {
+) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
     assignment_launch_inner(req, shell, a, false).await
 }
 
@@ -1896,7 +2620,7 @@ pub(crate) async fn assignment_launch_borderless(
     req: &page::Req,
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
-) -> Result<AssignmentLaunch, Fallback> {
+) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
     assignment_launch_inner(req, shell, a, true).await
 }
 
@@ -1905,7 +2629,7 @@ async fn assignment_launch_inner(
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
     borderless: bool,
-) -> Result<AssignmentLaunch, Fallback> {
+) -> Result<Result<AssignmentLaunch, Response>, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let Some(tag) = db::find_assignment_external_tool_tag(pool, a.assignment_id).await? else {
         return Err(Fallback("assignments#show external_tool without tag"));
@@ -1926,8 +2650,21 @@ async fn assignment_launch_inner(
         title: a.title,
         tab: "assignments",
     };
-    tag_launch_inner(req, shell, &tag, Some(a), borderless).await
+    match tag_launch_inner(req, shell, &tag, Some(a), borderless).await {
+        // `flash[:error] = t "#application.errors.invalid_external_tool"` and
+        // `redirect_to named_context_url(context, :context_url)`; the
+        // assignment's tag is in no module, so `context_module_action` wrote nothing
+        Err(f) if f.0 == NO_MATCHING_TOOL => {
+            let msg = crate::i18n::t(&shell.locale, "application.errors.invalid_external_tool", "Couldn't find valid settings for this link", &[]);
+            let to = format!("{}/courses/{}", req.base_url(), a.course_id);
+            crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &to, "error", &msg, true).map(Err)
+        }
+        launched => launched.map(Ok),
+    }
 }
+
+/// `Lti::ToolFinder.from_content_tag` found no tool for the tag.
+const NO_MATCHING_TOOL: &str = "external_tool tag with no matching tool";
 
 /// A content tag `content_tag_redirect` launches: an assignment's tool tag,
 /// or a `ContextExternalTool` module item.
@@ -1972,7 +2709,7 @@ async fn tag_launch_inner(
     // `ToolFinder.from_content_tag`: a 1.1 tool never short-circuits, so
     // the tag's url is matched with its content as the preferred tool
     let Some(tool) = find_tool_from_url(&tools, &url, tag.content_id) else {
-        return Err(Fallback("assignments#show external_tool no matching tool"));
+        return Err(Fallback(NO_MATCHING_TOOL));
     };
     if tool.lti_version == "1.3" {
         if borderless {
@@ -2035,7 +2772,7 @@ async fn tag_launch_inner(
         resource_type: None,
     };
     let mut params =
-        lti1_html_params(&LaunchReq::of(req), &course, &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
+        lti1_html_params(&LaunchReq::of(req), LtiContext::Course(&course), &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
 
     if let Some(a) = assignment {
         // `ToolLaunch#for_assignment!`
@@ -2100,21 +2837,7 @@ async fn tag_launch_inner(
     let signed = sign_lti1_post_params(params, &url, &tool.consumer_key, &tool.shared_secret, disable_post_only, now, &nonce)
         .ok_or(Fallback("invalid lti launch url"))?;
 
-    // `generate_params_deprecated`: the OAuth header params, the rest sorted, the signature
-    const HEAD: [&str; 5] = ["oauth_consumer_key", "oauth_signature_method", "oauth_timestamp", "oauth_nonce", "oauth_version"];
-    let mut ordered: Vec<(&str, &str)> = HEAD
-        .iter()
-        .filter_map(|k| signed.get(*k).map(|v| (*k, v.as_str())))
-        .collect();
-    ordered.extend(
-        signed
-            .iter()
-            .filter(|(k, _)| !HEAD.contains(&k.as_str()) && k.as_str() != "oauth_signature")
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-    );
-    if let Some(sig) = signed.get("oauth_signature") {
-        ordered.push(("oauth_signature", sig.as_str()));
-    }
+    let ordered = oauth_body_order(&signed);
     let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let analytics_id = tool
         .tool_id

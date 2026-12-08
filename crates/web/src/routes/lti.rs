@@ -37,6 +37,7 @@ mod registrations;
 mod schema;
 mod update_requests;
 mod resource_links;
+mod return_pages;
 mod service_gates;
 mod tools_ctx;
 mod external_tools;
@@ -148,6 +149,8 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/accounts/{account_id}/external_tools/sessionless_launch.json",
             ported(get(launches::account_generate_sessionless_launch)),
         )
+        .route("/courses/{course_id}/external_tools/retrieve", ported(get(launches::course_retrieve_html)))
+        .route("/users/{user_id}/external_tools/{id}", ported(get(launches::user_external_tool_html)))
         .route(
             "/courses/{course_id}/external_tools/sessionless_launch",
             ported(get(launches::course_sessionless_launch_html)),
@@ -215,6 +218,9 @@ pub fn routes() -> Router<AppState> {
             ported(get(launches::launch_report)),
         )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
+        .route("/test/mock_lti/ui", ported(post(return_pages::mock_lti_ui)))
+        .route("/test/mock_lti/jwks", ported(get(return_pages::mock_lti_jwks)))
+        .route("/deep_linking_cancel", ported(get(return_pages::deep_linking_cancel)))
         .route("/api/lti/authorize", ported(get(authorize::authorize)))
         .route("/api/lti/courses/{course_id}/line_items", ported(get(ags_line_items::index).post(ags_writes::create)))
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}", ported(get(ags_line_items::show).put(ags_writes::update).delete(ags_writes::destroy)))

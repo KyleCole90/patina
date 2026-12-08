@@ -23,6 +23,7 @@ pub(super) struct Overview {
 pub(super) struct ToolPage<'a> {
     pub course_id: i64,
     pub assignment_id: i64,
+    pub assignment_group_id: Option<i64>,
     pub title: &'a str,
     pub points_possible: Option<f64>,
     pub lti_context_id: Option<&'a str>,
@@ -68,10 +69,38 @@ pub(super) async fn render(
         quiz_lti: p.quiz_lti,
         quiz_return_url: p.quiz_return_url.clone(),
     };
-    let launch = if p.borderless {
+    let launched = if p.borderless {
         assignment_launch_borderless(req, shell, &args).await?
     } else {
         assignment_launch(req, shell, &args).await?
+    };
+    // no tool matches the tag: Rails' flash and redirect
+    let launch = match launched {
+        Ok(launch) => launch,
+        Err(redirect) => {
+            // `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
+            // stays the accessed asset when no tool launch replaces it
+            if let Some(login) = req.ctx.login.as_ref() {
+                let pool = req.ctx.app.db.default_pool();
+                let me = login.user.id;
+                let group = p.assignment_group_id.map_or_else(|| "unknown".into(), |g| format!("assignment_group_{g}"));
+                let membership = canvas_db::assignments_store::context_enrollment_type(pool, p.course_id, me).await?;
+                let _ = canvas_db::courses_rows::log_course_asset_access(
+                    pool,
+                    me,
+                    p.course_id,
+                    ctx.course.root_account_id,
+                    &format!("assignment_{}", p.assignment_id),
+                    "assignments",
+                    &group,
+                    membership.as_deref(),
+                    Some(p.title),
+                    req.ctx.clock.now_naive(),
+                )
+                .await;
+            }
+            return Ok(redirect);
+        }
     };
     let cid = p.course_id;
     let base = &shell.base_url;
