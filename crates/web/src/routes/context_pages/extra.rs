@@ -569,7 +569,7 @@ async fn course_usage_json(
     // a non-API path renders the RecordNotFound HTML page even for JSON: Rails
     let cid = match crate::routes::courses::find_course(&call, &raw_course).await? {
         Ok(course) => course.id,
-        Err(_) => return Err(Fallback("course usage course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     // `@context.users.find(params[:user_id])`
     let uid = crate::api::find::find_id(&raw_user)?;
@@ -598,19 +598,27 @@ async fn course_usage_json(
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     }
     let all = udb::course_user_usage_rows(pool, cid, uid).await?;
+    let base_url = format!("{}/courses/{cid}/users/{uid}/usage", call.origin);
+    Ok(finish_web(usage_json(&call, &all, &base_url).await?, xhr))
+}
+
+/// `roster_user_usage`'s JSON: `Api.paginate(@accesses, default_per_page: 50)`,
+/// each `as_json(methods: %i[readable_name asset_class_name icon])`.
+async fn usage_json(call: &Call, all: &[udb::AssetUserAccessRow], base_url: &str) -> Result<Response, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let mut page = ApiPage::from_params(&call.params, all.len())
-        .ok_or(Fallback("course usage invalid pagination"))?;
+        .ok_or(Fallback("usage invalid pagination"))?;
     if call.params.get("per_page").is_none() {
         page.per_page = 50;
     }
-    let slice = page.slice(&all);
+    let slice = page.slice(all);
     let mut out = Vec::with_capacity(slice.len());
     for r in slice {
         let readable = aua_readable_name(pool, r, "en").await?;
         let cls = match aua_class_name(r.asset_code.as_deref()) {
             Some("") => None,
             Some(c) => Some(c),
-            None if r.asset_code.is_some() => return Err(Fallback("course usage unknown asset_class_name")),
+            None if r.asset_code.is_some() => return Err(Fallback("usage unknown asset_class_name")),
             None => None,
         };
         let icon = aua_icon(r.asset_category.as_deref());
@@ -636,15 +644,14 @@ async fn course_usage_json(
         m.insert("icon".into(), json!(icon));
         out.push(json!({ "asset_user_access": Value::Object(m) }));
     }
-    let base_url = format!("{}/courses/{cid}/users/{uid}/usage", call.origin);
     let mut res = call.json(Value::Array(out));
-    let link = page.link_header(&base_url, &call.params);
+    let link = page.link_header(base_url, &call.params);
     if !link.is_empty()
         && let Ok(hv) = HeaderValue::from_str(&link)
     {
         res.headers_mut().insert(header::LINK, hv);
     }
-    Ok(finish_web(res, xhr))
+    Ok(res)
 }
 
 async fn course_usage_html(
@@ -853,7 +860,7 @@ pub async fn group_roster_user_usage(
 async fn group_usage_json(
     call: Call,
     raw_group: String,
-    _raw_user: String,
+    raw_user: String,
     xhr: bool,
     lang: Option<String>,
 ) -> Result<Response, Fallback> {
@@ -864,11 +871,11 @@ async fn group_usage_json(
     let me = login.user.id;
     let Some(gid) = crate::api::find::group_id(&call.ctx, &raw_group).await? else {
         // the RecordNotFound HTML page, even for JSON: Rails
-        return Err(Fallback("group usage group not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(group) = canvas_db::groups_collab_store::find_group(pool, gid).await? else {
-        return Err(Fallback("group usage group not found"));
+        return Err(Fallback::NOT_FOUND);
     };
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -894,7 +901,16 @@ async fn group_usage_json(
     if !can_read {
         return Ok(finish_web(unauthorized(&call), xhr));
     }
-    Err(Fallback("group usage authorized"))
+    // `@context.users.find(params[:user_id])`; a group's own context holds
+    // no groups, so `contexts` is just the group
+    let at = || Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Group", group.id, None));
+    let uid = crate::api::find::find_id(&raw_user)?.ok_or_else(at)?;
+    if !udb::group_has_user(pool, group.id, uid).await? {
+        return Err(at());
+    }
+    let all = udb::group_user_usage_rows(pool, group.id, uid).await?;
+    let base_url = format!("{}/groups/{}/users/{uid}/usage", call.origin, group.id);
+    Ok(finish_web(usage_json(&call, &all, &base_url).await?, xhr))
 }
 
 async fn group_usage_html(

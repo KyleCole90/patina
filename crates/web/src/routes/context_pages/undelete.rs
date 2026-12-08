@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::error_pages::ErrorAt;
 use crate::page::{self, CourseShell, GroupShell, Page, Req, Shell};
 use crate::redirect::html_escape;
 use crate::routes::auth::login_redirect::no_cache;
@@ -347,8 +348,9 @@ async fn undelete_item_action(
     };
     // a missing context or item is the RecordNotFound HTML page, even for JSON: Rails
     let Some(ctx_id) = found else {
-        return Err(Fallback("undelete_item not found HTML"));
+        return Err(Fallback::NOT_FOUND);
     };
+    let at = ErrorAt::new(if is_course { "Course" } else { "Group" }, ctx_id, None);
     let pool = call.ctx.app.db.default_pool();
 
     // Verify context exists and check `:manage_course_content_add`
@@ -396,17 +398,22 @@ async fn undelete_item_action(
 
     if !can_add {
         if !json_fmt && !xhr {
-            return Err(Fallback("undelete_item unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(at));
         }
         return Ok(finish_web(unauthorized(&call), xhr));
     }
 
+    // `type.pluralize` of "" is no association: `raise "invalid type"`
     let Some((kind, raw_item_id)) = asset_string.rsplit_once('_') else {
-        return Err(Fallback("undelete_item invalid asset_string"));
+        return Err(Fallback::raised("RuntimeError", "invalid type".into()));
     };
+    // only these two types are ported, and both are valid course types
+    if !(is_course && matches!(kind, "group_category" | "assignment_group")) {
+        return Err(Fallback("undelete_item complex model restore"));
+    }
     // `scope.association(type).reader.find(id)`
     let Some(item_id) = crate::api::find::find_id(raw_item_id)? else {
-        return Err(Fallback("undelete_item not found HTML"));
+        return Err(Fallback::not_found_at(at));
     };
     let now = call.ctx.clock.now_naive();
 
@@ -414,7 +421,7 @@ async fn undelete_item_action(
         (true, "group_category") => {
             let Some(gc) = udb::find_group_category_any_state(pool, "Course", ctx_id, item_id).await? else {
                 // the RecordNotFound HTML page, even for JSON: Rails
-                return Err(Fallback("undelete_item not found HTML"));
+                return Err(Fallback::not_found_at(at));
             };
             let allowed = if gc.non_collaborative {
                 can_del_tags
@@ -423,7 +430,7 @@ async fn undelete_item_action(
             };
             if !allowed {
                 if !json_fmt && !xhr {
-                    return Err(Fallback("undelete_item group_category unauthorized HTML"));
+                    return Err(Fallback::unauthorized_at(at));
                 }
                 return Ok(finish_web(unauthorized(&call), xhr));
             }
@@ -457,7 +464,7 @@ async fn undelete_item_action(
             // write-safety-reset: the group_category arm's restore never reaches here
             let Some(ag) = udb::find_assignment_group_any_state(pool, ctx_id, item_id).await? else {
                 // the RecordNotFound HTML page, even for JSON: Rails
-                return Err(Fallback("undelete_item not found HTML"));
+                return Err(Fallback::not_found_at(at));
             };
             if udb::assignment_group_has_assignments(pool, ag.id).await? {
                 return Err(Fallback("undelete_item assignment_group with assignments"));
@@ -494,6 +501,6 @@ async fn undelete_item_action(
             });
             Ok(finish_web(call.json(body), xhr))
         }
-        _ => Err(Fallback::after_write(Fallback("undelete_item complex model restore"))),
+        _ => unreachable!("checked above"),
     }
 }

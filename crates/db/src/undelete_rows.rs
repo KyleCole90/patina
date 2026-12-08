@@ -752,3 +752,37 @@ pub async fn group_name_by_id(pool: &PgPool, group_id: i64) -> Result<Option<Str
         .fetch_optional(pool)
         .await
 }
+
+/// `group.users.exists?(user_id)`: a membership that isn't deleted, of a
+/// user who isn't.
+pub async fn group_has_user(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.group_memberships gm JOIN public.users u ON u.id = gm.user_id
+         WHERE gm.group_id = $1 AND gm.user_id = $2
+           AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted')",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `AssetUserAccess.for_user(user).where(context: group).most_recent`.
+pub async fn group_user_usage_rows(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+) -> Result<Vec<AssetUserAccessRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, asset_code, asset_group_code, user_id, context_id, context_type,
+                last_access, created_at, updated_at, asset_category, view_score,
+                participate_score, action_level, display_name, membership_type, root_account_id
+         FROM public.asset_user_accesses
+         WHERE user_id = $2 AND context_type = 'Group' AND context_id = $1
+         ORDER BY updated_at DESC",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
