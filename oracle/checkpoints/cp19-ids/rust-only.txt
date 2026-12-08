@@ -1,0 +1,8 @@
+spec/apis/v1/scopes_api_controller_spec.rb[1:1:1:1]
+spec/apis/v1/scopes_api_controller_spec.rb[1:1:1:2]
+spec/apis/v1/scopes_api_controller_spec.rb[1:1:1:3]
+spec/selenium/calendar/calendar2_agenda_spec.rb[1:1:1:11]
+spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:8]
+spec/selenium/calendar/calendar2_recurring_events_spec.rb[1:11:1]
+spec/selenium/grades/speedgrader/speedgrader_spec.rb[1:5:1]
+spec/selenium/quizzes/quizzes_log_auditing_spec.rb[1:1:2:1]
