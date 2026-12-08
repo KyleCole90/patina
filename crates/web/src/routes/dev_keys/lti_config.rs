@@ -123,7 +123,7 @@ fn placementless(m: &Map<String, Value>) -> bool {
 }
 
 /// `ims_lti_config_to_internal_placement_config`
-fn placements(config: &Map<String, Value>) -> Result<Vec<Value>, Fallback> {
+pub(crate) fn placements(config: &Map<String, Value>) -> Result<Vec<Value>, Fallback> {
     let mut out: Vec<Value> = Vec::new();
     for m in messages(config)? {
         if placementless(m) {
@@ -153,7 +153,7 @@ fn placements(config: &Map<String, Value>) -> Result<Vec<Value>, Fallback> {
 }
 
 /// `ims_lti_config_to_internal_message_settings`, `.presence`
-fn message_settings(config: &Map<String, Value>) -> Result<Option<Value>, Fallback> {
+pub(crate) fn message_settings(config: &Map<String, Value>) -> Result<Option<Value>, Fallback> {
     let mut out = Vec::new();
     for m in messages(config)? {
         if !placementless(m) {
