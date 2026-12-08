@@ -97,7 +97,7 @@ stop_worker() {
   local n=$1
   start_rust "$n" --stop
   start_server "$n" --stop
-  docker rm -f "canvas-spec-$n" "canvas-selenium-$n" >/dev/null 2>&1 || true
+  docker rm -f "canvas-spec-$n" "canvas-selenium-$n" "canvas-rce-api-$n" >/dev/null 2>&1 || true
 }
 
 # fresh database, Chrome, spec container (and server) for worker n
@@ -107,8 +107,9 @@ setup_worker() {
   psql -c "DROP DATABASE IF EXISTS canvas_test_$n WITH (FORCE)" -c "CREATE DATABASE canvas_test_$n TEMPLATE canvas_test_tmpl" || return 1
   docker run -d --rm --init --name "canvas-selenium-$n" --network "$network" --shm-size 2g \
     selenium/standalone-chromium:145.0 >/dev/null || return 1
+  rust/scripts/rce-api.sh "canvas-rce-api-$n" || return 1
   local envs=(-e RAILS_ENV=test -e "PARALLEL_INDEX=$((n + 1))" -e "CANVAS_DATABASE_TEST=canvas_test_$n"
-    -e "SELENIUM_URL=http://canvas-selenium-$n:4444/wd/hub" -e SUPPRESS_OUTPUT=1 -e DISABLE_SPRING=1
+    -e "SELENIUM_URL=http://canvas-selenium-$n:4444/wd/hub" -e "RCE_HOST=http://canvas-rce-api-$n" -e SUPPRESS_OUTPUT=1 -e DISABLE_SPRING=1
     -e SPEC_TIME_LIMIT_ABSOLUTE=180 -e USE_OPTIMIZED_JS=true)
   [[ $mode == external ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-test-server-$n:3000"
     --env-from-file rust/config/test-mode.env)

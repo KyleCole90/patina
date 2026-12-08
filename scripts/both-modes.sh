@@ -6,7 +6,7 @@
 # Usage: rust/scripts/both-modes.sh [--only "stock external rust"] spec/a_spec.rb ...
 # SLOT=n runs on slot n instead (parallel-specs.sh's layout): DB
 # canvas_test_n, redis db n+1, servers canvas-test-server-n and
-# canvas-rust-test-server-n, and its own Chrome, canvas-selenium-n.
+# canvas-rust-test-server-n, and its own Chrome, canvas-selenium-n, and canvas-rce-api-n.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${OUT:-tmp/both-modes}
@@ -30,8 +30,9 @@ if [[ -n "${SLOT:-}" ]]; then
     docker run -d --rm --init --name "$chrome" --network "$network" --shm-size 2g \
       selenium/standalone-chromium:145.0 >/dev/null || exit 1
   fi
+  rust/scripts/rce-api.sh "canvas-rce-api-$SLOT" || exit 1
   # shellcheck disable=SC2206
-  slot_args=($slot_env $mounts -e "SELENIUM_URL=http://$chrome:4444/wd/hub"
+  slot_args=($slot_env $mounts -e "SELENIUM_URL=http://$chrome:4444/wd/hub" -e "RCE_HOST=http://canvas-rce-api-$SLOT"
     -v "$PWD/rust/config/selenium.yml:/usr/src/app/config/selenium.yml:ro")
 fi
 server=$(rust/scripts/rails-test-server.sh | tail -1) || exit 1
