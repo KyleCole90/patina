@@ -52,16 +52,11 @@ pub fn error_form(category: &str, url: &str, roles: Option<&str>, email: Option<
 pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> Response {
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    let csrf_cookie = parts
-        .headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix("_csrf_token=").map(str::to_string));
     let accept = h("accept").unwrap_or_default();
-    // `request.xhr? || request.format == :text` first, then a blank
-    // `_csrf_token` cookie (the `needs_cookies` redirect and `reset_session`)
+    // `request.xhr? || request.format == :text` first. The blank
+    // `_csrf_token` branch (the `needs_cookies` redirect) can't follow:
+    // `load_user`, prepended before `verify_authenticity_token`, has already
+    // set the cookie through `masked_authenticity_token`.
     if accept.starts_with("text/plain") {
         return crate::proxy::forward_parts(&app, parts, Body::from(body), "CSRF token").await;
     }
@@ -74,12 +69,10 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
                 serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "AUT" }),
             );
             last_error_id(&req.ctx, &parts2, &mut res)?;
+            crate::page::vary_accept(&parts2, &mut res);
             Ok(res)
         })
         .await;
-    }
-    if csrf_cookie.is_none_or(|c| c.is_empty()) {
-        return crate::proxy::forward_parts(&app, parts, Body::from(body), "CSRF token").await;
     }
     let parts2 = parts.clone();
     crate::page::serve_error_page(app, parts, body, move |mut req| async move {
@@ -123,6 +116,11 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
         };
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+        // `verify_authenticity_token` raises before `cache_buster` and
+        // `set_user_id_header` run
+        fresh_cache_headers(&mut res);
+        res.headers_mut().remove("x-canvas-user-id");
+        res.headers_mut().remove("x-canvas-real-user-id");
         last_error_id(&req.ctx, &parts2, &mut res)?;
         Ok(res)
     })
