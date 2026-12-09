@@ -1663,6 +1663,8 @@ async fn course_show_page(
                     day_names => SYL_DAY_NAMES,
                     weeks,
                     weighted,
+                    // grading periods fall back above, so they are never weighted here
+                    weighted_periods => None::<Vec<Value>>,
                     groups => groups_ctx,
                     total_weight_display => syl_percentage(tally),
                 })
