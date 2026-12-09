@@ -2857,6 +2857,9 @@ async fn add_message_to_conversation(
             now,
         )
         .await?;
+        if root_ids_csv != conv.root_account_ids.as_deref().unwrap_or("") {
+            inbox_store::cascade_root_account_ids(pool, conv.id, &root_ids_csv).await?;
+        }
     }
 
     let msg = inbox_store::insert_conversation_message(
@@ -2869,7 +2872,8 @@ async fn add_message_to_conversation(
         Some("Account"),
         Some(root_account_id),
         forwarded_message_ids,
-        extras.attachment_ids_csv.as_deref(),
+        // `relativize_attachment_ids` always writes the joined list
+        Some(extras.attachment_ids_csv.as_deref().unwrap_or("")),
         extras.media_comment_id.as_deref(),
         extras.media_comment_type.as_deref(),
         extras.has_attachments,
@@ -2899,6 +2903,10 @@ async fn add_message_to_conversation(
         let cp_ids: Vec<i64> = target_cps.iter().map(|cp| cp.id).collect();
         inbox_store::increment_participant_message_counts(pool, &cp_ids, &root_ids_csv).await?;
     }
+    // `cps.each` runs with no ORDER BY, after those `update_all`s
+    let heap = inbox_store::participant_ids_unordered(pool, conv.id).await?;
+    let mut target_cps = target_cps;
+    target_cps.sort_by_key(|cp| heap.iter().position(|id| *id == cp.id).unwrap_or(usize::MAX));
 
     // Build message_participant inserts & update CP tags
     let mut cmp_inserts: Vec<MessageParticipantInsert> = Vec::with_capacity(target_cps.len());
@@ -2935,8 +2943,11 @@ async fn add_message_to_conversation(
             if !user_active.is_empty() {
                 merged.retain(|t| user_active.contains(t));
             }
-            inbox_store::update_participant_tags(pool, cp.id, &merged.join(","), &root_ids_csv, now)
-                .await?;
+            // `update_attribute(:tags)` saves nothing when the tags are unchanged
+            if merged != parse_context_tags(cp.tags.as_deref()) {
+                inbox_store::update_participant_tags(pool, cp.id, &merged.join(","), &root_ids_csv, now)
+                    .await?;
+            }
         }
 
         let msg_tags = if is_private && !cp_new_tags.is_empty() {

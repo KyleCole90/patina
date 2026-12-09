@@ -1268,7 +1268,7 @@ pub async fn soft_delete_message_participants(
         None => {
             sqlx::query(
                 "UPDATE public.conversation_message_participants \
-                 SET workflow_state = 'deleted', deleted_at = $3, updated_at = $3 \
+                 SET workflow_state = 'deleted', deleted_at = $3 \
                  WHERE user_id = $2 AND conversation_message_id IN ( \
                    SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
                  )",
@@ -1283,7 +1283,7 @@ pub async fn soft_delete_message_participants(
             if !ids.is_empty() {
                 sqlx::query(
                     "UPDATE public.conversation_message_participants \
-                     SET workflow_state = 'deleted', deleted_at = $4, updated_at = $4 \
+                     SET workflow_state = 'deleted', deleted_at = $4 \
                      WHERE user_id = $2 AND conversation_message_id = ANY($3) \
                        AND conversation_message_id IN ( \
                          SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
@@ -1313,7 +1313,7 @@ pub async fn soft_delete_message_participants(
             if !has_human {
                 sqlx::query(
                     "UPDATE public.conversation_message_participants \
-                     SET workflow_state = 'deleted', deleted_at = $3, updated_at = $3 \
+                     SET workflow_state = 'deleted', deleted_at = $3 \
                      WHERE user_id = $2 AND conversation_message_id IN ( \
                        SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
                      )",
@@ -1478,6 +1478,25 @@ pub async fn update_conversation_meta(
     Ok(())
 }
 
+/// `Conversation#update_root_account_ids` (`before_save`, when the ids
+/// changed): `update_all` of the conversation's participants, messages and
+/// message participants whose ids differ, leaving `updated_at` alone.
+pub async fn cascade_root_account_ids(pool: &PgPool, conversation_id: i64, root_account_ids: &str) -> Result<(), Error> {
+    for sql in [
+        "UPDATE public.conversation_participants SET root_account_ids = $2 \
+         WHERE conversation_id = $1 AND root_account_ids IS DISTINCT FROM $2",
+        "UPDATE public.conversation_messages SET root_account_ids = $2 \
+         WHERE conversation_id = $1 AND root_account_ids IS DISTINCT FROM $2",
+        "UPDATE public.conversation_message_participants cmp SET root_account_ids = $2 \
+         FROM public.conversation_messages cm \
+         WHERE cm.id = cmp.conversation_message_id AND cm.conversation_id = $1 \
+           AND cmp.root_account_ids IS DISTINCT FROM $2",
+    ] {
+        sqlx::query(sql).bind(conversation_id).bind(root_account_ids).execute(pool).await?;
+    }
+    Ok(())
+}
+
 pub async fn touch_conversation(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
     sqlx::query("UPDATE public.conversations SET updated_at = $2 WHERE id = $1")
         .bind(id)
@@ -1547,6 +1566,15 @@ pub async fn participants_for_conversation(
     .bind(conversation_id)
     .fetch_all(pool)
     .await
+}
+
+/// A conversation's participant ids in the order `cps.each` reads them:
+/// the same query with no ORDER BY, after the caller's `update_all`s.
+pub async fn participant_ids_unordered(pool: &PgPool, conversation_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar("SELECT id FROM public.conversation_participants WHERE conversation_id = $1")
+        .bind(conversation_id)
+        .fetch_all(pool)
+        .await
 }
 
 /// Insert/replace `conversation_message_participants` rows and increment `message_count`
