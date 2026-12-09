@@ -58,6 +58,11 @@ def restore_db(snap):
     )
     subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", wipe],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # DELETE leaves dead tuples whose line pointers later pruning frees in no set
+    # order; vacuum first so the reload lays rows out in dump order on both sides
+    # (`User.where(id:)` broadcasts read users in heap order)
+    subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", "VACUUM"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q"],
                    input=snap, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", REDIS_DB, "FLUSHDB"],
