@@ -739,14 +739,16 @@ pub struct ObserverEnrollmentRow {
     pub observer_sortable_name: Option<String>,
 }
 
+/// `course.apply_enrollment_visibility(course.all_enrollments, viewer).active`
+/// (not deleted), `ObserverEnrollment`s, `associated_user_ids` when given
+/// (a present list), only `sections` when the viewer's visibility is
+/// limited to them.
 pub async fn active_observers_for_students(
     pool: &PgPool,
     course_id: i64,
-    student_ids: &[i64],
+    student_ids: Option<&[i64]>,
+    sections: Option<&[i64]>,
 ) -> Result<Vec<ObserverEnrollmentRow>, sqlx::Error> {
-    if student_ids.is_empty() {
-        return Ok(Vec::new());
-    }
     sqlx::query_as(
         "SELECT e.id AS enrollment_id,
                 e.type AS enrollment_type,
@@ -758,12 +760,14 @@ pub async fn active_observers_for_students(
          INNER JOIN public.users u ON u.id = e.user_id
          WHERE e.course_id = $1
            AND e.type = 'ObserverEnrollment'
-           AND e.workflow_state = 'active'
-           AND e.associated_user_id = ANY($2)
+           AND e.workflow_state <> 'deleted'
+           AND ($2::bigint[] IS NULL OR e.associated_user_id = ANY($2))
+           AND ($3::bigint[] IS NULL OR e.course_section_id = ANY($3))
          ORDER BY e.id ASC",
     )
     .bind(course_id)
     .bind(student_ids)
+    .bind(sections)
     .fetch_all(pool)
     .await
 }
@@ -1388,6 +1392,10 @@ pub struct ContextCardEnrollmentRow {
     pub override_score: Option<f64>,
 }
 
+/// `Loaders::UserCourseEnrollmentLoader` with `course_ids: [course_id]` and
+/// no other option: enrollments that aren't deleted, in courses that
+/// aren't deleted, excluding pending (`enrollment_states`), with no
+/// `ORDER BY`, as Rails issues it.
 pub async fn student_context_card_enrollments(
     pool: &PgPool,
     course_id: i64,
@@ -1401,17 +1409,18 @@ pub async fn student_context_card_enrollments(
                 sc.current_score::float8,
                 sc.override_score::float8
          FROM public.enrollments e
+         INNER JOIN public.courses c ON c.id = e.course_id
+         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
          LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
          LEFT JOIN public.scores sc
            ON sc.enrollment_id = e.id
           AND sc.course_score = TRUE
-          AND sc.assignment_group_id IS NULL
-          AND sc.grading_period_id IS NULL
           AND sc.workflow_state <> 'deleted'
-         WHERE e.course_id = $1
-           AND e.user_id = $2
-           AND e.workflow_state NOT IN ('deleted', 'rejected')
-         ORDER BY e.id ASC",
+         WHERE e.workflow_state <> 'deleted'
+           AND c.workflow_state <> 'deleted'
+           AND e.course_id = $1
+           AND es.state NOT IN ('pending_active', 'pending_invited', 'creation_pending')
+           AND e.user_id = $2",
     )
     .bind(course_id)
     .bind(user_id)
@@ -1426,6 +1435,7 @@ pub struct DifferentiationTagRow {
     pub category_id: i64,
     pub category_name: Option<String>,
     pub category_group_count: i64,
+    pub category_first_group_name: Option<String>,
 }
 
 pub async fn student_differentiation_tags(
@@ -1438,12 +1448,13 @@ pub async fn student_differentiation_tags(
                 g.name AS group_name,
                 gc.id AS category_id,
                 gc.name AS category_name,
-                (SELECT COUNT(*) FROM public.groups g2 WHERE g2.group_category_id = gc.id AND g2.workflow_state <> 'deleted') AS category_group_count
+                (SELECT COUNT(*) FROM public.groups g2 WHERE g2.group_category_id = gc.id) AS category_group_count,
+                (SELECT g3.name FROM public.groups g3 WHERE g3.group_category_id = gc.id ORDER BY g3.id LIMIT 1) AS category_first_group_name
          FROM public.group_memberships gm
          INNER JOIN public.groups g ON g.id = gm.group_id
          INNER JOIN public.group_categories gc ON gc.id = g.group_category_id
          WHERE gm.user_id = $2
-           AND gm.workflow_state = 'accepted'
+           AND gm.workflow_state <> 'deleted'
            AND g.workflow_state <> 'deleted'
            AND g.context_type = 'Course'
            AND g.context_id = $1

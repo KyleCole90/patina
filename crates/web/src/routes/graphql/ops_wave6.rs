@@ -1803,6 +1803,34 @@ fn graphql_exec_error(req: &GqlRequest, field: &str, message: &str) -> Outcome {
     Err(Fallback("graphql: execution error delegated to rails"))
 }
 
+/// `legacyNode(_id:, type: User)` of `target`, another user than the
+/// viewer: whether `GraphQLNodeLoader` returns the user (it exists and the
+/// viewer passes its read checks); otherwise the node is null.
+pub(super) async fn other_user_node(req: &GqlRequest, target: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    if !ggdb::user_exists(pool, target).await.map_err(db_err)? {
+        return Ok(false);
+    }
+    let me = req.user_id;
+    let shared = canvas_policy::enrollment_facts::node_user_shared_course_ids(pool, me, target)
+        .await
+        .map_err(db_err)?;
+    let scope = GroupScope { users: vec![UserId(me), UserId(target)], courses: shared.clone(), ..Default::default() };
+    let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| Policy::new(&facts, f, now).node_user_visible(UserId(me), UserId(target), &shared))
+        .await
+        .map_err(db_err)
+}
+
+/// `{"data":{"legacyNode":null}}`.
+fn null_user_node(req: &GqlRequest) -> Outcome {
+    Ok(req.call.json(json!({ "data": { "legacyNode": null } })))
+}
+
 // ============================================================================
 // 1. GetRecentGrades
 // ============================================================================
@@ -1815,8 +1843,12 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
         Ok(id) => id,
         Err(out) => return out,
     };
+    // `return [] unless object == current_user`
     if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetRecentGrades non-self user"));
+        if !other_user_node(req, target_uid).await? {
+            return null_user_node(req);
+        }
+        return ok_empty_recent_grades(req, target_uid, include_typename);
     }
 
     ensure_utc_tz(req, "graphql: GetRecentGrades non-UTC timezone").await?;
@@ -2057,8 +2089,17 @@ async fn handle_get_user_groups(req: &GqlRequest, include_typename: bool) -> Out
         Ok(id) => id,
         Err(out) => return out,
     };
+    // `groups`: only the current user's
     if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetUserGroups non-self user"));
+        if !other_user_node(req, target_uid).await? {
+            return null_user_node(req);
+        }
+        let mut user_obj = Map::new();
+        user_obj.insert("groups".into(), Value::Null);
+        add_typename(&mut user_obj, include_typename, "User");
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Object(user_obj));
+        return Ok(req.call.json(data_response(data)));
     }
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -2243,14 +2284,38 @@ async fn handle_get_user_enrollments(req: &GqlRequest, include_typename: bool) -
         Ok(id) => id,
         Err(out) => return out,
     };
-    if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetUserEnrollments non-self user"));
-    }
-
     let pool = req.call.ctx.app.db.default_pool();
-    let rows = gw6::user_current_enrollments_ordered(pool, req.user_id)
+    let mut rows = gw6::user_current_enrollments_ordered(pool, target_uid)
         .await
         .map_err(db_err)?;
+    // another user: a visible node, then only the enrollments the viewer
+    // can `:read`
+    if target_uid != req.user_id {
+        if !other_user_node(req, target_uid).await? {
+            return null_user_node(req);
+        }
+        let me = UserId(req.user_id);
+        let courses: Vec<CourseId> =
+            rows.iter().map(|r| CourseId(r.course_id)).collect::<HashSet<_>>().into_iter().collect();
+        let scope = GroupScope { users: vec![me, UserId(target_uid)], courses, ..Default::default() };
+        let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+        let env = flag_env(&req.call).await?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        let now = req.call.ctx.clock.now_naive();
+        let readable: HashSet<i64> = flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                rows.iter()
+                    .filter(|r| {
+                        facts.group_facts.enrollments.get(&r.enrollment_id).is_some_and(|e| p.grants(e, Some(me), "read"))
+                    })
+                    .map(|r| r.enrollment_id)
+                    .collect()
+            })
+            .await
+            .map_err(db_err)?;
+        rows.retain(|r| readable.contains(&r.enrollment_id));
+    }
 
     let mut enrs = Vec::with_capacity(rows.len());
     for r in rows {
@@ -2299,8 +2364,18 @@ async fn handle_get_user_conversations(req: &GqlRequest, include_typename: bool)
         Ok(id) => id,
         Err(out) => return out,
     };
+    // `conversations_connection`: only the current user's
     if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetUserConversations non-self user"));
+        if !other_user_node(req, target_uid).await? {
+            return null_user_node(req);
+        }
+        let mut user_obj = Map::new();
+        user_obj.insert("_id".into(), Value::String(target_uid.to_string()));
+        user_obj.insert("conversationsConnection".into(), Value::Null);
+        add_typename(&mut user_obj, include_typename, "User");
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Object(user_obj));
+        return Ok(req.call.json(data_response(data)));
     }
 
     ensure_utc_tz(req, "graphql: GetUserConversations non-UTC timezone").await?;
@@ -2511,7 +2586,7 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     };
 
-    let student_ids: Vec<i64> = match req.variables.get("studentIds") {
+    let student_ids: Option<Vec<i64>> = match req.variables.get("studentIds") {
         // `[ID!]`, already coerced
         Some(v) if !v.is_null() => {
             let arr = super::helpers::list_items(Some(v));
@@ -2524,16 +2599,19 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
                     super::helpers::Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
                     super::helpers::Prepared::InvalidInput => {
                         // the prepare runs before the connection's own checks
-                        if include_typename {
-                            return Err(Fallback("graphql: ObserversForStudents invalid studentId with __typename"));
-                        }
-                        return super::helpers::path_invalid_input(req, &["course", "enrollmentsConnection"], &s);
+                        let err = super::helpers::invalid_input_error(&req.raw_query, &["course", "enrollmentsConnection"], &s)
+                            .ok_or(Fallback("graphql: id argument position"))?;
+                        let mut course_obj = Map::new();
+                        course_obj.insert("enrollmentsConnection".into(), Value::Null);
+                        add_typename(&mut course_obj, include_typename, "Course");
+                        return Ok(req.call.json(json!({ "errors": [err], "data": { "course": Value::Object(course_obj) } })));
                     }
                 }
             }
-            ids
+            // `filter[:associated_user_ids].present?`: an empty list filters nothing
+            (!ids.is_empty()).then_some(ids)
         }
-        _ => return Err(Fallback("graphql: ObserversForStudents missing studentIds")),
+        _ => None,
     };
 
     let can_list = course_has_any_right(
@@ -2553,17 +2631,23 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
         return Ok(req.call.json(data_response(data)));
     }
 
-    // Check section-limited visibility on caller's enrollments
+    // `apply_enrollment_visibility`: a section-limited viewer sees their sections
     let pool = req.call.ctx.app.db.default_pool();
-    if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let sections = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            facts
+                .courses
+                .get(&CourseId(course.id))
+                .and_then(|c| p.enrollment_visibility_sections(c, UserId(req.user_id)))
+        })
         .await
-        .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: ObserversForStudents section-limited"));
-    }
+        .map_err(db_err)?;
 
-
-    let rows = gw6::active_observers_for_students(pool, course.id, &student_ids)
+    let rows = gw6::active_observers_for_students(pool, course.id, student_ids.as_deref(), sections.as_deref())
         .await
         .map_err(db_err)?;
 
@@ -2827,6 +2911,55 @@ async fn handle_delete_custom_grading_status(req: &GqlRequest, include_typename:
 // 9-11. SpeedGraderLegacy_{Create,Update,Delete}CommentBankItem
 // ============================================================================
 
+/// `CommentBankItem`'s only validation, `length: { maximum:
+/// maximum_text_length, allow_blank: false }` (1 to 65535 characters):
+/// `errors_for(record)` instead of a save.
+async fn comment_length_error(
+    req: &GqlRequest,
+    comment: &str,
+    field: &str,
+    payload_type: &str,
+    include_typename: bool,
+) -> Result<Option<axum::response::Response>, Fallback> {
+    // `length: { maximum:, allow_blank: false }`: an implied minimum of 1
+    const MAX: i64 = 65535;
+    let len = comment.chars().count() as i64;
+    if (1..=MAX).contains(&len) {
+        return Ok(None);
+    }
+    let locale = crate::api::locale::infer(&req.call.ctx, crate::api::locale::Context::None).await?;
+    let message = if len == 0 {
+        crate::i18n::t_count(
+            &locale,
+            "errors.messages.too_short",
+            "is too short (minimum is 1 character)",
+            "is too short (minimum is %{count} characters)",
+            1,
+            &[],
+        )
+    } else {
+        crate::i18n::t_count(
+            &locale,
+            "errors.messages.too_long",
+            "is too long (maximum is 1 character)",
+            "is too long (maximum is %{count} characters)",
+            MAX,
+            &[],
+        )
+    };
+    let mut err = Map::new();
+    err.insert("attribute".into(), json!("comment"));
+    err.insert("message".into(), json!(message));
+    add_typename(&mut err, include_typename, "ValidationError");
+    let mut payload = Map::new();
+    payload.insert("commentBankItem".into(), Value::Null);
+    payload.insert("errors".into(), json!([Value::Object(err)]));
+    add_typename(&mut payload, include_typename, payload_type);
+    let mut data = Map::new();
+    data.insert(field.into(), Value::Object(payload));
+    Ok(Some(req.call.json(data_response(data))))
+}
+
 async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: bool) -> Outcome {
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
@@ -2834,9 +2967,6 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
     let Some(comment) = req.variables.get("comment").and_then(Value::as_str) else {
         return required_variable(req, "comment");
     };
-    if comment.trim().is_empty() || comment.len() > 65535 {
-        return Err(Fallback("graphql: CreateCommentBankItem validation error"));
-    }
     // `Course.active.find_by(id: <prepared>)`
     let course_id = match prepared_root_id(req, &raw_cid, "Course", "createCommentBankItem") {
         Err(out) => return out,
@@ -2864,6 +2994,9 @@ async fn handle_create_comment_bank_item(req: &GqlRequest, include_typename: boo
         .map_err(db_err)?;
     if !course_has_any_right(req, &facts, course.id, &["manage_grades"]).await? {
         return graphql_exec_error(req, "createCommentBankItem", "Insufficient permissions");
+    }
+    if let Some(res) = comment_length_error(req, comment, "createCommentBankItem", "CreateCommentBankItemPayload", include_typename).await? {
+        return Ok(res);
     }
 
     let now = req.call.ctx.clock.now_naive();
@@ -2900,9 +3033,6 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
     let Some(comment) = req.variables.get("comment").and_then(Value::as_str) else {
         return required_variable(req, "comment");
     };
-    if comment.trim().is_empty() || comment.len() > 65535 {
-        return Err(Fallback("graphql: UpdateCommentBankItem validation error"));
-    }
     // `CommentBankItem.active.find(<prepared>)`
     let id = match prepared_root_id(req, &raw_id, "CommentBankItem", "updateCommentBankItem") {
         Err(out) => return out,
@@ -2919,6 +3049,9 @@ async fn handle_update_comment_bank_item(req: &GqlRequest, include_typename: boo
     };
     if existing.user_id != req.user_id {
         return graphql_exec_error(req, "updateCommentBankItem", "Insufficient permissions");
+    }
+    if let Some(res) = comment_length_error(req, comment, "updateCommentBankItem", "UpdateCommentBankItemPayload", include_typename).await? {
+        return Ok(res);
     }
 
     let now = req.call.ctx.clock.now_naive();

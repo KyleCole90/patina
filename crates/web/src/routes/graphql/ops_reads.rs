@@ -27,7 +27,7 @@ use canvas_policy::ids::AccountId;
 use scc_helpers::{add_typename, opt_f64, opt_str};
 
 use super::doc::doc_hash;
-use super::helpers::{ListId, encode_relay_id, parse_relay_or_legacy_id, var_id};
+use super::helpers::{ListId, encode_relay_id, var_id};
 use super::helpers::{DEFAULT_MAX_PAGE_SIZE, data_response, iso8601, opt_iso8601, paginate_connection, var_str};
 use super::{GqlRequest, Outcome, flag_env};
 use super::variables::required_variable;
@@ -1060,401 +1060,439 @@ mod scc_helpers {
     }
 }
 
+/// What the context card reads for one course: the `course` root field
+/// and the user's `enrollments(courseId:)` both name it.
+struct SccFacts {
+    readable: bool,
+    become_user: bool,
+    manage_grades: bool,
+    send_messages: bool,
+    view_all_grades: bool,
+    read_grades: bool,
+    read_reports: bool,
+    manage_tags: bool,
+    /// `CourseVisibleStudentUserIdsLoader` holds the student.
+    student_visible: bool,
+    /// `differentiation_tags`: the course's account allows assigning tags.
+    allow_tags: bool,
+    /// `Enrollment#grants_right?(viewer, :read)` per enrollment id.
+    enrollment_read: HashMap<i64, bool>,
+    /// `enrollment.user.grants_right?(viewer, :read_as_parent)`.
+    read_as_parent: bool,
+    user_visible: bool,
+}
+
+/// `StudentContextCard`. `$courseId` is read four ways (`course(id:)`, and
+/// `courseId:` on `enrollments`, `differentiationTagsConnection` and
+/// `summaryAnalytics`), `$studentId` two (`legacyNode(_id:)` and the
+/// `studentIds` list prepare); each read answers on its own.
 async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -> Outcome {
+    use super::helpers::{IdArg, Prepared, id_arg, invalid_input_error, loader_id, prepare_relay_or_legacy_id};
     let Some(raw_cid) = var_id(&req.variables, "courseId") else {
         return required_variable(req, "courseId");
     };
     let Some(raw_sid) = var_id(&req.variables, "studentId") else {
         return required_variable(req, "studentId");
     };
-    let Ok(course_id) = parse_relay_or_legacy_id(&raw_cid, "Course") else {
-        return Err(Fallback("graphql: StudentContextCard invalid courseId"));
-    };
-    let Ok(student_id) = parse_relay_or_legacy_id(&raw_sid, "User") else {
-        return Err(Fallback("graphql: StudentContextCard invalid studentId"));
-    };
-
+    let doc = req.raw_query.as_str();
     let pool = req.call.ctx.app.db.default_pool();
-    let Some(course) = gdb::find_course(pool, course_id)
-        .await
-        .map_err(super::raised::db_err)?
-    else {
-        return Err(Fallback("graphql: StudentContextCard missing course"));
+    let viewer = req.user_id;
+
+    // `submissionsConnection(studentIds: [$studentId])`, once a course
+    // renders: an id of another type is the list prepare's `each` 500.
+    let sub_student: Result<i64, bool> = match prepare_relay_or_legacy_id(&raw_sid, "User") {
+        Prepared::Id(t) => Ok(crate::routes::calendar::ruby_to_i_underscores(&t)),
+        Prepared::WrongType => Err(true),
+        Prepared::InvalidInput => Err(false),
+    };
+    // `courseId:` on the user's fields: `where(course_id:)` of the prepared
+    // text; another type's id is an error object no row matches.
+    // Not base64: `Invalid input` on `course` and on the user's (non-null)
+    // `enrollments`, which nulls the user.
+    let mut course_invalid = false;
+    let field_course: Option<i64> = match prepare_relay_or_legacy_id(&raw_cid, "Course") {
+        Prepared::Id(t) => crate::api::find::where_id(&t),
+        Prepared::WrongType => None,
+        Prepared::InvalidInput => {
+            course_invalid = true;
+            None
+        }
+    };
+    let root_course = match id_arg(&raw_cid, "Course") {
+        Some(IdArg::Id(id)) => gdb::find_course(pool, id).await.map_err(super::raised::db_err)?,
+        Some(IdArg::Null) | Some(IdArg::InvalidInput) => None,
+        None => return Err(Fallback("graphql: StudentContextCard courseId Rails 500s on")),
+    };
+    let field_course_row = match field_course {
+        Some(id) if root_course.as_ref().is_some_and(|c| c.id == id) => root_course.clone(),
+        Some(id) => gdb::find_course(pool, id).await.map_err(super::raised::db_err)?,
+        None => None,
+    };
+    let node_student = loader_id(&raw_sid)?;
+    let student_row = match node_student {
+        Some(id) => gw6::find_context_card_user(pool, id).await.map_err(super::raised::db_err)?,
+        None => None,
+    };
+    let student_id = student_row.as_ref().map(|u| u.id);
+    let shared = match student_id {
+        Some(t) if t != viewer => canvas_policy::enrollment_facts::node_user_shared_course_ids(pool, viewer, t)
+            .await
+            .map_err(super::raised::db_err)?,
+        _ => Vec::new(),
+    };
+    let enrollments = match (student_id, &field_course_row) {
+        (Some(t), Some(c)) => gw6::student_context_card_enrollments(pool, c.id, t)
+            .await
+            .map_err(super::raised::db_err)?,
+        _ => Vec::new(),
     };
 
-    let scope = GroupScope {
-        users: vec![UserId(req.user_id), UserId(student_id)],
-        courses: vec![CourseId(course.id)],
-        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
-        ..Default::default()
-    };
-    let facts = load_groups(pool, &scope)
-        .await
-        .map_err(super::raised::db_err)?;
+    let mut users = vec![UserId(viewer)];
+    users.extend(student_id.map(UserId));
+    let mut courses: Vec<CourseId> = shared.clone();
+    let mut accounts = Vec::new();
+    for c in root_course.iter().chain(field_course_row.iter()) {
+        courses.push(CourseId(c.id));
+        accounts.extend([AccountId(c.account_id), AccountId(c.root_account_id)]);
+    }
+    let scope = GroupScope { users, courses, accounts, ..Default::default() };
+    let facts = load_groups(pool, &scope).await.map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
-
-    let (
-        can_read_course,
-        can_become_user,
-        can_manage_grades,
-        can_send_messages,
-        can_view_all_grades,
-        can_view_analytics,
-        can_read_grades,
-        can_read_roster,
-        can_read_reports,
-        can_manage_tags,
-    ) = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            let Some(c) = facts.courses.get(&CourseId(course.id)) else {
-                return (
-                    false, false, false, false, false, false, false, false, false, false,
-                );
+    let enrollment_ids: Vec<i64> = enrollments.iter().map(|e| e.id).collect();
+    let course_facts = |c: Option<i64>, f: &dyn canvas_policy::Features| -> SccFacts {
+        let facts = &facts;
+        let shared = &shared;
+        let enrollment_ids = &enrollment_ids;
+        {
+            let p = Policy::new(facts, f, now);
+            let u = Some(UserId(viewer));
+            let user_visible = student_id.is_some_and(|t| p.node_user_visible(UserId(viewer), UserId(t), shared));
+            let read_as_parent = student_id
+                .and_then(|t| facts.users.get(&UserId(t)))
+                .is_some_and(|t| p.grants(t, u, "read_as_parent"));
+            let Some(c) = c.and_then(|c| facts.courses.get(&CourseId(c))) else {
+                return SccFacts {
+                    readable: false,
+                    become_user: false,
+                    manage_grades: false,
+                    send_messages: false,
+                    view_all_grades: false,
+                    read_grades: false,
+                    read_reports: false,
+                    manage_tags: false,
+                    student_visible: false,
+                    allow_tags: false,
+                    enrollment_read: HashMap::new(),
+                    read_as_parent,
+                    user_visible,
+                };
             };
-            let u = Some(UserId(req.user_id));
-            let tags = [
-                "manage_tags_add",
-                "manage_tags_manage",
-                "manage_tags_delete",
-            ]
-            .iter()
-            .any(|r| p.grants(c, u, r));
-            let become_u = facts
+            let become_user = facts
                 .accounts
-                .get(&AccountId(course.root_account_id))
+                .get(&c.root_account)
                 .is_some_and(|acc| p.grants(acc, u, "become_user"));
-            (
-                p.grants(c, u, "read"),
-                become_u,
-                p.grants(c, u, "manage_grades"),
-                p.grants(c, u, "send_messages"),
-                p.grants(c, u, "view_all_grades"),
-                false,
-                p.grants(c, u, "read_grades"),
-                p.grants(c, u, "read_roster"),
-                p.grants(c, u, "read_reports"),
-                tags,
-            )
-        })
-        .await
-        .map_err(super::raised::db_err)?;
-
-    if !can_read_course {
-        return Err(Fallback("graphql: StudentContextCard unreadable course"));
-    }
-
-    let section_limited = (can_manage_grades || can_view_all_grades || can_read_roster)
-        && gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
-            .await
-            .map_err(super::raised::db_err)?;
-    if section_limited {
-        return Err(Fallback("graphql: StudentContextCard section limited"));
-    }
-
-    let course_settings = course
-        .settings
-        .as_deref()
-        .and_then(|s| yaml::decode(s).ok());
-    let setting_bool = |key: &str| -> bool {
-        course_settings
-            .as_ref()
-            .and_then(|v| v.get(key))
-            .map(|v| match v {
-                YVal::Bool(b) => *b,
-                YVal::Str(s) => s == "true" || s == "1",
-                _ => false,
-            })
-            .unwrap_or(false)
-    };
-    let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
-        .await
-        .map_err(super::raised::db_err)?
-        .ok_or(Fallback::NOT_FOUND)?;
-    let fgo_enabled = env
-        .feature_enabled(&course_target, "final_grades_override")
-        .await
-        .unwrap_or(false);
-    let allow_final_grade_override = fgo_enabled && setting_bool("allow_final_grade_override");
-    let hide_final_grades = setting_bool("hide_final_grades");
-
-    // SubmissionsConnection
-    let can_list_subs = if can_manage_grades || can_view_all_grades {
-        ggdb::user_is_current_course_user(pool, course.id, student_id)
-            .await
-            .map_err(super::raised::db_err)?
-    } else if can_read_grades {
-        student_id == req.user_id
-    } else {
-        false
-    };
-
-    let subs = if can_list_subs {
-        gw6::student_context_card_submissions(pool, course.id, student_id, 10)
-            .await
-            .map_err(super::raised::db_err)?
-    } else {
-        Vec::new()
-    };
-
-    let mut sub_edges = Vec::with_capacity(subs.len());
-    for s in subs {
-        let can_see_grade = can_manage_grades || can_view_all_grades || s.posted_at.is_some();
-        let mut u_obj = Map::new();
-        u_obj.insert("_id".into(), Value::String(s.user_id.to_string()));
-        add_typename(&mut u_obj, include_typename, "User");
-
-        let mut a_obj = Map::new();
-        a_obj.insert(
-            "name".into(),
-            s.assignment_name
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        a_obj.insert(
-            "html_url".into(),
-            Value::String(format!(
-                "{}/courses/{}/assignments/{}",
-                req.call.origin, course.id, s.assignment_id
-            )),
-        );
-        a_obj.insert("points_possible".into(), opt_f64(s.points_possible));
-        add_typename(&mut a_obj, include_typename, "Assignment");
-
-        let mut node_obj = Map::new();
-        node_obj.insert(
-            "id".into(),
-            Value::String(encode_relay_id("Submission", s.id)),
-        );
-        node_obj.insert(
-            "score".into(),
-            if can_see_grade {
-                opt_f64(s.score)
-            } else {
-                Value::Null
-            },
-        );
-        node_obj.insert(
-            "grade".into(),
-            if can_see_grade {
-                opt_str(s.grade)
-            } else {
-                Value::Null
-            },
-        );
-        node_obj.insert("excused".into(), Value::Bool(s.excused));
-        node_obj.insert("user".into(), Value::Object(u_obj));
-        node_obj.insert("assignment".into(), Value::Object(a_obj));
-        add_typename(&mut node_obj, include_typename, "Submission");
-
-        let mut edge_obj = Map::new();
-        edge_obj.insert("submission".into(), Value::Object(node_obj));
-        add_typename(&mut edge_obj, include_typename, "SubmissionEdge");
-        sub_edges.push(Value::Object(edge_obj));
-    }
-
-    let mut sub_conn = Map::new();
-    sub_conn.insert("edges".into(), Value::Array(sub_edges));
-    add_typename(&mut sub_conn, include_typename, "SubmissionConnection");
-
-    let mut perms_obj = Map::new();
-    perms_obj.insert("become_user".into(), Value::Bool(can_become_user));
-    perms_obj.insert("manage_grades".into(), Value::Bool(can_manage_grades));
-    perms_obj.insert("send_messages".into(), Value::Bool(can_send_messages));
-    perms_obj.insert("view_all_grades".into(), Value::Bool(can_view_all_grades));
-    perms_obj.insert("view_analytics".into(), Value::Bool(can_view_analytics));
-    add_typename(&mut perms_obj, include_typename, "CoursePermissions");
-
-    let mut course_obj = Map::new();
-    course_obj.insert("_id".into(), Value::String(course.id.to_string()));
-    course_obj.insert("name".into(), opt_str(course.name));
-    course_obj.insert(
-        "allowFinalGradeOverride".into(),
-        Value::Bool(allow_final_grade_override),
-    );
-    course_obj.insert("permissions".into(), Value::Object(perms_obj));
-    course_obj.insert("submissionsConnection".into(), Value::Object(sub_conn));
-    add_typename(&mut course_obj, include_typename, "Course");
-
-    // User legacyNode
-    let enrollments = gw6::student_context_card_enrollments(pool, course.id, student_id)
-        .await
-        .map_err(super::raised::db_err)?;
-    let can_read_user =
-        student_id == req.user_id || (can_read_roster && !enrollments.is_empty());
-    if !can_read_user {
-        return Err(Fallback("graphql: StudentContextCard user permission check"));
-    }
-
-    let user_val = if let Some(u) = gw6::find_context_card_user(pool, student_id)
-        .await
-        .map_err(super::raised::db_err)?
-    {
-        if gw6::course_has_grading_standard(pool, course.id)
-            .await
-            .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: StudentContextCard grading standard"));
-        }
-        if ggdb::course_has_active_grading_periods(pool, course.id)
-            .await
-            .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: StudentContextCard grading periods"));
-        }
-
-        // Avatar URL (use_fallback: false)
-        let avatar_url: Option<String> = if u
-            .avatar_image_url
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-        {
-            super::ops_wave6::avatar_url_for_user(
-                req,
-                u.avatar_image_url.as_deref(),
-                u.avatar_image_source.as_deref(),
-                u.avatar_state.as_deref(),
-            )
-            .await?
-        } else {
-            None
-        };
-
-        let can_see_enr =
-            student_id == req.user_id || can_read_roster || can_manage_grades || can_view_all_grades;
-        let can_see_activity = student_id == req.user_id || can_read_reports;
-        let can_see_grades =
-            can_manage_grades || can_view_all_grades || (student_id == req.user_id && !hide_final_grades);
-
-        let mut enr_vals = Vec::new();
-        if can_see_enr {
-            for e in &enrollments {
-                let sec_val = match e.section_name.as_deref() {
-                    Some(sn) => {
-                        let mut sm = Map::new();
-                        sm.insert("name".into(), Value::String(sn.to_string()));
-                        add_typename(&mut sm, include_typename, "Section");
-                        Value::Object(sm)
-                    }
-                    None => Value::Null,
-                };
-                let grades_val = if can_see_grades {
-                    let mut gm = Map::new();
-                    gm.insert("current_grade".into(), Value::Null);
-                    gm.insert("current_score".into(), opt_f64(e.current_score));
-                    gm.insert("override_grade".into(), Value::Null);
-                    gm.insert("override_score".into(), opt_f64(e.override_score));
-                    add_typename(&mut gm, include_typename, "Grades");
-                    Value::Object(gm)
-                } else {
-                    Value::Null
-                };
-                let mut em = Map::new();
-                em.insert(
-                    "last_activity_at".into(),
-                    if can_see_activity {
-                        opt_iso8601(e.last_activity_at)
-                    } else {
-                        Value::Null
-                    },
-                );
-                em.insert("state".into(), Value::String(e.workflow_state.clone()));
-                em.insert("section".into(), sec_val);
-                em.insert("grades".into(), grades_val);
-                add_typename(&mut em, include_typename, "Enrollment");
-                enr_vals.push(Value::Object(em));
+            let enrollment_read = enrollment_ids
+                .iter()
+                .map(|id| (*id, facts.group_facts.enrollments.get(id).is_some_and(|e| p.grants(e, u, "read"))))
+                .collect();
+            SccFacts {
+                readable: p.grants(c, u, "read"),
+                become_user,
+                manage_grades: p.grants(c, u, "manage_grades"),
+                send_messages: p.grants(c, u, "send_messages"),
+                view_all_grades: p.grants(c, u, "view_all_grades"),
+                read_grades: p.grants(c, u, "read_grades"),
+                read_reports: p.grants(c, u, "read_reports"),
+                manage_tags: ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
+                    .iter()
+                    .any(|r| p.grants(c, u, r)),
+                student_visible: sub_student.is_ok_and(|s| p.students_visible_to_priors_contains(c, u, UserId(s))),
+                allow_tags: p.inherited_setting(c.account, "allow_assign_to_differentiation_tags", false).0,
+                enrollment_read,
+                read_as_parent,
+                user_visible,
             }
         }
+    };
+    let rc = flags
+        .settle(&env, |f| course_facts(root_course.as_ref().map(|c| c.id), f))
+        .await
+        .map_err(super::raised::db_err)?;
+    let fc = flags
+        .settle(&env, |f| course_facts(field_course_row.as_ref().map(|c| c.id), f))
+        .await
+        .map_err(super::raised::db_err)?;
 
-        let acct_target = Target::account(&env, course.account_id)
-            .await
-            .map_err(super::raised::db_err)?;
-        let diff_tags_enabled = env
-            .feature_enabled(&acct_target, "differentiation_tags")
-            .await
-            .unwrap_or(false)
-            || env
-                .feature_enabled(&acct_target, "assign_to_differentiation_tags")
+    let mut errors: Vec<Value> = Vec::new();
+    if course_invalid {
+        errors.push(invalid_input_error(doc, &["course"], &raw_cid).ok_or(Fallback("graphql: id argument position"))?);
+        if student_row.is_some() && fc.user_visible {
+            errors.push(
+                invalid_input_error(doc, &["user", "enrollments"], &raw_cid)
+                    .ok_or(Fallback("graphql: id argument position"))?,
+            );
+        }
+    }
+    let course_val = match root_course.as_ref().filter(|_| rc.readable) {
+        None => Value::Null,
+        Some(course) => {
+            let course_settings = course.settings.as_deref().and_then(|s| yaml::decode(s).ok());
+            let setting_bool = |key: &str| -> bool {
+                course_settings
+                    .as_ref()
+                    .and_then(|v| v.get(key))
+                    .map(|v| match v {
+                        YVal::Bool(b) => *b,
+                        YVal::Str(s) => s == "true" || s == "1",
+                        _ => false,
+                    })
+                    .unwrap_or(false)
+            };
+            let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
                 .await
-                .unwrap_or(false);
-        let diff_tags_val = if can_manage_tags && diff_tags_enabled {
-            let tags = gw6::student_differentiation_tags(pool, course.id, student_id)
+                .map_err(super::raised::db_err)?
+                .ok_or(Fallback::NOT_FOUND)?;
+            let fgo_enabled = env.feature_enabled(&course_target, "final_grades_override").await.unwrap_or(false);
+            let allow_final_grade_override = fgo_enabled && setting_bool("allow_final_grade_override");
+
+            let sub_conn = match sub_student {
+                Err(true) => return Err(super::helpers::prepared_list_error()),
+                Err(false) => {
+                    errors.push(
+                        invalid_input_error(doc, &["course", "submissionsConnection"], &raw_sid)
+                            .ok_or(Fallback("graphql: id argument position"))?,
+                    );
+                    Value::Null
+                }
+                Ok(s) => {
+                    let allowed = if rc.manage_grades || rc.view_all_grades {
+                        rc.student_visible
+                    } else {
+                        rc.read_grades && s == viewer
+                    };
+                    let subs = if allowed {
+                        gw6::student_context_card_submissions(pool, course.id, s, 10)
+                            .await
+                            .map_err(super::raised::db_err)?
+                    } else {
+                        Vec::new()
+                    };
+                    let mut sub_edges = Vec::with_capacity(subs.len());
+                    for s in subs {
+                        let can_see_grade = rc.manage_grades || rc.view_all_grades || s.posted_at.is_some();
+                        let mut u_obj = Map::new();
+                        u_obj.insert("_id".into(), Value::String(s.user_id.to_string()));
+                        add_typename(&mut u_obj, include_typename, "User");
+                        let mut a_obj = Map::new();
+                        a_obj.insert("name".into(), s.assignment_name.map(Value::String).unwrap_or(Value::Null));
+                        a_obj.insert(
+                            "html_url".into(),
+                            Value::String(format!(
+                                "{}/courses/{}/assignments/{}",
+                                req.call.origin, course.id, s.assignment_id
+                            )),
+                        );
+                        a_obj.insert("points_possible".into(), opt_f64(s.points_possible));
+                        add_typename(&mut a_obj, include_typename, "Assignment");
+                        let mut node_obj = Map::new();
+                        node_obj.insert("id".into(), Value::String(encode_relay_id("Submission", s.id)));
+                        node_obj.insert("score".into(), if can_see_grade { opt_f64(s.score) } else { Value::Null });
+                        node_obj.insert("grade".into(), if can_see_grade { opt_str(s.grade) } else { Value::Null });
+                        node_obj.insert("excused".into(), Value::Bool(s.excused));
+                        node_obj.insert("user".into(), Value::Object(u_obj));
+                        node_obj.insert("assignment".into(), Value::Object(a_obj));
+                        add_typename(&mut node_obj, include_typename, "Submission");
+                        let mut edge_obj = Map::new();
+                        edge_obj.insert("submission".into(), Value::Object(node_obj));
+                        add_typename(&mut edge_obj, include_typename, "SubmissionEdge");
+                        sub_edges.push(Value::Object(edge_obj));
+                    }
+                    let mut sub_conn = Map::new();
+                    sub_conn.insert("edges".into(), Value::Array(sub_edges));
+                    add_typename(&mut sub_conn, include_typename, "SubmissionConnection");
+                    Value::Object(sub_conn)
+                }
+            };
+
+            let mut perms_obj = Map::new();
+            perms_obj.insert("become_user".into(), Value::Bool(rc.become_user));
+            perms_obj.insert("manage_grades".into(), Value::Bool(rc.manage_grades));
+            perms_obj.insert("send_messages".into(), Value::Bool(rc.send_messages));
+            perms_obj.insert("view_all_grades".into(), Value::Bool(rc.view_all_grades));
+            perms_obj.insert("view_analytics".into(), Value::Bool(false));
+            add_typename(&mut perms_obj, include_typename, "CoursePermissions");
+
+            let mut course_obj = Map::new();
+            course_obj.insert("_id".into(), Value::String(course.id.to_string()));
+            course_obj.insert("name".into(), opt_str(course.name.clone()));
+            course_obj.insert("allowFinalGradeOverride".into(), Value::Bool(allow_final_grade_override));
+            course_obj.insert("permissions".into(), Value::Object(perms_obj));
+            course_obj.insert("submissionsConnection".into(), sub_conn);
+            add_typename(&mut course_obj, include_typename, "Course");
+            Value::Object(course_obj)
+        }
+    };
+
+    let user_val = match student_row.filter(|_| fc.user_visible && !course_invalid) {
+        None => Value::Null,
+        Some(u) => {
+            let self_view = u.id == viewer;
+            let enrollments: Vec<_> = enrollments
+                .into_iter()
+                .filter(|e| self_view || fc.enrollment_read.get(&e.id).copied().unwrap_or(false))
+                .collect();
+            let mut enr_vals = Vec::new();
+            if let Some(course) = field_course_row.as_ref().filter(|_| !enrollments.is_empty()) {
+                let course_settings = course.settings.as_deref().and_then(|s| yaml::decode(s).ok());
+                let hide_final_grades = course_settings
+                    .as_ref()
+                    .and_then(|v| v.get("hide_final_grades"))
+                    .is_some_and(|v| match v {
+                        YVal::Bool(b) => *b,
+                        YVal::Str(s) => s == "true" || s == "1",
+                        _ => false,
+                    });
+                if gw6::course_has_grading_standard(pool, course.id).await.map_err(super::raised::db_err)? {
+                    return Err(Fallback("graphql: StudentContextCard grading standard"));
+                }
+                if ggdb::course_has_active_grading_periods(pool, course.id)
+                    .await
+                    .map_err(super::raised::db_err)?
+                {
+                    return Err(Fallback("graphql: StudentContextCard grading periods"));
+                }
+                // `Score#grants_right?(viewer, :read)`
+                let can_see_grades = fc.manage_grades
+                    || fc.view_all_grades
+                    || (self_view && !hide_final_grades)
+                    || fc.read_as_parent;
+                let can_see_activity = self_view || fc.read_reports;
+                for e in &enrollments {
+                    let sec_val = match e.section_name.as_deref() {
+                        Some(sn) => {
+                            let mut sm = Map::new();
+                            sm.insert("name".into(), Value::String(sn.to_string()));
+                            add_typename(&mut sm, include_typename, "Section");
+                            Value::Object(sm)
+                        }
+                        None => Value::Null,
+                    };
+                    let grades_val = if can_see_grades {
+                        let mut gm = Map::new();
+                        gm.insert("current_grade".into(), Value::Null);
+                        gm.insert("current_score".into(), opt_f64(e.current_score));
+                        gm.insert("override_grade".into(), Value::Null);
+                        gm.insert("override_score".into(), opt_f64(e.override_score));
+                        add_typename(&mut gm, include_typename, "Grades");
+                        Value::Object(gm)
+                    } else {
+                        Value::Null
+                    };
+                    let mut em = Map::new();
+                    em.insert(
+                        "last_activity_at".into(),
+                        if can_see_activity { opt_iso8601(e.last_activity_at) } else { Value::Null },
+                    );
+                    em.insert("state".into(), Value::String(e.workflow_state.clone()));
+                    em.insert("section".into(), sec_val);
+                    em.insert("grades".into(), grades_val);
+                    add_typename(&mut em, include_typename, "Enrollment");
+                    enr_vals.push(Value::Object(em));
+                }
+            }
+
+            // `DifferentiationTagsLoader`: `Course.active.find_by(id:)`, the
+            // account setting, a manage_tags right; a user with no tags is nil.
+            let tags_course = field_course_row.as_ref().filter(|c| c.workflow_state != "deleted");
+            let tags = match tags_course {
+                Some(c) if fc.allow_tags && fc.manage_tags => gw6::student_differentiation_tags(pool, c.id, u.id)
+                    .await
+                    .map_err(super::raised::db_err)?,
+                _ => Vec::new(),
+            };
+            let diff_tags_val = if tags.is_empty() {
+                Value::Null
+            } else {
+                let edges: Vec<Value> = tags
+                    .into_iter()
+                    .map(|t| {
+                        let single = t.category_group_count == 1
+                            && t.category_first_group_name.is_some()
+                            && t.category_first_group_name == t.category_name;
+                        let mut gc = Map::new();
+                        gc.insert("name".into(), opt_str(t.category_name));
+                        gc.insert("singleTag".into(), Value::Bool(single));
+                        add_typename(&mut gc, include_typename, "GroupSet");
+                        let mut g = Map::new();
+                        g.insert("_id".into(), Value::String(t.group_id.to_string()));
+                        g.insert("name".into(), opt_str(t.group_name));
+                        g.insert("groupCategory".into(), Value::Object(gc));
+                        add_typename(&mut g, include_typename, "Group");
+                        let mut gm = Map::new();
+                        gm.insert("group".into(), Value::Object(g));
+                        add_typename(&mut gm, include_typename, "GroupMembership");
+                        let mut edge = Map::new();
+                        edge.insert("node".into(), Value::Object(gm));
+                        add_typename(&mut edge, include_typename, "GroupMembershipEdge");
+                        Value::Object(edge)
+                    })
+                    .collect();
+                let mut conn = Map::new();
+                conn.insert("edges".into(), Value::Array(edges));
+                add_typename(&mut conn, include_typename, "GroupMembershipConnection");
+                Value::Object(conn)
+            };
+
+            let avatar_url: Option<String> = if u.avatar_image_url.as_deref().is_some_and(|s| !s.is_empty()) {
+                super::ops_wave6::avatar_url_for_user(
+                    req,
+                    u.avatar_image_url.as_deref(),
+                    u.avatar_image_source.as_deref(),
+                    u.avatar_state.as_deref(),
+                )
+                .await?
+            } else {
+                None
+            };
+            let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
                 .await
                 .map_err(super::raised::db_err)?;
-            let edges: Vec<Value> = tags
-                .into_iter()
-                .map(|t| {
-                    let mut gc = Map::new();
-                    gc.insert("name".into(), opt_str(t.category_name));
-                    gc.insert("singleTag".into(), Value::Bool(t.category_group_count == 1));
-                    add_typename(&mut gc, include_typename, "GroupSet");
-
-                    let mut g = Map::new();
-                    g.insert("_id".into(), Value::String(t.group_id.to_string()));
-                    g.insert("name".into(), opt_str(t.group_name));
-                    g.insert("groupCategory".into(), Value::Object(gc));
-                    add_typename(&mut g, include_typename, "Group");
-
-                    let mut gm = Map::new();
-                    gm.insert("group".into(), Value::Object(g));
-                    add_typename(&mut gm, include_typename, "GroupMembership");
-
-                    let mut edge = Map::new();
-                    edge.insert("node".into(), Value::Object(gm));
-                    add_typename(&mut edge, include_typename, "GroupMembershipEdge");
-                    Value::Object(edge)
-                })
-                .collect();
-            let mut conn = Map::new();
-            conn.insert("edges".into(), Value::Array(edges));
-            add_typename(&mut conn, include_typename, "GroupMembershipConnection");
-            Value::Object(conn)
-        } else {
-            Value::Null
-        };
-
-        let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
-            .await
-            .map_err(super::raised::db_err)?;
-        let can_add_pronouns = root_layout
-            .as_ref()
-            .and_then(|a| a.settings.as_deref())
-            .and_then(|s| yaml::decode(s).ok())
-            .and_then(|v| v.get("can_add_pronouns").cloned())
-            .is_some_and(|v| matches!(v, YVal::Bool(true)));
-
-        let mut uo = Map::new();
-        uo.insert("_id".into(), Value::String(u.id.to_string()));
-        uo.insert(
-            "pronouns".into(),
-            if can_add_pronouns {
-                opt_str(u.pronouns)
-            } else {
-                Value::Null
-            },
-        );
-        // `User#short_name`: `super || name`
-        let short_name = match u.short_name {
-            Some(sn) => Some(sn),
-            None => rdb::user_name(pool, u.id).await.map_err(db_err)?,
-        };
-        uo.insert("short_name".into(), opt_str(short_name));
-        uo.insert("avatar_url".into(), opt_str(avatar_url));
-        uo.insert("enrollments".into(), Value::Array(enr_vals));
-        uo.insert("differentiationTagsConnection".into(), diff_tags_val);
-        uo.insert("analytics".into(), Value::Null);
-        add_typename(&mut uo, include_typename, "User");
-        Value::Object(uo)
-    } else {
-        Value::Null
+            let can_add_pronouns = root_layout
+                .as_ref()
+                .and_then(|a| a.settings.as_deref())
+                .and_then(|s| yaml::decode(s).ok())
+                .and_then(|v| v.get("can_add_pronouns").cloned())
+                .is_some_and(|v| matches!(v, YVal::Bool(true)));
+            let mut uo = Map::new();
+            uo.insert("_id".into(), Value::String(u.id.to_string()));
+            uo.insert("pronouns".into(), if can_add_pronouns { opt_str(u.pronouns) } else { Value::Null });
+            // `User#short_name`: `super || name`
+            let short_name = match u.short_name {
+                Some(sn) => Some(sn),
+                None => rdb::user_name(pool, u.id).await.map_err(db_err)?,
+            };
+            uo.insert("short_name".into(), opt_str(short_name));
+            uo.insert("avatar_url".into(), opt_str(avatar_url));
+            uo.insert("enrollments".into(), Value::Array(enr_vals));
+            uo.insert("differentiationTagsConnection".into(), diff_tags_val);
+            uo.insert("analytics".into(), Value::Null);
+            add_typename(&mut uo, include_typename, "User");
+            Value::Object(uo)
+        }
     };
 
     let mut data = Map::new();
-    data.insert("course".into(), Value::Object(course_obj));
+    data.insert("course".into(), course_val);
     data.insert("user".into(), user_val);
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        return Ok(req.call.json(data_response(data)));
+    }
+    let mut root = Map::new();
+    root.insert("errors".into(), Value::Array(errors));
+    root.insert("data".into(), Value::Object(data));
+    Ok(req.call.json(Value::Object(root)))
 }
 
 // ============================================================================
@@ -1476,14 +1514,18 @@ fn has_ids(raw: Option<&str>) -> bool {
     raw.is_some_and(|s| s.split(',').any(|p| !p.trim().is_empty()))
 }
 
-fn decode_submission_id(raw: &str) -> Option<i64> {
-    if let Some(id) = legacy_id(raw) {
-        return Some(id);
-    }
-    match super::helpers::decode_relay_id(raw) {
-        Some((ty, id)) if ty == "Submission" => legacy_id(&id),
-        _ => None,
-    }
+/// `submission(id: $raw)` (`GraphQLNodeLoader.load("Submission")` of the
+/// prepared id): `Ok(Some(id))` to load, `Ok(None)` for a null field, or
+/// `Err(error)`: the `Invalid input` error on field `key` (also null).
+fn submission_node_id(doc: &str, raw: &str, key: &str) -> Result<Result<Option<i64>, Value>, Fallback> {
+    use super::helpers::{Prepared, invalid_input_error, loader_id, prepare_relay_or_legacy_id};
+    Ok(match prepare_relay_or_legacy_id(raw, "Submission") {
+        Prepared::Id(t) => Ok(loader_id(&t)?),
+        Prepared::WrongType => return Err(Fallback("graphql: submission(id:) of another type")),
+        Prepared::InvalidInput => {
+            Err(invalid_input_error(doc, &[key], raw).ok_or(Fallback("graphql: id argument position"))?)
+        }
+    })
 }
 
 /// `allowed_extensions` (`serialize :allowed_extensions, type: Array`).
@@ -1520,36 +1562,43 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     let Some(super::helpers::IdArg::Id(aid)) = super::helpers::id_arg(&raw_aid, "Assignment") else {
         return Err(Fallback("graphql: GetStudentAssignment null or invalid assignment"));
     };
-    let sid = decode_submission_id(&raw_sid).ok_or(Fallback("graphql: GetStudentAssignment submission id"))?;
+    let mut errors: Vec<Value> = Vec::new();
+    let sid = submission_node_id(&req.raw_query, &raw_sid, "submission")?.unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
 
     let a = rdb::student_assignment(pool, aid)
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: GetStudentAssignment missing assignment"))?;
-    let s = rdb::student_submission(pool, sid)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: GetStudentAssignment missing submission"))?;
+    let s = match sid {
+        Some(sid) => rdb::student_submission(pool, sid).await.map_err(db_err)?,
+        None => None,
+    };
     let reviewer_sub = if with_reviewer {
         let Some(raw) = var_id_str(req, "reviewerSubmissionID")? else {
             return required_variable(req, "reviewerSubmissionID");
         };
-        let rid = decode_submission_id(&raw).ok_or(Fallback("graphql: GetStudentAssignment submission id"))?;
-        let r = rdb::student_submission(pool, rid)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback("graphql: GetStudentAssignment missing submission"))?;
-        if r.user_id != me || r.assignment_id != aid || r.workflow_state == "deleted" {
+        let rid = submission_node_id(&req.raw_query, &raw, "reviewerSubmission")?.unwrap_or_else(|e| {
+            errors.push(e);
+            None
+        });
+        let r = match rid {
+            Some(rid) => rdb::student_submission(pool, rid).await.map_err(db_err)?,
+            None => None,
+        };
+        if r.as_ref().is_some_and(|r| r.user_id != me || r.assignment_id != aid || r.workflow_state == "deleted") {
             return Err(Fallback("graphql: GetStudentAssignment reviewer submission owner"));
         }
-        Some(r)
+        r
     } else {
         None
     };
     if a.context_type != "Course" || a.kind.as_deref() != Some("Assignment") || a.workflow_state != "published" {
         return Err(Fallback("graphql: GetStudentAssignment assignment state"));
     }
-    if s.assignment_id != a.id || s.workflow_state == "deleted" {
+    if s.as_ref().is_some_and(|s| s.assignment_id != a.id || s.workflow_state == "deleted") {
         return Err(Fallback("graphql: GetStudentAssignment submission assignment"));
     }
     let course_id = a.context_id;
@@ -1591,7 +1640,10 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         return Err(Fallback("graphql: GetStudentAssignment peer review grading"));
     }
     // A peer reviewer reads someone else's submission (`Submission` policy).
-    let (sub_readable, sub_read_grade) = submission_rights(req, course_id, a.id, &s).await?;
+    let (sub_readable, sub_read_grade) = match &s {
+        Some(s) => submission_rights(req, course_id, a.id, s).await?,
+        None => (false, false),
+    };
     // An unreadable submission is `null` (`GraphQLNodeLoader`'s `:read` check),
     // as for a reviewer who hasn't submitted yet.
     if a.turnitin_settings.as_deref().is_some_and(|t| {
@@ -1600,7 +1652,7 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     }) {
         return Err(Fallback("graphql: GetStudentAssignment turnitin settings"));
     }
-    if sub_readable
+    if let Some(s) = s.as_ref().filter(|_| sub_readable)
         && (s.attachment_id.is_some()
         || has_ids(s.attachment_ids.as_deref())
         || s.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
@@ -1731,18 +1783,27 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         return Err(Fallback("graphql: GetStudentAssignment missing assignment group"));
     }
 
-    let submission = if sub_readable {
-        student_submission_json(req, &a, &s, s.user_id == me || sub_read_grade).await?
-    } else {
-        Value::Null
+    let submission = match s.as_ref().filter(|_| sub_readable) {
+        Some(s) => student_submission_json(req, &a, s, s.user_id == me || sub_read_grade).await?,
+        None => Value::Null,
     };
     let mut data = Map::new();
     data.insert("assignment".into(), assignment);
     data.insert("submission".into(), submission);
-    if let Some(r) = &reviewer_sub {
-        data.insert("reviewerSubmission".into(), student_submission_json(req, &a, r, true).await?);
+    if with_reviewer {
+        let r = match &reviewer_sub {
+            Some(r) => student_submission_json(req, &a, r, true).await?,
+            None => Value::Null,
+        };
+        data.insert("reviewerSubmission".into(), r);
     }
-    Ok(req.call.json(data_response(data)))
+    if errors.is_empty() {
+        return Ok(req.call.json(data_response(data)));
+    }
+    let mut root = Map::new();
+    root.insert("errors".into(), Value::Array(errors));
+    root.insert("data".into(), Value::Object(data));
+    Ok(req.call.json(Value::Object(root)))
 }
 
 /// `ContextModuleItem#locked_by_module_item?(user)` for an assignment.
