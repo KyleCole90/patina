@@ -29,7 +29,7 @@ use crate::routes::inbox::conversations as rest;
 use crate::routes::inbox::serialize::replies_locked_for;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_relay_id, parse_relay_or_legacy_id};
+use super::helpers::{data_response, encode_relay_id};
 use super::ops_inbox_outcomes::{build_message_nodes, inbox_participant_json};
 use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
@@ -505,11 +505,15 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     // an `ID`, already coerced
     let conversation_id = match v.get("conversationId").filter(|c| !c.is_null()) {
         None => None,
-        Some(c) => Some(
-            parse_relay_or_legacy_id(&super::helpers::id_text(c), "Conversation")
-                .map_err(|_| Fallback("graphql: CreateConversation conversation id"))?
-                .to_string(),
-        ),
+        Some(c) => {
+            use super::helpers::{Prepared, prepare_relay_or_legacy_id};
+            let raw = super::helpers::id_text(c);
+            match prepare_relay_or_legacy_id(&raw, "Conversation") {
+                Prepared::Id(t) => Some(t),
+                Prepared::WrongType => return Err(Fallback("graphql: CreateConversation conversation id of another type")),
+                Prepared::InvalidInput => return super::helpers::path_invalid_input(req, &["createConversation"], &raw),
+            }
+        }
     };
     let mut user_ids: Vec<i64> = Vec::new();
     for r in &recipients {
@@ -629,14 +633,46 @@ async fn add_message(req: &GqlRequest) -> Outcome {
     {
         return Err(Fallback("graphql: AddConversationMessage attachments or media"));
     }
-    let conv_id = match v.get("conversationId") {
-        Some(Value::String(s)) => parse_relay_or_legacy_id(s, "Conversation")
-            .map_err(|_| Fallback("graphql: AddConversationMessage conversation id"))?,
+    use super::helpers::{Prepared, prepare_relay_or_legacy_id};
+    // `relay_or_legacy_id_prepare_func("Conversation")`; an error value
+    // finds no participant row
+    let conv_text = match v.get("conversationId") {
+        Some(Value::String(s)) => match prepare_relay_or_legacy_id(s, "Conversation") {
+            Prepared::Id(t) => Some(t),
+            Prepared::WrongType => None,
+            Prepared::InvalidInput => return super::helpers::path_invalid_input(req, &["addConversationMessage"], s),
+        },
         _ => return required_variable(req, "conversationId"),
+    };
+    let included: Option<Vec<String>> = match v.get("includedMessages") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let mut ids = Vec::new();
+            for s in str_list(v.get("includedMessages"))? {
+                match prepare_relay_or_legacy_id(&s, "ConversationMessage") {
+                    Prepared::Id(t) => ids.push(t),
+                    Prepared::WrongType => return Err(super::helpers::prepared_list_error()),
+                    Prepared::InvalidInput => {
+                        return super::helpers::path_invalid_input(req, &["addConversationMessage"], &s);
+                    }
+                }
+            }
+            Some(ids)
+        }
     };
     let Some(body) = opt_string(v.get("body"))? else {
         return required_variable(req, "body");
     };
+    // `current_user.all_conversations.find_by(conversation_id:)`, else
+    // RecordNotFound: "not found"
+    let cp = match conv_text.as_deref().and_then(crate::api::find::where_id) {
+        Some(id) => inbox_store::find_participant(pool, req.user_id, id, true).await.map_err(db_err)?,
+        None => None,
+    };
+    let Some(cp) = cp else {
+        return super::helpers::root_field_error(req, "addConversationMessage", "not found");
+    };
+    let conv_id = cp.conversation_id;
     let conv = inbox_store::find_conversation(pool, conv_id)
         .await
         .map_err(db_err)?
@@ -656,19 +692,8 @@ async fn add_message(req: &GqlRequest) -> Outcome {
     if let Some(c) = context_code {
         params.insert("context_code".into(), Value::String(c));
     }
-    match v.get("includedMessages") {
-        None | Some(Value::Null) => {}
-        Some(_) => {
-            let ids: Vec<String> = str_list(v.get("includedMessages"))?
-                .iter()
-                .map(|s| {
-                    parse_relay_or_legacy_id(s, "ConversationMessage")
-                        .map(|id| id.to_string())
-                        .map_err(|_| Fallback("graphql: AddConversationMessage message id"))
-                })
-                .collect::<Result<_, _>>()?;
-            params.insert("included_messages".into(), json!(ids));
-        }
+    if let Some(ids) = included {
+        params.insert("included_messages".into(), json!(ids));
     }
 
     let out = rest_json(req, params, |call| rest::add_message(call, conv_id.to_string(), None)).await?;
@@ -703,52 +728,86 @@ async fn add_message(req: &GqlRequest) -> Outcome {
 /// `Mutations::DeleteConversations`: `remove_messages(:all)` on the caller's
 /// participant row of each conversation (any ids that would error fall back).
 async fn delete_conversations(req: &GqlRequest) -> Outcome {
+    use super::helpers::{Prepared, prepare_relay_or_legacy_id};
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
-    let ids: Vec<i64> = match req.variables.get("ids") {
-        Some(Value::Array(a)) if !a.is_empty() => a
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => parse_relay_or_legacy_id(s, "Conversation").ok(),
-                Value::Number(n) => n.as_i64(),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Fallback("graphql: DeleteConversations bad id"))?,
+    // `relay_or_legacy_ids_prepare_func("Conversation")`, then
+    // `Conversation.find_by(id:)` of each prepared text
+    let texts: Vec<String> = match req.variables.get("ids") {
+        Some(Value::Array(a)) => {
+            let mut texts = Vec::with_capacity(a.len());
+            for v in a {
+                let raw = super::helpers::id_text(v);
+                match prepare_relay_or_legacy_id(&raw, "Conversation") {
+                    Prepared::Id(t) => texts.push(t),
+                    // Rails 500s in the resolver (`filter_map` on the error),
+                    // after the restrict_student_access check; its report's
+                    // team comes from the mutation file, which Rust's reports
+                    // can't name
+                    Prepared::WrongType => {
+                        return Err(Fallback("graphql: DeleteConversations id of another type"));
+                    }
+                    Prepared::InvalidInput => {
+                        return super::helpers::path_invalid_input(req, &["deleteConversations"], &raw);
+                    }
+                }
+            }
+            texts
+        }
         _ => return required_variable(req, "ids"),
     };
-    if ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
-        return Err(Fallback("graphql: DeleteConversations duplicate ids"));
+    // `current_user.account.root_account.feature_enabled?(:restrict_student_access)`
+    let account = match canvas_db::unreg_a_rows::user_pseudonym_account(pool, req.user_id).await.map_err(db_err)? {
+        Some(a) => a,
+        None => crate::site_admin::default_id(&req.call.ctx).await?,
+    };
+    let root = match canvas_db::graphql_notif_prefs::account_root(pool, account).await.map_err(db_err)? {
+        Some(Some(r)) if r != 0 => r,
+        _ => account,
+    };
+    let env = super::flag_env(&req.call).await?;
+    let target = canvas_flags::Target::account(&env, root).await.map_err(db_err)?;
+    if env.feature_enabled(&target, "restrict_student_access").await.map_err(db_err)? {
+        return super::helpers::root_field_error(req, "deleteConversations", "Insufficient permissions");
     }
-    if idb::feature_flag_row_exists(pool, "restrict_student_access").await.map_err(db_err)? {
-        return Err(Fallback("graphql: DeleteConversations restrict_student_access"));
-    }
-    let mut cps = Vec::with_capacity(ids.len());
-    for &id in &ids {
-        if inbox_store::find_conversation(pool, id).await.map_err(db_err)?.is_none() {
-            return Err(Fallback("graphql: DeleteConversations not found"));
+    let mut errors: Vec<(String, &str)> = Vec::new();
+    let mut add_error = |key: &str, msg: &'static str| match errors.iter_mut().find(|(k, _)| k == key) {
+        Some(e) => e.1 = msg,
+        None => errors.push((key.to_string(), msg)),
+    };
+    let mut cps = Vec::with_capacity(texts.len());
+    for t in &texts {
+        let conv = match crate::api::find::where_id(t) {
+            Some(id) => inbox_store::find_conversation(pool, id).await.map_err(db_err)?,
+            None => None,
+        };
+        let Some(conv) = conv else {
+            add_error(t, "Unable to find Conversation");
+            continue;
+        };
+        let Some(cp) = inbox_store::find_participant(pool, req.user_id, conv.id, true).await.map_err(db_err)? else {
+            add_error(t, "Insufficient permissions");
+            continue;
+        };
+        if cps.iter().any(|c: &inbox_store::ConversationParticipantRow| c.conversation_id == conv.id) {
+            return Err(Fallback("graphql: DeleteConversations duplicate ids"));
         }
-        let cp = inbox_store::find_participant(pool, req.user_id, id, true)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback("graphql: DeleteConversations not a participant"))?;
-        rest::check_regenerate_supported(
-            pool,
-            id,
-            req.user_id,
-            req.call.ctx.domain_root_account.id,
-        )
-        .await?;
+        rest::check_regenerate_supported(pool, conv.id, req.user_id, req.call.ctx.domain_root_account.id).await?;
         cps.push(cp);
     }
+    let ids: Vec<i64> = cps.iter().map(|cp| cp.conversation_id).collect();
     for cp in cps {
         let conv_id = cp.conversation_id;
         rest::remove_all_messages(pool, cp, now).await?;
         rest::regenerate_stream_item(pool, conv_id, now).await?;
     }
     let body = json!({
-        "conversationIds": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-        "errors": null,
+        "conversationIds": if ids.is_empty() { Value::Null } else { json!(ids.iter().map(i64::to_string).collect::<Vec<_>>()) },
+        "errors": if errors.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(errors.iter().map(|(_, m)| json!({ "message": m, "__typename": "ValidationError" })).collect())
+        },
         "__typename": "DeleteConversationsPayload",
     });
     let mut data = Map::new();

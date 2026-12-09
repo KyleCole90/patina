@@ -3282,17 +3282,35 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
         return required_variable(req, "conversationID");
     };
     // `[ID!]`, already coerced
-    let filter_participants: Option<Vec<i64>> = match req.variables.get("participants") {
+    // `relay_or_legacy_ids_prepare_func("User")`: compared as text with
+    // `user_id.to_s` (`"012"` matches no one). Its errors surface only
+    // once `conversationMessagesConnection` runs.
+    enum Participants {
+        Ids(Vec<String>),
+        WrongType,
+        InvalidInput(String),
+    }
+    let filter_participants: Option<Participants> = match req.variables.get("participants") {
         Some(v) if !v.is_null() => {
+            use super::helpers::{Prepared, prepare_relay_or_legacy_id};
             let arr = super::helpers::list_items(Some(v));
             let mut ids = Vec::with_capacity(arr.len());
+            let mut bad = None;
             for v in arr {
-                let raw = &super::helpers::id_text(v);
-                let uid = parse_relay_or_legacy_id(raw, "User")
-                    .map_err(|_| Fallback("graphql: ReplyConversationQuery invalid participant id"))?;
-                ids.push(uid);
+                let raw = super::helpers::id_text(v);
+                match prepare_relay_or_legacy_id(&raw, "User") {
+                    Prepared::Id(t) => ids.push(t),
+                    Prepared::WrongType => {
+                        bad = Some(Participants::WrongType);
+                        break;
+                    }
+                    Prepared::InvalidInput => {
+                        bad = Some(Participants::InvalidInput(raw));
+                        break;
+                    }
+                }
             }
-            Some(ids)
+            Some(bad.unwrap_or(Participants::Ids(ids)))
         }
         _ => None,
     };
@@ -3340,15 +3358,18 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
         .await
         .map_err(super::raised::db_err)?;
 
-    if let Some(ref req_pids) = filter_participants {
-        if !all_msgs.is_empty() && !req_pids.is_empty() {
+    let mut participants_invalid = None;
+    match &filter_participants {
+        Some(Participants::WrongType) => return Err(super::helpers::prepared_list_error()),
+        Some(Participants::InvalidInput(raw)) => participants_invalid = Some(raw.clone()),
+        Some(Participants::Ids(req_pids)) if !all_msgs.is_empty() && !req_pids.is_empty() => {
             let mids: Vec<i64> = all_msgs.iter().map(|m| m.id).collect();
             let cmp_rows = gio::message_participant_user_ids(pool, &mids)
                 .await
                 .map_err(super::raised::db_err)?;
-            let mut by_msg: HashMap<i64, HashSet<i64>> = HashMap::new();
+            let mut by_msg: HashMap<i64, HashSet<String>> = HashMap::new();
             for (mid, uid) in cmp_rows {
-                by_msg.entry(mid).or_default().insert(uid);
+                by_msg.entry(mid).or_default().insert(uid.to_string());
             }
             all_msgs.retain(|m| {
                 by_msg
@@ -3356,6 +3377,7 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
                     .is_some_and(|set| req_pids.iter().all(|p| set.contains(p)))
             });
         }
+        _ => {}
     }
 
     if let Some(cb) = created_before {
@@ -3397,12 +3419,17 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
     cm.insert("subject".into(), opt_str(conv.subject.clone()));
     cm.insert(
         "conversationMessagesConnection".into(),
-        Value::Object(msgs_conn),
+        if participants_invalid.is_some() { Value::Null } else { Value::Object(msgs_conn) },
     );
     add_typename(&mut cm, apollo, "Conversation");
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(cm));
+    if let Some(raw) = participants_invalid {
+        let err = super::helpers::invalid_input_error(&req.raw_query, &["legacyNode", "conversationMessagesConnection"], &raw)
+            .ok_or(Fallback("graphql: id argument position"))?;
+        return Ok(req.call.json(json!({ "errors": [err], "data": Value::Object(data) })));
+    }
     Ok(req.call.json(data_response(data)))
 }
 
@@ -3412,14 +3439,40 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
 
 async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Outcome {
     // `[ID!]!`, already coerced
+    // `relay_or_legacy_ids_prepare_func("Conversation")`: the ids as text
     let raw_ids = super::helpers::list_items(req.variables.get("conversationIds"));
+    let mut conv_texts: Vec<String> = Vec::with_capacity(raw_ids.len());
     let mut conv_ids: Vec<i64> = Vec::with_capacity(raw_ids.len());
     for v in raw_ids {
+        use super::helpers::{Prepared, prepare_relay_or_legacy_id};
         let raw = super::helpers::id_text(v);
-        let id = parse_relay_or_legacy_id(&raw, "Conversation").map_err(|_| {
-            Fallback("graphql: UpdateConversationParticipants invalid conversation id")
-        })?;
-        conv_ids.push(id);
+        match prepare_relay_or_legacy_id(&raw, "Conversation") {
+            Prepared::Id(t) => {
+                conv_ids.extend(crate::api::find::where_id(&t));
+                conv_texts.push(t);
+            }
+            // the prepare answers a `GraphQL::ExecutionError`, which
+            // `input[:conversation_ids] - c_ids` raises on; `rescue => e`
+            // turns that into a validation error
+            Prepared::WrongType => {
+                let mut em = Map::new();
+                em.insert(
+                    "message".into(),
+                    Value::String("undefined method '-' for an instance of GraphQL::ExecutionError".into()),
+                );
+                add_typename(&mut em, apollo, "ValidationError");
+                let mut payload = Map::new();
+                payload.insert("conversationParticipants".into(), Value::Null);
+                payload.insert("errors".into(), Value::Array(vec![Value::Object(em)]));
+                add_typename(&mut payload, apollo, "UpdateConversationParticipantsPayload");
+                let mut data = Map::new();
+                data.insert("updateConversationParticipants".into(), Value::Object(payload));
+                return Ok(req.call.json(data_response(data)));
+            }
+            Prepared::InvalidInput => {
+                return super::helpers::path_invalid_input(req, &["updateConversationParticipants"], &raw);
+            }
+        }
     }
 
     // `Boolean`s, already coerced
@@ -3451,24 +3504,23 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
             )
         })
         .collect();
-    let found_conv_ids: HashSet<i64> = found_convs.iter().map(|c| c.id).collect();
+    // `c_ids = Conversation.where(id:).pluck(:id).map(&:to_s)`, in the
+    // rows' order; `errors` is a Hash keyed by the input text, so `"012"`
+    // is "Unable to find" even though row 12 is updated.
+    let existing_ids: Vec<i64> = found_convs.iter().map(|c| c.id).collect();
+    let found_texts: HashSet<String> = existing_ids.iter().map(i64::to_string).collect();
 
     let mut errors: Vec<Value> = Vec::new();
-    let mut seen_missing: HashSet<i64> = HashSet::new();
-    let mut existing_ids: Vec<i64> = Vec::new();
-    for &cid in &conv_ids {
-        if !found_conv_ids.contains(&cid) {
-            if seen_missing.insert(cid) {
-                let mut em = Map::new();
-                em.insert(
-                    "message".into(),
-                    Value::String("Unable to find Conversation".into()),
-                );
-                add_typename(&mut em, apollo, "ValidationError");
-                errors.push(Value::Object(em));
-            }
-        } else if !existing_ids.contains(&cid) {
-            existing_ids.push(cid);
+    let mut seen_missing: HashSet<&str> = HashSet::new();
+    for t in &conv_texts {
+        if !found_texts.contains(t) && seen_missing.insert(t.as_str()) {
+            let mut em = Map::new();
+            em.insert(
+                "message".into(),
+                Value::String("Unable to find Conversation".into()),
+            );
+            add_typename(&mut em, apollo, "ValidationError");
+            errors.push(Value::Object(em));
         }
     }
 
