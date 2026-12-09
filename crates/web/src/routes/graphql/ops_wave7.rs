@@ -2080,14 +2080,49 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     attachment: Option<(i64, Option<&str>)>,
     times: StreamTimes<'_>,
 ) -> String {
+    build_topic_stream_item_yaml_keyed(
+        topic,
+        extra,
+        total_root_entries,
+        entries,
+        context_short_name,
+        user_ids_can_see,
+        attachment,
+        times,
+        false,
+    )
+}
+
+/// `build_topic_stream_item_yaml_ext`; `updated` leads with `context_id`,
+/// `unlock_at` and `lock_at`, the attributes a REST update reads before the
+/// save, which `attributes` then lists first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_topic_stream_item_yaml_keyed(
+    topic: &gdisc::DiscussionTopicFullRow,
+    extra: &gw7::StreamTopicExtraRow,
+    total_root_entries: i64,
+    entries: &[gw7::StreamEntryRow],
+    context_short_name: &str,
+    user_ids_can_see: Option<&[i64]>,
+    attachment: Option<(i64, Option<&str>)>,
+    times: StreamTimes<'_>,
+    updated: bool,
+) -> String {
     let shared_stamp = Some(topic.created_at).filter(|c| *c == topic.updated_at);
     let mut tw = TimeWriter { style: times, zone_written: false, shared_stamp, anchors: 0, zone_anchor: 0, stamp_anchor: 0 };
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");
+    if updated {
+        let _ = writeln!(out, "context_id: {}", topic.context_id);
+        tw.push(&mut out, "", "unlock_at", topic.unlock_at);
+        tw.push(&mut out, "", "lock_at", topic.lock_at);
+    }
     let _ = writeln!(out, "id: {}", topic.id);
     push_yaml_opt_str(&mut out, "", "title", topic.title.as_deref());
     push_yaml_opt_str(&mut out, "", "message", topic.message.as_deref());
-    let _ = writeln!(out, "context_id: {}", topic.context_id);
+    if !updated {
+        let _ = writeln!(out, "context_id: {}", topic.context_id);
+    }
     let _ = writeln!(out, "context_type: {}", yaml_quote_str(&topic.context_type));
     let kind_str = if topic.is_announcement() {
         "Announcement"
@@ -2120,7 +2155,9 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
     let _ = writeln!(out, "podcast_has_student_posts: {}", topic.podcast_has_student_posts);
     let _ = writeln!(out, "require_initial_post: {}", topic.require_initial_post);
     push_yaml_opt_str(&mut out, "", "discussion_type", topic.discussion_type.as_deref());
-    tw.push(&mut out, "", "lock_at", topic.lock_at);
+    if !updated {
+        tw.push(&mut out, "", "lock_at", topic.lock_at);
+    }
     let _ = writeln!(out, "pinned: {}", topic.pinned);
     let _ = writeln!(out, "locked: {}", topic.locked);
     push_yaml_opt_i64(&mut out, "", "group_category_id", topic.group_category_id);
@@ -2137,7 +2174,9 @@ pub(crate) fn build_topic_stream_item_yaml_ext(
         "reply_to_entry_required_count: {}",
         topic.reply_to_entry_required_count
     );
-    tw.push(&mut out, "", "unlock_at", topic.unlock_at);
+    if !updated {
+        tw.push(&mut out, "", "unlock_at", topic.unlock_at);
+    }
     let _ = writeln!(out, "only_visible_to_overrides: {}", topic.only_visible_to_overrides);
     let _ = writeln!(out, "summary_enabled: {}", topic.summary_enabled);
     tw.push(&mut out, "", "edited_at", topic.edited_at);

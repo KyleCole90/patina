@@ -35,7 +35,7 @@ mod ops_w13;
 mod ops_w16_notif;
 mod ops_w16_mentions;
 pub(crate) use ops_discussions::compute_subscription_hold;
-pub(crate) use ops_wave7::{StreamTimes, build_topic_stream_item_yaml_ext};
+pub(crate) use ops_wave7::{StreamTimes, build_topic_stream_item_yaml_ext, build_topic_stream_item_yaml_keyed};
 pub(crate) use ops_w12_writes::{finish_graded_remove, plan_graded_remove};
 
 use axum::Router;
