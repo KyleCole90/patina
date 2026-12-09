@@ -467,7 +467,7 @@ async fn context_standard(call: &Call, ctx: &Context, raw: &str) -> Result<Optio
 /// `GradingStandardsApiController#update`
 pub async fn api_update(call: &Call, ctx: &Context, raw: &str) -> Outcome {
     let Some(s) = context_standard(call, ctx, raw).await? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     let mut perms = Perms::load(call, ctx).await?;
     if !perms.grants(manage_on(ctx, &s.row)?, "manage_grading_schemes").await? {
@@ -519,7 +519,7 @@ async fn destroy(call: &Call, ctx: &Context, r: &Render<'_, '_>, d: &mut Draft) 
 /// `GradingStandardsApiController#destroy`
 pub async fn api_destroy(call: &Call, ctx: &Context, raw: &str) -> Outcome {
     let Some(s) = context_standard(call, ctx, raw).await? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     let mut perms = Perms::load(call, ctx).await?;
     if !perms.grants(manage_on(ctx, &s.row)?, "manage_grading_schemes").await? {
@@ -593,7 +593,7 @@ pub async fn controller_write(call: &Call, meta: &Meta, ctx: &Context, action: C
     }
     let mut r = Render::new(call, &mut perms, ctx).await?;
     let Some(s) = scoped_standard(&r, call, raw.unwrap_or_default()).await? else {
-        return not_found(call);
+        return super::context::not_found_in_tab(call, ctx, Some("grading_standards"));
     };
     if !r.manage(&s.row).await? {
         return Ok(finish(call, meta, unauthorized(call)));
@@ -644,7 +644,7 @@ pub async fn archive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outc
     let scope = r.scope_for_context(include_archived, true).await?;
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
     let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     if !r.manage(&s.row).await? {
         return Ok(finish(call, meta, unauthorized(call)));
@@ -682,7 +682,7 @@ pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -
     let scope = r.scope_for_context(include_archived, false).await?;
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
     let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     if !r.manage(&s.row).await? {
         return Ok(finish(call, meta, unauthorized(call)));
@@ -761,7 +761,7 @@ pub async fn scheme_destroy(call: &Call, meta: &Meta, ctx: &Context, raw: &str) 
     let scope = r.scope_for_context(include_archived, true).await?;
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
     let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     if !r.manage(&s.row).await? {
         return Ok(finish(call, meta, unauthorized(call)));
@@ -780,7 +780,7 @@ pub async fn unarchive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Ou
     let scope = rows::Scope::Codes(rows::States::Archived, ctx.context_codes());
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
     let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     if !r.manage(&s.row).await? {
         return Ok(finish(call, meta, unauthorized(call)));
@@ -813,16 +813,16 @@ pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Out
         None | Some(Param::Null) => None,
         Some(p) => {
             let Some(id_str) = p.text() else {
-                return not_found(call);
+                return not_found(call, ctx);
             };
             if id_str.trim().is_empty() {
                 None
             } else {
                 let Ok(gs_id) = id_str.trim().parse::<i64>() else {
-                    return not_found(call);
+                    return not_found(call, ctx);
                 };
                 let Some(row) = rows::standard(pool, gs_id).await? else {
-                    return not_found(call);
+                    return not_found(call, ctx);
                 };
                 Some(Std::read(row)?)
             }

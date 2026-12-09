@@ -125,6 +125,60 @@ pub async fn course_index(call: &Call, ctx: &Context) -> Outcome {
     Ok(api::with_link(call.json(body), &page.link_header(&base, &call.params)))
 }
 
+/// `serialize_json_api(paginate_for(periods))` for a course's periods, all
+/// in one group with `rights`.
+pub(super) fn paginated_json(
+    call: &Call,
+    page: &Page,
+    periods: &[Period],
+    rights: &GroupRights,
+    course_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Outcome {
+    let out = periods.iter().map(|p| period_json(p, rights, now)).collect::<Result<Vec<_>, _>>()?;
+    let base = format!("{}/api/v1/courses/{}/grading_periods", call.origin, course_id);
+    let mut pagination = jsonapi_pagination(page, &base, &call.params);
+    let body = json!({
+        "grading_periods": out,
+        "meta": {"pagination": pagination.take(), "primaryCollection": "grading_periods"},
+    });
+    Ok(api::with_link(call.json(body), &page.link_header(&base, &call.params)))
+}
+
+/// `GET /api/v1/accounts/:account_id/grading_periods`:
+/// `@context.grading_periods.active.order(:start_date)`, through every
+/// group the account owns.
+pub async fn account_index(call: &Call, ctx: &Context) -> Outcome {
+    let Kind::Account(account) = &ctx.kind else { unreachable!("account route") };
+    let mut perms = Perms::load(call, ctx).await?;
+    if !perms.grants(On::Account(account.id), "read").await? {
+        return Ok(unauthorized(call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let periods = rows::active_periods(pool, PeriodsOf::Account(account.id), true).await?;
+    let Some(page) = Page::from_params(&call.params, periods.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let now = call.ctx.clock.now_naive();
+    let mut out = Vec::new();
+    for p in page.slice(&periods) {
+        let g = group(pool, p.grading_period_group_id).await?;
+        out.push(period_json(p, &group_rights(&mut perms, &g).await?, now)?);
+    }
+    // `index_permissions`
+    let can_create = account.is_root() && perms.grants(On::Account(account.id), "manage").await?;
+    let base = format!("{}/api/v1/accounts/{}/grading_periods", call.origin, account.id);
+    let mut pagination = jsonapi_pagination(&page, &base, &call.params);
+    let meta = json!({"pagination": pagination.take(), "primaryCollection": "grading_periods"});
+    let body = json!({
+        "grading_periods": out,
+        "meta": meta,
+        "can_create_grading_periods": can_create,
+        "grading_periods_read_only": false,
+    });
+    Ok(api::with_link(call.json(body), &page.link_header(&base, &call.params)))
+}
+
 /// `GET /api/v1/courses/:course_id/grading_periods/:id`
 pub async fn course_show(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let Kind::Course(course) = &ctx.kind else { unreachable!("course route") };

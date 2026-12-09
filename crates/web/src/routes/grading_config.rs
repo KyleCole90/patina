@@ -15,7 +15,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 
-use self::context::{Meta, Outcome, Which, load_context, not_found};
+use self::context::{Meta, Outcome, Which, load_context, missing_context};
 use self::standard_writes::ControllerWrite;
 use self::standards::SchemeRead;
 use self::used_locations::Used;
@@ -34,6 +34,19 @@ pub fn routes() -> Router<AppState> {
                     .put(course_period_update)
                     .delete(course_period_destroy)
                     .post(course_period_method_override),
+            ),
+        )
+        .route("/api/v1/accounts/{account_id}/grading_periods", ported(get(account_periods)))
+        // a static segment wins over `{id}` here, where Rails' `:id` routes
+        // take `batch_update` as an id for every other verb
+        .route(
+            "/api/v1/courses/{course_id}/grading_periods/batch_update",
+            ported(
+                patch(course_period_batch_update)
+                    .get(course_period_named)
+                    .put(course_period_update_named)
+                    .delete(course_period_destroy_named)
+                    .post(course_period_method_override_named),
             ),
         )
         .route(
@@ -114,6 +127,8 @@ pub fn routes() -> Router<AppState> {
 #[derive(Clone, Copy)]
 enum Action {
     CoursePeriods,
+    AccountPeriods,
+    CourseBatchUpdate,
     CoursePeriod,
     PeriodUpdate,
     PeriodDestroy,
@@ -158,6 +173,26 @@ macro_rules! route {
 
 route!(course_periods, Which::Course, Action::CoursePeriods);
 route!(course_period, Which::Course, Action::CoursePeriod);
+route!(account_periods, Which::Account, Action::AccountPeriods);
+route!(course_period_batch_update, Which::Course, Action::CourseBatchUpdate, serve_json);
+
+/// A `{id}` route's handler on the literal `batch_update` segment.
+macro_rules! named_route {
+    ($name:ident, $action:expr) => {
+        named_route!($name, $action, serve);
+    };
+    ($name:ident, $action:expr, $serve:ident) => {
+        async fn $name(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
+            let meta = Meta::read(&req);
+            let params = vec![("course_id".to_string(), course_id), ("id".to_string(), "batch_update".to_string())];
+            api::$serve(app, req, move |call| run(call, meta, Which::Course, $action, params)).await
+        }
+    };
+}
+named_route!(course_period_named, Action::CoursePeriod);
+named_route!(course_period_update_named, Action::PeriodUpdate, serve_json);
+named_route!(course_period_destroy_named, Action::PeriodDestroy);
+named_route!(course_period_method_override_named, Action::PeriodMethodOverride, serve_json);
 route!(course_period_update, Which::Course, Action::PeriodUpdate, serve_json);
 route!(course_period_destroy, Which::Course, Action::PeriodDestroy);
 route!(course_period_method_override, Which::Course, Action::PeriodMethodOverride, serve_json);
@@ -279,8 +314,9 @@ async fn period_batch_update(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
+        // `require_user`
         if call.ctx.login.is_none() {
-            return Err(Fallback("anonymous request"));
+            return Ok(context::render_json_unauthorized(&call));
         }
         period_writes::batch_update(&call, &set_id).await
     })
@@ -301,22 +337,21 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
     if !call.ctx.api && !meta.wants_json {
         return Err(Fallback("grading page as HTML"));
     }
-    // an anonymous request answers from filters the port doesn't run, except
-    // the period reads, which `ApplicationController`'s `require_user`
-    // refuses before `get_context` (`redirect_to_login` as JSON)
+    // `ApplicationController`'s `before_action :require_user`, which none of
+    // these controllers skips, refuses before any context loads
+    // (`redirect_to_login` as JSON)
     if call.ctx.login.is_none() {
-        if matches!(action, Action::CoursePeriods | Action::CoursePeriod) {
-            return Ok(context::render_json_unauthorized(&call));
-        }
-        return Err(Fallback("anonymous request"));
+        return Ok(context::render_json_unauthorized(&call));
     }
     let raw = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
     let id = params.get(1).map(|(_, v)| v.as_str());
     let Some(ctx) = load_context(&call, which, raw).await? else {
-        return not_found(&call);
+        return missing_context(&call);
     };
     match action {
         Action::CoursePeriods => periods::course_index(&call, &ctx).await,
+        Action::AccountPeriods => periods::account_index(&call, &ctx).await,
+        Action::CourseBatchUpdate => period_writes::course_batch_update(&call, &ctx).await,
         Action::CoursePeriod => periods::course_show(&call, &ctx, id.unwrap_or_default()).await,
         Action::PeriodUpdate => period_writes::period_update(&call, &ctx, id.unwrap_or_default()).await,
         Action::PeriodDestroy => period_writes::period_destroy(&call, &ctx, id.unwrap_or_default()).await,

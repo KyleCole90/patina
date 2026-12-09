@@ -294,20 +294,30 @@ pub fn render_json_unauthorized(call: &Call) -> Response {
     res
 }
 
-/// `ActionController::RoutingError` raised from an API action: the generic
-/// `not_found` error body.
+/// `ActionController::RoutingError` raised from an API action (every
+/// grading period route is under /api/v1): the generic `not_found` body.
 pub fn routing_not_found(call: &Call) -> Outcome {
-    if !call.ctx.api {
-        return Err(Fallback("grading period routing 404"));
-    }
     Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)))
 }
 
 /// `ActiveRecord::RecordNotFound`: the API's JSON 404. Off the API Rails
-/// renders its error page (or an XHR error with a report id) instead.
-pub fn not_found(call: &Call) -> Outcome {
+/// renders its error page in `ctx` (or an XHR error with a report id).
+pub fn not_found(call: &Call, ctx: &Context) -> Outcome {
+    not_found_in_tab(call, ctx, None)
+}
+
+/// `require_context`'s `RecordNotFound`: [`not_found`] with no `@context`.
+pub fn missing_context(call: &Call) -> Outcome {
     if !call.ctx.api {
-        return Err(Fallback("404 error page"));
+        return Err(Fallback::NOT_FOUND);
+    }
+    Ok(call.error(ApiError::NotFound))
+}
+
+/// [`not_found`] under the controller's `active_tab`.
+pub fn not_found_in_tab(call: &Call, ctx: &Context, tab: Option<&'static str>) -> Outcome {
+    if !call.ctx.api {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx.type_name(), ctx.id(), tab)));
     }
     Ok(call.error(ApiError::NotFound))
 }

@@ -28,7 +28,7 @@ pub async fn used(call: &Call, meta: &Meta, ctx: &Context, which: Used, raw: &st
     let scope = r.scope_for_context(include_archived, true).await?;
     let pool = call.ctx.app.db.default_pool();
     let Some(s) = find_by_param(rows::standards(pool, &scope).await?, raw)? else {
-        return not_found(call);
+        return not_found(call, ctx);
     };
     if !r.manage(&s).await? {
         return Ok(finish(call, meta, unauthorized(call)));

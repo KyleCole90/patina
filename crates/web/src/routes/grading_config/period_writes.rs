@@ -32,6 +32,9 @@ struct Recomputes {
     /// the inline `SubmissionLifecycleManager`'s site admin flag, read
     /// before any write
     deprioritize: bool,
+    /// the runs come after the write's transaction, so score statistics
+    /// read the recomputed scores rather than the ones before the request
+    after_commit: bool,
     inline: Vec<Inline>,
 }
 
@@ -57,7 +60,7 @@ impl Recomputes {
             let target = canvas_flags::Target::account(&flags, site_admin).await?;
             flags.feature_enabled(&target, "deprioritize_section_overrides_for_nonactive_enrollments").await?
         };
-        Ok(Self { test_mode, deprioritize, inline: Vec::new() })
+        Ok(Self { test_mode, deprioritize, after_commit: false, inline: Vec::new() })
     }
 
     /// Hands a course to Rails, before any write, when the inline
@@ -91,13 +94,13 @@ impl Recomputes {
             match r {
                 Inline::Term { term_id, update_all } => {
                     for cid in rows::term_active_course_ids(pool, term_id).await.map_err(Fallback::after_write)? {
-                        recompute_course_inline(call, cid, update_all, self.deprioritize, now)
+                        recompute_course_inline(call, cid, update_all, self.deprioritize, self.after_commit, now)
                             .await
                             .map_err(Fallback::after_write)?;
                     }
                 }
                 Inline::Course { course_id, update_all } => {
-                    recompute_course_inline(call, course_id, update_all, self.deprioritize, now)
+                    recompute_course_inline(call, course_id, update_all, self.deprioritize, self.after_commit, now)
                         .await
                         .map_err(Fallback::after_write)?;
                 }
@@ -115,6 +118,7 @@ async fn recompute_course_inline(
     course_id: i64,
     update_all: bool,
     deprioritize: bool,
+    after_commit: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -122,16 +126,24 @@ async fn recompute_course_inline(
     // Rails recomputes in the saving record's after_save, inside its
     // transaction; `update_score_statistics` reads on the secondary
     // connection, so it sees the scores from before this request
-    canvas_db::score_statistics::update(pool, course_id, now).await?;
+    if !after_commit {
+        canvas_db::score_statistics::update(pool, course_id, now).await?;
+    }
     let opts = canvas_db::grade_calculator::RecomputeOptions {
         update_all_grading_period_scores: update_all,
-        score_statistics: false,
+        score_statistics: after_commit,
         ..Default::default()
     };
     canvas_db::grade_calculator::recompute_final_score(pool, &students, course_id, now, opts).await?;
     if !update_all {
         return Ok(());
     }
+    course_slm_inline(call, course_id, deprioritize, now).await
+}
+
+/// `SubmissionLifecycleManager.recompute_course(course)`, run immediately.
+async fn course_slm_inline(call: &Call, course_id: i64, deprioritize: bool, now: NaiveDateTime) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let (assignment_ids, _) = rows::course_active_assignments(pool, course_id).await?;
     if assignment_ids.is_empty() {
         return Ok(());
@@ -474,10 +486,26 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         return Ok(call.error(ApiError::NotFound));
     };
     let term_ids = rows::group_term_ids(pool, g.id).await?;
-    let needs_recompute = rows::group_has_scores(pool, g.id).await? || rows::terms_have_active_courses(pool, &term_ids).await?;
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(shard);
     let now = call.ctx.clock.now_naive();
+    let mut rec = Recomputes::new(call).await?;
+    if rec.test_mode {
+        // `delay_if_production` runs the cleanup inline: the periods, the
+        // terms' links, then each term's recompute
+        rec.check_terms(pool, &term_ids).await?;
+        rec.after_commit = true;
+        let mut tx = pool.begin().await?;
+        rows::soft_delete_group(&mut *tx, g.id, now).await?;
+        let strand = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
+        for &tid in &term_ids {
+            enqueue_term_recompute(&mut tx, pool, &mut rec, tid, true, &strand, now, shard_id).await?;
+        }
+        tx.commit().await?;
+        rec.run(call, now).await.map_err(Fallback::after_write)?;
+        return Ok(no_content());
+    }
+    let needs_recompute = rows::group_has_scores(pool, g.id).await? || rows::terms_have_active_courses(pool, &term_ids).await?;
     let mut tx = pool.begin().await?;
     if needs_recompute {
         rows::soft_delete_group_only(&mut *tx, g.id, now).await?;
@@ -672,7 +700,12 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
     rows::soft_delete_period_scores(&mut *tx, p.id).await?;
     if let Some(cid) = g.course_id {
         enqueue_course_recompute(&mut tx, pool, &mut rec, cid, shard, true, executing_user_id, now, shard_id).await?;
-        if last_legacy {
+        if last_legacy && rec.test_mode {
+            // the group's inline cleanup: no active period or score is
+            // left, so only its immediate recompute writes
+            rows::soft_delete_group_only(&mut *tx, g.id, now).await?;
+            rec.inline.push(Inline::Course { course_id: cid, update_all: true });
+        } else if last_legacy {
             rows::soft_delete_group_only(&mut *tx, g.id, now).await?;
             let root_acct = rows::course_root_account_id(pool, cid).await?.unwrap_or(0);
             let (job, opts) = ruby::grading_period_group_cleanup_and_recompute(
@@ -698,8 +731,6 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
 
 /// `PATCH /api/v1/grading_period_sets/:set_id/grading_periods/batch_update`
 pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
-    let zone = crate::time_parse::request_zone(&call.ctx).await?;
-    let now = call.ctx.clock.now_naive();
     // `GradingPeriodGroup.active.find(params.fetch(:set_id))`
     let raw_set_id = crate::api::format::api_segment(raw_set_id)?;
     if raw_set_id.contains('.') {
@@ -731,6 +762,116 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
         Err(e) => return Ok(call.error(e)),
     };
     let rights = group_rights(&mut perms, &g).await?;
+    save_batch(call, &g, &rights, items, None).await
+}
+
+/// `PATCH /api/v1/courses/:course_id/grading_periods/batch_update`
+pub async fn course_batch_update(call: &Call, ctx: &Context) -> Outcome {
+    let Kind::Course(course) = &ctx.kind else { unreachable!("course route") };
+    let mut perms = Perms::load(call, ctx).await?;
+    if !perms.grants(On::Course(course.id), "manage_grades").await? {
+        return Ok(unauthorized(call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    // `@context.grading_period_groups.active.first_or_create`
+    if let Some(g) = rows::course_first_active_group(pool, course.id).await? {
+        let items = grading_periods_list(call).map_err(|m| Fallback::raised("NoMethodError", m))?;
+        let rights = group_rights(&mut perms, &g).await?;
+        return save_batch(call, &g, &rights, items, Some(course.id)).await;
+    }
+    let rec = Recomputes::new(call).await?;
+    rec.check_courses(pool, &[course.id]).await?;
+    let now = call.ctx.clock.now_naive();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let mut tx = pool.begin().await?;
+    rows::insert_course_group(&mut *tx, course.id, now).await?;
+    // `recache_grading_period`: the new group's course
+    let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let inline = enqueue_course_slm(&mut tx, pool, &rec, course.id, shard, executing_user_id, now).await?;
+    tx.commit().await?;
+    if inline {
+        course_slm_inline(call, course.id, rec.deprioritize, now).await.map_err(Fallback::after_write)?;
+    }
+    // the new group has no periods: a period id is `find`'s 404, and a new
+    // period needs the root account's `manage`, which a course set lacks
+    let items = grading_periods_list(call).map_err(|m| {
+        Fallback::after_write(crate::after_write::RubyError { class: "NoMethodError", message: m })
+    })?;
+    for item in items {
+        let Param::Hash(m) = item else {
+            let (class, message) = index_error(item);
+            return Err(Fallback::after_write(crate::after_write::RubyError { class, message }));
+        };
+        if m.get("id").is_some_and(|v| !v.blank()) {
+            return Ok(call.error(ApiError::NotFound));
+        }
+    }
+    if !items.is_empty() {
+        return Ok(unauthorized(call));
+    }
+    let Some(page) = crate::api::Page::from_params(&call.params, 0) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let rights = super::periods::GroupRights { read: true, update: true, delete: true, create: false };
+    super::periods::paginated_json(call, &page, &[], &rights, course.id, now).map_err(Fallback::after_write)
+}
+
+/// `params[:grading_periods].map`: the error message when it isn't a list.
+fn grading_periods_list(call: &Call) -> Result<&[Param], String> {
+    match call.params.value("grading_periods") {
+        Some(Param::List(l)) => Ok(l),
+        None => Err("undefined method 'map' for nil".to_string()),
+        Some(v) => Err(format!("undefined method 'map' for {}", crate::api::raised::receiver(v))),
+    }
+}
+
+/// `period_params[:id]` on an item that isn't a hash.
+fn index_error(v: &Param) -> (&'static str, String) {
+    match v {
+        Param::Str(_) | Param::Num(_) | Param::List(_) => ("TypeError", "no implicit conversion of Symbol into Integer".into()),
+        other => ("NoMethodError", format!("undefined method '[]' for {}", crate::api::raised::receiver(other))),
+    }
+}
+
+/// `SubmissionLifecycleManager.recompute_course(course)`: queued in
+/// production, run once the write commits in test mode (`true`).
+async fn enqueue_course_slm(
+    conn: &mut canvas_db::PgConnection,
+    pool: &canvas_db::PgPool,
+    rec: &Recomputes,
+    course_id: i64,
+    shard: i64,
+    executing_user_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if rec.test_mode {
+        return Ok(true);
+    }
+    let (assignment_ids, auditable_ids) = rows::course_active_assignments(pool, course_id).await?;
+    if !assignment_ids.is_empty() {
+        let (slm_job, slm_opts) = ruby::submission_lifecycle_manager_recompute_course(
+            course_id,
+            global_id(shard, course_id),
+            assignment_ids,
+            auditable_ids,
+            false,
+            executing_user_id,
+            "rust:grading_periods",
+            true,
+            ruby::shard_id_from_default(shard),
+        );
+        ruby::enqueue(conn, &slm_job, &slm_opts, now).await.map_err(Fallback::after_write)?;
+    }
+    Ok(false)
+}
+
+/// `find_or_build_periods`, the rights checks, the validations and the
+/// saves, shared by the set's and the course's `batch_update`. `course` is
+/// the course whose (paginated) periods the course route renders.
+async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights, items: &[Param], course: Option<i64>) -> Outcome {
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let now = call.ctx.clock.now_naive();
+    let pool = call.ctx.app.db.default_pool();
     let existing = rows::group_active_periods(pool, g.id).await?;
     struct Entry {
         id: Option<i64>,
@@ -756,12 +897,6 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             Some(Param::Num(n)) => Some(n.parse::<i64>().map_err(|_| Fallback("non-integer period id"))?),
             _ => return Err(Fallback("invalid period id")),
         };
-        if pid.is_none() && !rights.create {
-            return Ok(unauthorized(call));
-        }
-        if pid.is_some() && !rights.update {
-            return Ok(unauthorized(call));
-        }
         let old = match pid {
             Some(id) => match existing.iter().find(|p| p.id == id) {
                 Some(old) => Some(old),
@@ -781,10 +916,14 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             Some(v) => parse_utc(&zone, now, Some(v))?,
             None => old.map(|o| o.end_date),
         };
-        // `ensure_close_date`
-        let close_date = match m.get("close_date") {
-            Some(v) => parse_utc(&zone, now, Some(v))?.or(end_date),
-            None => old.and_then(|o| o.close_date).or(end_date),
+        // `adjust_close_date_for_course_period`, then `ensure_close_date`
+        let close_date = if g.course_id.is_some() {
+            end_date
+        } else {
+            match m.get("close_date") {
+                Some(v) => parse_utc(&zone, now, Some(v))?.or(end_date),
+                None => old.and_then(|o| o.close_date).or(end_date),
+            }
         };
         let weight = match m.get("weight") {
             Some(v) => opt_float(Some(v))?.flatten(),
@@ -807,6 +946,10 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             dates_or_state_changed,
             weight_changed,
         });
+    }
+    // `batch_update_rights?`, once every period is found or built
+    if entries.iter().any(|e| if e.id.is_none() { !rights.create } else { !rights.update }) {
+        return Ok(unauthorized(call));
     }
     // `no_overlapping_for_new_periods_validation_errors`: sorts by start_date
     // and compares neighbours' minutes, which raises on a missing date
@@ -849,15 +992,26 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
     if !listed.is_empty() {
         return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": listed }))));
     }
+    // `paginate_for(periods)` after the saves: its 404 rolls them back
+    let page = match course {
+        Some(_) => match crate::api::Page::from_params(&call.params, entries.len()) {
+            Some(page) => Some(page),
+            None => return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND))),
+        },
+        None => None,
+    };
     let root_account_id = rows::group_root_account_id(pool, g.id).await?;
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(shard);
     let active_terms = rows::group_active_term_ids(pool, g.id).await?;
     let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
-    let now = call.ctx.clock.now_naive();
+    let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut rec = Recomputes::new(call).await?;
     if entries.iter().any(|e| e.dates_or_state_changed) {
-        rec.check_terms(pool, &active_terms).await?;
+        match g.course_id {
+            Some(cid) => rec.check_courses(pool, &[cid]).await?,
+            None => rec.check_terms(pool, &active_terms).await?,
+        }
     }
     let mut tx = pool.begin().await?;
     let mut saved = Vec::with_capacity(entries.len());
@@ -873,13 +1027,26 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             None => rows::insert_period(&mut *tx, g.id, root_account_id, title, start_date, end_date, close_date, e.weight, now).await?,
         };
         if e.dates_or_state_changed || e.weight_changed {
-            for &tid in &active_terms {
-                enqueue_term_recompute(&mut tx, pool, &mut rec, tid, e.dates_or_state_changed, &group_strand_id, now, shard_id).await?;
+            match g.course_id {
+                Some(cid) => {
+                    enqueue_course_recompute(&mut tx, pool, &mut rec, cid, shard, e.dates_or_state_changed, executing_user_id, now, shard_id)
+                        .await?
+                }
+                None => {
+                    for &tid in &active_terms {
+                        enqueue_term_recompute(&mut tx, pool, &mut rec, tid, e.dates_or_state_changed, &group_strand_id, now, shard_id)
+                            .await?;
+                    }
+                }
             }
         }
-        saved.push(period_json(&p, &rights, now)?);
+        saved.push(p);
     }
     tx.commit().await?;
     rec.run(call, now).await.map_err(Fallback::after_write)?;
-    Ok(call.json(json!({ "grading_periods": saved })))
+    let (Some(cid), Some(page)) = (course, page) else {
+        let saved = saved.iter().map(|p| period_json(p, rights, now)).collect::<Result<Vec<_>, _>>().map_err(Fallback::after_write)?;
+        return Ok(call.json(json!({ "grading_periods": saved })));
+    };
+    super::periods::paginated_json(call, &page, page.slice(&saved), rights, cid, now).map_err(Fallback::after_write)
 }

@@ -597,6 +597,31 @@ pub async fn insert_group(
     .await
 }
 
+/// `course.grading_period_groups.active.first`
+pub async fn course_first_active_group(pool: &PgPool, course_id: i64) -> Result<Option<Group>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {GROUP_COLS} FROM public.grading_period_groups
+         WHERE course_id = $1 AND workflow_state = 'active' ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `first_or_create`'s create: an active set of the course's own, under
+/// the course's root account (`set_root_account_id`).
+pub async fn insert_course_group(conn: &mut sqlx::PgConnection, course_id: i64, now: NaiveDateTime) -> Result<Group, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.grading_period_groups (course_id, workflow_state, created_at, updated_at, root_account_id)
+         SELECT $1, 'active', $2, $2, courses.root_account_id FROM public.courses WHERE courses.id = $1
+         RETURNING {GROUP_COLS}"
+    ))
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
 /// A save with no changed attribute writes nothing, `updated_at` included.
 pub async fn update_group(
     conn: &mut sqlx::PgConnection,

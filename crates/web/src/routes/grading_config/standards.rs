@@ -382,7 +382,7 @@ pub async fn api_read(call: &Call, ctx: &Context, id: Option<&str>) -> Outcome {
         }
         Some(raw) => {
             let Some(s) = find_by_param(all, crate::api::format::api_id(raw)?)? else {
-                return not_found(call);
+                return not_found(call, ctx);
             };
             Ok(call.json(r.api_json(&Std::read(s)?)))
         }
@@ -460,7 +460,7 @@ pub async fn scheme_read(call: &Call, meta: &Meta, ctx: &Context, action: Scheme
             let s = scheme_scope(&r, call, ctx, include_archived, true).await?;
             let found = find_by_param(rows::standards(pool, &s).await?, id.unwrap_or_default())?;
             let Some(row) = found else {
-                return not_found(call);
+                return not_found(call, ctx);
             };
             r.scheme_json(&Std::read(row)?).await?
         }

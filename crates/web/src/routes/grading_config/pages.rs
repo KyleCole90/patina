@@ -2,6 +2,7 @@
 //! - `GradingStandardsController#index` (account & course HTML)
 //! - `AccountGradingSettingsController#index` (account HTML)
 
+use crate::page::error_pages::ErrorAt;
 use axum::response::Response;
 use canvas_db::grading_config_rows as rows;
 use canvas_flags::{Env as FlagEnv, Target};
@@ -39,7 +40,7 @@ pub async fn account_grading_standards(mut req: Req, account: String) -> Result<
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account, &["manage_grading_schemes"]).await?;
     if !ctx.can("manage_grading_schemes") {
-        return Err(Fallback("not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account, Some("grading_standards"))));
     }
     let base = &shell.base_url;
     // `@context.root_account`
@@ -87,7 +88,7 @@ pub async fn course_grading_standards(mut req: Req, course: String) -> Result<Re
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grading_schemes"]).await?;
     if !ctx.can("manage_grading_schemes") {
-        return Err(Fallback("not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course_id, Some("grading_standards"))));
     }
     let pool = req.ctx.app.db.default_pool();
     let row = rows::course(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -134,7 +135,7 @@ pub async fn account_grading_settings(mut req: Req, account: String) -> Result<R
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account, &["read_as_admin"]).await?;
     if !ctx.can("read_as_admin") {
-        return Err(Fallback("not authorized"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account, Some("grading_standards"))));
     }
     let fenv = FlagEnv {
         pool: req.ctx.app.db.default_pool(),
