@@ -118,6 +118,12 @@ async fn context_grants_any(
     }
 }
 
+/// `progress.context` is nil when its row is gone; Rails' authorized_action then
+/// calls `grants_any_right?` on nil.
+fn nil_context() -> Fallback {
+    Fallback::nil_method("grants_any_right?")
+}
+
 async fn can_read_progress_context(call: &Call, context_type: &str, context_id: i64) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -127,7 +133,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         "Account" | "Course" | "User" => context_grants_any(call, context_type, context_id, &["read"]).await,
         "SisBatch" => {
             let Some(account_id) = db::sis_batch_account_id(pool, context_id).await? else {
-                return Err(Fallback("progress missing SisBatch context"));
+                return Err(nil_context());
             };
             context_grants_any(call, "Account", account_id, &["manage_sis", "import_sis"]).await
         }
@@ -146,7 +152,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "Assignment" => {
             let Some(course_id) = db::assignment_course_id(pool, context_id).await? else {
-                return Err(Fallback("progress missing Assignment context"));
+                return Err(nil_context());
             };
             let scope = GroupScope {
                 users: me.into_iter().collect(),
@@ -171,7 +177,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "Submission" => {
             let Some((course_id, assignment_id)) = db::submission_course_and_assignment(pool, context_id).await? else {
-                return Err(Fallback("progress missing Submission context"));
+                return Err(nil_context());
             };
             let scope = GroupScope {
                 users: me.into_iter().collect(),
@@ -197,7 +203,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "ContentMigration" => {
             let Some(ctx) = db::content_migration_context(pool, context_id).await? else {
-                return Err(Fallback("progress missing ContentMigration context"));
+                return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (ctx.context_type.as_deref(), ctx.context_id) else {
                 return Err(Fallback("progress ContentMigration without context"));
@@ -206,7 +212,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "ContentExport" => {
             let Some(row) = db::content_export_row(pool, context_id).await? else {
-                return Err(Fallback("progress missing ContentExport context"));
+                return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (row.context_type.as_deref(), row.context_id) else {
                 return Err(Fallback("progress ContentExport without context"));
@@ -231,13 +237,13 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "CoursePace" => {
             let Some(course_id) = db::course_pace_course_id(pool, context_id).await? else {
-                return Err(Fallback("progress missing CoursePace context"));
+                return Err(nil_context());
             };
             context_grants_any(call, "Course", course_id, &["manage"]).await
         }
         "GroupCategory" => {
             let Some(row) = db::group_category_row(pool, context_id).await? else {
-                return Err(Fallback("progress missing GroupCategory context"));
+                return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (row.context_type.as_deref(), row.context_id) else {
                 return Err(Fallback("progress GroupCategory without context"));
@@ -249,13 +255,13 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "CourseReport" => {
             let Some(uid) = db::course_report_user_id(pool, context_id).await? else {
-                return Err(Fallback("progress missing CourseReport context"));
+                return Err(nil_context());
             };
             Ok(me_id == Some(uid))
         }
         "EpubExport" => {
             let Some(row) = db::epub_export_row(pool, context_id).await? else {
-                return Err(Fallback("progress missing EpubExport context"));
+                return Err(nil_context());
             };
             if me_id.is_some() && me_id == row.user_id {
                 return Ok(true);
@@ -267,7 +273,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
         }
         "ContextExternalTool" => {
             let Some(ctx) = db::external_tool_context(pool, context_id).await? else {
-                return Err(Fallback("progress missing ContextExternalTool context"));
+                return Err(nil_context());
             };
             let (Some(ct), Some(cid)) = (ctx.context_type.as_deref(), ctx.context_id) else {
                 return Err(Fallback("progress ContextExternalTool without context"));
