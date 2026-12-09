@@ -53,7 +53,7 @@
     <span class="title">Due</span>
     <span class="value">
       {% if locked_due_display %}
-        <span data-tooltip data-html-tooltip-title="{{ locked_due_display }}">
+        <span data-tooltip data-html-tooltip-title="{{ locked_due_title|safe }}">
           {{ locked_due_display }}
         </span>
       {% else %}

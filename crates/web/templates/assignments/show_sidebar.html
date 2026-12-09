@@ -34,7 +34,9 @@
               </div>
               <input type="file" name="submissions_zip" style="height:0;width:0;overflow:hidden;"/>
             </div>
-</form>{% endif %}</li>
+</form>
+        {% endif %}
+      </li>
   {% endif %}{% if show_legacy_peer_reviews_link %}<li>
       <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews"
         class="assignment_peer_reviews_link icon-peer-review">{{ t("Peer Reviews", key="assignments.grade_assignment.links.peer_reviews") }}</a>

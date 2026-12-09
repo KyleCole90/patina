@@ -77,6 +77,12 @@ const SHOW_RIGHTS: &[&'static str] = &[
     "manage_groups_manage",
     "direct_share",
     "use_student_view",
+    // `GradingPeriod#as_json_with_user_permissions`
+    "manage",
+    // `enrollment_visibility_level_for`
+    "read_roster",
+    "manage_students",
+    "allow_course_admin_actions",
 ];
 
 const SYLLABUS_RIGHTS: &[&'static str] = &[
@@ -1587,7 +1593,7 @@ fn format_points_display(l: &str, pts: Option<f64>) -> String {
     }
 }
 
-fn present_time_utc(dt: NaiveDateTime) -> String {
+fn present_local_time(dt: NaiveDateTime) -> String {
     let (is_pm, hour12) = dt.hour12();
     let ampm = if is_pm { "pm" } else { "am" };
     if dt.minute() == 0 {
@@ -1597,30 +1603,77 @@ fn present_time_utc(dt: NaiveDateTime) -> String {
     }
 }
 
-fn present_date_utc(dt: NaiveDateTime, now: NaiveDateTime, no_words: bool) -> String {
-    let d = dt.date();
+/// `Utils::DatePresenter#as_string`: `today?` and the rest compare the day's
+/// local midnight (a TimeWithZone) with Dates, which are midnight UTC; so the
+/// words only show where they line up. `midnight_utc` is None for `:no_words`.
+fn present_local_date(dt: NaiveDateTime, now: NaiveDateTime, midnight_utc: Option<NaiveDateTime>) -> String {
     let today = now.date();
-    if !no_words {
-        let diff = (d - today).num_days();
-        if diff == 0 {
+    if let Some(m) = midnight_utc {
+        let day = |n: i64| (today + chrono::Duration::days(n)).and_time(chrono::NaiveTime::MIN);
+        if m == day(0) {
             return "Today".into();
-        } else if diff == 1 {
+        } else if m == day(1) {
             return "Tomorrow".into();
-        } else if diff == -1 {
+        } else if m == day(-1) {
             return "Yesterday".into();
-        } else if (0..7).contains(&diff) {
+        } else if m >= day(0) && m < day(7) {
             return dt.format("%A").to_string();
         }
     }
-    if d.year() == today.year() {
+    if dt.year() == today.year() {
         dt.format("%b %-d").to_string()
     } else {
         dt.format("%b %-d, %Y").to_string()
     }
 }
 
-fn datetime_string_utc(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    format!("{} at {}", present_date_utc(dt, now, true), present_time_utc(dt))
+fn local_datetime_string(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    format!("{} at {}", present_local_date(dt, now, None), present_local_time(dt))
+}
+
+/// `Time.zone` and the course's `time_zone`, for the dates `assignments#show`
+/// prints with `datetime_string` and `context_sensitive_datetime_title`.
+struct ShowZones {
+    user: crate::routes::calendar::tz::CalTz,
+    course: crate::routes::calendar::tz::CalTz,
+    now: NaiveDateTime,
+}
+
+impl ShowZones {
+    async fn load(pool: &canvas_db::PgPool, shell: &Shell, course_id: i64, root_account_id: i64, now: NaiveDateTime) -> Result<Self, Fallback> {
+        let stored = store::course_write_meta(pool, course_id).await?.time_zone;
+        let course = crate::time_parse::course_zone(pool, stored.as_deref(), root_account_id).await?;
+        Ok(ShowZones { user: shell.zone()?, course, now })
+    }
+
+    fn local(&self, t: NaiveDateTime) -> NaiveDateTime {
+        self.user.utc_to_local(t)
+    }
+
+    /// `datetime_string(t)`
+    fn datetime(&self, t: NaiveDateTime) -> String {
+        local_datetime_string(self.local(t), self.local(self.now))
+    }
+
+    /// `date_string(t)`, or `date_string(t, :no_words)`
+    fn date(&self, t: NaiveDateTime, no_words: bool) -> String {
+        let local = self.local(t);
+        let midnight = (!no_words).then(|| self.user.local_to_utc(local.date().and_time(chrono::NaiveTime::MIN)));
+        present_local_date(local, self.local(self.now), midnight)
+    }
+
+    /// `time_string(t)`
+    fn time(&self, t: NaiveDateTime) -> String {
+        present_local_time(self.local(t))
+    }
+
+    /// `context_sensitive_datetime_title(t, course, just_text: true)`: the
+    /// course's time too when it prints differently.
+    fn title(&self, t: NaiveDateTime) -> String {
+        let local = self.datetime(t);
+        let course = local_datetime_string(self.course.utc_to_local(t), self.course.utc_to_local(self.now));
+        if course == local { local } else { format!("Local: {local}<br>Course: {course}") }
+    }
 }
 
 fn is_fancy_midnight(dt: NaiveDateTime) -> bool {
@@ -1638,7 +1691,8 @@ async fn override_list_rows(
     has_active_overrides: bool,
     can_manage: bool,
     cr_enabled: bool,
-    now: NaiveDateTime,
+    limited_viewer: bool,
+    zones: &ShowZones,
     l: &str,
 ) -> Result<(Vec<Value>, Option<NaiveDateTime>), Fallback> {
     struct Date {
@@ -1651,6 +1705,12 @@ async fn override_list_rows(
     }
     let module_ids = store::assignment_context_module_ids(pool, asg_id).await?;
     let (mut overrides, adhoc) = store::override_list_overrides(pool, asg_id, course_id, &module_ids).await?;
+    // a section-limited admin sees every override but the ADHOC ones without a
+    // visible student (`enrollments_visible_to`), and module overrides are
+    // narrowed by `visible_enrollments_for`
+    if limited_viewer && (!adhoc.is_empty() || overrides.iter().any(|o| o.context_module_id.is_some())) {
+        return Err(Fallback("assignments#show override table section-limited viewer"));
+    }
     let adhoc_ids: Vec<i64> = adhoc.iter().map(|o| o.id).collect();
     let mut students: HashMap<i64, Vec<i64>> = HashMap::new();
     if !adhoc_ids.is_empty() {
@@ -1780,9 +1840,9 @@ async fn override_list_rows(
                 }),
             };
             let na = crate::i18n::t_inferred(l, "N/A", &[]);
-            let (d_str, d_sr, d_tip) = format_override_date_cell(d.due_at, now, true, &na);
-            let (u_str, u_sr, u_tip) = format_override_date_cell(d.unlock_at, now, false, &na);
-            let (l_str, l_sr, l_tip) = format_override_date_cell(d.lock_at, now, false, &na);
+            let (d_str, d_sr, d_tip) = format_override_date_cell(d.due_at, zones, true, &na);
+            let (u_str, u_sr, u_tip) = format_override_date_cell(d.unlock_at, zones, false, &na);
+            let (l_str, l_sr, l_tip) = format_override_date_cell(d.lock_at, zones, false, &na);
             json!({
                 "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
                 "due_for": due_for,
@@ -1853,20 +1913,20 @@ async fn overridden_due_at_for_admin(
 
 fn format_override_date_cell(
     dt: Option<NaiveDateTime>,
-    now: NaiveDateTime,
+    zones: &ShowZones,
     is_due: bool,
     na: &str,
 ) -> (String, String, Option<String>) {
     match dt {
         None => ("-".into(), na.into(), None),
         Some(t) => {
-            let full = datetime_string_utc(t, now);
-            let display = if is_due && is_fancy_midnight(t) {
-                present_date_utc(t, now, true)
+            let display = if is_due && is_fancy_midnight(zones.local(t)) {
+                zones.date(t, true)
             } else {
-                full.clone()
+                zones.datetime(t)
             };
-            (display, full.clone(), Some(full))
+            let title = zones.title(t);
+            (display, title.clone(), Some(title))
         }
     }
 }
@@ -2135,10 +2195,9 @@ async fn show_assignment_inner(
     let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id))
         .await?;
 
+    // `@context.grading_periods?`; the policy reads closed periods itself
+    let has_grading_periods = store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await?;
     // Narrow fallbacks for unmodeled course/assignment features
-    if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
-        return Err(Fallback("assignments#show grading periods"));
-    }
     if fenv.feature_enabled(&course_target, "horizon_course").await? {
         return Err(Fallback("assignments#show horizon course"));
     }
@@ -2499,6 +2558,7 @@ async fn show_assignment_inner(
             in_module,
             mark_done,
             borderless,
+            has_grading_periods,
             now,
         )
         .await;
@@ -2509,9 +2569,6 @@ async fn show_assignment_inner(
     }
 
     // --- Teacher / Admin Views (A2 Teacher OR Classic Teacher) ---
-    if store::user_has_limited_section_visibility(pool, course_id, me).await? {
-        return Err(Fallback("assignments#show limited section visibility"));
-    }
     let filter_sg_flag = fenv
         .feature_enabled(&root_target, "filter_speed_grader_by_student_group")
         .await?;
@@ -2580,7 +2637,7 @@ async fn show_assignment_inner(
             .map_or(Value::Null, |s| Value::String(s.to_string())),
     );
     env.insert("ROOT_OUTCOME_GROUP".into(), root_og);
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("DUE_DATE_REQUIRED_FOR_ACCOUNT".into(), json!(due_date_required));
@@ -2890,7 +2947,7 @@ async fn show_assignment_inner(
     {
         return Err(Fallback("assignments#show complex description html"));
     }
-    // Check if dates exist and course/user timezone is non-UTC
+    // the override table has dates to localize
     let active_ovs: Vec<&adb::AssignmentOverride> = rows
         .overrides
         .iter()
@@ -2907,16 +2964,8 @@ async fn show_assignment_inner(
         if l != "en" {
             return Err(Fallback("assignments#show teacher dates in a locale"));
         }
-        let cmeta = store::course_write_meta(pool, course_id).await?;
-        if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-            return Err(Fallback("assignments#show non-UTC course time zone"));
-        }
-        if let Some(u) = canvas_db::users::profile(pool, me).await? {
-            if u.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-                return Err(Fallback("assignments#show non-UTC user time zone"));
-            }
-        }
     }
+    let zones = ShowZones::load(pool, &shell, course_id, course_env.root_account_id, now).await?;
 
     let tool_ctx = ToolContext::Course(course_id);
     let can_right = |r: &str| ctx.try_can(r);
@@ -3056,13 +3105,13 @@ async fn show_assignment_inner(
 
     // `OverrideListPresenter#visible_due_dates` for a viewer with full
     // enrollment visibility (`overrides_for_assignment_and_user`'s admin path)
-    let full_visibility = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+    let admin_visibility = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
         .iter()
-        .any(|r| ctx.can(r))
-        && !store::viewer_limited_to_sections(pool, course_id, me).await?;
-    if !full_visibility {
-        return Err(Fallback("assignments#show override table section-limited viewer"));
+        .any(|r| ctx.can(r));
+    if !admin_visibility {
+        return Err(Fallback("assignments#show override table without admin rights"));
     }
+    let limited_viewer = store::viewer_limited_to_sections(pool, course_id, me).await?;
     let can_manage = ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
         .iter()
         .any(|r| ctx.can(r));
@@ -3074,7 +3123,7 @@ async fn show_assignment_inner(
         false,
     );
     let (ov_rows, viewer_due_at) =
-        override_list_rows(pool, course_id, asg_id, a_row, !active_ovs.is_empty(), can_manage, cr_enabled, now, l).await?;
+        override_list_rows(pool, course_id, asg_id, a_row, !active_ovs.is_empty(), can_manage, cr_enabled, limited_viewer, &zones, l).await?;
 
     // Sidebar data
     let can_view_grades = ctx.can("view_all_grades");
@@ -3083,7 +3132,13 @@ async fn show_assignment_inner(
     let mut resubmitted_count = 0usize;
     let mut downloadable = false;
     if can_view_grades || can_grade {
-        let student_ids = store::course_all_student_user_ids(pool, course_id).await?;
+        // `apply_enrollment_visibility(@context.all_student_enrollments, @current_user)`
+        let vis_rows = canvas_db::gradebook_rows::user_course_visibilities(pool, course_id, me).await?;
+        let has_admin = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+            .iter()
+            .any(|r| ctx.can(r));
+        let vis = canvas_db::gradebook_rows::EnrollmentVisibilityFilter::from_rights(me, &vis_rows, ctx.can("read_roster"), has_admin);
+        let student_ids = store::visible_all_student_user_ids(pool, course_id, &vis).await?;
         let subs = store::assignment_sidebar_submissions(pool, asg_id, &student_ids).await?;
         submitted_count = subs.len();
         for s in &subs {
@@ -3150,10 +3205,10 @@ async fn show_assignment_inner(
     // the sidebar shows `@assignment`, overridden for the viewer
     let due_timestamp = viewer_due_at.map_or(0, |d| d.and_utc().timestamp());
     let due_date_string = viewer_due_at
-        .map(|d| d.format("%m/%d/%Y").to_string())
+        .map(|d| zones.local(d).format("%m/%d/%Y").to_string())
         .unwrap_or_default();
     let due_time_string = viewer_due_at
-        .map(|d| d.format("%I:%M%p").to_string().to_lowercase())
+        .map(|d| zones.local(d).format("%I:%M%p").to_string().to_lowercase())
         .unwrap_or_default();
 
     let asset_manifest = assets::get().map_err(Fallback)?;
@@ -3412,14 +3467,14 @@ fn format_available_dates(
     unlock_at: Option<NaiveDateTime>,
     lock_at: Option<NaiveDateTime>,
     enable_course_paces: bool,
-    now: NaiveDateTime,
+    zones: &ShowZones,
 ) -> (Option<String>, Option<String>) {
     if enable_course_paces {
         return (None, None);
     }
     match (unlock_at, lock_at) {
         (Some(u), Some(l)) => {
-            let main = format!("{} - {}", datetime_string_utc(u, now), datetime_string_utc(l, now));
+            let main = format!("{} - {}", zones.datetime(u), zones.datetime(l));
             let window = (l - u).num_seconds();
             let dur = if window <= 86400 {
                 Some(readable_duration(window))
@@ -3428,8 +3483,8 @@ fn format_available_dates(
             };
             (Some(main), dur)
         }
-        (None, Some(l)) => (Some(format!("until {}", datetime_string_utc(l, now))), None),
-        (Some(u), None) => (Some(format!("after {}", datetime_string_utc(u, now))), None),
+        (None, Some(l)) => (Some(format!("until {}", zones.datetime(l))), None),
+        (Some(u), None) => (Some(format!("after {}", zones.datetime(u))), None),
         (None, None) => (None, None),
     }
 }
@@ -3647,6 +3702,7 @@ async fn show_classic_student_view(
     in_module: bool,
     mark_done: Option<(i64, i64, bool)>,
     borderless: bool,
+    has_grading_periods: bool,
     now: NaiveDateTime,
 ) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
@@ -3755,22 +3811,7 @@ async fn show_classic_student_view(
         vec![]
     };
 
-    let has_any_date = eff_due_at.is_some()
-        || eff_unlock_at.is_some()
-        || eff_lock_at.is_some()
-        || current_user_sub.and_then(|s| s.submitted_at).is_some()
-        || !comments_raw.is_empty();
-    if has_any_date {
-        let cmeta = store::course_write_meta(pool, course_id).await?;
-        if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-            return Err(Fallback("assignments#show non-UTC course time zone"));
-        }
-        if let Some(u) = canvas_db::users::profile(pool, me).await? {
-            if u.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-                return Err(Fallback("assignments#show non-UTC user time zone"));
-            }
-        }
-    }
+    let zones = ShowZones::load(pool, shell, course_id, course_env.root_account_id, now).await?;
 
     let st_raw = a_row.submission_types.as_deref().unwrap_or("");
     let has_media_recording = st_raw.contains("media_recording");
@@ -3858,7 +3899,7 @@ async fn show_classic_student_view(
             .map_or(Value::Null, |s| Value::String(s.to_string())),
     );
     env.insert("ROOT_OUTCOME_GROUP".into(), root_og);
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(course_env));
     env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("DUE_DATE_REQUIRED_FOR_ACCOUNT".into(), json!(due_date_required));
@@ -3938,9 +3979,9 @@ async fn show_classic_student_view(
         }
         let overview = if ctx.can("participate_as_student") {
             let (available, duration) =
-                format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, now);
+                format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, &zones);
             Some(tool_page::Overview {
-                due: eff_due_at.map(|d| (present_date_utc(d, now, false), present_time_utc(d))),
+                due: eff_due_at.map(|d| (zones.date(d, false), zones.time(d))),
                 points: (!rqd).then(|| format_points_display("en", a_row.points_possible)),
                 submitting: readable_submission_types("en", a_row.submission_types.as_deref()).unwrap_or_default(),
                 available: available.map(|a| (a, duration)),
@@ -4146,13 +4187,15 @@ async fn show_classic_student_view(
     let lock_explanation = match lock.as_ref() {
         None => None,
         Some(l) if l.has_context_module => Some(
-            canvas_serializers::locked_for::lock_explanation(&l.info, "assignment", Some(course_id), &shell.base_url, now)
-                .map_err(|e| Fallback(e.0))?,
+            canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zones.user), || {
+                canvas_serializers::locked_for::lock_explanation(&l.info, "assignment", Some(course_id), &shell.base_url, now)
+            })
+            .map_err(|e| Fallback(e.0))?,
         ),
         Some(l) => Some(if let Some(u) = l.unlock_at {
-            format!("This assignment is locked until {}.", datetime_string_utc(u, now))
+            format!("This assignment is locked until {}.", zones.datetime(u))
         } else if let Some(la) = l.lock_at {
-            format!("This assignment was locked {}.", datetime_string_utc(la, now))
+            format!("This assignment was locked {}.", zones.datetime(la))
         } else {
             "This assignment is currently locked.".to_string()
         }),
@@ -4202,18 +4245,19 @@ async fn show_classic_student_view(
         env.insert("SUBMIT_ASSIGNMENT".into(), f.env.clone());
     }
     // Overview dates
-    let due_date_display = eff_due_at.map(|d| present_date_utc(d, now, false));
-    let due_time_display = eff_due_at.map(present_time_utc);
-    let locked_due_display = eff_due_at.map(|d| datetime_string_utc(d, now));
+    let due_date_display = eff_due_at.map(|d| zones.date(d, false));
+    let due_time_display = eff_due_at.map(|d| zones.time(d));
+    let locked_due_display = eff_due_at.map(|d| zones.datetime(d));
+    let locked_due_title = eff_due_at.map(|d| zones.title(d));
     let (available_display, available_duration) =
-        format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, now);
+        format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, &zones);
 
     let due_timestamp = eff_due_at.map_or(0, |d| d.and_utc().timestamp());
     let due_date_string = eff_due_at
-        .map(|d| d.format("%m/%d/%Y").to_string())
+        .map(|d| zones.local(d).format("%m/%d/%Y").to_string())
         .unwrap_or_default();
     let due_time_string = eff_due_at
-        .map(|d| d.format("%I:%M%p").to_string().to_lowercase())
+        .map(|d| zones.local(d).format("%I:%M%p").to_string().to_lowercase())
         .unwrap_or_default();
 
     let description_html = if desc_raw.trim().is_empty() {
@@ -4307,6 +4351,7 @@ async fn show_classic_student_view(
             due_date_display => due_date_display,
             due_time_display => due_time_display,
             locked_due_display => locked_due_display,
+            locked_due_title => locked_due_title,
             locked_points_display => format_locked_points(a_row.points_possible),
             restrict_quantitative_data => rqd,
             points_display => format_points_display("en", a_row.points_possible),
@@ -4338,7 +4383,7 @@ async fn show_classic_student_view(
         };
         let sub_submitted_at = sub
             .submitted_at
-            .map(|dt| datetime_string_utc(dt, now))
+            .map(|dt| zones.datetime(dt))
             .unwrap_or_default();
         let sub_url = if sub.submission_type.as_deref() == Some("online_url") {
             sub.url.clone()
@@ -4436,7 +4481,7 @@ async fn show_classic_student_view(
                     "id": c.id,
                     "comment": c.comment.as_deref().unwrap_or(""),
                     "author": author,
-                    "created_at": datetime_string_utc(c.created_at, now),
+                    "created_at": zones.datetime(c.created_at),
                     "attachments": c_atts,
                 }));
             }
@@ -4836,10 +4881,10 @@ async fn render_classic_edit_or_new(
     let default_turnitin_orig =
         canvas_serializers::assignment::account_chain_closest_turnitin_originality(&turnitin_rows, course_env.account_id);
 
+    // `GradingPeriod.for(@context)`; `grading_periods?` when there are any
+    let (gp_group, gp_rows) =
+        canvas_db::gradebook_rows::course_grading_periods(pool, course_id, index_meta.enrollment_term_id.unwrap_or(0)).await?;
     // Narrow fallbacks for rare/complex cases
-    if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
-        return Err(Fallback("assignments#edit grading periods"));
-    }
     // `Course#default_grading_standard`: its own standard, else the nearest account's
     // unless the course is concluded
     let nearest_first: Vec<i64> = account_ids.iter().rev().copied().collect();
@@ -5471,7 +5516,7 @@ async fn render_classic_edit_or_new(
     env.insert("GROUP_CATEGORIES".into(), Value::Array(group_cats));
     env.insert("HAS_GRADED_SUBMISSIONS".into(), json!(has_graded_subs));
     env.insert("KALTURA_ENABLED".into(), json!(false));
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(!gp_rows.is_empty()));
     env.insert(
         "MODERATED_GRADING_MAX_GRADER_COUNT".into(),
         json!(max_grader_count),
@@ -5562,8 +5607,21 @@ async fn render_classic_edit_or_new(
     env.insert("SELECTED_CONFIG_TOOL_ID".into(), Value::Null);
     env.insert("SELECTED_CONFIG_TOOL_TYPE".into(), Value::Null);
     env.insert("REPORT_VISIBILITY_SETTING".into(), Value::String(report_vis));
-    env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
     env.insert("SHOW_SPEED_GRADER_LINK".into(), json!(show_sg_link));
+    // `GradingPeriod.json_for(@context, @current_user)`
+    if !gp_rows.is_empty() {
+        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+            pool,
+            &fenv,
+            &shell,
+            &ctx,
+            gp_group.as_ref(),
+            &gp_rows,
+            req.ctx.clock.now_naive(),
+        )
+        .await?;
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
     if let Some(due_time) =
         course_inherited_string(course_env.settings.as_deref(), &account_chain, "default_due_time")
     {
@@ -5636,6 +5694,8 @@ async fn render_classic_edit_or_new(
     let sections = penv::active_course_sections(pool, course_id).await?;
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
     env.insert("assignment_attempts_enabled".into(), json!(quiz_tool.is_none()));
+    // `shared/_select_content_dialog`'s `js_env`, from the view
+    env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
 
     let omit_from_final = asg_id
         .and_then(|aid| rows.assignments.get(&aid))
@@ -5815,15 +5875,16 @@ async fn build_edit_overrides_json(
     let mut out = Vec::with_capacity(overrides.len());
     for o in overrides {
         let mut m = Map::new();
+        // `api_json(only: fields)` keeps the order of `fields`
         m.insert("id".into(), json!(o.id));
+        m.insert("title".into(), json!(o.title));
+        m.insert("unassign_item".into(), json!(o.unassign_item));
         if let Some(aid) = o.assignment_id {
             m.insert("assignment_id".into(), json!(aid));
         }
         if let Some(cmid) = o.context_module_id {
             m.insert("context_module_id".into(), json!(cmid));
         }
-        m.insert("title".into(), json!(o.title));
-        m.insert("unassign_item".into(), json!(o.unassign_item));
         if o.due_at_overridden {
             m.insert("due_at".into(), fmt_time(o.due_at));
             m.insert("all_day".into(), o.all_day.map_or(Value::Null, Value::Bool));
@@ -5931,11 +5992,11 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     // the page's only server-side time is the mini calendar's `Time.zone.today`
     let shell = if req.ctx.login.is_some() {
         Shell::load_k5(&req).await?
-    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await? {
-        Shell::load_anonymous(&req).await?
-    } else if crate::routes::auth::login_redirect::anon_course_grants(&req, course_id, "read_syllabus").await? {
+    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await?
         // `public_syllabus` grants a nil user `read_syllabus` without `read`
-        return Err(Fallback("page without a login"));
+        || crate::routes::auth::login_redirect::anon_course_grants(&req, course_id, "read_syllabus").await?
+    {
+        Shell::load_anonymous(&req).await?
     } else {
         // `authorized_action(@context, nil, [:read, :read_syllabus])`
         let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
@@ -5958,9 +6019,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         .await;
     }
     // `syllabus_user_content` passes `user: nil, is_public: true` without `read`.
-    if !ctx.can("read") {
-        return Err(Fallback("assignments#syllabus public read_syllabus"));
-    }
+    let can_read = ctx.can("read");
     if !ctx.tab_enabled(page::nav::TAB_SYLLABUS) {
         return Err(Fallback("assignments#syllabus tab disabled"));
     }
@@ -5974,10 +6033,13 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         .get("syllabus_course_summary")
         .map_or(true, |v| !matches!(v, Yaml::Boolean(false)) && !matches!(v, Yaml::String(s) if s == "false" || s == "0"));
     let weighted = course.group_weighting_scheme.as_deref() == Some("percent");
-    let groups = if summary {
-        if store::course_has_grading_periods(pool, course_id, course.enrollment_term_id).await? {
-            return Err(Fallback("assignments#syllabus grading periods sidebar"));
-        }
+    // `weighted_grading_periods?` swaps the group weights for the periods'
+    let weighted_periods = if summary {
+        store::weighted_term_grading_periods(pool, course_id, course.enrollment_term_id).await?
+    } else {
+        None
+    };
+    let groups = if summary && weighted_periods.is_none() {
         let g = store::syllabus_assignment_groups(pool, course_id).await?;
         if weighted && g.windows(2).any(|w| w[0].0 == w[1].0) {
             // Rails orders ties by an ICU collation key on `name`.
@@ -5991,7 +6053,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     let acct_target = Target::existing(&fenv, ContextRef::Account(course.account_id))
         .await?;
     let versioning = fenv.feature_enabled(&acct_target, "syllabus_versioning").await?;
-    // `syllabus_user_content`: `user_content(body, user:, is_public: false, location:)`
+    // `syllabus_user_content`: `user_content(body, user:, is_public:, location:)`
     let rendered_body: Option<String> = match body {
         Some(b) if !syllabus_body_is_plain(b) => {
             let root = Target::account(&fenv, course.root_account_id).await?;
@@ -6002,8 +6064,8 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
                 ctx_id: course_id,
                 media_ctx: None,
                 location: tagged.then_some(location.as_str()),
-                viewer: Some(shell.user.id),
-                is_public: false,
+                viewer: (can_read && !shell.anonymous).then_some(shell.user.id),
+                is_public: !can_read,
             };
             let ureq = crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false };
             Some(crate::user_content::rewrite_html(&ureq, b, &c).await?)
@@ -6041,7 +6103,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     if summary {
         env.insert("SYLLABUS_PER_PAGE".into(), json!(100));
     }
-    env.insert("CAN_READ".into(), json!(true));
+    env.insert("CAN_READ".into(), json!(can_read));
     env.insert("SYLLABUS_BODY".into(), json!(rendered_body.as_deref().unwrap_or("")));
 
     let today = zone.today(req.ctx.clock.now_naive());
@@ -6110,6 +6172,13 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
                         day_names => DAY_NAMES,
                         weeks,
                         weighted,
+                        weighted_periods => weighted_periods.as_ref().map(|ps| ps
+                            .iter()
+                            .map(|(title, w)| json!({
+                                "title": title.clone().unwrap_or_else(|| "Grading Period".into()),
+                                "weight_display": w.map_or_else(|| "none".to_string(), percentage),
+                            }))
+                            .collect::<Vec<_>>()),
                         groups => groups_ctx,
                         total_weight_display => percentage(tally),
                     })
@@ -6129,12 +6198,13 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     let page = ctx.page_k5_mode(
         &shell,
         Page {
+            // the `provide :page_title` block keeps its newlines
             title: Some(if k5 {
-                format!("Important Info for {name}")
+                format!("\n  Important Info for {name}\n")
             } else if horizon {
-                format!("Overview for {name}")
+                format!("\n  Overview for {name}\n")
             } else {
-                format!("Syllabus for {name}")
+                format!("\n  Syllabus for {name}\n")
             }),
             css_bundles,
             env,

@@ -136,18 +136,18 @@
         </thead>
         <tbody>
           {% for row in override_rows %}<tr>
-              <td {% if row.due_title %}data-tooltip data-html-tooltip-title="{{ row.due_title }}"{% endif %}>
+              <td {% if row.due_title %}data-tooltip data-html-tooltip-title="{{ row.due_title|safe }}"{% endif %}>
                 <span aria-hidden="true">{{ row.due_at }}</span>
-                <span class="screenreader-only">{{ row.due_sr }}</span>
+                <span class="screenreader-only">{{ row.due_sr|safe }}</span>
               </td>
               <td>{{ row.due_for }}</td>
-              <td {% if row.unlock_title %}data-tooltip data-html-tooltip-title="{{ row.unlock_title }}"{% endif %}>
+              <td {% if row.unlock_title %}data-tooltip data-html-tooltip-title="{{ row.unlock_title|safe }}"{% endif %}>
                 <span aria-hidden="true">{{ row.unlock_at }}</span>
-                <span class="screenreader-only">{{ row.unlock_sr }}</span>
+                <span class="screenreader-only">{{ row.unlock_sr|safe }}</span>
               </td>
-              <td {% if row.lock_title %}data-tooltip data-html-tooltip-title="{{ row.lock_title }}"{% endif %}>
+              <td {% if row.lock_title %}data-tooltip data-html-tooltip-title="{{ row.lock_title|safe }}"{% endif %}>
                 <span aria-hidden="true">{{ row.lock_at }}</span>
-                <span class="screenreader-only">{{ row.lock_sr }}</span>
+                <span class="screenreader-only">{{ row.lock_sr|safe }}</span>
               </td>
             </tr>
           {% endfor %}</tbody>

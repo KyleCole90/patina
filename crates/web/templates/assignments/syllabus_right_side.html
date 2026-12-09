@@ -40,7 +40,28 @@
       {% endfor %}</tbody>
   </table>
 </div>{% endif %}
-<div aria-label="Assignment Weights">
+{% if weighted_periods is not none %}<div aria-label="Grading Period Weights">
+  <h2>Grading periods are weighted</h2>
+
+  <table class="summary">
+    <thead>
+    <tr>
+      <th scope='col'>Grading Period</th>
+      <th scope='col'>Weight</th>
+    </tr>
+    </thead>
+    <tbody>
+      {% if weighted_periods|length == 0 %}<tr>
+          <th scope='row' colspan="2">No Grading Periods Set Up</th>
+        </tr>
+      {% else %}{% for p in weighted_periods %}<tr>
+            <th scope='row'>{{ p.title }}</th>
+            <td>{{ p.weight_display }}</td>
+          </tr>
+        {% endfor %}{% endif %}</tbody>
+  </table>
+</div>
+{% else %}<div aria-label="Assignment Weights">
 {% if weighted %}<h2>Assignments are weighted by group:</h2>
 
   <table class="summary">
@@ -66,4 +87,4 @@
   </table>
 {% else %}<h2>Course assignments are not weighted.</h2>
 {% endif %}</div>
-{% endif %}</div>
+{% endif %}{% endif %}</div>
