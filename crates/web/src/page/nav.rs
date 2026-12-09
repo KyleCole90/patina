@@ -278,6 +278,10 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
     if shell.fake_student() {
         tabs.truncate(2);
     }
+    // `insert_observer_tabs`: `as_observer_observation_links.active.exists?`
+    if shell.facts.observation_links.iter().any(|&(o, _)| o == shell.me()) {
+        tabs.push(Tab::link(5, "Observing", "observees", "/profile/observees"));
+    }
     tabs.push(Tab::link(0, "Global Announcements", "past_global_announcements", "/account_notifications"));
     tabs
 }

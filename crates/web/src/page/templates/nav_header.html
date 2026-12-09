@@ -160,7 +160,7 @@
       </li>
 {%- endif %}
 {%- for t in global_nav_tools %}
-      <li id="context_external_tool_{{ t.id }}_menu_item" data-tool-id="{{ t.tool_id | safe }}" class="globalNavExternalTool menu-item ic-app-header__menu-list-item">
+      <li id="context_external_tool_{{ t.id }}_menu_item" data-tool-id="{{ t.tool_id | safe }}" class="globalNavExternalTool menu-item ic-app-header__menu-list-item{% if t.active %} ic-app-header__menu-list-item--active{% endif %}">
         <a class='ic-app-header__menu-list-link' href="{{ t.path | safe }}" target="{% if t.new_tab %}_blank{% endif %}">
 {%- if t.svg_path is not none %}
           <svg version="1.1" class="ic-icon-svg ic-icon-svg--lti menu-item__icon" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 64 64">

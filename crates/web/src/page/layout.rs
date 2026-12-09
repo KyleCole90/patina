@@ -244,19 +244,50 @@ pub(crate) fn preflight_context(req: &Req, shell: &Shell, group: bool) -> Result
 }
 
 /// `global_navigation_granted_permissions` checks a tool's
-/// `required_permissions` on the page's `@context`; the shell checked them
-/// on the domain root account only.
-pub(crate) fn preflight_global_nav(shell: &Shell, context_asset: &str) -> Result<(), Fallback> {
+/// `required_permissions` on the page's `@context`. The shell checked them
+/// on the domain root account, and the course, account and group shells
+/// on their own context ([`super::env::ContextEnv::global_nav_tools`]).
+fn preflight_global_nav(shell: &Shell, context_asset: &str) -> Result<(), Fallback> {
     if shell.global_nav_needs_root_context && context_asset != format!("account_{}", shell.root.id) {
         return Err(Fallback("global_navigation tool required_permissions in a context"));
     }
     Ok(())
 }
 
+/// The global nav tools checked on the page's `@context`: its context
+/// shell's, the viewer's, else the domain root's.
+fn page_global_nav_tools<'a>(
+    shell: &'a Shell,
+    context: Option<&'a super::env::ContextEnv>,
+    user_context: bool,
+) -> &'a [super::shell::GlobalNavTool] {
+    if let Some(tools) = context.and_then(|c| c.global_nav_tools.as_ref()) {
+        return tools;
+    }
+    if user_context {
+        if let Some(tools) = &shell.global_nav_user_tools {
+            return tools;
+        }
+    }
+    &shell.global_nav_tools
+}
+
+/// `@context` is the viewer: `user_current_context`, or the viewer's asset.
+fn viewer_context(shell: &Shell, page: &Page) -> bool {
+    page.user_current_context.is_some()
+        || (page.context.is_none() && page.context_asset.as_deref() == Some(format!("user_{}", shell.user.id).as_str()))
+}
+
 /// [`preflight_global_nav`] for the contexts `page` renders in.
 pub(crate) fn preflight_page_global_nav(shell: &Shell, page: &Page) -> Result<(), Fallback> {
-    if page.user_current_context.is_some() {
-        preflight_global_nav(shell, "user")?;
+    if page.context.as_ref().is_some_and(|c| c.global_nav_tools.is_some()) {
+        return Ok(());
+    }
+    if viewer_context(shell, page) {
+        if shell.global_nav_user_tools.is_none() {
+            preflight_global_nav(shell, "user")?;
+        }
+        return Ok(());
     }
     if let Some(asset) = page.context.as_ref().map(|c| c.asset_string.as_str()).or(page.context_asset.as_deref()) {
         preflight_global_nav(shell, asset)?;
@@ -870,7 +901,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 }),
                 collapse_global_nav,
                 page_views_enabled,
-                global_nav_tools => &shell.global_nav_tools,
+                global_nav_tools => page_global_nav_tools(shell, page.context.as_ref(), user_context),
                 page_view_id => pv_record.as_ref().map(|(id, _)| id.as_str()),
                 active => context! {
                     profile => active_path("/profile"),

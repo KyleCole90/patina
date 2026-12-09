@@ -20,6 +20,9 @@ fn hex(bytes: &[u8]) -> String {
 
 /// What a course, account, or group `@context` changes in the base `ENV`.
 pub struct ContextEnv {
+    /// `external_tools/_global_nav_menu_items` with this `@context`'s
+    /// `required_permissions` grants; `None` uses the shell's (root account).
+    pub global_nav_tools: Option<Vec<super::shell::GlobalNavTool>>,
     pub asset_string: String,
     /// `current_user_is_student`.
     pub is_student: bool,

@@ -286,7 +286,6 @@ impl CourseShell {
     ) -> Result<CourseShell, Fallback> {
         let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, defer_badge } = opts;
         super::layout::preflight_context(req, shell, false)?;
-        super::layout::preflight_global_nav(shell, &format!("course_{id}"))?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -353,6 +352,7 @@ impl CourseShell {
                 || (t.context_type == "Account" && account_chain.contains(&t.context_id))
         };
         names.extend(tool_permissions::<canvas_policy::facts::Course>(&shell.tools, "course_navigation", in_chain));
+        names.extend(shell.global_nav_rights::<canvas_policy::facts::Course>());
         let conference_lti = flags.get(ContextRef::Account(shell.site_admin), "conference_selection_lti_placement").await?;
         if !borderless && db::unported_tab_sources_for(pool, "Course", id, &account_chain, conference_lti).await? {
             return Err(Fallback("LTI 2 apps or plugin settings"));
@@ -479,7 +479,10 @@ impl CourseShell {
         let name = course.name.clone().unwrap_or_default();
         let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
         let large_roster = super::env_helpers::course_large_roster(course.settings.as_deref(), &chain_rows);
+        // `global_navigation_granted_permissions` on this `@context`
+        let global_nav_tools = shell.global_nav_for(|p| <canvas_policy::facts::Course as canvas_policy::Model>::right(p).is_some_and(|r| rights[r]));
         let env = ContextEnv {
+            global_nav_tools: Some(global_nav_tools),
             asset_string: format!("course_{id}"),
             is_student,
             a11y_checker,
@@ -700,7 +703,6 @@ impl AccountShell {
         borderless: bool,
     ) -> Result<AccountShell, Fallback> {
         super::layout::preflight_context(req, shell, false)?;
-        super::layout::preflight_global_nav(shell, &format!("account_{id}"))?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -740,6 +742,7 @@ impl AccountShell {
         let account_chain = chain(&facts, id);
         let in_chain = |t: &NavTool| t.context_type == "Account" && account_chain.contains(&t.context_id);
         names.extend(tool_permissions::<canvas_policy::facts::Account>(&shell.tools, "account_navigation", in_chain));
+        names.extend(shell.global_nav_rights::<canvas_policy::facts::Account>());
         let conference_lti = flags.get(sa, "conference_selection_lti_placement").await?;
         if !borderless && db::unported_tab_sources_for(pool, "Account", id, &account_chain, conference_lti).await? {
             return Err(Fallback("LTI 2 apps or plugin settings"));
@@ -836,7 +839,10 @@ impl AccountShell {
         let param = if site_admin { "site_admin".to_string() } else { id.to_string() };
         crumbs.push(if can("read") { Crumb::link(name.clone(), format!("/accounts/{param}")) } else { Crumb::text(name.clone()) });
         crumb_ids.push(None);
+        // `global_navigation_granted_permissions` on this `@context`
+        let global_nav_tools = shell.global_nav_for(|p| <canvas_policy::facts::Account as canvas_policy::Model>::right(p).is_some_and(|r| rights[r]));
         let env = ContextEnv {
+            global_nav_tools: Some(global_nav_tools),
             asset_string: format!("account_{id}"),
             is_student: false,
             a11y_checker: false,
@@ -999,7 +1005,6 @@ impl GroupShell {
         any_root: bool,
     ) -> Result<GroupShell, Fallback> {
         super::layout::preflight_context(req, shell, true)?;
-        super::layout::preflight_global_nav(shell, &format!("group_{id}"))?;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let group = db::group(pool, id).await?.ok_or(Fallback("group row"))?;
@@ -1089,6 +1094,7 @@ impl GroupShell {
         names.extend_from_slice(extra);
         // `ContextExternalTool.visible?` for the editor buttons
         names.push("participate_as_student");
+        names.extend(shell.global_nav_rights::<canvas_policy::enrollment_facts::Group>());
         let rights = flags.rights(&facts, pg, me, &names, now).await?;
         let can = |r: &str| rights[r];
 
@@ -1170,7 +1176,10 @@ impl GroupShell {
             Crumb::text(gname.clone())
         };
 
+        // `global_navigation_granted_permissions` on this `@context`
+        let global_nav_tools = shell.global_nav_for(|p| <canvas_policy::enrollment_facts::Group as canvas_policy::Model>::right(p).is_some_and(|r| rights[r]));
         let env = ContextEnv {
+            global_nav_tools: Some(global_nav_tools),
             asset_string: format!("group_{id}"),
             is_student: false,
             a11y_checker: false,

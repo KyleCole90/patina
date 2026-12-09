@@ -91,8 +91,15 @@ pub struct Shell {
     /// `global_navigation` tools this user sees.
     pub global_nav_tools: Vec<GlobalNavTool>,
     /// A `global_navigation` tool has `required_permissions`, checked on the
-    /// domain root account: a page with another `@context` falls back.
+    /// domain root account: a page with another `@context` checks them there
+    /// ([`Shell::global_nav_for`]).
     pub global_nav_needs_root_context: bool,
+    /// The tools the visibility check kept, each with its
+    /// `required_permissions`, for [`Shell::global_nav_for`].
+    pub global_nav_candidates: Vec<(GlobalNavTool, Option<Vec<String>>)>,
+    /// The tools for a page whose `@context` is the viewer (`user_current_context`),
+    /// when [`Shell::global_nav_needs_root_context`].
+    pub global_nav_user_tools: Option<Vec<GlobalNavTool>>,
     /// `UserProfile#insert_lti_tool_tabs`: the root's `user_navigation`
     /// tools this user sees on the profile's tabs.
     pub user_nav_tools: Vec<super::nav::ToolTab>,
@@ -112,6 +119,8 @@ pub struct GlobalNavTool {
     pub svg_path: Option<String>,
     pub icon_url: String,
     pub new_tab: bool,
+    /// `current_page?(tool_path)`.
+    pub active: bool,
 }
 
 /// What the layout shows while `@real_current_user` acts as `@current_user`.
@@ -266,6 +275,32 @@ impl Shell {
             Some(url) if self.anonymous => url.to_string(),
             Some(url) => format!("{url}?current_user_id={}", self.user.id),
         })
+    }
+
+    fn global_nav_perms_of(candidates: &[(GlobalNavTool, Option<Vec<String>>)]) -> Vec<&str> {
+        let mut perms: Vec<&str> = vec![];
+        for p in candidates.iter().flat_map(|x| x.1.iter().flatten()) {
+            if !perms.contains(&p.as_str()) {
+                perms.push(p);
+            }
+        }
+        perms
+    }
+
+    /// The permissions `global_navigation` tools require on `@context`
+    /// (`global_navigation_permissions_to_check`), as rights of model `M`.
+    pub fn global_nav_rights<M: canvas_policy::Model>(&self) -> Vec<&'static str> {
+        Self::global_nav_perms_of(&self.global_nav_candidates).into_iter().filter_map(M::right).collect()
+    }
+
+    /// `filtered_global_navigation_tools` with `granted` answering
+    /// `@context.grants_right?` for a permission name.
+    pub fn global_nav_for(&self, granted: impl Fn(&str) -> bool) -> Vec<GlobalNavTool> {
+        self.global_nav_candidates
+            .iter()
+            .filter(|(_, required)| required.as_ref().is_none_or(|r| r.iter().all(|p| granted(p))))
+            .map(|(t, _)| t.clone())
+            .collect()
     }
 
     /// `Time.zone` for this request.
@@ -478,9 +513,6 @@ impl Shell {
             },
         )
         .await?;
-        if !allow_observer_links && facts.observation_links.iter().any(|&(o, _)| o == UserId(me)) {
-            return Err(Fallback("observer links"));
-        }
 
         let env = Env {
             pool,
@@ -659,12 +691,35 @@ impl Shell {
             anonymous: false,
             global_nav_tools: vec![],
             global_nav_needs_root_context: false,
+            global_nav_candidates: vec![],
+            global_nav_user_tools: None,
             user_nav_tools: vec![],
             visited_tabs,
         };
-        (shell.global_nav_tools, shell.global_nav_needs_root_context) = global_nav_tools(req, &shell).await?;
+        let candidates = global_nav_tools(req, &shell).await?;
+        shell.global_nav_needs_root_context = candidates.iter().any(|(_, r)| r.is_some());
+        let (granted, user_granted) = if shell.global_nav_needs_root_context {
+            global_nav_grants(req, &shell, &candidates).await?
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+        shell.global_nav_candidates = candidates;
+        shell.global_nav_tools = shell.global_nav_for(|p| granted.get(p).copied().unwrap_or(false));
+        if shell.global_nav_needs_root_context {
+            shell.global_nav_user_tools = Some(shell.global_nav_for(|p| user_granted.get(p).copied().unwrap_or(false)));
+        }
         shell.user_nav_tools = user_nav_tools(req, &shell).await?;
         let roles = shell.roles();
+        // `use_classic_font?` (`ENV.USE_CLASSIC_FONT` outside a course) runs
+        // `observed_users` for an observer: it picks `@selected_observed_user`,
+        // which later `k5_user?` calls read, and deletes the picker cookie.
+        // Neither shows without K-5 accounts or that cookie.
+        if !allow_observer_links
+            && roles.contains(&"observer")
+            && (req.ctx.observed_user_cookie || !Self::load_k5_account_lists(pool).await?.0.is_empty())
+        {
+            return Err(Fallback("observer picker outside a course"));
+        }
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
             shell
                 .selected_observed_user_id(pool, observed_course_id, cookie_hdr)
@@ -817,6 +872,8 @@ impl Shell {
             anonymous: true,
             global_nav_tools: vec![],
             global_nav_needs_root_context: false,
+            global_nav_candidates: vec![],
+            global_nav_user_tools: None,
             user_nav_tools: vec![],
             visited_tabs: None,
         };
@@ -1163,12 +1220,15 @@ async fn user_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<super::nav::Tool
 
 /// `ContextExternalTool.filtered_global_navigation_tools` for the domain root
 /// account, rendered as `external_tools/_global_nav_menu_items` renders them.
-async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<(Vec<GlobalNavTool>, bool), Fallback> {
+/// `filtered_global_navigation_tools` up to its `required_permissions`
+/// check: the root's `global_navigation` tools this user's visibility shows,
+/// each with the permissions it requires on `@context`.
+async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<(GlobalNavTool, Option<Vec<String>>)>, Fallback> {
     use super::nav::esc;
     use yaml_rust2::Yaml;
     let root = shell.root.id;
     if !shell.tools.iter().any(|t| t.context_type == "Account" && t.context_id == root && t.placements.iter().any(|p| p == "global_navigation")) {
-        return Ok((vec![], false));
+        return Ok(vec![]);
     }
     let pool = req.ctx.app.db.default_pool();
     let deployments = if shell.flag(super::Owner::Root, "lti_registrations_next") {
@@ -1195,42 +1255,6 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<(Vec<GlobalNavTool
         let label = ts.label(&shell.locale)?;
         parsed.push((t, get("visibility"), label, ts.get("windowTarget").cloned(), ts.get("icon_svg_path_64").cloned(), ts.get("icon_url").cloned(), required));
     }
-    // `context.grants_right?(user, session, permission)` for each, on the
-    // domain root account (the page's `@context` is checked in `layout::render`)
-    let mut perms: Vec<&str> = vec![];
-    for p in parsed.iter().flat_map(|x| x.6.iter().flatten()) {
-        if !perms.contains(&p.as_str()) {
-            perms.push(p);
-        }
-    }
-    let context_dependent = !perms.is_empty();
-    let granted: HashMap<String, bool> = if perms.is_empty() {
-        HashMap::new()
-    } else {
-        let env = Env {
-            pool,
-            registry: &req.ctx.app.flags,
-            site_admin_id: Some(shell.site_admin),
-            domain_root_account_id: Some(root),
-            local: req.ctx.app.test_mode,
-        };
-        let now = req.ctx.clock.now_naive();
-        let me = shell.me();
-        let facts = &shell.facts;
-        crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
-            .settle(&env, |flags| {
-                let pol = canvas_policy::Policy::new(facts, flags, now);
-                let a = facts.accounts.get(&AccountId(root));
-                perms
-                    .iter()
-                    .map(|p| {
-                        let r = <canvas_policy::facts::Account as canvas_policy::Model>::right(p);
-                        (p.to_string(), r.is_some_and(|r| a.is_some_and(|a| pol.grants(a, Some(me), r))))
-                    })
-                    .collect()
-            })
-            .await?
-    };
     // `global_navigation_granted_permissions`: admin-only tools need a granular
     // manage-course-content right on the root or a course the user manages
     let needs_admin = parsed.iter().any(|x| x.1.as_ref().and_then(Yaml::as_str) == Some("admins"));
@@ -1265,9 +1289,6 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<(Vec<GlobalNavTool
         if !admin && visibility.as_ref().and_then(Yaml::as_str) == Some("admins") {
             continue;
         }
-        if required.is_some_and(|r| !r.iter().all(|p| granted.get(p).copied().unwrap_or(false))) {
-            continue;
-        }
         let str_of = |v: Option<&Yaml>| v.and_then(Yaml::as_str).map(str::to_string);
         let new_tab = str_of(window_target.as_ref()).as_deref() == Some("_blank");
         let svg_path = match svg {
@@ -1280,10 +1301,6 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<(Vec<GlobalNavTool
         };
         let tool_id = format!("{}-{}", label.replace(' ', "-").to_lowercase(), t.id);
         let base = format!("/accounts/{root}/external_tools/{}", t.id);
-        // `current_page?(tool_path)` would mark the item active
-        if req.path == base {
-            return Err(Fallback("global_navigation current page"));
-        }
         let mut query = vec![];
         if new_tab {
             query.push("display=borderless".to_string());
@@ -1291,18 +1308,102 @@ async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<(Vec<GlobalNavTool
         query.push("launch_type=global_navigation".to_string());
         query.push(format!("toolId={}", crate::api::params::cgi_escape(&tool_id)));
         let path = format!("{base}?{}", query.join("&"));
-        out.push(GlobalNavTool {
-            id: t.id,
-            tool_id: esc(&tool_id),
-            path: esc(&path),
-            label: esc(&label),
-            name: esc(&t.name),
-            svg_path: svg_path.map(|x| esc(&x)),
-            icon_url: esc(&icon_url),
-            new_tab,
-        });
+        let active = current_page(req, &path);
+        out.push((
+            GlobalNavTool {
+                id: t.id,
+                tool_id: esc(&tool_id),
+                path: esc(&path),
+                label: esc(&label),
+                name: esc(&t.name),
+                svg_path: svg_path.map(|x| esc(&x)),
+                icon_url: esc(&icon_url),
+                new_tab,
+                active,
+            },
+            required,
+        ));
     }
-    Ok((out, context_dependent))
+    Ok(out)
+}
+
+/// `current_page?(path)` for a GET (or HEAD) with a query in `path`: the
+/// unescaped `request.fullpath` against the unescaped `path`, trailing
+/// slashes removed.
+fn current_page(req: &Req, path: &str) -> bool {
+    // `URI::RFC2396_PARSER.unescape`: `%XX` to its byte, `+` kept
+    let unescape = |s: &str| {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, _, _) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        out
+    };
+    let trim = |mut v: Vec<u8>| {
+        if v.len() > 1 && v.last() == Some(&b'/') {
+            v.pop();
+        }
+        v
+    };
+    trim(unescape(path)) == trim(unescape(&req.fullpath))
+}
+
+/// `global_navigation_granted_permissions` on the domain root account (no
+/// `@context`): `context.grants_right?(user, session, permission)` for each
+/// permission a candidate requires.
+/// `global_navigation_granted_permissions` on the domain root account and
+/// on the viewer (a page whose `@context` is `@current_user`).
+async fn global_nav_grants(
+    req: &Req,
+    shell: &Shell,
+    candidates: &[(GlobalNavTool, Option<Vec<String>>)],
+) -> Result<(HashMap<String, bool>, HashMap<String, bool>), Fallback> {
+    let perms = Shell::global_nav_perms_of(candidates);
+    let root = shell.root.id;
+    let env = Env {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root),
+        local: req.ctx.app.test_mode,
+    };
+    let now = req.ctx.clock.now_naive();
+    let me = shell.me();
+    let facts = &shell.facts;
+    Ok(crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+        .settle(&env, |flags| {
+            let pol = canvas_policy::Policy::new(facts, flags, now);
+            let a = facts.accounts.get(&AccountId(root));
+            let u = facts.users.get(&me);
+            let on_root = perms
+                .iter()
+                .map(|p| {
+                    let r = <canvas_policy::facts::Account as canvas_policy::Model>::right(p);
+                    (p.to_string(), r.is_some_and(|r| a.is_some_and(|a| pol.grants(a, Some(me), r))))
+                })
+                .collect();
+            let on_user = perms
+                .iter()
+                .map(|p| {
+                    let r = <canvas_policy::facts::User as canvas_policy::Model>::right(p);
+                    (p.to_string(), r.is_some_and(|r| u.is_some_and(|u| pol.grants(u, Some(me), r))))
+                })
+                .collect();
+            (on_root, on_user)
+        })
+        .await?)
 }
 
 async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
