@@ -185,6 +185,47 @@ pub async fn scans_page(
     q.build_query_as().fetch_all(pool).await
 }
 
+/// `AccessibilityResourceScan.where(id: ids, course_id:)`, in heap order
+/// (`ResourceScanController#poll` has no `ORDER BY`).
+pub async fn scans_by_ids(pool: &PgPool, course_id: i64, ids: &[i64]) -> Result<Vec<Scan>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SCAN_COLUMNS} FROM public.accessibility_resource_scans WHERE id = ANY($1) AND course_id = $2"
+    ))
+    .bind(ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AccessibilityResourceScan.find(id)`.
+pub async fn scan_by_id(pool: &PgPool, id: i64) -> Result<Option<Scan>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {SCAN_COLUMNS} FROM public.accessibility_resource_scans WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `AccessibilityResourceScan#bulk_close_issues!`: every active issue closed
+/// by `user_id` (`update_all`), then the scan closed with no issues left.
+pub async fn bulk_close_issues(pool: &PgPool, scan_id: i64, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.accessibility_issues SET workflow_state = 'closed', updated_by_id = $2, updated_at = $3 \
+         WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(scan_id)
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE public.accessibility_resource_scans SET closed_at = $2, issue_count = 0, updated_at = $2 WHERE id = $1")
+        .bind(scan_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
 #[derive(Clone, Debug, FromRow, PartialEq)]
 pub struct Issue {
     pub id: i64,

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch};
 use canvas_db::accessibility_scans::{self as db, Filters, ResourceColumn, ResourceTable, Scan, Sort, SortKey};
@@ -33,6 +33,11 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/accessibility/course_scan", ported(get(course_scan).post(create_course_scan)))
         .route("/courses/{course_id}/accessibility/issue_summary", ported(get(issue_summary)))
         .route("/courses/{course_id}/accessibility/resource_scan", ported(get(resource_scan)))
+        .route("/courses/{course_id}/accessibility/resource_scan/poll", ported(get(resource_scan_poll)))
+        .route(
+            "/courses/{course_id}/accessibility/resource_scan/{id}/close_issues",
+            ported(patch(resource_scan_close_issues)),
+        )
         .route("/courses/{course_id}/accessibility/preview", ported(get(preview_show).post(preview_create)))
         .route("/courses/{course_id}/accessibility_issues/{id}", ported(patch(update_issue)))
         .route("/accounts/{account_id}/accessibility", ported(get(account_accessibility_html)))
@@ -55,6 +60,7 @@ struct Extra {
     query: Vec<(String, String)>,
     accept_language: Option<String>,
     accept: Option<String>,
+    xhr: bool,
 }
 
 fn extra(course: String, req: &Request) -> Extra {
@@ -62,37 +68,58 @@ fn extra(course: String, req: &Request) -> Extra {
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     let h = |name| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-    Extra { course, query, accept_language: h(header::ACCEPT_LANGUAGE), accept: h(header::ACCEPT) }
+    let xhr = h(HeaderName::from_static("x-requested-with")).as_deref() == Some("XMLHttpRequest");
+    Extra { course, query, accept_language: h(header::ACCEPT_LANGUAGE), accept: h(header::ACCEPT), xhr }
+}
+
+/// `after_action :cache_buster` on what the action rendered (a
+/// `before_action` refusal halts before it).
+async fn busted(xhr: bool, out: impl std::future::Future<Output = Outcome>) -> Outcome {
+    out.await.map(|res| crate::routes::auth::login_redirect::cache_buster(xhr, res))
 }
 
 async fn course_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve(app, req, move |call| show_course_scan(call, x)).await
+    api::serve(app, req, move |call| busted(x.xhr, show_course_scan(call, x))).await
 }
 
 async fn create_course_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve(app, req, move |call| queue_course_scan(call, x)).await
+    api::serve(app, req, move |call| busted(x.xhr, queue_course_scan(call, x))).await
 }
 
 async fn issue_summary(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve(app, req, move |call| show_issue_summary(call, x)).await
+    api::serve(app, req, move |call| busted(x.xhr, show_issue_summary(call, x))).await
 }
 
 async fn resource_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve(app, req, move |call| index_resource_scans(call, x)).await
+    api::serve(app, req, move |call| busted(x.xhr, index_resource_scans(call, x))).await
+}
+
+async fn resource_scan_poll(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let x = extra(course, &req);
+    api::serve(app, req, move |call| busted(x.xhr, poll_resource_scans(call, x))).await
+}
+
+async fn resource_scan_close_issues(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let x = extra(course, &req);
+    api::serve_json(app, req, move |call| busted(x.xhr, close_scan_issues(call, x, id))).await
 }
 
 async fn preview_show(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve(app, req, move |call| show_preview(call, x)).await
+    api::serve(app, req, move |call| busted(x.xhr, show_preview(call, x))).await
 }
 
 async fn preview_create(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
-    api::serve_json(app, req, move |call| create_preview(call, x)).await
+    api::serve_json(app, req, move |call| busted(x.xhr, create_preview(call, x))).await
 }
 
 async fn update_issue(
@@ -101,7 +128,14 @@ async fn update_issue(
     req: Request,
 ) -> Response {
     let x = extra(course, &req);
-    api::serve_json(app, req, move |call| patch_issue(call, x, id)).await
+    api::serve_json(app, req, move |call| busted(x.xhr, patch_issue(call, x, id))).await
+}
+
+/// `check_authorized_action`'s `render_unauthorized_action`: a
+/// `before_action`, so `cache_buster` never runs on the 401 page.
+fn refused(course: i64) -> Fallback {
+    let at = crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Course", course, None) };
+    Fallback::unauthorized_at(at)
 }
 
 /// The course after `require_context` and the controllers'
@@ -168,7 +202,7 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
 
     // authorized_action(@context, @current_user, [:read, :update])
     if !grants_any(&env, me, id, &["read", "update"], ctx.clock.now_naive()).await? {
-        return Err(Fallback("not authorized"));
+        return Err(refused(id));
     }
     let site_admin = match site_admin_id {
         Some(sa) => Target::load(&env, ContextRef::Account(sa)).await?,
@@ -395,16 +429,88 @@ async fn index_resource_scans(call: Call, x: Extra) -> Outcome {
     }
     let range = page.range();
     let scans = db::scans_page(pool, c.course, &f, sort, page.per_page, range.start as i64).await?;
-    let ids: Vec<i64> = scans.iter().map(|s| s.id).collect();
-    let issues = db::issues_for_scans(pool, &ids).await?;
-    let mut out = Vec::with_capacity(scans.len());
-    for scan in &scans {
-        let scan_issues: Vec<&db::Issue> = issues.iter().filter(|i| i.accessibility_resource_scan_id == scan.id).collect();
-        out.push(scan_json(pool, scan, &scan_issues).await?);
-    }
+    let out = scans_json(pool, &scans).await?;
     let base = format!("/courses/{}/accessibility/resource_scan", c.course);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+/// `scan_attributes` for each scan, with its issues (`preload(:accessibility_issues)`).
+async fn scans_json(pool: &canvas_db::PgPool, scans: &[Scan]) -> Result<Vec<Value>, Fallback> {
+    let ids: Vec<i64> = scans.iter().map(|s| s.id).collect();
+    let issues = db::issues_for_scans(pool, &ids).await?;
+    let mut out = Vec::with_capacity(scans.len());
+    for scan in scans {
+        let scan_issues: Vec<&db::Issue> = issues.iter().filter(|i| i.accessibility_resource_scan_id == scan.id).collect();
+        out.push(scan_json(pool, scan, &scan_issues).await?);
+    }
+    Ok(out)
+}
+
+/// `ResourceScanController#poll`.
+async fn poll_resource_scans(call: Call, x: Extra) -> Outcome {
+    let c = check(&call, &x).await?;
+    let pool = c.env.pool;
+    // `params[:scan_ids]&.split(",")&.map(&:to_i)`: `split` drops trailing empties
+    let raw = match call.params.value("scan_ids") {
+        None | Some(Param::Null) => "",
+        Some(p) => p.text().ok_or(Fallback("non-string scan_ids"))?,
+    };
+    let mut parts: Vec<&str> = raw.split(',').collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let ids: Vec<i64> = parts.iter().map(|p| crate::routes::calendar::ruby_to_i_underscores(p)).collect();
+    if ids.is_empty() {
+        return Ok(call.json(json!({ "scans": [] })));
+    }
+    let max = canvas_db::groups_collab_store::setting_get(pool, "accessibility_resource_scan_poll_max_ids")
+        .await?
+        .map_or(10, |v| crate::routes::calendar::ruby_to_i_underscores(&v));
+    if ids.len() as i64 > max {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("Too many scan IDs. Maximum allowed: {max}") }),
+        )));
+    }
+    let scans = db::scans_by_ids(pool, c.course, &ids).await?;
+    Ok(call.json(json!({ "scans": scans_json(pool, &scans).await? })))
+}
+
+/// `ResourceScanController#close_issues` (`BulkCloseIssuesService`). Reopening
+/// re-scans the resource in a Ruby job, which stays on Rails.
+async fn close_scan_issues(call: Call, x: Extra, raw_id: String) -> Outcome {
+    let c = check(&call, &x).await?;
+    // `check_close_issues_feature_flag`
+    // `before_action :check_close_issues_feature_flag`
+    if !close_issues(&c).await? {
+        return Err(refused(c.course));
+    }
+    let pool = c.env.pool;
+    let not_found = || call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({ "error": "Scan not found" })));
+    let scan = match crate::api::find::find_id(&raw_id)? {
+        Some(id) => db::scan_by_id(pool, id).await?,
+        None => None,
+    };
+    let Some(scan) = scan.filter(|s| s.course_id == c.course) else {
+        return Ok(not_found());
+    };
+    let close = matches!(call.params.value("close"), Some(Param::Str(s)) if s == "true") || matches!(call.params.value("close"), Some(Param::Bool(true)));
+    let failed = |msg: &str| call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": msg })));
+    if !close {
+        if scan.closed_at.is_none() {
+            return Ok(failed("Resource is not closed"));
+        }
+        return Err(Fallback("resource scan reopen re-scan"));
+    }
+    if scan.closed_at.is_some() {
+        return Ok(failed("Resource is already closed"));
+    }
+    let me = call.ctx.login.as_ref().expect("check() requires a user").user.id;
+    db::bulk_close_issues(pool, scan.id, me, call.ctx.clock.now_naive()).await?;
+    let scan = db::scan_by_id(pool, scan.id).await?.ok_or(Fallback::AFTER_WRITE)?;
+    let mut out = scans_json(pool, std::slice::from_ref(&scan)).await.map_err(|_| Fallback::AFTER_WRITE)?;
+    Ok(call.json(out.remove(0)))
 }
 
 /// `scan.resource` as `scan_attributes` names it, plus `context_url` and `resource_scan_path`.
@@ -817,7 +923,7 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
     };
     let ctx = AccountShell::load(&req, &shell, aid, &["read_course_list"]).await?;
     if !ctx.can("read_course_list") {
-        return Err(Fallback("account accessibility unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Account", aid, None)));
     }
     let env = Env {
         pool,
@@ -840,7 +946,7 @@ async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result
                 .feature_enabled(&sa_target, "a11y_checker_ga2_features")
                 .await?);
     if !enabled {
-        return Err(Fallback("account accessibility unauthorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Account", aid, None)));
     }
     let l = shell.locale.as_str();
     let a11y_label = crate::i18n::t_inferred(l, "Accessibility", &[]);
