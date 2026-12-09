@@ -44,12 +44,40 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-/// `GET /calendar` & `GET /calendar2` (`CalendarsController#show`).
-pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Response {
-    login_redirect::serve_user(app, req, calendars_show_page).await
+/// `CalendarsController#show`'s `@context`: the user, or a course or group
+/// from the route (`/courses/:course_id/calendar`, `/groups/:group_id/calendar`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalCtx {
+    User,
+    Course(i64),
+    Group(i64),
 }
 
-async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
+/// The course or group page shell a context calendar renders in.
+enum CtxShell {
+    Course(Box<page::CourseShell>),
+    Group(Box<page::GroupShell>),
+}
+
+/// `GET /calendar` & `GET /calendar2` (`CalendarsController#show`).
+pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Response {
+    login_redirect::serve_user(app, req, |req| calendars_show_page(req, None)).await
+}
+
+/// `GET /courses/:course_id/calendar` and `GET /groups/:group_id/calendar`.
+pub async fn context_calendars_show(
+    State(app): State<AppState>,
+    Path(path): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    login_redirect::serve_user(app, req, move |req| calendars_show_page(req, Some((path, headers)))).await
+}
+
+async fn calendars_show_page(
+    mut req: Req,
+    path: Option<(HashMap<String, String>, HeaderMap)>,
+) -> Result<Response, Fallback> {
     req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -58,6 +86,19 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
     }
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
+    let cal_ctx = match path.as_ref() {
+        None => CalCtx::User,
+        Some((p, headers)) => match (p.get("course_id"), p.get("group_id")) {
+            (Some(raw), _) => {
+                match crate::routes::courses::page_course_id(&req, raw, headers, None).await? {
+                    Ok(id) => CalCtx::Course(id),
+                    Err(not_found) => return Ok(not_found),
+                }
+            }
+            (None, Some(raw)) => CalCtx::Group(parse_id(raw)?),
+            (None, None) => unreachable!("context calendar routes capture a context id"),
+        },
+    };
 
     // before_action :check_limited_access_for_students
     let flag_env = Env {
@@ -100,7 +141,18 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
         .as_deref()
         .ok_or(Fallback("user without a uuid"))?;
     let base_url = req.base_url();
-    let feed_url = format!("{base_url}/feeds/calendars/user_{uuid}");
+    // `get_context`: the course or group page shell
+    let ctx_shell = match cal_ctx {
+        CalCtx::User => None,
+        CalCtx::Course(id) => Some(CtxShell::Course(Box::new(page::CourseShell::load(&req, &shell, id, &[]).await?))),
+        CalCtx::Group(id) => Some(CtxShell::Group(Box::new(page::GroupShell::load(&req, &shell, id, &[]).await?))),
+    };
+    let feed_code = match cal_ctx {
+        CalCtx::User => format!("user_{uuid}"),
+        CalCtx::Course(id) => cdb::context_feed_code(pool, "Course", id, me).await?.ok_or(Fallback::NOT_FOUND)?,
+        CalCtx::Group(id) => cdb::context_feed_code(pool, "Group", id, me).await?.ok_or(Fallback::NOT_FOUND)?,
+    };
+    let feed_url = format!("{base_url}/feeds/calendars/{feed_code}");
 
     // Account calendars
     let all_acct_cals = cdb::user_all_account_calendars(pool, me).await?;
@@ -121,7 +173,13 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
     });
 
     // Pertinent courses (favorites first, ICU/ASCII sorted by name)
-    let mut raw_courses = cdb::user_pertinent_courses(pool, me, None, None).await?;
+    // `@contexts = [@context]`; only a user context adds its courses, groups and
+    // account calendars
+    let mut raw_courses = match cal_ctx {
+        CalCtx::User => cdb::user_pertinent_courses(pool, me, None, None).await?,
+        CalCtx::Course(id) => cdb::courses_by_ids(pool, &[id]).await?,
+        CalCtx::Group(_) => Vec::new(),
+    };
     let fav_ids: HashSet<i64> = cdb::user_favorite_course_ids(pool, me)
         .await?
         .into_iter()
@@ -137,8 +195,12 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
     let mut courses: Vec<CourseCalRow> = keyed_courses.into_iter().map(|(_, _, c)| c).collect();
 
     // Pertinent groups: `current_groups` through `filter_visible_groups_for_user`
-    let mut groups = cdb::user_current_groups(pool, me, None, None).await?;
-    if !groups.is_empty() {
+    let mut groups = match cal_ctx {
+        CalCtx::User => cdb::user_current_groups(pool, me, None, None).await?,
+        CalCtx::Course(_) => Vec::new(),
+        CalCtx::Group(id) => cdb::groups_by_ids(pool, &[id]).await?,
+    };
+    if cal_ctx == CalCtx::User && !groups.is_empty() {
         let currentish = cdb::user_currentish_enrollments(pool, me).await?;
         groups.retain(|g| {
             g.context_type != "Course"
@@ -156,7 +218,7 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
     }
 
     // Enabled account calendars (`User#enabled_account_calendars`: enabled pref OR auto-subscribe)
-    let enabled_accts = if show_account_calendars {
+    let enabled_accts = if show_account_calendars && cal_ctx == CalCtx::User {
         let enabled_ids: HashSet<i64> = get_enabled_account_calendar_ids(pool, &user_row)
             .await?
             .into_iter()
@@ -174,7 +236,9 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
 
     // If include_contexts names any context not already loaded, fall back to Rails
     let mut loaded_assets: HashSet<String> = HashSet::new();
-    loaded_assets.insert(format!("user_{me}"));
+    if cal_ctx == CalCtx::User {
+        loaded_assets.insert(format!("user_{me}"));
+    }
     for c in &courses {
         loaded_assets.insert(format!("course_{}", c.id));
     }
@@ -443,46 +507,48 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
             // `calendar_contexts` granting `:create_conferences` (a user never does)
             let mut conf_out: Vec<String> = Vec::new();
 
-            // 1. User context (@current_user)
-            let pu = &p.facts.users[&UserId(me)];
-            let u_asset = format!("user_{me}");
-            if p.grants(pu, u, "manage_calendar") {
-                manage_out.push(u_asset.clone());
+            // 1. User context (@current_user), when it is `@context`
+            if cal_ctx == CalCtx::User {
+                let pu = &p.facts.users[&UserId(me)];
+                let u_asset = format!("user_{me}");
+                if p.grants(pu, u, "manage_calendar") {
+                    manage_out.push(u_asset.clone());
+                }
+                let u_info = json!({
+                    "name": user_row.name,
+                    "asset_string": u_asset,
+                    "id": me,
+                    "type": "user",
+                    "url": format!("{}/about/{me}", shell.base_url),
+                    "create_calendar_event_url": format!("/users/{me}/calendar_events"),
+                    "create_assignment_url": "",
+                    "create_appointment_group_url": "",
+                    "new_calendar_event_url": format!("/users/{me}/calendar_events/new"),
+                    "new_assignment_url": "",
+                    "calendar_event_url": format!("/users/{me}/calendar_events/%7B%7B%20id%20%7D%7D"),
+                    "assignment_url": "",
+                    "assignment_override_url": "",
+                    "appointment_group_url": "",
+                    "can_create_calendar_events": true,
+                    "can_create_assignments": false,
+                    "assignment_groups": [],
+                    "can_create_appointment_groups": false,
+                    "user_is_student": false,
+                    "can_update_todo_date": p.grants(pu, u, "manage_course_content_edit"),
+                    "can_update_discussion_topic": false,
+                    "can_update_wiki_page": false,
+                    "concluded": false,
+                    "k5_course": false,
+                    "k5_account": false,
+                    "course_pacing_enabled": false,
+                    "user_is_observer": false,
+                    "default_due_time": false,
+                    "can_view_context": p.grants(pu, u, "read"),
+                    "allow_observers_in_appointment_groups": false,
+                    "default_allow_observer_signup": false,
+                });
+                ctxs_out.push(u_info);
             }
-            let u_info = json!({
-                "name": user_row.name,
-                "asset_string": u_asset,
-                "id": me,
-                "type": "user",
-                "url": format!("{}/about/{me}", shell.base_url),
-                "create_calendar_event_url": format!("/users/{me}/calendar_events"),
-                "create_assignment_url": "",
-                "create_appointment_group_url": "",
-                "new_calendar_event_url": format!("/users/{me}/calendar_events/new"),
-                "new_assignment_url": "",
-                "calendar_event_url": format!("/users/{me}/calendar_events/%7B%7B%20id%20%7D%7D"),
-                "assignment_url": "",
-                "assignment_override_url": "",
-                "appointment_group_url": "",
-                "can_create_calendar_events": true,
-                "can_create_assignments": false,
-                "assignment_groups": [],
-                "can_create_appointment_groups": false,
-                "user_is_student": false,
-                "can_update_todo_date": p.grants(pu, u, "manage_course_content_edit"),
-                "can_update_discussion_topic": false,
-                "can_update_wiki_page": false,
-                "concluded": false,
-                "k5_course": false,
-                "k5_account": false,
-                "course_pacing_enabled": false,
-                "user_is_observer": false,
-                "default_due_time": false,
-                "can_view_context": p.grants(pu, u, "read"),
-                "allow_observers_in_appointment_groups": false,
-                "default_allow_observer_signup": false,
-            });
-            ctxs_out.push(u_info);
 
             // 2. Courses, groups, account calendars, then `include_contexts` extras
             enum Entry<'e> {
@@ -970,7 +1036,7 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
         "type": "User",
         "url": format!("{}/about/{me}", shell.base_url),
     });
-    if shell.user.time_zone.as_deref().is_some_and(|s| !s.is_empty()) {
+    if cal_ctx == CalCtx::User && shell.user.time_zone.as_deref().is_some_and(|s| !s.is_empty()) {
         js_env.insert("CONTEXT_TIMEZONE".into(), json!(shell.time_zone));
     }
 
@@ -1096,7 +1162,7 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
         js_bundles: vec!["calendar"],
         css_bundles: vec!["calendar2", "agenda_view"],
         env: js_env,
-        user_current_context: Some(current_context),
+        user_current_context: (cal_ctx == CalCtx::User).then_some(current_context),
         body_classes: vec!["full-width", "no-page-block"],
         crumbs: vec![],
         context_asset: Some(format!("user_{me}")),
@@ -1106,6 +1172,18 @@ async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
         head_extra,
         skip_translation_preload: true,
         ..Page::default()
+    };
+    // the view's `crumbs.clear`
+    let clear_crumbs = |mut p: Page| {
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.context_crumbs = 0;
+        p
+    };
+    let page = match ctx_shell {
+        None => page,
+        Some(CtxShell::Course(c)) => clear_crumbs(c.page(page)),
+        Some(CtxShell::Group(g)) => clear_crumbs(g.page(page)),
     };
     page::render(&req, &shell, page).await
 }
@@ -2173,10 +2251,26 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
         None => cal_url.clone(),
     };
     let edit_query = return_to.map(|r| format!("?return_to={}", crate::api::params::cgi_escape(r))).unwrap_or_default();
-    let desc = match ev.description.as_deref() {
+    // `user_content(calendar_event.description)` in the event's route context
+    let desc_html = match ev.description.as_deref() {
         None | Some("") => "No Content".to_string(),
-        Some(d) if d.contains(['<', '&', '>']) => return Err(Fallback("calendar_events#show description html")),
-        Some(d) => d.to_string(),
+        Some(d) if d.contains(['<', '&', '>']) => {
+            let ureq = crate::user_content::Req {
+                ctx: &req.ctx,
+                origin: &shell.base_url,
+                no_verifiers: req.params.get("no_verifiers").is_some(),
+            };
+            let c = crate::user_content::Content {
+                ctx_type,
+                ctx_id,
+                media_ctx: None,
+                location: None,
+                viewer: Some(shell.user.id),
+                is_public: false,
+            };
+            crate::user_content::rewrite_html(&ureq, d, &c).await?
+        }
+        Some(d) => html_escape(d),
     };
     let tz = super::tz::CalTz::resolve(Some(&shell.time_zone))?;
     let me = shell.user.id;
@@ -2244,7 +2338,7 @@ async fn calendar_event_show_page(req: Req, headers: HeaderMap, path: HashMap<St
         end_time = ev.end_at.map(tiny).unwrap_or_default(),
         all_day_date = ev.all_day_date.map(long_date).unwrap_or_default(),
         title_h = html_escape(&title),
-        desc = html_escape(&desc),
+        desc = desc_html,
     );
     let mut right = format!(
         r#"<a class="base_calendar_url" href="{base}/calendar" style="display: none;">&nbsp;</a>

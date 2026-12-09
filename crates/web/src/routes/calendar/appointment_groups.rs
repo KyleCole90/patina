@@ -344,6 +344,16 @@ struct AgPublished {
     zones: crate::notifications::Zones,
     root_account_id: i64,
     course_name: String,
+    kind: AgNotice,
+}
+
+/// Which of the group's own broadcasts.
+#[derive(Clone)]
+enum AgNotice {
+    Published,
+    Updated,
+    /// `appointment_group_deleted` with the `cancel_reason`.
+    Deleted(Option<String>),
 }
 
 impl AgPublished {
@@ -363,7 +373,15 @@ impl AgPublished {
             courses: &self.course_name,
             available_slots,
         };
-        let rendered = self.zones.render(&self.plan, || crate::notifications::appointment_group_published(&base, &msg, now));
+        let rendered = self.zones.render(&self.plan, || {
+            match &self.kind {
+                AgNotice::Published => crate::notifications::appointment_group_published(&base, &msg, now),
+                AgNotice::Updated => crate::notifications::appointment_group_updated(&base, &msg, now),
+                AgNotice::Deleted(reason) => {
+                    crate::notifications::appointment_group_deleted(&base, &msg, reason.as_deref(), now)
+                }
+            }
+        });
         ns::write(pool, &self.n, &self.plan, "AppointmentGroup", ag.id, Some(self.root_account_id), &rendered, now).await?;
         Ok(())
     }
@@ -374,9 +392,24 @@ async fn plan_ag_published(
     courses: &[canvas_db::calendar_rows::CourseCalRow],
     has_sub_contexts: bool,
 ) -> Result<Option<AgPublished>, Fallback> {
+    plan_ag_notice(call, courses, has_sub_contexts, AgNotice::Published).await
+}
+
+/// The group's `kind` broadcast to `possible_users`.
+async fn plan_ag_notice(
+    call: &Call,
+    courses: &[canvas_db::calendar_rows::CourseCalRow],
+    has_sub_contexts: bool,
+    kind: AgNotice,
+) -> Result<Option<AgPublished>, Fallback> {
     use canvas_db::notify_store as ns;
     let pool = call.ctx.app.db.default_pool();
-    if !cdb::has_any_notification(pool, &["Appointment Group Published"]).await? {
+    let name = match kind {
+        AgNotice::Published => "Appointment Group Published",
+        AgNotice::Updated => "Appointment Group Updated",
+        AgNotice::Deleted(_) => "Appointment Group Deleted",
+    };
+    if !cdb::has_any_notification(pool, &[name]).await? {
         return Ok(None);
     }
     let [course] = courses else {
@@ -391,13 +424,13 @@ async fn plan_ag_published(
     }
     let users = ns::course_students_and_observers_by_date(pool, course.id).await?;
     let root_account_id = course.root_account_id;
-    let Some((n, plan)) = crate::notifications::plan(pool, "Appointment Group Published", &users, root_account_id).await? else {
+    let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? else {
         return Ok(None);
     };
     let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
     let zones = crate::notifications::Zones::load(pool, &recipients, root_account_id).await?;
     let course_name = ns::names(pool, "courses", &[course.id]).await?.pop().unwrap_or_default();
-    Ok(Some(AgPublished { n, plan, zones, root_account_id, course_name }))
+    Ok(Some(AgPublished { n, plan, zones, root_account_id, course_name, kind }))
 }
 
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
@@ -713,9 +746,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
 
     let id = parse_id(&raw_id)?;
     let Some(mut ag) = cdb::appointment_group_by_id(pool, id).await? else {
@@ -845,6 +875,28 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(err_resp);
     }
 
+    // The group's own broadcast (its slots and reservations don't broadcast
+    // here): `appointment_group_updated` when an active group gets
+    // `new_appointments`, else `publish!`'s `appointment_group_published`
+    let was_pending = data.ags.get(&ag.id).is_some_and(|a| a.workflow_state == "pending");
+    let notice = if publish && was_pending {
+        Some(AgNotice::Published)
+    } else if ag.workflow_state == "active" && call.params.value("appointment_group[new_appointments]").is_some() {
+        Some(AgNotice::Updated)
+    } else {
+        None
+    };
+    let notice = match notice {
+        Some(kind) => {
+            let mut ids: Vec<i64> = old_ctxs.iter().filter(|c| c.context_type.as_deref() == Some("Course")).filter_map(|c| c.context_id).collect();
+            ids.extend(new_course_ids.iter().copied());
+            let courses = cdb::courses_by_ids(pool, &ids).await?;
+            let has_subs = data.ag_sub_contexts.get(&ag.id).is_some_and(|v| !v.is_empty());
+            plan_ag_notice(&call, &courses, has_subs, kind).await?
+        }
+        None => None,
+    };
+
     let now = call.ctx.clock.now_naive();
     let ag_ctxs = old_ctxs;
     for cid in &new_course_ids {
@@ -918,6 +970,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     } else {
         cdb::sync_appointment_group_events(pool, &updated, root_acct, Some(&ecc)).await?;
     }
+    if let Some(b) = &notice {
+        b.send(&call, &updated, now).await.map_err(Fallback::after_write)?;
+    }
 
     let (data2, mut perm2) =
         load_render_data(&call, &created_slots, &[updated.id], Some(viewer_id), &[]).await.map_err(Fallback::after_write)?;
@@ -954,14 +1009,6 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_any_notification(
-        pool,
-        &["Appointment Group Deleted", "Appointment Deleted For User"],
-    )
-    .await? {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
-
     let id = parse_id(&raw_id)?;
     let Some(mut ag) = cdb::appointment_group_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -972,18 +1019,55 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         return Ok(unauthorized(&call));
     }
 
+    // `appointment_group_deleted` when it was active, then each slot's
+    // reservations' `appointment_deleted_for_user` (the slots' `cancel_reason`
+    // is nil), rendered once the group is deleted
+    let cancel_reason = call.params.get("cancel_reason").map(str::to_string);
+    let notice = if ag.workflow_state == "active" {
+        let ids: Vec<i64> = data
+            .ag_contexts
+            .get(&ag.id)
+            .into_iter()
+            .flatten()
+            .filter(|c| c.context_type.as_deref() == Some("Course"))
+            .filter_map(|c| c.context_id)
+            .collect();
+        let courses = cdb::courses_by_ids(pool, &ids).await?;
+        let has_subs = data.ag_sub_contexts.get(&ag.id).is_some_and(|v| !v.is_empty());
+        plan_ag_notice(&call, &courses, has_subs, AgNotice::Deleted(cancel_reason)).await?
+    } else {
+        None
+    };
+    let mut reservations = Vec::new();
+    for a in data.ag_appointments.get(&ag.id).into_iter().flatten() {
+        for c in data.child_events.get(&a.id).into_iter().flatten() {
+            if let Some(b) = super::events_api::plan_reservation_delete(&call, c, ag.id, false, viewer_id, None).await? {
+                reservations.push((b, c.id));
+            }
+        }
+    }
+
     let now = call.ctx.clock.now_naive();
     ag.workflow_state = "deleted".into();
     let deleted = cdb::update_appointment_group(pool, &ag, now).await?;
     if let Some(appts) = data.ag_appointments.get(&ag.id) {
         for a in appts {
+            // `a.updating_user = updating_user`; children get it too
+            cdb::fill_calendar_event_user(pool, a.id, viewer_id).await?;
             cdb::soft_delete_calendar_event(pool, a.id, now).await?;
             if let Some(children) = data.child_events.get(&a.id) {
                 for c in children {
+                    cdb::fill_calendar_event_user(pool, c.id, viewer_id).await?;
                     cdb::soft_delete_calendar_event(pool, c.id, now).await?;
                 }
             }
         }
+    }
+    if let Some(b) = notice {
+        b.send(&call, &deleted, now).await.map_err(Fallback::after_write)?;
+    }
+    for (b, event_id) in reservations {
+        b.send(&call, event_id, now).await.map_err(Fallback::after_write)?;
     }
 
     let domain_root = call.ctx.domain_root_account.id;

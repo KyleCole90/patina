@@ -1534,7 +1534,7 @@ async fn update_assignment_inner(
         {
             return Err(Fallback("learning_object_dates update assignment override notifications"));
         }
-        // `context_sendable?`; `plan_assignment` refuses a concluded course
+        // `context_sendable?`; `plan_assignment` skips a concluded course
         if cmeta.workflow_state == "available"
             && existing.workflow_state == "published"
             && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
@@ -1546,6 +1546,7 @@ async fn update_assignment_inner(
                 crate::notifications::AssignmentNote::DueDateChanged,
                 course.id,
                 course.root_account_id,
+                now,
             )
             .await?
         } else {

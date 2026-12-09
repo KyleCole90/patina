@@ -1645,6 +1645,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             crate::notifications::AssignmentNote::Created,
             course.id,
             course.root_account_id,
+            call.ctx.clock.now_naive(),
         )
         .await?
     } else {
@@ -2952,7 +2953,7 @@ async fn update_action_as(
         }
         let published = new_workflow_state == "published";
         let just_published = published && existing.workflow_state != "published";
-        // `context_sendable?`; `plan_assignment` refuses a concluded course
+        // `context_sendable?`; `plan_assignment` skips a concluded course
         let sendable = cmeta.workflow_state == "available";
         let mut notes = Vec::new();
         if sendable
@@ -2977,7 +2978,7 @@ async fn update_action_as(
         }
         let mut out = Vec::new();
         for note in notes {
-            out.extend(crate::notifications::plan_assignment(pool, note, course.id, course.root_account_id).await?);
+            out.extend(crate::notifications::plan_assignment(pool, note, course.id, course.root_account_id, now).await?);
         }
         out
     } else {

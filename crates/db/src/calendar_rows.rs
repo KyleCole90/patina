@@ -2110,19 +2110,34 @@ pub async fn user_all_observer_enrollments(
 
 /// Updates only `rrule` and `updated_at` on a calendar event (used when shortening
 /// the front half of a recurring series).
+/// `updating_user=`'s `self.user ||= user` on an event saved without other
+/// changes to `user_id`.
+pub async fn fill_calendar_event_user(pool: &PgPool, id: i64, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.calendar_events SET user_id = $2 WHERE id = $1 AND user_id IS NULL")
+        .bind(id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// A front-half event's shortened `rrule`; `updating_user=` also fills a
+/// missing `user_id`.
 pub async fn update_calendar_event_rrule(
     pool: &PgPool,
     id: i64,
     rrule: &str,
+    updating_user: i64,
     now: NaiveDateTime,
 ) -> Result<CalendarEventRow, sqlx::Error> {
     let sql = format!(
-        "UPDATE public.calendar_events SET rrule = $2, updated_at = $3 WHERE id = $1 RETURNING {CE_COLS}"
+        "UPDATE public.calendar_events SET rrule = $2, updated_at = $3, user_id = COALESCE(user_id, $4) WHERE id = $1 RETURNING {CE_COLS}"
     );
     sqlx::query_as(&sql)
         .bind(id)
         .bind(rrule)
         .bind(now)
+        .bind(updating_user)
         .fetch_one(pool)
         .await
 }
@@ -2310,4 +2325,35 @@ pub async fn set_calendar_event_web_conference(
         .execute(pool)
         .await
         .map(drop)
+}
+
+/// `(@context_enrollment || @context).feed_code` for a course or group calendar:
+/// the user's membership (`membership_for_user`) when there is one.
+pub async fn context_feed_code(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let (member_sql, member_kind, own_sql, own_kind) = match context_type {
+        "Course" => (
+            "SELECT uuid FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' ORDER BY workflow_state, id LIMIT 1",
+            "enrollment",
+            "SELECT uuid FROM public.courses WHERE id = $1",
+            "course",
+        ),
+        _ => (
+            "SELECT uuid FROM public.group_memberships WHERE group_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
+            "group_membership",
+            "SELECT uuid FROM public.groups WHERE id = $1",
+            "group",
+        ),
+    };
+    let member: Option<Option<String>> =
+        sqlx::query_scalar(member_sql).bind(context_id).bind(user_id).fetch_optional(pool).await?;
+    if let Some(Some(uuid)) = member {
+        return Ok(Some(format!("{member_kind}_{uuid}")));
+    }
+    let own: Option<Option<String>> = sqlx::query_scalar(own_sql).bind(context_id).fetch_optional(pool).await?;
+    Ok(own.flatten().map(|uuid| format!("{own_kind}_{uuid}")))
 }

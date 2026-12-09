@@ -165,9 +165,11 @@ pub async fn plan_with(
     if matches!(category, "Registration" | "Migration") {
         return Ok(Err("notification: registration or migration"));
     }
-    // `build_dashboard_message_for`: `dashboard? && show_in_feed?`
-    let feed = (FEED_TYPES.contains(&n.name.as_str()) || category == "TestImmediately")
-        && !matches!(category, "Summaries" | "Alert");
+    // `build_dashboard_message_for` builds one when `dashboard? && show_in_feed?`
+    // (`show_in_feed?` is also true for any TestImmediately notification), but
+    // `Message#create_stream_items` writes a stream item only for a name in
+    // `types_to_show_in_feed`; any other dashboard message writes nothing
+    let feed = FEED_TYPES.contains(&n.name.as_str()) && !matches!(category, "Summaries" | "Alert");
     if feed && !opts.dashboard {
         return Ok(Err("notification: dashboard feed type"));
     }
@@ -657,6 +659,109 @@ pub async fn course_participants_by_date(pool: &PgPool, course_id: i64) -> Resul
     Ok(out)
 }
 
+/// `Course#participants(include_observers: true, by_date: true)`:
+/// [`course_participants_by_date`], then `User.observing_students_in_course`
+/// (active observer enrollments linked to those students) and
+/// `User.observing_full_course` (active or invited observers with no linked
+/// active or invited observer enrollment), each user once.
+pub async fn course_participants_with_observers_by_date(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let mut out = course_participants_by_date(pool, course_id).await?;
+    let students: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.user_id FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' AND es.state = 'active' \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') ORDER BY e.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let observers: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.user_id FROM public.enrollments e WHERE e.type = 'ObserverEnrollment' AND e.course_id = $1 \
+           AND e.workflow_state = 'active' AND e.associated_user_id = ANY($2) ORDER BY e.id",
+    )
+    .bind(course_id)
+    .bind(&students)
+    .fetch_all(pool)
+    .await?;
+    let full: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.user_id FROM public.enrollments e WHERE e.type = 'ObserverEnrollment' AND e.course_id = $1 \
+           AND e.workflow_state IN ('active', 'invited') AND NOT EXISTS (SELECT 1 FROM public.enrollments o \
+             WHERE o.type = 'ObserverEnrollment' AND o.user_id = e.user_id AND o.course_id = e.course_id \
+               AND o.workflow_state IN ('active', 'invited') AND o.associated_user_id IS NOT NULL) ORDER BY e.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    for u in observers.into_iter().chain(full) {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    Ok(out)
+}
+
+/// `Course#concluded?` with no enrollment type: completed, or past its own
+/// `conclude_at` when restricted to course dates, else past the term's end.
+pub async fn course_concluded(pool: &PgPool, course_id: i64, now: chrono::NaiveDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT c.workflow_state = 'completed' OR CASE WHEN c.conclude_at IS NOT NULL AND c.restrict_enrollments_to_course_dates \
+           THEN c.conclude_at < $2 ELSE COALESCE(t.end_at < $2, false) END \
+         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// What a group-context broadcast reads about the group.
+#[derive(Clone, Debug)]
+pub struct GroupFacts {
+    pub name: String,
+    /// `available?`
+    pub available: bool,
+    pub course_id: Option<i64>,
+    pub root_account_id: i64,
+}
+
+pub async fn group_facts(pool: &PgPool, group_id: i64) -> Result<Option<GroupFacts>, sqlx::Error> {
+    let row: Option<(Option<String>, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT name, workflow_state, context_type, context_id, root_account_id FROM public.groups WHERE id = $1",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(name, state, ct, cid, root)| GroupFacts {
+        name: name.unwrap_or_default(),
+        available: state == "available",
+        course_id: (ct == "Course").then_some(cid),
+        root_account_id: root,
+    }))
+}
+
+/// `Group#participants(include_observers: true)`: users with an accepted
+/// membership, then (in a course group) their observers, each once.
+pub async fn group_participants_with_observers(
+    pool: &PgPool,
+    group_id: i64,
+    course_id: Option<i64>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.group_memberships WHERE group_id = $1 AND workflow_state = 'accepted' \
+         ORDER BY user_id",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    if let Some(c) = course_id {
+        for u in observing_students_in_course(pool, &out.clone(), &[c]).await? {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether `content` is an active item of any module (its locks then depend on
 /// module progress).
 pub async fn in_any_module(pool: &PgPool, content_type: &str, content_id: i64) -> Result<bool, sqlx::Error> {
@@ -733,6 +838,30 @@ pub async fn has_observers_of(pool: &PgPool, course_ids: &[i64], user_id: i64) -
     .bind(user_id)
     .fetch_one(pool)
     .await
+}
+
+/// `User.observing_students_in_course(observee_ids, course_ids)`: users with an
+/// active observer enrollment linked to one of them, each once.
+pub async fn observing_students_in_course(
+    pool: &PgPool,
+    observee_ids: &[i64],
+    course_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM public.enrollments WHERE type = 'ObserverEnrollment' AND course_id = ANY($1) \
+         AND associated_user_id = ANY($2) AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(course_ids)
+    .bind(observee_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<i64> = Vec::new();
+    for u in ids {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    Ok(out)
 }
 
 /// `available_slots(current_only: true)`: open places across the group's

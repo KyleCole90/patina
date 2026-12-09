@@ -633,10 +633,7 @@ async fn plan_conference_event(
     // `new_event_created` to `participants(include_observers: true)` (no `@updating_user`)
     let mut broadcast = None;
     if ns::course_available(pool, course_id).await? {
-        if ns::course_has_observers(pool, course_id).await? {
-            return Err(Fallback("calendar broadcast observers"));
-        }
-        let users = ns::course_participants_by_date(pool, course_id).await?;
+        let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
         let root = ns::course_root_account_id(pool, course_id).await?;
         if let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &users, root).await? {
             let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
@@ -703,7 +700,7 @@ async fn save_conference_event(
         let rendered = zones.render(p, || {
             crate::notifications::new_event_created(
                 &base,
-                course_id,
+                &format!("/courses/{course_id}"),
                 course_name,
                 row.id,
                 title,

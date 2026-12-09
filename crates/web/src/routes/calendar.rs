@@ -155,6 +155,8 @@ pub fn routes() -> Router<AppState> {
         // HTML pages
         .route("/calendar", ported(get(pages::calendars_show)))
         .route("/calendar2", ported(get(pages::calendars_show)))
+        .route("/courses/{course_id}/calendar", ported(get(pages::context_calendars_show)))
+        .route("/groups/{group_id}/calendar", ported(get(pages::context_calendars_show)))
         .route(
             "/course_sections/{course_section_id}/calendar_events/{id}",
             ported(get(pages::section_calendar_event_show)),

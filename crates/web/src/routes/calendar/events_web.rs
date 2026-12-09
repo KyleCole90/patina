@@ -262,13 +262,13 @@ fn cal_param_bool(ce: &indexmap::IndexMap<String, Param>, key: &str) -> bool {
     }
 }
 
-fn check_plain_description(desc: Option<&str>) -> Result<(), Fallback> {
-    if let Some(d) = desc
-        && d.contains(['<', '>', '&'])
-    {
-        return Err(Fallback("calendar_events web html description"));
+/// `sanitize_field :description, CanvasSanitize::SANITIZE` (the web controller
+/// doesn't run `process_incoming_html_content`).
+fn sanitize_description(desc: Option<String>) -> Result<Option<String>, Fallback> {
+    match desc {
+        Some(d) if !d.is_empty() => crate::user_content::sanitize(&d).map(Some),
+        other => Ok(other),
     }
-    Ok(())
 }
 
 fn fmt_ts(dt: NaiveDateTime) -> String {
@@ -405,7 +405,7 @@ async fn create_action(
     let temp = CalendarEventRow {
         id: 0,
         title: cal_param_str(ce_pairs, "title").map(str::to_string),
-        description: cal_param_str(ce_pairs, "description").map(str::to_string),
+        description: sanitize_description(cal_param_str(ce_pairs, "description").map(str::to_string))?,
         location_name: cal_param_str(ce_pairs, "location_name").map(str::to_string),
         location_address: cal_param_str(ce_pairs, "location_address").map(str::to_string),
         start_at: None,
@@ -443,7 +443,15 @@ async fn create_action(
         return web_unauth(&call, json_fmt, xhr);
     }
 
-    check_plain_description(temp.description.as_deref())?;
+    // `LinkedAttachmentHandler` after the save
+    let associations = super::plan_event_associations(
+        &call,
+        temp.description.as_deref(),
+        None,
+        (resolved.ctx_ref.context_type(), resolved.ctx_ref.id()),
+        Some(resolved.root_account_id),
+    )
+    .await?;
     if temp.title.as_deref().is_some_and(|t| t.chars().count() > 255)
         || temp.comments.as_deref().is_some_and(|c| c.chars().count() > 255)
     {
@@ -509,6 +517,7 @@ async fn create_action(
         },
     )
     .await?;
+    associations.apply(&crate::user_content::Req::from(&call), created.id).await.map_err(Fallback::after_write)?;
     if let Some(b) = &new_event {
         b.send(&call, &created, now).await.map_err(Fallback::after_write)?;
     }
@@ -566,6 +575,7 @@ async fn update_action(
         return Err(Fallback("calendar_events web event with children"));
     }
 
+    let old_description = event.description.clone();
     let (_data, mut perm) = load_render_data(&call, std::slice::from_ref(&event), &[], Some(viewer_id), &[]).await?;
     let can_update = perm
         .ask(|p| calendar_event_grants(p, &event, None, false, Some(UserId(viewer_id)), "update", None))
@@ -597,9 +607,7 @@ async fn update_action(
         event.title = t;
     }
     if cal_param_has(ce_pairs, "description") {
-        let d = cal_param_str(ce_pairs, "description").map(str::to_string);
-        check_plain_description(d.as_deref())?;
-        event.description = d;
+        event.description = sanitize_description(cal_param_str(ce_pairs, "description").map(str::to_string))?;
     }
     if cal_param_has(ce_pairs, "location_name") {
         event.location_name = cal_param_str(ce_pairs, "location_name").map(str::to_string);
@@ -649,7 +657,25 @@ async fn update_action(
     if event.context_type != "User" {
         event.user_id = Some(viewer_id);
     }
+    // `LinkedAttachmentHandler`: only when the description changed
+    let associations = if event.description != old_description {
+        Some(
+            super::plan_event_associations(
+                &call,
+                event.description.as_deref(),
+                Some(event.id),
+                (event.context_type.as_str(), event.context_id),
+                event.root_account_id,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    if let Some(a) = &associations {
+        a.apply(&crate::user_content::Req::from(&call), updated.id).await.map_err(Fallback::after_write)?;
+    }
     if let Some(b) = &date_changed {
         b.send(&call.ctx).await.map_err(Fallback::after_write)?;
     }

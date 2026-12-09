@@ -157,11 +157,16 @@ impl Zones {
 
     /// One message per delivery, each rendered in its recipient's zone.
     pub(crate) fn render(&self, plan: &Plan, render: impl Fn() -> Rendered) -> Vec<Rendered> {
+        self.render_by(plan, |_| render())
+    }
+
+    /// [`Zones::render`] for a message that depends on its recipient.
+    pub(crate) fn render_by(&self, plan: &Plan, render: impl Fn(i64) -> Rendered) -> Vec<Rendered> {
         plan.deliveries
             .iter()
             .map(|d| {
                 let zone = self.of(d.user_id);
-                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), &render)
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(zone), || render(d.user_id))
             })
             .collect()
     }
@@ -178,8 +183,10 @@ pub(crate) fn layout(base: &str, inner: &str, footer_link: Option<&str>) -> Stri
     s.push_str(LAYOUT_HEAD);
     s.push_str(inner);
     s.push_str(LAYOUT_MID);
+    // the blank line before the trimmed `if`, then the link line when present
+    s.push('\n');
     if let Some(f) = footer_link {
-        s.push_str("\n                ");
+        s.push_str("                ");
         s.push_str(f);
         s.push_str(" &nbsp;|&nbsp;\n");
     }
@@ -330,12 +337,15 @@ pub(crate) struct ReservationMsg<'a> {
 }
 
 /// `appointment_canceled_by_user.email.erb` and `.email.html.erb` for a user
-/// appointment group and a recipient who can read the event (an instructor).
+/// appointment group; `can_read` (an instructor, not an observer) adds the
+/// slots count and the link.
 pub(crate) fn appointment_canceled_by_user(
     base: &str,
     m: &ReservationMsg,
+    can_read: bool,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
+    let slots = m.available_slots.filter(|_| can_read);
     let link = format!("{base}/appointment_groups/{}", m.ag_id);
     let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
     let reason = m.cancel_reason.unwrap_or("none given");
@@ -346,18 +356,23 @@ pub(crate) fn appointment_canceled_by_user(
         a = m.attendee,
         c = m.courses
     );
-    if let Some(n) = m.available_slots {
+    if let Some(n) = slots {
         body.push_str(&format!("Available time slots: {n}\n"));
     }
-    body.push_str(&format!("\nReason for canceling:\n{reason}\n\nView the appointment at the following link: {link}\n"));
+    body.push_str(&format!("\nReason for canceling:\n{reason}\n\n"));
+    if can_read {
+        body.push_str(&format!("View the appointment at the following link: {link}\n"));
+    }
     let row = |indent: &str, label: &str, value: &str| {
         format!(
             "{indent}<tr>\n{indent}    <td style=\"padding-right: 10px;\" valign=\"top\">{label}:</td>\n{indent}    <td valign=\"top\">{}</td>\n{indent}</tr>\n",
             html_escape(value)
         )
     };
+    // the unread footer block leaves a blank line
     let mut inner = format!(
-        "\n<p>{} canceled his/her reservation for {}.</p>\n\n<strong>Appointment Details:</strong>\n<p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        "{}\n<p>{} canceled his/her reservation for {}.</p>\n\n<strong>Appointment Details:</strong>\n<p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        if can_read { "" } else { "\n" },
         html_escape(m.updating_user),
         html_escape(m.title)
     );
@@ -367,7 +382,7 @@ pub(crate) fn appointment_canceled_by_user(
         "    <tr>\n      <td style=\"padding-right: 10px;\" valign=\"top\">Course:</td>\n      <td valign=\"top\">{}</td>\n    </tr>\n",
         html_escape(m.courses)
     ));
-    if let Some(n) = m.available_slots {
+    if let Some(n) = slots {
         inner.push_str(&row("      ", "Available time slots", &n.to_string()));
     }
     inner.push_str(&format!(
@@ -378,9 +393,108 @@ pub(crate) fn appointment_canceled_by_user(
     Rendered {
         subject: format!("Reservation canceled for {} ({})", m.title, m.courses),
         body: with_footer(base, &body),
-        html_body: layout(base, &inner, Some(&footer)),
+        html_body: layout(base, &inner, can_read.then_some(footer.as_str())),
         url: Some(link),
         from_name: Some(m.updating_user.to_string()),
+        reply_to_name: None,
+    }
+}
+
+/// `appointment_deleted_for_user.email.erb` and `.email.html.erb` for a user
+/// appointment group's reservation deleted by someone else; `ag_active` adds
+/// the sign-up line.
+pub(crate) fn appointment_deleted_for_user(
+    base: &str,
+    m: &ReservationMsg,
+    ag_active: bool,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    let link = format!("{base}/appointment_groups/{}", m.ag_id);
+    let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
+    let reason = m.cancel_reason.unwrap_or("none given");
+    let mut body = format!(
+        "\n{u} canceled your time slot for \"{t}\".\n\nAppointment details:\nDate/time: {when}\nAttendee: {a}\nCourse: {c}\n\nReason for canceling:\n{reason}\n\n",
+        u = m.updating_user,
+        t = m.title,
+        a = m.attendee,
+        c = m.courses
+    );
+    if ag_active {
+        body.push_str(&format!("Sign up for a different time slot at the following link: {link}\n"));
+    }
+    let row = |indent: &str, label: &str, value: &str| {
+        format!(
+            "{indent}<tr>\n{indent}    <td style=\"padding-right: 10px;\" valign=\"top\">{label}:</td>\n{indent}    <td valign=\"top\">{}</td>\n{indent}</tr>\n",
+            html_escape(value)
+        )
+    };
+    let mut inner = format!(
+        "\n<p>{} canceled your time slot for {}.</p>\n\n<strong>Appointment Details:</strong>\n<p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        html_escape(m.updating_user),
+        html_escape(m.title)
+    );
+    inner.push_str(&row("    ", "Date/Time", &when));
+    inner.push_str(&row("      ", "Attendee", m.attendee));
+    inner.push_str(&row("    ", "Course", m.courses));
+    inner.push_str(&format!(
+        "</table>\n<p style=\"font-weight: bold;\">Reason for canceling</p>\n<p>{}</p>\n",
+        html_escape(reason)
+    ));
+    let footer = format!(
+        "<a href=\"{}\">\n    Click here to sign up for a different time slot\n  </a>",
+        html_escape(&link)
+    );
+    Rendered {
+        subject: format!("Your time slot for {} has been canceled ({})", m.title, m.courses),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(m.attendee.to_string()),
+        reply_to_name: None,
+    }
+}
+
+/// `appointment_group_deleted.email.erb` and `.email.html.erb` for an
+/// individual-signup group.
+pub(crate) fn appointment_group_deleted(
+    base: &str,
+    m: &AppointmentGroupMsg,
+    cancel_reason: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    let link = format!("{base}/appointment_groups");
+    let dates = date_range_no_words(m.start_at, m.end_at, now);
+    let reason = cancel_reason.unwrap_or("none given");
+    let body = format!(
+        "\nAll appointments for \"{t}\" have been canceled.\n\nAppointment details:\nDate(s): {dates}\nCourse: {c}<br>\n\nReason for canceling:\n{reason}\n",
+        t = m.title,
+        c = m.courses
+    );
+    let row = |label: &str, value: &str| {
+        format!(
+            "    <tr>\n        <td style=\"padding-right: 10px;\" valign=\"top\">{label}:</td>\n        <td valign=\"top\">{}</td>\n    </tr>\n",
+            html_escape(value)
+        )
+    };
+    let mut inner = format!(
+        "\n<p>All appointments for {} have been canceled.</p>\n\n<p><strong>Appointment Details:</strong></p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        html_escape(m.title)
+    );
+    if m.end_at.is_some() {
+        inner.push_str(&row("Date(s)", &dates));
+    }
+    inner.push_str(&row("Course", m.courses));
+    inner.push_str(&format!(
+        "</table>\n<p style=\"font-weight: bold;\">Reason for canceling</p>\n<p>{}</p>\n",
+        html_escape(reason)
+    ));
+    let footer = format!("<a href=\"{}\">\n    View the appointment\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("Appointments for {} have been canceled ({})", m.title, m.courses),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(m.courses.to_string()),
         reply_to_name: None,
     }
 }
@@ -554,7 +668,7 @@ fn new_announcement(
 /// `event_date_changed.email.erb` and `.email.html.erb` for a course event, in UTC.
 pub(crate) fn event_date_changed(
     base: &str,
-    course_id: i64,
+    ctx_path: &str,
     course_name: &str,
     event_id: i64,
     title: &str,
@@ -562,7 +676,7 @@ pub(crate) fn event_date_changed(
     end_at: Option<chrono::NaiveDateTime>,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
-    let link = format!("{base}/courses/{course_id}/calendar_events/{event_id}");
+    let link = format!("{base}{ctx_path}/calendar_events/{event_id}");
     let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
     let when = match (start_at, end_at) {
         (None, None) => "No Time Set".to_string(),
@@ -589,10 +703,11 @@ pub(crate) fn event_date_changed(
     }
 }
 
-/// `new_event_created.email.erb` and `.email.html.erb` for a course event (non-series), in UTC.
+/// `new_event_created.email.erb` and `.email.html.erb` for a course or group event
+/// (non-series); `ctx_path` is the context's path (`/courses/1`).
 pub(crate) fn new_event_created(
     base: &str,
-    course_id: i64,
+    ctx_path: &str,
     course_name: &str,
     event_id: i64,
     title: &str,
@@ -600,7 +715,7 @@ pub(crate) fn new_event_created(
     end_at: Option<chrono::NaiveDateTime>,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
-    let link = format!("{base}/courses/{course_id}/calendar_events/{event_id}");
+    let link = format!("{base}{ctx_path}/calendar_events/{event_id}");
     let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
     let when = match (start_at, end_at) {
         (None, None) => "No Time Set".to_string(),
@@ -722,9 +837,23 @@ fn date_range_no_words(start: Option<chrono::NaiveDateTime>, end: Option<chrono:
 
 /// `appointment_group_published.email.erb` and `.email.html.erb`.
 pub(crate) fn appointment_group_published(base: &str, m: &AppointmentGroupMsg, now: chrono::NaiveDateTime) -> Rendered {
+    appointment_group_notice(base, m, now, false)
+}
+
+/// `appointment_group_updated`: [`appointment_group_published`] with its own
+/// subject and sentence (new time slots on an active group).
+pub(crate) fn appointment_group_updated(base: &str, m: &AppointmentGroupMsg, now: chrono::NaiveDateTime) -> Rendered {
+    appointment_group_notice(base, m, now, true)
+}
+
+fn appointment_group_notice(base: &str, m: &AppointmentGroupMsg, now: chrono::NaiveDateTime, updated: bool) -> Rendered {
     let link = format!("{base}/appointment_groups/{}", m.ag_id);
     let dates = date_range_no_words(m.start_at, m.end_at, now);
-    let sentence = format!("Time slots for \"{}\" are now available for signup.", m.title);
+    let sentence = if updated {
+        format!("Time slots have been added to \"{}\" and are available for signup.", m.title)
+    } else {
+        format!("Time slots for \"{}\" are now available for signup.", m.title)
+    };
     let mut body = format!(
         "\n{sentence}\n\nAppointment details:\nDate(s): {dates}\nSignup Type: Individual\nCourse: {}\n",
         m.courses
@@ -752,7 +881,11 @@ pub(crate) fn appointment_group_published(base: &str, m: &AppointmentGroupMsg, n
     inner.push_str("</table>\n");
     let footer = format!("<a href=\"{}\">\n    Sign up for a time slot\n  </a>", html_escape(&link));
     Rendered {
-        subject: format!("Appointment \"{}\" is available for signup ({})", m.title, m.courses),
+        subject: if updated {
+            format!("Appointment \"{}\" has been updated ({})", m.title, m.courses)
+        } else {
+            format!("Appointment \"{}\" is available for signup ({})", m.title, m.courses)
+        },
         body: with_footer(base, &body),
         html_body: layout(base, &inner, Some(&footer)),
         url: Some(link),
@@ -761,16 +894,20 @@ pub(crate) fn appointment_group_published(base: &str, m: &AppointmentGroupMsg, n
     }
 }
 
-/// `appointment_reserved_by_user` (to an instructor who can read the
-/// reservation) and `appointment_reserved_for_user` (to the participant), for a
-/// user appointment group.
+/// `appointment_reserved_by_user` (to the instructors and observers) and
+/// `appointment_reserved_for_user` (to the participant), for a user
+/// appointment group. A `by_user` recipient who can't read the reservation (an
+/// observer) gets no slots count or link.
 pub(crate) fn appointment_reserved(
     base: &str,
     m: &ReservationMsg,
     reservation_id: i64,
     by_user: bool,
+    can_read: bool,
     now: chrono::NaiveDateTime,
 ) -> Rendered {
+    let unread = by_user && !can_read;
+    let slots = m.available_slots.filter(|_| !unread);
     let link = format!("{base}/appointment_groups/{}?event_id={reservation_id}", m.ag_id);
     let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
     let sentence = if by_user {
@@ -783,12 +920,12 @@ pub(crate) fn appointment_reserved(
         a = m.attendee,
         c = m.courses
     );
-    if let Some(n) = m.available_slots {
+    if let Some(n) = slots {
         body.push_str(&format!("Available time slots: {n}\n"));
     }
-    if by_user {
+    if by_user && can_read {
         body.push_str(&format!("\nView the appointment at the following link: {link}\n"));
-    } else {
+    } else if !by_user {
         body.push_str(&format!("\nSign up for a different time slot at the following link: {link}\n"));
     }
     let row = |indent: &str, label: &str, value: &str| {
@@ -797,14 +934,16 @@ pub(crate) fn appointment_reserved(
             html_escape(value)
         )
     };
+    // the unread footer block leaves a blank line
     let mut inner = format!(
-        "\n<p>{}</p>\n\n<p><strong>Appointment Details:</strong></p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        "{}\n<p>{}</p>\n\n<p><strong>Appointment Details:</strong></p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        if unread { "\n" } else { "" },
         html_escape(&sentence)
     );
     inner.push_str(&row("    ", "Date/time", &when));
     inner.push_str(&row("      ", "Attendee", m.attendee));
     inner.push_str(&row("    ", "Course", m.courses));
-    if let Some(n) = m.available_slots {
+    if let Some(n) = slots {
         inner.push_str(&row("      ", "Available time slots", &n.to_string()));
     }
     inner.push_str("</table>\n");
@@ -821,7 +960,7 @@ pub(crate) fn appointment_reserved(
     Rendered {
         subject,
         body: with_footer(base, &body),
-        html_body: layout(base, &inner, Some(&footer)),
+        html_body: layout(base, &inner, (!unread).then_some(footer.as_str())),
         url: Some(link),
         // `asset.context`: the participant
         from_name: Some(m.attendee.to_string()),
@@ -1180,6 +1319,7 @@ pub(crate) async fn plan_assignment(
     note: AssignmentNote,
     course_id: i64,
     root_account_id: i64,
+    now: chrono::NaiveDateTime,
 ) -> Result<Option<AssignmentBroadcast>, crate::api::Fallback> {
     use crate::api::Fallback;
     let Some(n) = ns::notification_by_name(pool, note.name()).await? else {
@@ -1189,14 +1329,12 @@ pub(crate) async fn plan_assignment(
         return Ok(None);
     }
     // `context_sendable?`: available (the caller checks) and not concluded
-    if canvas_db::assignments_store::course_may_be_concluded(pool, course_id).await? {
-        return Err(Fallback("notification: assignment in a concluded course"));
+    if ns::course_concluded(pool, course_id, now).await? {
+        return Ok(None);
     }
-    // `participants(include_observers: true, by_date: true)`
-    if ns::course_has_observers(pool, course_id).await? {
-        return Err(Fallback("notification: assignment observers"));
-    }
-    let users = ns::course_participants_by_date(pool, course_id).await?;
+    // `participants(include_observers: true, by_date: true)`: `context.participants`
+    // without differentiated assignments
+    let users = ns::course_participants_with_observers_by_date(pool, course_id).await?;
     let plan = match ns::plan_with(pool, &n, &users, ns::PlanOpts { summaries: true, dashboard: true }).await? {
         Ok(p) => p,
         Err(why) => return Err(Fallback(why)),
