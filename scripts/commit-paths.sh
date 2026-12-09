@@ -135,6 +135,7 @@ try() {
     unstack "$1"; cp "$idx.why" "$1/why"; touch "$1/fail"
   else
     echo "commit-paths: the stack of $# failed its guard; trying each half" >&2
+    { echo "== $(date -Is) stack of $# failed: $(for r in "$@"; do head -1 "$r/msg"; done | paste -sd'|')"; tail -40 "$idx.why"; } >>/scratch/wt/commit-fail.log
     for r in "$@"; do unstack "$r"; done
     h=$(( $# / 2 ))
     try "${@:1:h}"
