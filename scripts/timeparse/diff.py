@@ -143,6 +143,11 @@ def compare(name, a, b, a2=None):
     if x != y:
         i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
         probs.append(f"body\n   R: {x[max(0, i - 200):i + 300]}\n   S: {y[max(0, i - 200):i + 300]}")
+        # DUMP=dir: both bodies whole, for a full diff
+        if os.environ.get("DUMP"):
+            for side, body in (("rails", x), ("rust", y)):
+                with open(os.path.join(os.environ["DUMP"], re.sub(r"\W+", "_", name) + "." + side), "w") as f:
+                    f.write(body.replace("> <", ">\n<"))
     selfdiff = "" if a2 is None or (a2[0], norm_body(a2[1].get("content-type"), a2[2]), a2[1].get("location")) == (a[0], x, a[1].get("location")) else " (rails differs from itself)"
     print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}] [{served_by(b[1])}]" + selfdiff)
     for p in probs: print("   " + p)
