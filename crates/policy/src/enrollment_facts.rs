@@ -234,6 +234,22 @@ fn uniq_i64(iter: impl IntoIterator<Item = i64>) -> Vec<i64> {
     iter.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
 }
 
+/// The courses `GraphQLNodeLoader.load("User")` checks for a viewer who
+/// can't otherwise read `target`: every course both have an enrollment
+/// in (any state).
+pub async fn node_user_shared_course_ids(pool: &PgPool, viewer: i64, target: i64) -> Result<Vec<CourseId>, sqlx::Error> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT DISTINCT e1.course_id FROM public.enrollments e1
+         JOIN public.enrollments e2 ON e2.course_id = e1.course_id
+         WHERE e1.user_id = $1 AND e2.user_id = $2 ORDER BY 1",
+    )
+    .bind(target)
+    .bind(viewer)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| CourseId(id)).collect())
+}
+
 /// Loads base `Facts` plus `GroupFacts` for all objects reachable from `scope`.
 pub async fn load_groups(pool: &PgPool, scope: &GroupScope) -> Result<Facts, sqlx::Error> {
     let mut gf = GroupFacts::default();
@@ -636,7 +652,9 @@ impl<'a> Policy<'a> {
     }
 
     /// `course.students_visible_to(user, include: :priors).where(id: target_user).exists?`
-    pub(crate) fn students_visible_to_priors_contains(
+    /// (also `apply_enrollment_visibility(all_student_enrollments, user)`,
+    /// `Loaders::CourseVisibleStudentUserIdsLoader`).
+    pub fn students_visible_to_priors_contains(
         &self,
         c: &Course,
         user: Option<UserId>,
@@ -675,6 +693,66 @@ impl<'a> Policy<'a> {
                 }
             }
         })
+    }
+
+    /// The section filter `Course#apply_enrollment_visibility(scope, user)`
+    /// adds for a viewer with `read_roster` or an admin right (so not
+    /// `:restricted`): `None` at `:full`/`:limited`, else the viewer's
+    /// sections (`:sections`/`:sections_limited`; a section-limited
+    /// teacher's `limit_privileges_to_course_section = false` exception
+    /// matters only to teacher-type rows, which callers name).
+    pub fn enrollment_visibility_sections(&self, c: &Course, user: UserId) -> Option<Vec<i64>> {
+        let visibilities = self.gf_section_visibilities_for(c, Some(user));
+        match self.gf_enrollment_visibility_level_for(c, Some(user), &visibilities, true) {
+            VisibilityLevel::Sections | VisibilityLevel::SectionsLimited => {
+                Some(visibilities.iter().map(|v| v.course_section).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// `course.enrollments_visible_to(user, include_concluded: true).where(user_id: target).exists?`
+    pub fn enrollments_visible_to_contains(&self, c: &Course, user: UserId, target: UserId) -> bool {
+        let visibilities = self.gf_section_visibilities_for(c, Some(user));
+        let level = self.gf_enrollment_visibility_level_for(c, Some(user), &visibilities, true);
+        let in_sections = |e: &Enrollment| visibilities.iter().any(|v| v.course_section == e.course_section);
+        let limited_type = |e: &Enrollment| {
+            matches!(
+                e.kind,
+                EnrollmentType::Student | EnrollmentType::Teacher | EnrollmentType::Ta | EnrollmentType::StudentView
+            )
+        };
+        self.course_enrollment_rows(c.id).any(|e| {
+            e.user == target
+                && !e.deleted()
+                && match level {
+                    VisibilityLevel::Full => true,
+                    VisibilityLevel::Sections => in_sections(e),
+                    VisibilityLevel::Restricted => {
+                        e.user == user || visibilities.iter().any(|v| v.associated_user == Some(e.user))
+                    }
+                    VisibilityLevel::Limited => limited_type(e),
+                    VisibilityLevel::SectionsLimited => in_sections(e) && limited_type(e),
+                }
+        })
+    }
+
+    /// `GraphQLNodeLoader.load("User")` once the user loads: `read_full_profile`,
+    /// `read`, the viewer themself, or a course in `shared` (every course
+    /// both have an enrollment in, any state) where the viewer has
+    /// `read_roster` and `enrollments_visible_to` holds the target. The
+    /// facts must cover both users and every course in `shared`.
+    pub fn node_user_visible(&self, viewer: UserId, target: UserId, shared: &[CourseId]) -> bool {
+        let Some(t) = self.facts.users.get(&target) else {
+            return false;
+        };
+        let u = Some(viewer);
+        self.grants(t, u, "read_full_profile")
+            || self.grants(t, u, "read")
+            || viewer == target
+            || shared.iter().filter_map(|c| self.facts.courses.get(c)).any(|c| {
+                self.grants(c, u, "read_roster") && self.enrollments_visible_to_contains(c, viewer, target)
+            })
     }
 
     /// `course.sections_visible_to(user).where(id: section).exists?`
