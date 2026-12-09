@@ -3570,6 +3570,74 @@ pub async fn course_all_student_user_ids(
     .await
 }
 
+/// `Course#weighted_grading_periods?` and then `GradingPeriod.for(course)`'s
+/// titles and weights, in Rails' unordered SQL: `None` when the course's
+/// grading periods aren't weighted (a course has its own active group, or its
+/// term's group is inactive or unweighted).
+pub async fn weighted_term_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+    enrollment_term_id: Option<i64>,
+) -> Result<Option<Vec<(Option<String>, Option<f64>)>>, sqlx::Error> {
+    let course_group: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.grading_period_groups WHERE course_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if course_group {
+        return Ok(None);
+    }
+    let group: Option<(i64, Option<bool>)> = sqlx::query_as(
+        "SELECT g.id, g.weighted FROM public.enrollment_terms t \
+         JOIN public.grading_period_groups g ON g.id = t.grading_period_group_id \
+         WHERE t.id = $1 AND g.workflow_state = 'active'",
+    )
+    .bind(enrollment_term_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((group_id, Some(true))) = group else {
+        return Ok(None);
+    };
+    let periods = sqlx::query_as(
+        "SELECT grading_periods.title, grading_periods.weight FROM public.grading_periods \
+         INNER JOIN public.grading_period_groups ON grading_periods.grading_period_group_id = grading_period_groups.id \
+         WHERE grading_period_groups.id = $1 AND grading_periods.workflow_state = 'active'",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(periods))
+}
+
+/// `course.apply_enrollment_visibility(course.all_student_enrollments, user)
+/// .pluck(:user_id)`, deduplicated: every non-deleted student enrollment the
+/// viewer may see.
+pub async fn visible_all_student_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    vis: &crate::gradebook_rows::EnrollmentVisibilityFilter,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if vis.none {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state <> 'deleted' \
+           AND ($2 OR type <> 'StudentViewEnrollment') \
+           AND ($3::int8[] IS NULL OR course_section_id = ANY($3)) \
+           AND ($4::int8[] IS NULL OR user_id = ANY($4))",
+    )
+    .bind(course_id)
+    .bind(vis.allow_student_view)
+    .bind(vis.section_ids.as_deref())
+    .bind(vis.restricted_user_ids.as_deref())
+    .fetch_all(pool)
+    .await
+}
+
 /// Whether `user_id` has `limit_privileges_to_course_section` on all active enrollments in `course_id`.
 pub async fn user_has_limited_section_visibility(
     pool: &PgPool,
