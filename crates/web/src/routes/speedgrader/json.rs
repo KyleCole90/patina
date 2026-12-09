@@ -20,7 +20,7 @@ use super::common::{
     anonymous_student_identities, can_be_moderated_grader, can_view_other_grader_comments,
     can_view_other_grader_identities, course_account_membership_allows, course_allows_speed_grader,
     course_grants_any, filter_speed_grader_by_student_group, filter_visible_comments,
-    generate_anonymous_id, get_gradebook_settings, global_id, grade_as_group,
+    get_gradebook_settings, global_id, grade_as_group,
     grader_ids_to_anonymous_ids, grading_role, is_quiz_lti, json_f64, map_by_id, not_found,
     opt_time, parse_id_or_404, provisional_grade_attributes, require_user,
     rubric_assessment_as_json, unauthorized, unique_i64s, visible_student_enrollments, yaml_to_json,
@@ -33,7 +33,12 @@ pub async fn speed_grader_json_route(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| speed_grader_json_action(call, course_id)).await
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    api::serve(app, req, move |call| async move {
+        let res = speed_grader_json_action(call, course_id).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
 }
 
 pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> Outcome {
@@ -51,7 +56,9 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
 
     let account_chain = penv::account_chain_settings(pool, course.account_id).await?;
     if !course_allows_speed_grader(&course, &account_chain) {
-        return Err(Fallback("speed_grader disabled for large_roster"));
+        let loc = format!("{}/courses/{}/gradebook", call.origin, course.id);
+        let msg = "SpeedGrader is disabled for this course";
+        return crate::routes::auth::session_cookie::flash_redirect(&call.ctx, &loc, "notice", msg, true);
     }
 
     let scope = GroupScope {
@@ -68,22 +75,33 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         return Ok(unauthorized(&call));
     }
 
-    let Some(aid) = call.params.get("assignment_id").and_then(parse_id_or_404) else {
-        return Err(Fallback("speed_grader.json missing assignment_id"));
+    // a blank `assignment_id` leaves `@assignment` nil: `@assignment.moderated_grading?` raises
+    let Some(raw_aid) = call.params.get("assignment_id").filter(|v| !v.trim().is_empty()) else {
+        return Err(Fallback::nil_method("moderated_grading?"));
     };
+    // `.find(params[:assignment_id])` casts the param like `String#to_i`
+    let aid = crate::api::paginate::ruby_to_i(raw_aid);
+    // outside /api, the HTML 404 page whatever the format
+    let at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("grades"));
     let Some(assignment) = db::assignment_in_course(pool, course.id, aid, true).await? else {
-        return Ok(not_found(&call));
+        return Err(Fallback::not_found_at(at));
     };
     if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment") {
-        return Ok(not_found(&call));
+        return Err(Fallback::not_found_at(at));
     }
-    if assignment.workflow_state == "unpublished" {
-        return Err(Fallback("speed_grader.json unpublished assignment"));
-    }
-
     // Check platform_service_speedgrader (if enabled, Rails renders bare HTML instead of classic)
     if perm.course_flag(course.id, "platform_service_speedgrader").await? {
         return Err(Fallback("platform_service_speedgrader enabled"));
+    }
+    if assignment.workflow_state == "unpublished" {
+        // `polymorphic_url([@context, @assignment])` names a route per class
+        if assignment.r#type.as_deref().is_some_and(|t| t != "Assignment") {
+            return Err(Fallback("speed_grader.json unpublished assignment"));
+        }
+        super::common::ensure_moderation_grader(pool, &assignment, me, call.ctx.clock.now_naive()).await?;
+        let loc = format!("{}/courses/{}/assignments/{}", call.origin, course.id, assignment.id);
+        let msg = "SpeedGrader is enabled only for published content.";
+        return crate::routes::auth::session_cookie::flash_redirect(&call.ctx, &loc, "notice", msg, true);
     }
 
     // Check features / cases handed to Rails with named reasons
@@ -108,21 +126,8 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     }
 
     // Side effect: ensure current user has a moderation_grader row on moderated assignments
-    let mut mod_graders = if assignment.moderated_grading {
-        db::moderation_graders_for_assignment(pool, assignment.id).await?
-    } else {
-        vec![]
-    };
-    if assignment.moderated_grading && !mod_graders.iter().any(|mg| mg.user_id == me) {
-        let existing_anon: Vec<String> =
-            mod_graders.iter().map(|mg| mg.anonymous_id.clone()).collect();
-        let new_anon = generate_anonymous_id(&existing_anon);
-        let now = call.ctx.clock.now_naive();
-        let created =
-            // write-safety: Rails' rerun finds the grader
-            db::create_moderation_grader(pool, assignment.id, me, &new_anon, false, now).await?;
-        mod_graders.push(created);
-    }
+    let mut mod_graders =
+        super::common::ensure_moderation_grader(pool, &assignment, me, call.ctx.clock.now_naive()).await?;
 
     let now = call.ctx.clock.now_naive();
     let enc_key = call

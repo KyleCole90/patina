@@ -240,10 +240,18 @@ async fn load_ctx(call: &Call, kind: CtxKind, raw: &str, me: i64) -> Result<Opti
 }
 
 pub(super) fn ra_not_found(call: &Call) -> Outcome {
+    ra_not_found_at(call, None)
+}
+
+/// `RecordNotFound` once `require_context` found `@context` (`kind`, `id`):
+/// the API's JSON 404, else the 404 page in that context.
+pub(super) fn ra_not_found_at(call: &Call, at: Option<(&'static str, i64)>) -> Outcome {
     if call.ctx.api {
-        Ok(not_found(call))
-    } else {
-        Err(Fallback("404 error page"))
+        return Ok(not_found(call));
+    }
+    match at {
+        Some((kind, id)) => Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(kind, id, None))),
+        None => Err(Fallback::NOT_FOUND),
     }
 }
 
@@ -265,7 +273,7 @@ async fn upsert_non_course_action(
         return ra_not_found(&call);
     };
     let Some(assoc_id) = parse_id_or_404(&association_raw) else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
     let pool = call.ctx.app.db.default_pool();
     let (ct, cid) = ctx.context_pair();
@@ -273,7 +281,7 @@ async fn upsert_non_course_action(
         edb::find_rubric_association_in_context(pool, ct, cid, assoc_id, ctx.active_only_associations())
             .await?
     else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
 
     let id_param = existing_id_raw
@@ -299,7 +307,7 @@ async fn upsert_non_course_action(
             _ => false,
         };
     if !has_user_id {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     }
 
     if let Some(ref ra) = existing_by_id {
@@ -384,10 +392,10 @@ async fn destroy_action(
         .or_else(|| call.params.get("rubric_association_id"))
     {
         Some(s) if !s.is_empty() => s,
-        _ => return ra_not_found(&call),
+        _ => return ra_not_found_at(&call, Some(ctx.context_pair())),
     };
     let Some(assoc_id) = parse_id_or_404(assoc_str) else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
     let pool = call.ctx.app.db.default_pool();
     let (ct, cid) = ctx.context_pair();
@@ -395,16 +403,16 @@ async fn destroy_action(
         edb::find_rubric_association_in_context(pool, ct, cid, assoc_id, ctx.active_only_associations())
             .await?
     else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
     let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
         return Err(Fallback("rubric_assessments#destroy missing rubric"));
     };
     let Some(assessment_id) = parse_id_or_404(&id_raw) else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
     let Some(ra) = edb::find_rubric_assessment_in_rubric(pool, rubric.id, assessment_id).await? else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, Some(ctx.context_pair()));
     };
 
     // `authorized_action(@assessment, @current_user, :delete)`:
@@ -493,22 +501,23 @@ async fn remind_action(
     let Some(cid) = parse_id_or_404(&course_raw) else {
         return ra_not_found(&call);
     };
-    let Some(assoc_id) = parse_id_or_404(&association_raw) else {
-        return ra_not_found(&call);
-    };
-    let Some(req_id) = parse_id_or_404(&req_raw) else {
-        return ra_not_found(&call);
-    };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = db::course_by_id(pool, cid).await? else {
         return ra_not_found(&call);
     };
+    let at = Some(("Course", course.id));
+    let Some(assoc_id) = parse_id_or_404(&association_raw) else {
+        return ra_not_found_at(&call, at);
+    };
+    let Some(req_id) = parse_id_or_404(&req_raw) else {
+        return ra_not_found_at(&call, at);
+    };
     let Some(assoc) = db::find_rubric_association_in_course(pool, course.id, assoc_id).await?
     else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, at);
     };
     let Some(ar) = edb::find_assessment_request_in_association(pool, assoc.id, req_id).await? else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, at);
     };
 
     let scope = GroupScope {
@@ -726,14 +735,18 @@ async fn export_action(call: Call, course_raw: String, assignment_raw: String) -
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        if call.ctx.api {
+            return Ok(unauthorized(&call));
+        }
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     }
 
+    let at = Some(("Course", course.id));
     let Some(asg_id) = parse_id_or_404(&assignment_raw) else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, at);
     };
     let Some(asg) = edb::export_assignment_by_id(pool, asg_id).await? else {
-        return ra_not_found(&call);
+        return ra_not_found_at(&call, at);
     };
 
     let Some(assoc) = edb::assignment_grading_rubric_association(pool, asg.id).await? else {

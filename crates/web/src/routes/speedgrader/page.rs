@@ -18,9 +18,9 @@ use serde_json::{Map, Value, json};
 use super::common::{
     GradingRole, SgPerm, account_service_enabled, anonymize_students,
     can_view_other_grader_identities, course_allows_speed_grader, course_grants,
-    filter_speed_grader_by_student_group, generate_anonymous_id, get_gradebook_settings,
+    filter_speed_grader_by_student_group, get_gradebook_settings,
     global_id, grade_as_group, grades_published, grading_role, is_quiz_lti, json_f64, opt_time,
-    parse_id_or_404, yaml_to_json,
+    yaml_to_json,
 };
 use super::json::speed_grader_json_route;
 use crate::AppState;
@@ -153,28 +153,32 @@ async fn speed_grader_page_action(
 
     let account_chain = penv::account_chain_settings(pool, course.account_id).await?;
     if !course_allows_speed_grader(&course, &account_chain) {
-        return Err(Fallback("speed_grader disabled for large_roster"));
+        let loc = format!("{}/courses/{}/gradebook", shell.base_url, course.id);
+        let msg = "SpeedGrader is disabled for this course";
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &loc, "notice", msg, true);
     }
+    let at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("grades"));
 
     let manage_grades = course_shell.can("manage_grades");
     let view_all_grades = course_shell.can("view_all_grades");
     if !manage_grades && !view_all_grades {
-        return Err(Fallback("speed_grader unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(at));
     }
 
     if shell.flag(Owner::Root, "rce_lite_enabled_speedgrader_comments") {
         return Err(Fallback("rce_lite_enabled_speedgrader_comments"));
     }
 
-    let Some(aid) = req.params.get("assignment_id").and_then(parse_id_or_404) else {
-        return Err(Fallback("speed_grader missing assignment_id"));
+    // a blank `assignment_id` leaves `@assignment` nil: `@assignment.moderated_grading?` raises
+    let raw_aid = req.params.get("assignment_id").filter(|v| !v.trim().is_empty());
+    let Some(raw_aid) = raw_aid else {
+        return Err(Fallback::nil_method("moderated_grading?"));
     };
+    // `.find(params[:assignment_id])` casts the param like `String#to_i`
+    let aid = crate::api::paginate::ruby_to_i(raw_aid);
     let Some(assignment) = db::assignment_in_course(pool, course.id, aid, true).await? else {
-        return Err(Fallback("speed_grader assignment not found"));
+        return Err(Fallback::not_found_at(at));
     };
-    if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment") {
-        return Err(Fallback("PeerReviewSubAssignment"));
-    }
 
     // Policy & flags via SgPerm (reusing the same policy/flag model as JSON & APIs)
     let scope = GroupScope {
@@ -195,9 +199,20 @@ async fn speed_grader_page_action(
     if platform_sg_flag {
         return Err(Fallback("platform_service_speedgrader enabled"));
     }
+    // peer review sub assignments are only supported in the platform service speedgrader
+    if assignment.r#type.as_deref() == Some("PeerReviewSubAssignment") {
+        return Err(Fallback::not_found_at(at));
+    }
 
     if assignment.workflow_state == "unpublished" {
-        return Err(Fallback("speed_grader unpublished assignment"));
+        // `polymorphic_url([@context, @assignment])` names a route per class
+        if assignment.r#type.as_deref().is_some_and(|t| t != "Assignment") {
+            return Err(Fallback("speed_grader unpublished assignment"));
+        }
+        super::common::ensure_moderation_grader(pool, &assignment, me, req.ctx.clock.now_naive()).await?;
+        let loc = format!("{}/courses/{}/assignments/{}", shell.base_url, course.id, assignment.id);
+        let msg = "SpeedGrader is enabled only for published content.";
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &loc, "notice", msg, true);
     }
 
     // Check unported / rare cases with named fallback reasons
@@ -250,20 +265,7 @@ async fn speed_grader_page_action(
 
     // Side effect: ensure current user has a moderation_grader row on moderated assignments
     let now = req.ctx.clock.now_naive();
-    let mut mod_graders = if assignment.moderated_grading {
-        db::moderation_graders_for_assignment(pool, assignment.id).await?
-    } else {
-        vec![]
-    };
-    if assignment.moderated_grading && !mod_graders.iter().any(|mg| mg.user_id == me) {
-        let existing_anon: Vec<String> =
-            mod_graders.iter().map(|mg| mg.anonymous_id.clone()).collect();
-        let new_anon = generate_anonymous_id(&existing_anon);
-        let created =
-            // write-safety: Rails' rerun finds the grader
-            db::create_moderation_grader(pool, assignment.id, me, &new_anon, false, now).await?;
-        mod_graders.push(created);
-    }
+    let mut mod_graders = super::common::ensure_moderation_grader(pool, &assignment, me, now).await?;
 
     let enhanced_rubrics_enabled = perm.course_flag(course.id, "enhanced_rubrics").await?;
     let rubric_assoc = db::active_rubric_association_for_assignment(pool, assignment.id).await?;

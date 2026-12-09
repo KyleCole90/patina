@@ -18,7 +18,7 @@ use super::common::{
     Outcome, SgPerm, account_service_enabled, anonymize_students,
     anonymous_moderated_submission_comments_json, can_view_other_grader_identities, course_grants,
     filter_visible_comments, generate_anonymous_id, grade_as_group, grader_ids_to_anonymous_ids,
-    json_f64, map_by_id, not_found, opt_time, parse_id_or_404, permits_moderation,
+    json_f64, map_by_id, opt_time, parse_id_or_404, permits_moderation,
     provisional_grade_attributes, require_user, rubric_assessment_as_json, unauthorized,
     unique_i64s, value_to_boolean, yaml_to_json,
 };
@@ -52,20 +52,21 @@ pub(super) async fn upsert_course_action(
     let Some(cid) = parse_id_or_404(&course_raw) else {
         return super::rubric_assessments_extra::ra_not_found(&call);
     };
-    let assoc_str = match association_raw.as_deref().or_else(|| call.params.get("rubric_association_id")) {
-        Some(s) if !s.is_empty() => s,
-        _ => return super::rubric_assessments_extra::ra_not_found(&call),
-    };
-    let Some(assoc_id) = parse_id_or_404(assoc_str) else {
-        return super::rubric_assessments_extra::ra_not_found(&call);
-    };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = db::course_by_id(pool, cid).await? else {
         return super::rubric_assessments_extra::ra_not_found(&call);
     };
+    let at = Some(("Course", course.id));
+    let assoc_str = match association_raw.as_deref().or_else(|| call.params.get("rubric_association_id")) {
+        Some(s) if !s.is_empty() => s,
+        _ => return super::rubric_assessments_extra::ra_not_found_at(&call, at),
+    };
+    let Some(assoc_id) = parse_id_or_404(assoc_str) else {
+        return super::rubric_assessments_extra::ra_not_found_at(&call, at);
+    };
     let Some(assoc) = db::find_rubric_association_in_course(pool, course.id, assoc_id).await?
     else {
-        return super::rubric_assessments_extra::ra_not_found(&call);
+        return super::rubric_assessments_extra::ra_not_found_at(&call, at);
     };
 
     // `@assessment = @association.rubric_assessments.where(id: params[:id]).first`
@@ -87,10 +88,10 @@ pub(super) async fn upsert_course_action(
         return Err(Fallback("rubric_assessments#update non-assignment association"));
     }
     let Some(assignment) = db::assignment_by_id(pool, assoc.association_id).await? else {
-        return super::rubric_assessments_extra::ra_not_found(&call);
+        return super::rubric_assessments_extra::ra_not_found_at(&call, at);
     };
     let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
-        return super::rubric_assessments_extra::ra_not_found(&call);
+        return super::rubric_assessments_extra::ra_not_found_at(&call, at);
     };
 
     let ra_params_opt = match call.params.value("rubric_assessment") {
@@ -103,27 +104,27 @@ pub(super) async fn upsert_course_action(
         uid
     } else {
         let Some(ra_params) = ra_params_opt else {
-            return super::rubric_assessments_extra::ra_not_found(&call);
+            return super::rubric_assessments_extra::ra_not_found_at(&call, at);
         };
         if let Some(uid_p) = ra_params.get("user_id") {
             match uid_p {
                 Param::Str(s) | Param::Num(s) => match parse_id_or_404(s) {
                     Some(id) => id,
-                    None => return super::rubric_assessments_extra::ra_not_found(&call),
+                    None => return super::rubric_assessments_extra::ra_not_found_at(&call, at),
                 },
-                _ => return super::rubric_assessments_extra::ra_not_found(&call),
+                _ => return super::rubric_assessments_extra::ra_not_found_at(&call, at),
             }
         } else if let Some(anon_p) = ra_params.get("anonymous_id") {
             let anon_str = match anon_p {
                 Param::Str(s) | Param::Num(s) if !s.is_empty() => s.as_str(),
-                _ => return super::rubric_assessments_extra::ra_not_found(&call),
+                _ => return super::rubric_assessments_extra::ra_not_found_at(&call, at),
             };
             match db::find_submission_by_anonymous_id(pool, assignment.id, anon_str).await? {
                 Some(s) => s.user_id,
-                None => return super::rubric_assessments_extra::ra_not_found(&call),
+                None => return super::rubric_assessments_extra::ra_not_found_at(&call, at),
             }
         } else {
-            return super::rubric_assessments_extra::ra_not_found(&call);
+            return super::rubric_assessments_extra::ra_not_found_at(&call, at);
         }
     };
 
