@@ -128,7 +128,27 @@ Timecop.freeze(now) do
     s2.update!(name: "Sue O'Neil-Ünal & Co.")
   end
 
-  puts JSON.generate({ root: root.id, root2: root2.id, course: c.id, t_p: t_p.id, s1_p: s1_p.id, s2_p: s2_p.id, o_p: o_p.id, u_p: u_p.id,
+  extra = {}
+  if ENV["CASESET"] == "cp20"
+    # cp20 regressions: a syllabus course home with announcements, and the
+    # download button when the only submitter's enrollment is concluded
+    syl = mk.call("Syl")
+    syl.enroll_teacher(t, enrollment_state: "active")
+    syl.announcements.create!(title: "News", message: "<p>hi</p>")
+    syl.update!(default_view: "syllabus", show_announcements_on_home_page: true, home_page_announcement_limit: 5)
+    dl = mk.call("Dl")
+    dl.enroll_teacher(t, enrollment_state: "active")
+    dl.enroll_student(s1, enrollment_state: "active")
+    dl.enroll_student(s2, enrollment_state: "active")
+    gone_a = dl.assignments.create!(title: "Gone", submission_types: "online_url")
+    gone_a.submissions.find_by!(user: s2).update!(submission_type: "online_url")
+    here_a = dl.assignments.create!(title: "Here", submission_types: "online_url")
+    here_a.submissions.find_by!(user: s1).update!(submission_type: "online_url")
+    s2.enrollments.where(course: dl).each(&:conclude)
+    extra = { syl: syl.id, dl: dl.id, gone_a: gone_a.id, here_a: here_a.id }
+  end
+
+  puts JSON.generate({ **extra, root: root.id, root2: root2.id, course: c.id, t_p: t_p.id, s1_p: s1_p.id, s2_p: s2_p.id, o_p: o_p.id, u_p: u_p.id,
                        admin_p: admin_p.id, cu_p: cu_p.id, dcu_p: deleted_cu_p.id, acu_p: active_cu_p.id,
                        s1: s1.id, s2: s2.id, t: t.id, o: o.id, u: u.id, admin: admin.id,
                        s1b: s1b.id, s2b: s2b.id, group: g.id })

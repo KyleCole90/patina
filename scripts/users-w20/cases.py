@@ -90,3 +90,33 @@ def career(s):
     return F
 
 SETS = {"show": show, "showx": showx, "dash": dash, "grades": grades, "avatar": avatar, "bookmarks": bookmarks, "career": career}
+
+
+def cp20(s):
+    """cp20: syllabus course home, the download button, remember-me logins."""
+    F = [("syllabus home as t", lambda d: d.req("GET", f"/courses/{s['syl']}", who="t"))]
+    for a in ("gone_a", "here_a"):
+        F.append((f"assignment {a} as t", lambda d, a=a: d.req("GET", f"/courses/{s['dl']}/assignments/{s[a]}", who="t")))
+    login = {"pseudonym_session[unique_id]": "sam@example.com", "pseudonym_session[password]": "password123",
+             "pseudonym_session[remember_me]": "1"}
+
+    # authlogic sets the remember-me cookie only over https
+    H = {"X-Forwarded-Proto": "https"}
+
+    def remembered(d):
+        d.req("POST", "/login/canvas", form=login, headers=H)
+        d.jar = {"pseudonym_credentials": d.jar["pseudonym_credentials"]}
+        d.req("GET", "/", headers=H)
+        d.req("GET", "/profile/settings", headers=H)
+
+    def bad_token(d):
+        d.req("GET", "/", headers={**H, "Cookie": "pseudonym_credentials=1::nope::nope"})
+
+    def logout(d):
+        d.req("POST", "/login/canvas", form=login, headers=H)
+        creds = d.jar["pseudonym_credentials"]
+        d.req("POST", "/logout", form={"_method": "delete"}, headers=H)
+        d.req("GET", "/", headers={**H, "Cookie": "pseudonym_credentials=" + creds})
+    F += [("remember-me login", remembered), ("remember-me bad token", bad_token), ("remember-me logout", logout)]
+    return F
+SETS["cp20"] = cp20
