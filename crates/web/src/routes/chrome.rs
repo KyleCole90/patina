@@ -1148,18 +1148,27 @@ async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Respo
     .await
 }
 
-/// `JwtsController#refresh` (`POST /api/v1/jwts/refresh`).
-///
-/// Handles unauthenticated (401), missing/null `jwt` (400 `required`), and
-/// syntactically invalid tokens that `JSON::JWT.decode` rejects with
-/// `InvalidFormat` (400 `invalid refresh`), including `"InvalidJwtKey"` sent by
-/// editors when RCS secrets are unconfigured. Tokens with a 3- or 5-part compact
-/// JWS/JWE shape fall back to Rails for decryption and refresh.
+/// `JwtsController#refresh` (`POST /api/v1/jwts/refresh`):
+/// `CanvasSecurity::ServicesJwt.refresh_for_user` with `symmetric: true`.
 pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let domain = crate::ctx::host_with_port(&parts).to_string();
+    let req = Request::from_parts(parts, Body::from(bytes));
     api::serve_json(app, req, |call| async move {
         let Some(login) = &call.ctx.login else {
             return Ok(call.error(ApiError::Unauthenticated));
         };
+        // `require_non_jwt_auth`
+        if login.authenticated_with_jwt() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "cannot generate a JWT when authorized by a JWT" }),
+            )));
+        }
         if login.pseudonym.is_none() {
             return Err(Fallback::LOGIN_REQUIRED);
         }
@@ -1170,56 +1179,244 @@ pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response
                     json!({ "errors": { "jwt": "required" } }),
                 )));
             }
-            Some(Param::Str(s)) => s,
+            Some(Param::Str(s)) => s.clone(),
             Some(_) => return Err(Fallback("jwts refresh non-string jwt")),
         };
-        let decoded = ruby_base64_decode(jwt);
-        let dots = decoded.iter().filter(|&&b| b == b'.').count();
-        if dots != 2 && dots != 4 {
-            return Ok(call.error(ApiError::Json(
+        let pool = call.ctx.app.db.default_pool();
+        let site_admin = crate::site_admin::id(&call.ctx).await?;
+        let flag_env = Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(call.ctx.domain_root_account.id),
+            local: call.ctx.app.test_mode,
+        };
+        let sa = Target::account(&flag_env, site_admin).await.map_err(api::raised::db_err)?;
+        if flag_env.feature_enabled(&sa, "new_quizzes_allow_service_jwt_refresh").await.map_err(api::raised::db_err)? {
+            return Err(Fallback("jwts refresh with new_quizzes_allow_service_jwt_refresh"));
+        }
+        match refresh_for_user(&call, login, &jwt, &domain, site_admin, &flag_env).await? {
+            Refreshed::Token(token) => Ok(call.json(json!({ "token": token }))),
+            Refreshed::Invalid => Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "errors": { "jwt": "invalid refresh" } }),
-            )));
+            ))),
+            // `CanvasSecurity::InvalidToken` (an `AuthenticationError`, 401)
+            Refreshed::InvalidToken => Ok(call.error(ApiError::Status(StatusCode::UNAUTHORIZED))),
+            Refreshed::NotFound => Ok(call.error(ApiError::NotFound)),
+            Refreshed::Raised(class, message) => {
+                let act = crate::rescue::Action {
+                    controller: "jwts",
+                    action: "refresh",
+                    path_params: &[],
+                    format_json: true,
+                    context: None,
+                };
+                crate::rescue::api_error(&call, &facts, &act, &crate::rescue::Raised { class, message }).await
+            }
         }
-        Err(Fallback("jwts refresh token"))
     })
     .await
 }
 
-/// Decodes standard Base64 matching Ruby's `Base64.decode64` (ignores
-/// non-alphabet characters and stops at `=`).
-fn ruby_base64_decode(input: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = [0u8; 4];
-    let mut n = 0usize;
-    for b in input.bytes() {
-        if b == b'=' {
-            break;
+enum Refreshed {
+    Token(String),
+    /// `ServicesJwt::InvalidRefresh` (or the `InvalidFormat` it rescues): 400.
+    Invalid,
+    InvalidToken,
+    /// `payload[:context_type].constantize.find(...)` missed.
+    NotFound,
+    Raised(&'static str, &'static str),
+}
+
+/// `ServicesJwt.refresh_for_user(jwt, domain, user, real_user:, symmetric: true)`.
+async fn refresh_for_user(
+    call: &Call,
+    login: &Login,
+    jwt: &str,
+    domain: &str,
+    site_admin: i64,
+    flag_env: &Env<'_>,
+) -> Result<Refreshed, Fallback> {
+    use crate::page::services_jwt::{self as sj, TokenError};
+    let ctx = &call.ctx;
+    let pool = ctx.app.db.default_pool();
+    let secrets = sj::Secrets::load(ctx.app.test_mode, ctx.rcs_host.is_some());
+    let now = ctx.clock.now().timestamp();
+    // `new(jwt, wrapped: false).original_token(ignore_expiration: true)`
+    let payload = match sj::decrypt(&sj::ruby_base64_decode(jwt), &secrets, now, true) {
+        Ok(p) => p,
+        Err(TokenError::InvalidFormat) => return Ok(Refreshed::Invalid),
+        Err(TokenError::Invalid | TokenError::Expired) => return Ok(Refreshed::InvalidToken),
+        Err(TokenError::Raised(c, m)) => return Ok(Refreshed::Raised(c, m)),
+        Err(TokenError::Unported(r)) => return Err(Fallback(r)),
+    };
+    // `refresh_invalid_for_user?`
+    let base = crate::session_sync::global_base(pool).await.map_err(api::raised::db_err)?;
+    let same_id = |v: Option<&Value>, id: i64| v.and_then(Value::as_f64) == Some((base + id) as f64);
+    let invalid_user = !same_id(payload.get("sub"), login.user.id);
+    let invalid_domain = payload.get("domain").and_then(Value::as_str) != Some(domain);
+    let masq = payload.get("masq_sub").filter(|v| present(v));
+    let invalid_real = match (masq, &login.real) {
+        (Some(m), Some(real)) => !same_id(Some(m), real.user.id),
+        (Some(_), None) => true,
+        (None, real) => real.is_some(),
+    };
+    if invalid_user || invalid_domain || invalid_real {
+        return Ok(Refreshed::Invalid);
+    }
+    // `past_refresh_window?(payload[:exp])`
+    let Some(exp) = payload.get("exp").and_then(Value::as_f64) else {
+        return Err(Fallback("jwts refresh exp that isn't a number"));
+    };
+    if exp + 21600.0 <= now as f64 {
+        return Ok(Refreshed::Invalid);
+    }
+    // `payload[:context_type].constantize.find(payload[:context_id])`
+    let context = match payload.get("context_type").filter(|v| present(v)) {
+        None => None,
+        Some(Value::String(t)) if matches!(t.as_str(), "Course" | "Group" | "Account" | "User") => {
+            let id = match payload.get("context_id") {
+                Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<i64>().ok(),
+                Some(Value::Number(n)) => n.as_i64(),
+                _ => None,
+            };
+            let Some(id) = id.filter(|&i| i < canvas_core::id::IDS_PER_SHARD) else {
+                return Err(Fallback("jwts refresh context_id that isn't a local id"));
+            };
+            if !canvas_db::user_content_store::context_exists(pool, t, id).await.map_err(api::raised::db_err)? {
+                return Ok(Refreshed::NotFound);
+            }
+            Some((t.clone(), id))
         }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
+        Some(_) => return Err(Fallback("jwts refresh context_type")),
+    };
+    // `for_user(domain, user, real_user:, workflows: payload[:workflows], context:, symmetric: true)`
+    let me = login.user.id;
+    let mut claims = Map::new();
+    claims.insert("sub".into(), json!(base + me));
+    let uuid = canvas_db::users_rows::user_uuid(pool, me).await.map_err(api::raised::db_err)?;
+    claims.insert("user_uuid".into(), json!(uuid));
+    claims.insert("domain".into(), json!(domain));
+    if let Some(real) = &login.real {
+        claims.insert("masq_sub".into(), json!(base + real.user.id));
+    }
+    if let Some(workflows) = payload.get("workflows").filter(|v| present(v)) {
+        let Value::Array(labels) = workflows else {
+            return Err(Fallback("jwts refresh workflows that aren't an array"));
         };
-        buf[n] = val;
-        n += 1;
-        if n == 4 {
-            out.push((buf[0] << 2) | (buf[1] >> 4));
-            out.push((buf[1] << 4) | (buf[2] >> 2));
-            out.push((buf[2] << 6) | buf[3]);
-            n = 0;
+        let mut state = Map::new();
+        for label in labels {
+            match label.as_str() {
+                Some("rich_content") => {
+                    let (usage_rights, can_upload, can_create_pages) =
+                        rich_content_state(call, site_admin, me, context.as_ref()).await?;
+                    state.insert("usage_rights_required".into(), json!(usage_rights));
+                    state.insert("can_upload_files".into(), json!(can_upload));
+                    state.insert("can_create_pages".into(), json!(can_create_pages));
+                }
+                Some("ui") => {
+                    let high_contrast = match Target::load(flag_env, ContextRef::User(me)).await.map_err(api::raised::db_err)? {
+                        Some(t) => flag_env.feature_enabled(&t, "high_contrast").await.map_err(api::raised::db_err)?,
+                        None => false,
+                    };
+                    state.insert("use_high_contrast".into(), json!(high_contrast));
+                }
+                Some("scone" | "autopilot") => return Err(Fallback("jwts refresh scone or autopilot workflow")),
+                Some(_) => {}
+                None => return Err(Fallback("jwts refresh workflow that isn't a string")),
+            }
+        }
+        claims.insert("workflows".into(), workflows.clone());
+        if !state.is_empty() {
+            claims.insert("workflow_state".into(), Value::Object(state));
         }
     }
-    if n >= 2 {
-        out.push((buf[0] << 2) | (buf[1] >> 4));
+    if let Some((t, id)) = &context {
+        claims.insert("context_type".into(), json!(t));
+        claims.insert("context_id".into(), json!(id.to_string()));
     }
-    if n >= 3 {
-        out.push((buf[1] << 4) | (buf[2] >> 2));
+    // `create_payload`: `payload_data.reverse_merge(iss:, aud:, exp:, nbf:, iat:, jti:)`
+    let mut payload = Map::new();
+    payload.insert("iss".into(), json!("Canvas"));
+    payload.insert("aud".into(), json!(["Instructure"]));
+    payload.insert("exp".into(), json!(now + 3600));
+    payload.insert("nbf".into(), json!(now - 30));
+    payload.insert("iat".into(), json!(now));
+    payload.insert("jti".into(), json!(sj::random_uuid_v4()));
+    payload.extend(claims);
+    // `create_encrypted_jwt` raises `InvalidJwtKey` (401) without both secrets
+    let (Some(signing), Some(encryption)) = (secrets.signing.as_deref(), secrets.encryption.as_deref()) else {
+        return Ok(Refreshed::InvalidToken);
+    };
+    let Ok(encryption) = <&[u8; 32]>::try_from(encryption) else {
+        return Err(Fallback("jwts refresh encryption secret that isn't 32 bytes"));
+    };
+    let environment = crate::dynamic_settings::rails_env(ctx.app.test_mode);
+    Ok(Refreshed::Token(sj::encode_services_jwt(&Value::Object(payload), signing, encryption, Some(&environment))))
+}
+
+/// `Object#present?` for a JSON value.
+fn present(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
     }
-    out
+}
+
+/// The `rich_content` workflow's `usage_rights_required`, `can_upload_files`
+/// and `can_create_pages` for the token's context.
+async fn rich_content_state(
+    call: &Call,
+    site_admin: i64,
+    me: i64,
+    context: Option<&(String, i64)>,
+) -> Result<(bool, bool, bool), Fallback> {
+    use canvas_policy::files_facts::{FileContext, FilesScope, load_files};
+    let Some((t, id)) = context else {
+        return Ok((false, false, false));
+    };
+    let ctx = &call.ctx;
+    let root = ctx.domain_root_account.id;
+    let (usage_rights, can_create_pages) = if t == "User" {
+        // a User has neither `usage_rights_required?` nor a wiki
+        (false, false)
+    } else {
+        let asset = format!("{}_{id}", t.to_ascii_lowercase());
+        let (_, _, u, c) = crate::page::rce::rich_content_context(ctx, root, site_admin, me, Some(&asset)).await?;
+        (u, c)
+    };
+    let pool = ctx.app.db.default_pool();
+    let fc = FileContext::parse(Some(t), Some(*id));
+    let mut scope = FilesScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(site_admin), AccountId(root)],
+        ..FilesScope::default()
+    };
+    match fc {
+        FileContext::Course(c) => scope.courses.push(c),
+        FileContext::Group(g) => scope.groups.push(g),
+        FileContext::Account(a) => scope.accounts.push(a),
+        FileContext::User(u) => scope.users.push(u),
+        _ => {}
+    }
+    let facts = load_files(pool, &scope).await.map_err(api::raised::db_err)?;
+    let flag_env = Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(root),
+        local: ctx.app.test_mode,
+    };
+    let now = ctx.clock.now_naive();
+    let can_upload = PolicyFlags::new(&ctx.app.flags)
+        .settle(&flag_env, |flags| Policy::new(&facts, flags, now).file_context_grants(fc, Some(UserId(me)), "manage_files_add"))
+        .await
+        .map_err(api::raised::db_err)?;
+    Ok((usage_rights, can_upload, can_create_pages))
 }
 
 #[cfg(test)]
