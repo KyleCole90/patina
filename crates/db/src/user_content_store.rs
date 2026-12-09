@@ -101,11 +101,13 @@ pub async fn course_public_to_auth_users(pool: &PgPool, course_id: i64) -> Resul
         })
 }
 
-/// `context_type.classify.constantize.find_by(id:)` for `Course`, `Group` or `User`.
+/// `context_type.classify.constantize.find_by(id:)` for `Course`, `Group`,
+/// `Account` or `User`.
 pub async fn context_exists(pool: &PgPool, class: &str, id: i64) -> Result<bool, sqlx::Error> {
     let sql = match class {
         "Course" => "SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = $1)",
         "Group" => "SELECT EXISTS (SELECT 1 FROM public.groups WHERE id = $1)",
+        "Account" => "SELECT EXISTS (SELECT 1 FROM public.accounts WHERE id = $1)",
         _ => "SELECT EXISTS (SELECT 1 FROM public.users WHERE id = $1)",
     };
     sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(pool).await
