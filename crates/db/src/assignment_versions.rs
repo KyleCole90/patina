@@ -443,36 +443,60 @@ where
     let associations = match context_type {
         "" => None,
         _ if !has_associations => Some(vec![]),
-        _ => {
-            let rows: Vec<(Option<i64>, Option<String>, Option<i64>, Option<String>, Option<NaiveDateTime>, Option<i64>, Option<i64>)> =
-                sqlx::query_as(
-                    "SELECT attachment_id, context_concern, context_id, context_type, created_at, root_account_id, user_id \
-                     FROM attachment_associations WHERE context_type = $1 AND context_id = $2",
-                )
-                .bind(context_type)
-                .bind(assignment_id)
-                .fetch_all(exec)
-                .await?;
-            let int = |v: Option<i64>| v.map_or(Yaml::Nil, Yaml::Int);
-            let text = |v: Option<String>| v.map_or(Yaml::Nil, Yaml::Str);
-            Some(
-                rows.into_iter()
-                    .map(|(a, cc, ci, ct, at, ra, u)| {
-                        vec![
-                            ("attachment_id".to_string(), int(a)),
-                            ("context_concern".to_string(), text(cc)),
-                            ("context_id".to_string(), int(ci)),
-                            ("context_type".to_string(), text(ct)),
-                            ("created_at".to_string(), at.map_or(Yaml::Nil, yaml_time)),
-                            ("root_account_id".to_string(), int(ra)),
-                            ("user_id".to_string(), int(u)),
-                        ]
-                    })
-                    .collect(),
-            )
-        }
+        _ => Some(attachment_association_rows(exec, context_type, assignment_id).await?),
     };
     Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations, same_time: None, zone: None, virtuals: Vec::new() })
+}
+
+/// `capture_associations_for_version(:attachment_associations)`: each of the
+/// model's rows, `slice(*AttachmentAssociation.versioned_fields)`, in the order
+/// Postgres returns them (Rails' association load has no `ORDER BY`).
+pub async fn attachment_association_rows<'e, E>(
+    exec: E,
+    context_type: &str,
+    id: i64,
+) -> Result<Vec<Vec<(String, Yaml)>>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let rows: Vec<(Option<i64>, Option<String>, Option<i64>, Option<String>, Option<NaiveDateTime>, Option<i64>, Option<i64>)> =
+        sqlx::query_as(
+            "SELECT attachment_id, context_concern, context_id, context_type, created_at, root_account_id, user_id \
+             FROM attachment_associations WHERE context_type = $1 AND context_id = $2",
+        )
+        .bind(context_type)
+        .bind(id)
+        .fetch_all(exec)
+        .await?;
+    let int = |v: Option<i64>| v.map_or(Yaml::Nil, Yaml::Int);
+    let text = |v: Option<String>| v.map_or(Yaml::Nil, Yaml::Str);
+    Ok(rows
+        .into_iter()
+        .map(|(a, cc, ci, ct, at, ra, u)| {
+            vec![
+                ("attachment_id".to_string(), int(a)),
+                ("context_concern".to_string(), text(cc)),
+                ("context_id".to_string(), int(ci)),
+                ("context_type".to_string(), text(ct)),
+                ("created_at".to_string(), at.map_or(Yaml::Nil, yaml_time)),
+                ("root_account_id".to_string(), int(ra)),
+                ("user_id".to_string(), int(u)),
+            ]
+        })
+        .collect())
+}
+
+impl RowAttrs {
+    /// A row the caller already holds, its attributes in column order (minus the
+    /// model's `exclude`s), with its `versioned_associations` rows if it has any.
+    pub fn from_parts(
+        table: &'static str,
+        id: i64,
+        attrs: Vec<(String, Yaml)>,
+        associations: Option<Vec<Vec<(String, Yaml)>>>,
+    ) -> Self {
+        RowAttrs { id, table, attrs, raw: None, associations, same_time: None, zone: None, virtuals: Vec::new() }
+    }
 }
 
 /// `simply_versioned keep: 10` for assignment overrides.

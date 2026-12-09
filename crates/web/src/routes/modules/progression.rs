@@ -977,6 +977,50 @@ async fn tag_locks(
     Ok(out)
 }
 
+/// `ContextModuleItem#locked_by_module_item?(user, deep_check_if_needed: true)` for an
+/// item whose facts-only answer was `NeedsEvaluation`: [`item_locked`], deep.
+pub(crate) async fn item_locked_deep(
+    ctx: &crate::ctx::Ctx,
+    lock_facts: &canvas_policy::module_lock::ModuleLockFacts,
+    content_type: &str,
+    content_id: i64,
+    user_id: i64,
+) -> Result<Option<canvas_policy::module_lock::LockedModuleInfo>, Fallback> {
+    item_locked(ctx, lock_facts, content_type, content_id, user_id, true).await
+}
+
+/// `ContextModuleItem#locked_by_module_item?(user, deep_check_if_needed: deep)`: the
+/// item's tags from `lock_facts`, each module's progression created (and with `deep`
+/// evaluated) as Rails does. A tag in an unpublished module is locked (no
+/// `read_as_admin` user gets here). Returns the first tag's module when every tag is
+/// locked.
+pub(crate) async fn item_locked(
+    ctx: &crate::ctx::Ctx,
+    lock_facts: &canvas_policy::module_lock::ModuleLockFacts,
+    content_type: &str,
+    content_id: i64,
+    user_id: i64,
+    deep: bool,
+) -> Result<Option<canvas_policy::module_lock::LockedModuleInfo>, Fallback> {
+    let Some(tags) = lock_facts.item_tags.get(&(content_type.to_string(), content_id)) else {
+        return Ok(None);
+    };
+    let Some(first) = tags.first() else { return Ok(None) };
+    let Some(first_cm) = lock_facts.modules.get(&first.module_id) else { return Ok(None) };
+    // (a module's context is always its course)
+    let items: Vec<ItemTag> = tags
+        .iter()
+        .map(|t| ItemTag { tag_id: t.tag_id, context_module_id: t.module_id, position: t.position })
+        .collect();
+    let locks = gated_tag_locks_including_pending(ctx, first_cm.context_id, user_id, &items, deep).await?;
+    let unpublished =
+        |mid: i64| lock_facts.modules.get(&mid).is_some_and(|m| m.workflow_state != "active" && m.workflow_state != "deleted");
+    let all_locked = items
+        .iter()
+        .all(|t| unpublished(t.context_module_id) || locks.get(&t.tag_id) == Some(&true));
+    Ok(all_locked.then(|| first_cm.info()))
+}
+
 /// The serializer reason [`assignment_gated_locks`] resolves.
 pub(crate) const GATED_LOCK: &str = canvas_serializers::assignment::GATED_MODULE_LOCK;
 

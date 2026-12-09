@@ -517,6 +517,22 @@ impl<'a> Policy<'a> {
         WikiPageLockInfo::Unlocked
     }
 
+    /// The rest of [`Self::wiki_page_lock_info`] once the module check found the page
+    /// unlocked: the `lock_at` lock.
+    pub fn wiki_page_lock_after_modules(&self, wp: &WikiPage, user: Option<UserId>) -> WikiPageLockInfo {
+        let (_, lock_at, paces) = self.wiki_page_effective_dates(wp, user);
+        match lock_at.filter(|t| !paces && *t < self.now()) {
+            Some(l) => WikiPageLockInfo::LockAt {
+                asset_string: match wp.assignment_id {
+                    Some(aid) => format!("assignment_{aid}"),
+                    None => format!("wiki_page_{}", wp.id),
+                },
+                lock_at: l,
+            },
+            None => WikiPageLockInfo::Unlocked,
+        }
+    }
+
     /// `WikiPage#low_level_locked_for?(user, check_policies:)`
     pub fn wiki_page_locked_for(
         &self,
