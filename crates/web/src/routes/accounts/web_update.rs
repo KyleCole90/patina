@@ -2072,7 +2072,6 @@ async fn invalidate_inherited_caches(
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_core::yaml::RubyValue;
-    use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
     let mut keys = Vec::new();
     if storage_quota_changed {
         keys.push(RubyValue::Str("default_storage_quota".into()));
@@ -2090,10 +2089,32 @@ async fn invalidate_inherited_caches(
     if keys.is_empty() {
         return Ok(());
     }
+    enqueue_invalidate_inherited_caches(pool, account_id, keys, now).await
+}
+
+/// A new account: `Account.invalidate_inherited_caches` for every
+/// inheritable setting, which all count as changed on create.
+pub(crate) async fn invalidate_inherited_caches_on_create(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml::RubyValue;
+    let keys = INHERITABLE_SETTINGS.iter().map(|k| RubyValue::Symbol((*k).into())).collect();
+    enqueue_invalidate_inherited_caches(pool, account_id, keys, now).await
+}
+
+async fn enqueue_invalidate_inherited_caches(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    keys: Vec<canvas_core::yaml::RubyValue>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
     let global_id = crate::routes::speedgrader::common::global_id(pool, account_id).await?;
     // queued from an Account instance onto the class: an outside sender
     let mut pm = PerformableMethod::on_class("Account", "invalidate_inherited_caches").sender(rjob::Sender::Other);
-    pm.args = vec![RubyValue::ActiveRecord { class: "Account".into(), id: account_id }, RubyValue::Array(keys)];
+    pm.args = vec![canvas_core::yaml::RubyValue::ActiveRecord { class: "Account".into(), id: account_id }, canvas_core::yaml::RubyValue::Array(keys)];
     let opts = RubyOptions {
         singleton: Some(format!("Account.invalidate_inherited_caches_{global_id}")),
         shard_id: rjob::shard_id_from_default(canvas_db::default_shard_id(pool).await?),

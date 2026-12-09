@@ -2255,8 +2255,9 @@ pub async fn create_mcc_account(
     sqlx::query_scalar(
         "INSERT INTO public.accounts
            (name, workflow_state, parent_account_id, root_account_id, external_status,
-            uuid, lti_guid, created_at, updated_at)
-         VALUES ('Manually-Created Courses', 'active', $1, $1, 'active', $2, $3, $4, $4)
+            uuid, lti_guid, stuck_sis_fields, created_at, updated_at)
+         VALUES ('Manually-Created Courses', 'active', $1, $1, 'active', $2, $3,
+                 'name,parent_account_id', $4, $4)
          RETURNING id",
     )
     .bind(root_account_id)

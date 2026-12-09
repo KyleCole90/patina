@@ -28,6 +28,7 @@ mod roles;
 pub(crate) mod settings_data;
 mod settings_page;
 mod web_update;
+pub(crate) use web_update::invalidate_inherited_caches_on_create;
 
 use axum::Router;
 use axum::extract::Request;

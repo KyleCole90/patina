@@ -2836,6 +2836,8 @@ pub(crate) async fn find_or_create_mcc_account(
     let lti_guid = format!("{uuid}:canvas-lms");
     // write-safety: find-or-create MCC account; Rails' rerun finds it
     let mcc_id = db::create_mcc_account(pool, root_id, &uuid, &lti_guid, now).await?;
+    // write-safety: find-or-create MCC account; Rails' rerun finds it
+    crate::routes::accounts::invalidate_inherited_caches_on_create(pool, mcc_id, now).await.map_err(Fallback::after_write)?;
     let mut settings = decode_prefs_hash(root_settings_raw)?;
     pref_hash_set(
         &mut settings,
