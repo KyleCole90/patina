@@ -167,6 +167,10 @@ pub(crate) struct GqlRequest {
     pub doc_hash: String,
     pub variables: Map<String, Value>,
     pub user_id: i64,
+    /// The request's own document when the executor runs it as a
+    /// projection of `raw_query` (a known document); `None` when the
+    /// request is the known document.
+    pub incoming_query: Option<String>,
 }
 
 pub(crate) async fn flag_env(call: &Call) -> Result<Env<'_>, Fallback> {
@@ -256,6 +260,7 @@ async fn execute_action(
         doc_hash: hash,
         variables,
         user_id,
+        incoming_query: None,
     };
 
     // 3. Per-operation dispatch (checks BOTH operationName and normalized
@@ -297,6 +302,7 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         doc_hash: plan.known_hash.clone(),
         variables: gql.variables,
         user_id: gql.user_id,
+        incoming_query: Some(gql.raw_query),
     };
     let res = dispatch(&known).await?;
     if res.status() != axum::http::StatusCode::OK {

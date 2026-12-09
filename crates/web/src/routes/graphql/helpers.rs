@@ -232,6 +232,50 @@ pub fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &str) ->
     }
 }
 
+/// Whether the request's own document selects a field named `name`
+/// anywhere (fragments too): always for a known document; for a
+/// projection ([`super::GqlRequest::incoming_query`]), only if it names
+/// it. A field under `@skip`/`@include` goes to Rails.
+pub fn selects_field(req: &super::GqlRequest, name: &str) -> Result<bool, crate::api::Fallback> {
+    use async_graphql_parser::Positioned;
+    use async_graphql_parser::types::{DocumentOperations, Selection, SelectionSet};
+    fn walk(set: &Positioned<SelectionSet>, name: &str, found: &mut bool, directive: &mut bool) {
+        for item in &set.node.items {
+            match &item.node {
+                Selection::Field(f) => {
+                    if f.node.name.node.as_str() == name {
+                        *found = true;
+                        *directive |= !f.node.directives.is_empty();
+                    }
+                    walk(&f.node.selection_set, name, found, directive);
+                }
+                Selection::InlineFragment(fr) => walk(&fr.node.selection_set, name, found, directive),
+                Selection::FragmentSpread(_) => {}
+            }
+        }
+    }
+    let Some(incoming) = req.incoming_query.as_deref() else {
+        return Ok(true);
+    };
+    let doc = async_graphql_parser::parse_query(incoming).map_err(|_| crate::api::Fallback("graphql: projection parse"))?;
+    let (mut found, mut directive) = (false, false);
+    match &doc.operations {
+        DocumentOperations::Single(op) => walk(&op.node.selection_set, name, &mut found, &mut directive),
+        DocumentOperations::Multiple(ops) => {
+            for op in ops.values() {
+                walk(&op.node.selection_set, name, &mut found, &mut directive);
+            }
+        }
+    }
+    for fr in doc.fragments.values() {
+        walk(&fr.node.selection_set, name, &mut found, &mut directive);
+    }
+    if directive {
+        return Err(crate::api::Fallback("graphql: projected field under a directive"));
+    }
+    Ok(found)
+}
+
 /// graphql-ruby's `Invalid input` error on root field `field`, which is null.
 pub fn field_invalid_input(doc: &str, field: &str, relay_id: &str) -> Option<Value> {
     let (line, column) = root_field_pos(doc, field)?;
