@@ -161,6 +161,80 @@ pub async fn course_student_enrollments(
     .await
 }
 
+/// One row of `Course#section_visibilities_for(user)` (`include_concluded`):
+/// the viewer's enrollments that aren't deleted, rejected or inactive,
+/// temporary ones only while active.
+#[derive(Clone, Debug, FromRow)]
+pub struct SectionVisibilityRow {
+    pub course_section_id: i64,
+    pub limit_privileges_to_course_section: bool,
+    #[sqlx(rename = "type")]
+    pub enrollment_type: String,
+    pub associated_user_id: Option<i64>,
+}
+
+pub async fn section_visibilities(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<SectionVisibilityRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.course_section_id, COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section,
+                e.type, e.associated_user_id
+           FROM public.enrollments e LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+          WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+            AND (e.temporary_enrollment_source_user_id IS NULL OR es.state = 'active')
+          ORDER BY e.id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.all_student_enrollments`: user, section and type.
+pub async fn course_all_student_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, course_section_id, type FROM public.enrollments
+          WHERE course_id = $1 AND workflow_state <> 'deleted'
+            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+          ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `GraphQLNodeLoader`'s shared courses: every course both users have an
+/// enrollment in (any state).
+pub async fn shared_enrollment_course_ids(pool: &PgPool, user_id: i64, viewer_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.course_id FROM public.enrollments e
+           JOIN public.enrollments e2 ON e2.course_id = e.course_id
+          WHERE e.user_id = $1 AND e2.user_id = $2
+          ORDER BY e.course_id",
+    )
+    .bind(user_id)
+    .bind(viewer_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A user's enrollments in `course.enrollments` (not deleted): section and type.
+pub async fn user_course_enrollment_sections(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT course_section_id, type FROM public.enrollments
+          WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn user_has_section_limit_in_course(
     pool: &PgPool,
     course_id: i64,
@@ -1216,6 +1290,35 @@ pub async fn course_active_students_ordered(
              AND e.workflow_state = 'active'
          )
          ORDER BY LOWER(COALESCE(u.sortable_name, u.name, '')) ASC, u.id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A user's enrollment in `all_current_enrollments` (not rejected, completed
+/// or deleted), in [`course_current_users_ordered`]'s user order.
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseUserEnrollmentRow {
+    pub id: i64,
+    pub name: Option<String>,
+    #[sqlx(rename = "type")]
+    pub enrollment_type: String,
+    pub course_section_id: i64,
+    pub workflow_state: String,
+}
+
+pub async fn course_current_user_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<CourseUserEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name, e.type, e.course_section_id, e.workflow_state
+         FROM enrollments e
+         JOIN users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted')
+         ORDER BY LOWER(COALESCE(u.sortable_name, u.name, '')) ASC, u.id ASC, e.id ASC",
     )
     .bind(course_id)
     .fetch_all(pool)

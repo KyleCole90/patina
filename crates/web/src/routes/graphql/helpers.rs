@@ -629,6 +629,15 @@ pub fn iso8601(dt: NaiveDateTime) -> String {
         .unwrap_or_else(|_| dt.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+/// Runs `f` with `Canvas::LockExplanation` dates in the request's
+/// `Time.zone` (UTC outside a request).
+pub fn in_request_zone<R>(f: impl FnOnce() -> R) -> R {
+    match TIME_ZONE.try_with(crate::time_parse::to_local) {
+        Ok(to_local) => canvas_serializers::locked_for::in_zone(to_local, f),
+        Err(_) => f(),
+    }
+}
+
 pub fn opt_iso8601(dt: Option<NaiveDateTime>) -> Value {
     match dt {
         Some(t) => Value::String(iso8601(t)),
@@ -798,4 +807,195 @@ mod tests {
         assert!(p0.has_next_page);
         assert_eq!(p0.end_cursor, None);
     }
+}
+
+/// `Course::ADMIN_TYPES`.
+const ADMIN_ENROLLMENT_TYPES: &[&str] = &["TeacherEnrollment", "TaEnrollment", "DesignerEnrollment"];
+
+/// `Course#enrollment_visibility_level_for(user)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibilityLevel {
+    Full,
+    Limited,
+    Sections,
+    SectionsLimited,
+    Restricted,
+}
+
+/// What `Course#apply_enrollment_visibility(scope, user)` keeps of a course's
+/// enrollments, from the viewer's `section_visibilities_for`.
+#[derive(Clone, Debug)]
+pub struct EnrollmentVisibility {
+    pub level: VisibilityLevel,
+    viewer: i64,
+    sections: Vec<i64>,
+    associated: Vec<i64>,
+    student_view: bool,
+}
+
+impl EnrollmentVisibility {
+    /// `has_read_roster` is `grants_right?(user, :read_roster)`; `has_admin`
+    /// is `grants_any_right?(user, :read_as_admin, :view_all_grades,
+    /// :manage_grades, :manage_students, :allow_course_admin_actions)`.
+    pub async fn load(
+        pool: &canvas_db::PgPool,
+        course_id: i64,
+        viewer: i64,
+        has_read_roster: bool,
+        has_admin: bool,
+    ) -> Result<Self, crate::api::Fallback> {
+        let vis = canvas_db::graphql_rows::section_visibilities(pool, course_id, viewer)
+            .await
+            .map_err(super::raised::db_err)?;
+        let limited = !vis.is_empty() && vis.iter().all(|v| v.limit_privileges_to_course_section);
+        let level = match (has_read_roster || has_admin, limited, has_admin) {
+            (false, _, _) => VisibilityLevel::Restricted,
+            (true, true, true) => VisibilityLevel::Sections,
+            (true, true, false) => VisibilityLevel::SectionsLimited,
+            (true, false, true) => VisibilityLevel::Full,
+            (true, false, false) => VisibilityLevel::Limited,
+        };
+        let student_view = level == VisibilityLevel::Full
+            || vis.iter().any(|v| {
+                ADMIN_ENROLLMENT_TYPES.contains(&v.enrollment_type.as_str()) || v.enrollment_type == "StudentViewEnrollment"
+            });
+        Ok(Self {
+            level,
+            viewer,
+            sections: vis.iter().map(|v| v.course_section_id).collect(),
+            associated: vis.iter().filter_map(|v| v.associated_user_id).collect(),
+            student_view,
+        })
+    }
+
+    /// `Loaders::CourseVisibleStudentUserIdsLoader`:
+    /// `apply_enrollment_visibility(course.all_student_enrollments, user)`'s
+    /// user ids (one per enrollment, as `pluck` returns them).
+    pub async fn visible_student_user_ids(&self, pool: &canvas_db::PgPool, course_id: i64) -> Result<Vec<i64>, crate::api::Fallback> {
+        Ok(canvas_db::graphql_rows::course_all_student_enrollments(pool, course_id)
+            .await
+            .map_err(super::raised::db_err)?
+            .into_iter()
+            .filter(|(user, section, ty)| self.admits(*section, ty, true, *user))
+            .map(|(user, _, _)| user)
+            .collect())
+    }
+
+    /// The sections `apply_enrollment_visibility` limits student
+    /// enrollments to (`None`: every section).
+    pub fn student_sections(&self) -> Option<&[i64]> {
+        match self.level {
+            VisibilityLevel::Sections | VisibilityLevel::SectionsLimited => Some(&self.sections),
+            _ => None,
+        }
+    }
+
+    /// Whether the scope keeps a `StudentViewEnrollment`.
+    pub fn sees_student_view(&self) -> bool {
+        self.student_view
+    }
+
+    /// Whether `users_visible_to(user, include_inactive: true)`
+    /// (`apply_enrollment_visibilities_internal` over `all_current_users`,
+    /// or `current_users` below `:full`/`:sections`) keeps an enrollment of
+    /// `all_current_enrollments`.
+    pub fn user_scope_admits(&self, section_id: i64, enrollment_type: &str, workflow_state: &str, user_id: i64) -> bool {
+        if workflow_state == "inactive" && !matches!(self.level, VisibilityLevel::Full | VisibilityLevel::Sections) {
+            return false;
+        }
+        self.internal_admits(section_id, enrollment_type, user_id)
+    }
+
+    /// `apply_enrollment_visibilities_internal`'s level clause (also
+    /// `enrollments_visible_to`'s).
+    pub fn internal_admits(&self, section_id: i64, enrollment_type: &str, user_id: i64) -> bool {
+        const LIMITED: &[&str] = &["StudentEnrollment", "TeacherEnrollment", "TaEnrollment", "StudentViewEnrollment"];
+        match self.level {
+            VisibilityLevel::Full => true,
+            VisibilityLevel::Sections => self.sections.contains(&section_id),
+            VisibilityLevel::Restricted => user_id == self.viewer || self.associated.contains(&user_id),
+            VisibilityLevel::Limited => LIMITED.contains(&enrollment_type),
+            VisibilityLevel::SectionsLimited => self.sections.contains(&section_id) && LIMITED.contains(&enrollment_type),
+        }
+    }
+
+    /// Whether `apply_enrollment_visibility` (no `include:`) keeps an
+    /// enrollment.
+    pub fn admits(&self, section_id: i64, enrollment_type: &str, limit_privileges: bool, user_id: i64) -> bool {
+        if enrollment_type == "StudentViewEnrollment" && !self.student_view {
+            return false;
+        }
+        match self.level {
+            VisibilityLevel::Full | VisibilityLevel::Limited => true,
+            VisibilityLevel::Sections | VisibilityLevel::SectionsLimited => {
+                self.sections.contains(&section_id)
+                    || (!limit_privileges && ADMIN_ENROLLMENT_TYPES.contains(&enrollment_type))
+            }
+            VisibilityLevel::Restricted => user_id == self.viewer || self.associated.contains(&user_id),
+        }
+    }
+}
+
+/// `GraphQLNodeLoader.load("User", id)` for a row that exists: whether the
+/// viewer gets the node (`read_full_profile`, `read`, themselves, or a shared
+/// course where they can `read_roster` and `enrollments_visible_to`
+/// (concluded included) has the user).
+pub async fn user_node_visible(req: &super::GqlRequest, user_id: i64) -> Result<bool, crate::api::Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::{CourseId, UserId};
+    if user_id == req.user_id {
+        return Ok(true);
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = UserId(req.user_id);
+    let shared = canvas_db::graphql_rows::shared_enrollment_course_ids(pool, user_id, req.user_id)
+        .await
+        .map_err(super::raised::db_err)?;
+    let scope = GroupScope {
+        users: vec![me, UserId(user_id)],
+        courses: shared.iter().copied().map(CourseId).collect(),
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await.map_err(super::raised::db_err)?;
+    let env = super::flag_env(&req.call).await?;
+    let mut flags = crate::policy_flags::PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let (readable, rights) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let readable = facts
+                .users
+                .get(&UserId(user_id))
+                .is_some_and(|u| p.grants(u, Some(me), "read_full_profile") || p.grants(u, Some(me), "read"));
+            let rights: Vec<(i64, bool, bool)> = shared
+                .iter()
+                .filter_map(|cid| {
+                    let c = facts.courses.get(&CourseId(*cid))?;
+                    let admin = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+                        .iter()
+                        .any(|r| p.grants(c, Some(me), r));
+                    Some((*cid, p.grants(c, Some(me), "read_roster"), admin))
+                })
+                .collect();
+            (readable, rights)
+        })
+        .await
+        .map_err(super::raised::db_err)?;
+    if readable {
+        return Ok(true);
+    }
+    for (course_id, read_roster, admin) in rights {
+        if !read_roster {
+            continue;
+        }
+        let vis = EnrollmentVisibility::load(pool, course_id, req.user_id, read_roster, admin).await?;
+        let enrollments = canvas_db::graphql_rows::user_course_enrollment_sections(pool, course_id, user_id)
+            .await
+            .map_err(super::raised::db_err)?;
+        if enrollments.iter().any(|(section, ty)| vis.internal_admits(*section, ty, user_id)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
