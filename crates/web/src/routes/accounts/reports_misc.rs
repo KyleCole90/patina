@@ -369,6 +369,12 @@ async fn reports_create_inner(
     let params_hash = match call.params.value("parameters") {
         Some(Param::Hash(map)) => Some(map),
         Some(Param::Null) | None => None,
+        Some(Param::Str(_)) => {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'to_unsafe_h' for an instance of String".into()));
+        }
+        Some(Param::List(_)) => {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'to_unsafe_h' for an instance of Array".into()));
+        }
         Some(_) => return Err(Fallback("non-hash account_report parameters")),
     };
 
@@ -864,7 +870,7 @@ async fn shared_brand_config_create_inner(
     }
     let sbc = match call.params.require("shared_brand_config") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash shared_brand_config param")),
+        Ok(p) => return Err(super::no_permit(p, "non-hash shared_brand_config param")),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -954,7 +960,7 @@ async fn shared_brand_config_update_inner(
 
     let sbc = match call.params.require("shared_brand_config") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash shared_brand_config param")),
+        Ok(p) => return Err(super::no_permit(p, "non-hash shared_brand_config param")),
         Err(e) => return Ok(call.error(e)),
     };
     let name = match sbc.get("name") {

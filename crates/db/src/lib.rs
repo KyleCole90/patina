@@ -34,6 +34,7 @@ pub mod groups_web_rows;
 pub mod undelete_rows;
 pub mod calendar_feed_rows;
 pub mod chrome_counts;
+pub mod course_reports_rows;
 pub mod courses_rows;
 pub mod locks_rows;
 pub mod password_reset_rows;

@@ -14,9 +14,11 @@ pub(crate) mod admins;
 mod alerts;
 mod apps_page;
 mod brand_configs;
+mod course_reports;
 mod courses_api;
 mod csp;
 mod learn_platform;
+mod misc_api;
 mod notifications;
 pub(crate) use notifications::notifications_for_user_and_account;
 pub(crate) mod pages;
@@ -294,6 +296,25 @@ pub fn routes() -> Router<AppState> {
             ported(get(learn_platform::products_categories)),
         )
         .route("/api/v1/accounts/{account_id}/learn_platform/filters", ported(get(learn_platform::filters)))
+        .route("/api/v1/accounts/{account_id}/learn_platform/products", ported(get(learn_platform::index)))
+        .route("/api/v1/accounts/{account_id}/learn_platform/products/{id}", ported(get(learn_platform::other)))
+        .route(
+            "/api/v1/accounts/{account_id}/learn_platform/organizations/{organization_salesforce_id}/products",
+            ported(get(learn_platform::other)),
+        )
+        .route("/api/v1/accounts/{account_id}/learn_platform/custom_filters", ported(get(learn_platform::other)))
+        // ---- brand_configs_api, app_center ----
+        .route("/api/v1/brand_variables", ported(get(misc_api::brand_variables)))
+        .route("/api/v1/accounts/{account_id}/brand_variables", ported(get(misc_api::account_brand_variables)))
+        .route("/api/v1/courses/{course_id}/brand_variables", ported(get(misc_api::course_brand_variables)))
+        .route("/api/v1/accounts/{account_id}/app_center/apps", ported(get(misc_api::account_app_center)))
+        .route("/api/v1/courses/{course_id}/app_center/apps", ported(get(misc_api::course_app_center)))
+        // ---- course_reports ----
+        .route(
+            "/api/v1/courses/{course_id}/reports/{report_type}",
+            ported(get(course_reports::last).post(course_reports::create)),
+        )
+        .route("/api/v1/courses/{course_id}/reports/{report_type}/{id}", ported(get(course_reports::show)))
         .route("/accounts/{account_id}/apps", ported(get(apps_page::index)))
         .route("/accounts/{account_id}/apps/{*path}", ported(get(apps_page::index_path)))
         .route(
@@ -995,4 +1016,14 @@ pub(crate) async fn page_account(
         return Ok(Ok(a));
     }
     crate::page::error_pages::not_found_page(req, headers, None).await.map(Err)
+}
+
+/// `params.require(:x).permit(...)` when `x` is not a hash: `require` hands
+/// back a String or Array as is, which has no `permit`.
+fn no_permit(p: &Param, other: &'static str) -> Fallback {
+    match p {
+        Param::Str(_) => Fallback::raised("NoMethodError", "undefined method 'permit' for an instance of String".into()),
+        Param::List(_) => Fallback::raised("NoMethodError", "undefined method 'permit' for an instance of Array".into()),
+        _ => Fallback(other),
+    }
 }

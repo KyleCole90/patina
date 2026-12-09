@@ -29,8 +29,9 @@ pub async fn account_create(
 ) -> Response {
     let al = accept_language(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        create_inner(call, AlertCtx::Account(account_id), al).await.map(|res| cache_buster_after_action(xhr, res))
+        create_inner(call, AlertCtx::Account(account_id), al, html).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -42,8 +43,9 @@ pub async fn account_update(
 ) -> Response {
     let al = accept_language(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        update_inner(call, AlertCtx::Account(account_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
+        update_inner(call, AlertCtx::Account(account_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -55,8 +57,9 @@ pub async fn account_destroy(
 ) -> Response {
     let al = accept_language(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        destroy_inner(call, AlertCtx::Account(account_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
+        destroy_inner(call, AlertCtx::Account(account_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -68,8 +71,9 @@ pub async fn course_create(
 ) -> Response {
     let al = accept_language(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        create_inner(call, AlertCtx::Course(course_id), al).await.map(|res| cache_buster_after_action(xhr, res))
+        create_inner(call, AlertCtx::Course(course_id), al, html).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -81,8 +85,9 @@ pub async fn course_update(
 ) -> Response {
     let al = accept_language(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        update_inner(call, AlertCtx::Course(course_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
+        update_inner(call, AlertCtx::Course(course_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -94,8 +99,9 @@ pub async fn course_destroy(
 ) -> Response {
     let al = accept_language(&req);
     let xhr = crate::routes::inbox::is_xhr(&req);
+    let html = !crate::routes::inbox::wants_json(&req);
     api::serve_json(app, req, move |call| async move {
-        destroy_inner(call, AlertCtx::Course(course_id), id, al).await.map(|res| cache_buster_after_action(xhr, res))
+        destroy_inner(call, AlertCtx::Course(course_id), id, al, html).await.map(|res| cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -113,9 +119,11 @@ struct ResolvedCtx {
     location_prefix: String,
 }
 
+/// `html`: a refusal renders Rails' 401 page in the context.
 async fn resolve_and_authorize(
     call: &Call,
     ctx_kind: AlertCtx,
+    html: bool,
 ) -> Result<Result<ResolvedCtx, Response>, Fallback> {
     if let Some(r) = require_user(call)? {
         return Ok(Err(r));
@@ -146,6 +154,9 @@ async fn resolve_and_authorize(
                 })
                 .await?
             {
+                if html {
+                    return Err(Fallback::unauthorized_at(ErrorAt::new("Account", acct.id, None)));
+                }
                 return Ok(Err(unauthorized(call)));
             }
             Ok(Ok(ResolvedCtx {
@@ -182,6 +193,9 @@ async fn resolve_and_authorize(
                 })
                 .await?
             {
+                if html {
+                    return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
+                }
                 return Ok(Err(unauthorized(call)));
             }
             Ok(Ok(ResolvedCtx {
@@ -215,17 +229,26 @@ struct ParsedAlertInput {
     errors: Map<String, Value>,
 }
 
+/// `params[:alert][:recipients]` in `convert_recipients`.
+fn alert_hash(call: &Call) -> Result<&indexmap::IndexMap<String, Param>, Fallback> {
+    match call.params.value("alert") {
+        Some(Param::Hash(m)) => Ok(m),
+        None | Some(Param::Null) => Err(Fallback::nil_method("[]")),
+        // `String#[]` / `Array#[]` with a Symbol
+        Some(Param::Str(_) | Param::List(_)) => {
+            Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into()))
+        }
+        Some(_) => Err(Fallback("non-hash alert param")),
+    }
+}
+
 fn parse_alert_params(
     call: &Call,
     roles: &[rdb::RoleRow],
     require_criteria: bool,
 ) -> Result<ParsedAlertInput, Fallback> {
     // `convert_recipients`: `params[:alert][:recipients]`
-    let alert_map = match call.params.value("alert") {
-        Some(Param::Hash(m)) => m,
-        None | Some(Param::Null) => return Err(Fallback::nil_method("[]")),
-        Some(_) => return Err(Fallback("non-hash alert param")),
-    };
+    let alert_map = alert_hash(call)?;
     let mut errors = Map::new();
 
     // Recipients (`convert_recipients`)
@@ -389,9 +412,9 @@ pub(crate) fn alert_as_json(
     }))
 }
 
-async fn create_inner(call: Call, ctx_kind: AlertCtx, al: Option<String>) -> Outcome {
+async fn create_inner(call: Call, ctx_kind: AlertCtx, al: Option<String>, html: bool) -> Outcome {
     english(&call, al.as_deref()).await?;
-    let ctx = match resolve_and_authorize(&call, ctx_kind).await? {
+    let ctx = match resolve_and_authorize(&call, ctx_kind, html).await? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
@@ -431,16 +454,15 @@ async fn update_inner(
     ctx_kind: AlertCtx,
     id_raw: String,
     al: Option<String>,
+    html: bool,
 ) -> Outcome {
     english(&call, al.as_deref()).await?;
-    let ctx = match resolve_and_authorize(&call, ctx_kind).await? {
+    let ctx = match resolve_and_authorize(&call, ctx_kind, html).await? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
     // `convert_recipients` runs before the `find`
-    if matches!(call.params.value("alert"), None | Some(Param::Null)) {
-        return Err(Fallback::nil_method("[]"));
-    }
+    alert_hash(&call)?;
     let Some(aid) = GlobalId::parse(strip_json(&id_raw)).filter(|g| g.shard() == 0).map(|g| g.0) else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -488,9 +510,10 @@ async fn destroy_inner(
     ctx_kind: AlertCtx,
     id_raw: String,
     al: Option<String>,
+    html: bool,
 ) -> Outcome {
     english(&call, al.as_deref()).await?;
-    let ctx = match resolve_and_authorize(&call, ctx_kind).await? {
+    let ctx = match resolve_and_authorize(&call, ctx_kind, html).await? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
