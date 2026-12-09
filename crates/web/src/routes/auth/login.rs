@@ -1337,6 +1337,11 @@ async fn logout_destroy_action(
             return Err(Fallback("CSRF token on logout"));
         }
     }
+    // `PseudonymSession#destroy_cookie` also destroys the remember-me
+    // SessionPersistenceToken and deletes its cookie
+    if super::session_cookie::has_remember_me_cookie(&parts.headers) {
+        return Err(Fallback("logout with a remember-me cookie"));
+    }
     let cookie_key = &ctx.app.cookie_key;
     let pool = ctx.app.db.default_pool();
     let now_dt = ctx.clock.now();

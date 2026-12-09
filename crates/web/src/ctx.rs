@@ -360,6 +360,15 @@ impl Ctx {
             &request,
         )
         .await;
+        // authlogic's `persist_by_cookie`: with no session login, a
+        // remember-me `pseudonym_credentials` cookie logs in and rotates its
+        // SessionPersistenceToken, which stays with Rails
+        let login = match login {
+            Ok(None) if cookie(&parts.headers, "pseudonym_credentials").is_some_and(|v| !v.is_empty()) => {
+                Err(CtxError::Unsupported("remember-me cookie login"))
+            }
+            other => other,
+        };
         let login = match login {
             Err(CtxError::ScopeRefused { user_id }) => {
                 // `rescue_action_in_public`: a 401 with its `ErrorReport`
