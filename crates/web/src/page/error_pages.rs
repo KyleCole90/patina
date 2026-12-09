@@ -929,6 +929,7 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         };
     }
     let headers = parts.headers.clone();
+    let json_path = parts.uri.path().ends_with(".json");
     if !not_found && xhr_json(&headers) {
         // `format.json { render_json_unauthorized }`
         if let Some(user) = crate::after_write::who_user() {
@@ -939,8 +940,14 @@ pub(crate) async fn rescue(app: &AppState, parts: Parts, body: Body, why: &'stat
         let mut res = if not_found {
             render_not_found_at(&req, &headers, at).await?
         } else {
-            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
-            if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+            // a browser-like `Accept` outside an XHR is ignored: HTML
+            let html = match crate::api::format::negotiated_accept(&headers) {
+                None => !headers.contains_key("x-requested-with") && !json_path,
+                Some(accept) => {
+                    !headers.contains_key("x-requested-with") && (accept.contains("text/html") || accept.starts_with("*/*"))
+                }
+            };
+            if !html {
                 return Err(Fallback("unauthorized page format"));
             }
             render_unauthorized(req, &headers, at).await?
