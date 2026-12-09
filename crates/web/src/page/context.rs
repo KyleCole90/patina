@@ -1864,7 +1864,7 @@ fn bedrock_client_present() -> Result<bool, Fallback> {
 }
 
 /// `set_badge_counts_for`, for a user: Rails creates the row on a first visit
-/// and refreshes stale non-zero rows after the 30-minute TTL. `@set_badge_counts`
+/// and refreshes it after the 30-minute TTL. `@set_badge_counts`
 /// is set only for an HTML request. Reads only: the row is written by
 /// [`BadgeWrite::apply`] once the layout renders, as Rails does.
 async fn badge_for(
@@ -1881,7 +1881,7 @@ async fn badge_for(
     let now = req.ctx.clock.now_naive();
     let write = |count, insert| BadgeWrite { course: id, user: me, count, root_account: shell.root.id, now, insert };
     Ok(match db::badge_count(pool, id, me).await? {
-        Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => (Some(b.unread_count), None),
+        Some(b) if (now - b.updated_at).num_seconds() < 1800 => (Some(b.unread_count), None),
         Some(b) => {
             let count = if is_student { db::unread_submission_count(pool, id, me).await? } else { 0 };
             (Some(count), (count != b.unread_count).then(|| write(count, false)))
