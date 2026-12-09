@@ -70,14 +70,39 @@ async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> O
         return e.render(ApiError::NotFound);
     }
     let tool = db::find_external_tool(e.pool, id).await?.ok_or(Fallback("deployment destroy race"))?;
-    let (Some(ctx_type), Some(ctx_id)) = (tool.context_type.as_deref(), tool.context_id) else {
-        return Err(Fallback("deployment destroy without a context"));
+    let plan = plan_tool_destroy(e, &tool).await?;
+    let now = e.call.ctx.clock.now_naive();
+    let mut tx = e.pool.begin().await?;
+    write_tool_destroy(&mut tx, &plan, now).await?;
+    tx.commit().await?;
+    touch_after_tool_destroy(e, &plan, now).await?;
+    let d = grows::registration_deployment(e.pool, reg.id, templates, id, acc.id)
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let mut tpl = Templates::new(e);
+    let body = controls_json::deployment_json(e, &mut tpl, &d, None).await.map_err(Fallback::after_write)?;
+    Ok(e.call.json(body))
+}
+
+/// `ContextExternalTool#destroy`, checked before any write: `save!`'s
+/// `infer_defaults` and validations must change and reject nothing.
+pub(super) struct ToolDestroy {
+    id: i64,
+    ctx_type: String,
+    ctx_id: i64,
+    placements: Vec<String>,
+    /// The recomputed identity hash input, when the state changes.
+    raw_hash: Option<String>,
+}
+
+pub(super) async fn plan_tool_destroy(e: &Env<'_>, tool: &db::ExternalToolRow) -> Result<ToolDestroy, Fallback> {
+    let (Some(ctx_type), Some(ctx_id)) = (tool.context_type.clone(), tool.context_id) else {
+        return Err(Fallback("tool destroy without a context"));
     };
-    // `save!`'s `before_save :infer_defaults` and validations must change
-    // and reject nothing
     let blank = |s: &Option<String>| s.as_deref().is_some_and(|s| s.trim().is_empty());
     if blank(&tool.url) || blank(&tool.domain) || tool.is_rce_favorite {
-        return Err(Fallback("deployment destroy that infer_defaults changes"));
+        return Err(Fallback("tool destroy that infer_defaults changes"));
     }
     let settings = parse_settings(tool.settings.as_deref())?;
     let placements = kept_placements(&settings, tool.url.as_deref())?;
@@ -90,19 +115,15 @@ async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> O
         &settings,
     );
     if !invalid.is_empty() {
-        return Err(Fallback("deployment destroy of an invalid tool"));
+        return Err(Fallback("tool destroy of an invalid tool"));
     }
-    super::context_controls::nav_cache_ok(e, &[id]).await?;
-    let now = e.call.ctx.clock.now_naive();
-    let mut tx = e.pool.begin().await?;
-    rows::delete_deployment_controls(&mut *tx, id).await?;
-    db::sync_tool_placements(&mut *tx, id, &placements).await?;
+    super::context_controls::nav_cache_ok(e, &[tool.id]).await?;
     // `add_identity_hash`: only when an identity field (the state) changed
-    if tool.workflow_state != "deleted" {
-        let raw_hash = calculate_identity_hash(
+    let raw_hash = (tool.workflow_state != "deleted").then(|| {
+        calculate_identity_hash(
             &tool.name,
             ctx_id,
-            ctx_type,
+            &ctx_type,
             tool.domain.as_deref(),
             tool.url.as_deref(),
             &tool.consumer_key,
@@ -110,18 +131,24 @@ async fn destroy_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> O
             tool.description.as_deref(),
             "deleted",
             &settings,
-        );
-        let hash = if db::identity_hash_exists(&mut *tx, &raw_hash).await? { "duplicate".to_string() } else { raw_hash };
-        rows::mark_tool_deleted(&mut *tx, id, &hash, now).await?;
+        )
+    });
+    Ok(ToolDestroy { id: tool.id, ctx_type, ctx_id, placements, raw_hash })
+}
+
+/// The writes inside the destroy's transaction: every control `deleted`
+/// (`update_all`, no `updated_at`), the placement sync and the `save!`.
+pub(super) async fn write_tool_destroy(tx: &mut canvas_db::PgConnection, d: &ToolDestroy, now: chrono::NaiveDateTime) -> Result<(), canvas_db::Error> {
+    rows::delete_deployment_controls(&mut *tx, d.id).await?;
+    db::sync_tool_placements(&mut *tx, d.id, &d.placements).await?;
+    if let Some(raw) = &d.raw_hash {
+        let hash = if db::identity_hash_exists(&mut *tx, raw).await? { "duplicate".to_string() } else { raw.clone() };
+        rows::mark_tool_deleted(&mut *tx, d.id, &hash, now).await?;
     }
-    tx.commit().await?;
-    // `after_save :touch_context`, run after the commit
-    db::touch_context(e.pool, ctx_type, ctx_id, now).await.map_err(|_| Fallback::AFTER_WRITE)?;
-    let d = grows::registration_deployment(e.pool, reg.id, templates, id, acc.id)
-        .await
-        .map_err(|_| Fallback::AFTER_WRITE)?
-        .ok_or(Fallback::AFTER_WRITE)?;
-    let mut tpl = Templates::new(e);
-    let body = controls_json::deployment_json(e, &mut tpl, &d, None).await.map_err(Fallback::after_write)?;
-    Ok(e.call.json(body))
+    Ok(())
+}
+
+/// `after_save :touch_context`, run after the commit.
+pub(super) async fn touch_after_tool_destroy(e: &Env<'_>, d: &ToolDestroy, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+    db::touch_context(e.pool, &d.ctx_type, d.ctx_id, now).await.map_err(|_| Fallback::AFTER_WRITE)
 }

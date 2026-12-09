@@ -561,34 +561,6 @@ pub async fn sync_tool_placements(
     Ok(())
 }
 
-pub async fn soft_delete_external_tool(
-    tx: &mut sqlx::PgConnection,
-    id: i64,
-    identity_hash: &str,
-    now: NaiveDateTime,
-) -> Result<ExternalToolRow, sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.lti_context_controls SET workflow_state = 'deleted', updated_at = $2
-         WHERE deployment_id = $1 AND workflow_state <> 'deleted'",
-    )
-    .bind(id)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query_as(&format!(
-        "UPDATE public.context_external_tools
-         SET workflow_state = 'deleted', identity_hash = $2, updated_at = $3
-         WHERE id = $1
-         RETURNING {TOOL_COLUMNS}"
-    ))
-    .bind(id)
-    .bind(identity_hash)
-    .bind(now)
-    .fetch_one(&mut *tx)
-    .await
-}
-
 pub async fn touch_context(
     pool: impl PgExecutor<'_>,
     context_type: &str,

@@ -821,29 +821,17 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
         return e.render(ApiError::Unauthorized);
     }
 
-    let settings = parse_settings(existing.settings.as_deref())?;
-    let raw_hash = calculate_identity_hash(
-        &existing.name,
-        ctx.id(),
-        ctx.db_type(),
-        existing.domain.as_deref(),
-        existing.url.as_deref(),
-        &existing.consumer_key,
-        &existing.shared_secret,
-        existing.description.as_deref(),
-        "deleted",
-        &settings,
-    );
+    // `ContextExternalTool#destroy`, shared with the deployment destroy
+    let plan = super::deployment_writes::plan_tool_destroy(e, &existing).await?;
     let now = e.call.ctx.clock.now_naive();
     let mut tx = e.pool.begin().await?;
-    let identity_hash = if db::identity_hash_exists(&mut *tx, &raw_hash).await? {
-        "duplicate".to_string()
-    } else {
-        raw_hash
-    };
-    let deleted = db::soft_delete_external_tool(&mut *tx, existing.id, &identity_hash, now).await?;
-    db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
+    super::deployment_writes::write_tool_destroy(&mut tx, &plan, now).await?;
     tx.commit().await?;
+    super::deployment_writes::touch_after_tool_destroy(e, &plan, now).await?;
+    let deleted = db::find_external_tool(e.pool, existing.id)
+        .await
+        .map_err(Fallback::after_write)?
+        .ok_or(Fallback::AFTER_WRITE)?;
 
     if !e.call.ctx.api {
         // `delete_tool`: `destroy` sets workflow_state, then the identity
