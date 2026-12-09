@@ -910,7 +910,7 @@ impl Associations {
                 root_account_id: self.root_account_id,
             })
             .collect();
-        Ok(store::insert_associations(pool, &rows, req.ctx.clock.now_naive()).await?)
+        Ok(store::insert_associations(pool, &rows).await?)
     }
 }
 

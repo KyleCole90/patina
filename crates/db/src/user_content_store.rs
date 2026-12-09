@@ -142,23 +142,19 @@ pub struct NewAssociation<'a> {
     pub root_account_id: Option<i64>,
 }
 
-/// `AttachmentAssociation.insert_all(rows)` (timestamps set to `now`).
-pub async fn insert_associations(
-    pool: &PgPool,
-    rows: &[NewAssociation<'_>],
-    now: chrono::NaiveDateTime,
-) -> Result<(), sqlx::Error> {
+/// `AttachmentAssociation.insert_all(rows)`, which stamps the database's
+/// clock, not the app's.
+pub async fn insert_associations(pool: &PgPool, rows: &[NewAssociation<'_>]) -> Result<(), sqlx::Error> {
     for r in rows {
         sqlx::query(
             "INSERT INTO public.attachment_associations
                (attachment_id, context_id, context_type, root_account_id, created_at, updated_at, user_id, context_concern)
-             VALUES ($1, $2, $3, $4, $5, $5, $6, $7)",
+             VALUES ($1, $2, $3, $4, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', $5, $6)",
         )
         .bind(r.attachment_id)
         .bind(r.ctx_id)
         .bind(r.ctx_type)
         .bind(r.root_account_id)
-        .bind(now)
         .bind(r.user_id)
         .bind(r.concern)
         .execute(pool)
