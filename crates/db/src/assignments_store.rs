@@ -3638,6 +3638,33 @@ pub async fn visible_all_student_user_ids(
     .await
 }
 
+/// [`visible_all_student_user_ids`] over `@context.student_enrollments`:
+/// rejected, completed and inactive enrollments left out too.
+pub async fn visible_active_student_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    vis: &crate::gradebook_rows::EnrollmentVisibilityFilter,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if vis.none {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+           AND ($2 OR type <> 'StudentViewEnrollment') \
+           AND ($3::int8[] IS NULL OR course_section_id = ANY($3)) \
+           AND ($4::int8[] IS NULL OR user_id = ANY($4))",
+    )
+    .bind(course_id)
+    .bind(vis.allow_student_view)
+    .bind(vis.section_ids.as_deref())
+    .bind(vis.restricted_user_ids.as_deref())
+    .fetch_all(pool)
+    .await
+}
+
 /// Whether `user_id` has `limit_privileges_to_course_section` on all active enrollments in `course_id`.
 pub async fn user_has_limited_section_visibility(
     pool: &PgPool,

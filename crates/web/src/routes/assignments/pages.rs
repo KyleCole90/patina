@@ -3141,6 +3141,19 @@ async fn show_assignment_inner(
         let student_ids = store::visible_all_student_user_ids(pool, course_id, &vis).await?;
         let subs = store::assignment_sidebar_submissions(pool, asg_id, &student_ids).await?;
         submitted_count = subs.len();
+        // `downloadable_submissions?` asks `@context.student_enrollments`
+        // (no concluded students), or a group assignment's representatives
+        let downloadable_ids = if subs.is_empty() {
+            vec![]
+        } else if a_row.group_category_id.is_some() && !a_row.grade_group_students_individually {
+            return Err(Fallback("assignments#show download button for a group assignment"));
+        } else {
+            store::visible_active_student_user_ids(pool, course_id, &vis).await?
+        };
+        let downloadable_subs = store::assignment_sidebar_submissions(pool, asg_id, &downloadable_ids).await?;
+        downloadable = downloadable_subs.iter().any(|s| {
+            matches!(s.submission_type.as_deref(), Some("online_upload" | "online_url" | "online_text_entry"))
+        });
         for s in &subs {
             let is_graded = s.workflow_state == "graded"
                 || s.grade.is_some()
@@ -3150,12 +3163,6 @@ async fn show_assignment_inner(
             }
             if is_graded && s.grade_matches_current_submission == Some(false) {
                 resubmitted_count += 1;
-            }
-            if matches!(
-                s.submission_type.as_deref(),
-                Some("online_upload" | "online_url" | "online_text_entry")
-            ) {
-                downloadable = true;
             }
         }
     }
