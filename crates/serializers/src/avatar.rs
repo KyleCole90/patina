@@ -17,6 +17,73 @@ pub fn avatar_fallback_url(fallback: Option<&str>, origin: &str) -> String {
     }
 }
 
+/// `User#avatar_location(image_url)` for an attachment or external avatar
+/// when an associated root account has `file_association_access`: a path
+/// ending in `/images/thumbnails/<id>` or `/files/<id>/download` gets
+/// `location=avatar_<user_id>` appended to its query (`URI.encode_www_form`
+/// of the decoded query); any other URL is unchanged. `None` for a query the
+/// decode/encode round trip could rewrite (anything but `k=v` pairs of
+/// unreserved characters).
+pub fn avatar_location(user_id: i64, image_url: &str) -> Option<String> {
+    // `URI.parse` refuses anything outside RFC 3986's characters
+    let uri_char = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b);
+    if !image_url.bytes().all(uri_char) {
+        return None;
+    }
+    let (before_frag, frag) = match image_url.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (image_url, None),
+    };
+    let (head, query) = match before_frag.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (before_frag, None),
+    };
+    let path = match head.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+        None => head,
+    };
+    // `\d+(?:~\d+)?`
+    let is_id = |s: &str| {
+        let mut parts = s.splitn(2, '~');
+        let digits = |p: Option<&str>| {
+            p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let first = parts.next();
+        digits(first) && parts.next().is_none_or(|p| digits(Some(p)))
+    };
+    let known = path
+        .rsplit_once("/images/thumbnails/")
+        .is_some_and(|(_, id)| is_id(id))
+        || path
+            .strip_suffix("/download")
+            .and_then(|p| p.rsplit_once("/files/"))
+            .is_some_and(|(_, id)| is_id(id));
+    if !known {
+        return Some(image_url.to_string());
+    }
+    let unreserved = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_'))
+    };
+    let mut pairs: Vec<String> = Vec::new();
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        for piece in q.split('&') {
+            let (k, v) = piece.split_once('=')?;
+            if k.is_empty() || !unreserved(k) || !unreserved(v) {
+                return None;
+            }
+            pairs.push(piece.to_string());
+        }
+    }
+    pairs.push(format!("location=avatar_{user_id}"));
+    let mut url = format!("{head}?{}", pairs.join("&"));
+    if let Some(f) = frag {
+        url.push('#');
+        url.push_str(f);
+    }
+    Some(url)
+}
+
 /// `User#gravatar_url(size, fallback, request)`.
 pub fn gravatar_url(email: Option<&str>, size: u32, fallback: Option<&str>, origin: &str) -> String {
     let fb = avatar_fallback_url(fallback, origin);

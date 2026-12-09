@@ -343,10 +343,16 @@ impl View<'_> {
         let approved = u.avatar_state.as_deref() == Some("approved");
         if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
             if let Some(image) = &u.avatar_image_url {
-                if matches!(source, Some("attachment" | "external")) && self.file_association_access(u.id) {
-                    return Err(Unported("avatar_location with file_association_access"));
-                }
-                url = Some(image.clone());
+                url = Some(
+                    if matches!(source, Some("attachment" | "external"))
+                        && self.file_association_access(u.id)
+                    {
+                        crate::avatar::avatar_location(u.id, image)
+                            .ok_or(Unported("avatar_location unparsable URL"))?
+                    } else {
+                        image.clone()
+                    },
+                );
             }
         }
         if url.is_none() && setting == "enabled" && source == Some("gravatar") {
