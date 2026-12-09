@@ -196,6 +196,10 @@ async fn execute_action(
     raw: LoginRedirectHeaders,
     activity: Option<ActivitySlot>,
 ) -> Outcome {
+    // `RequestContext::Generator.store_request_meta`: the operation name
+    if let (Some(rc), Some(op)) = (call.ctx.request_context.as_ref(), call.params.get("operationName")) {
+        rc.add_meta("on", op);
+    }
     // 1. Auth gate matching `GraphQLController#require_auth?` + `require_user`.
     if call.ctx.login.is_none() {
         // When `graphql_persisted_queries` is enabled on the domain root account,

@@ -632,7 +632,9 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     let Some((_, binds, ca)) = best else { return vec![] };
     let (controller, action) = ca.split_once('#').unwrap_or((ca, ""));
     let mut out = Vec::new();
-    if api {
+    // `ApiRouteSet`'s `format: :json` default; `/api/graphql` is routed
+    // outside it
+    if api && raw != "/api/graphql" {
         out.push(("format".to_string(), "json".to_string()));
     }
     out.push(("controller".into(), controller.into()));
