@@ -48,6 +48,10 @@ sa_regs.each_value { |r| r.manual_configuration.update_column(:domain, "dup.lrw.
 Lti::AccountBindingService.call(account: sa, user: sa_admin, registration: sa_regs["LRW SA allow"], workflow_state: :allow)
 Lti::AccountBindingService.call(account: sa, user: sa_admin, registration: sa_regs["LRW SA off"], workflow_state: :off)
 Lti::AccountBindingService.call(account: sa, user: sa_admin, registration: sa_regs["LRW SA on"], workflow_state: ENV["SA_ON"] == "1" ? :on : :allow)
+# a Site Admin registration last updated by someone without Site Admin
+# rights still shows "Instructure"
+plain = User.find_by(name: "LRW Plain") || person.call("LRW Plain")
+sa_regs["LRW SA allow"].update_column(:updated_by_id, plain.id)
 Lti::Overlay.find_or_create_by!(registration: sa_regs["LRW SA on"], account: sa) do |o|
   o.data = { title: "LRW SA ov", description: "sa overlay" }
   o.updated_by = sa_admin
@@ -118,10 +122,12 @@ out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA all
   Lti::Overlay.create!(registration: sa_regs["LRW SA allow"], account: root, updated_by: admin, data: { title: "LRW root ov of SA allow" }) if ENV["INHERIT"] == "1"
   # root turns the allowed Site Admin template on for itself
   Lti::AccountBindingService.call(account: root, user: admin, registration: sa_regs["LRW SA allow"], workflow_state: :on) if ENV["INHERIT"] == "1"
+  # local copies of the allowed Site Admin template, for unbind
+  [root, troot].each { |a| Lti::InstallTemplateRegistrationService.call(account: a, user: admin, template: sa_regs["LRW SA allow"]) } if ENV["UNBIND"] == "1"
   out[side] = { root: root.id, troot: troot.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
                 admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
                 tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id, ttool: treg.deployments.first&.id,
-                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id, ims_dk: dk.id, ims_ur: ims_ur.id, manual_ur: manual_ur.id }
+                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, tdk: treg.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id, ims_dk: dk.id, ims_ur: ims_ur.id, manual_ur: manual_ur.id }
 end
 puts JSON.generate(out)

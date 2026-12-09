@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::lti_gates_rows::{self as rows, RegistrationFull};
 use canvas_db::lti_reg_rows as reg_rows;
+use canvas_core::id::IDS_PER_SHARD;
 use canvas_db::lti_rows::AccountRow;
 use serde_json::{Map, Value, json};
 
@@ -409,12 +410,96 @@ action!(unbind, Action::Unbind, |e, ctx, _p| {
         return Ok(render_error(&e, "invalid_registration", "use destroy to delete local registrations", StatusCode::UNPROCESSABLE_ENTITY));
     }
     // `Lti::RegistrationAccountBinding.active.find_by(account:, registration:)`
-    if !reg_rows::active_binding_exists(e.pool, reg.id, ctx.acc.id).await? {
+    let mut found = rows::bindings_for(e.pool, reg.id, ctx.acc.id, true).await?;
+    let Some(mut rab) = found.pop() else {
         return Ok(render_error(&e, "not_found", "No binding found for this registration in this account.", StatusCode::NOT_FOUND));
-    }
-    let out: Outcome = Err(Fallback("lti registration unbind (destroys the bindings)"));
-    out
+    };
+    unbind_writes(&e, &ctx.acc, &reg, &rab).await?;
+    rab.workflow_state = "deleted".into();
+    rab.updated_at = e.call.ctx.clock.now_naive();
+    let body = super::registrations::binding_json(&e, &rab, ctx.acc.id).await.map_err(Fallback::after_write)?;
+    Ok(e.call.json(body))
 });
+
+/// `unbind`'s transaction: the binding, its developer key binding (whose
+/// `update_tools!` queues `disable_tools_on_active_shard!`) and the
+/// account's local copy of the registration, each `destroy`ed. Everything
+/// that could make a `save!` differ falls back before the first write.
+async fn unbind_writes(e: &Env<'_>, acc: &AccountRow, reg: &RegistrationFull, rab: &rows::BindingRow) -> Result<(), Fallback> {
+    let dkab = match reg_rows::binding_dkab_id(e.pool, rab.id).await? {
+        Some(id) => Some(reg_rows::dkab(e.pool, id).await?.ok_or(Fallback("unbind developer key binding race"))?),
+        None => None,
+    };
+    let dkab = dkab.filter(|b| b.workflow_state != "deleted");
+    if let Some(b) = &dkab {
+        // `set_root_account` and `protect_default_key_binding`
+        if b.root_account_id.is_none() || b.key_name.as_deref() == Some("User-Generated") {
+            return Err(Fallback("unbind of a developer key binding its save! changes"));
+        }
+    }
+    // `registration.local_copy_for(@context)`
+    let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
+    let Some((copy_id, copy_state)) = reg_rows::local_copy(e.pool, reg.id, acc.id).await? else {
+        return Err(Fallback(if templates {
+            "unbind without a local copy (LocalAppNotFound)"
+        } else {
+            "unbind without a local copy (capture_exception)"
+        }));
+    };
+    let mut tools = Vec::new();
+    let mut tool_configuration = None;
+    if copy_state != "deleted" {
+        let a = reg_rows::associations(e.pool, copy_id, templates).await?;
+        if a.has_ims_registration || a.has_live_binding {
+            return Err(Fallback("unbind of a local copy with an ims registration or bindings"));
+        }
+        tool_configuration = a.tool_configuration.filter(|(_, state)| state != "deleted").map(|(id, _)| id);
+        for id in a.deployment_ids {
+            let tool = canvas_db::lti_rows::find_external_tool(e.pool, id).await?.ok_or(Fallback("unbind deployment race"))?;
+            tools.push(super::deployment_writes::plan_tool_destroy(e, &tool).await?);
+        }
+    }
+    let now = e.call.ctx.clock.now_naive();
+    let job = match &dkab {
+        Some(b) if b.has_tool_configuration => {
+            let shard = canvas_db::default_shard_id(e.pool).await?;
+            let owner = b.key_account_id.map(|id| if id >= IDS_PER_SHARD { id } else { shard * IDS_PER_SHARD + id });
+            Some(canvas_jobs::ruby::developer_key_manage_external_tools(
+                b.developer_key_id,
+                owner,
+                "disable_tools_on_active_shard!",
+                acc.id,
+                now.and_utc().timestamp(),
+                canvas_jobs::ruby::shard_id_from_default(shard),
+            ))
+        }
+        _ => None,
+    };
+    use reg_rows::Deletable;
+    let mut tx = e.pool.begin().await?;
+    reg_rows::mark_deleted(&mut tx, Deletable::RegistrationAccountBinding, rab.id, now).await?;
+    if let Some(b) = &dkab {
+        reg_rows::mark_deleted(&mut tx, Deletable::DeveloperKeyAccountBinding, b.id, now).await?;
+        if let Some((job, opts)) = &job {
+            canvas_jobs::ruby::enqueue(&mut tx, job, opts, now).await.map_err(|_| Fallback("developer key tool job"))?;
+        }
+    }
+    if copy_state != "deleted" {
+        // `destroy_associations`, then the copy's own `save!`
+        if let Some(id) = tool_configuration {
+            reg_rows::mark_deleted(&mut tx, Deletable::ToolConfiguration, id, now).await?;
+        }
+        for plan in &tools {
+            super::deployment_writes::write_tool_destroy(&mut tx, plan, now).await?;
+        }
+        reg_rows::mark_deleted(&mut tx, Deletable::Registration, copy_id, now).await?;
+    }
+    tx.commit().await?;
+    for plan in &tools {
+        super::deployment_writes::touch_after_tool_destroy(e, plan, now).await?;
+    }
+    Ok(())
+}
 
 action!(apply_update_request, Action::ApplyUpdateRequest, |e, ctx, p| {
     let u = match int_id(&e, param(&p, "update_request_id"))? {

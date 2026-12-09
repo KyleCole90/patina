@@ -16,6 +16,8 @@ def rename(x, ids):
     if isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x):
         return "SHA256"
     if isinstance(x, str):
+        # a delayed job's `start_time` argument (`Time.zone.now.to_i`)
+        x = re.sub(r"^- 1\d{9}$", "- EPOCH", x, flags=re.M) if "PerformableMethod" in x else x
         return re.sub(r"\bat=\d+;", "at=TOKEN;", x)
     if isinstance(x, list):
         return [rename(v, ids) for v in x]
@@ -296,6 +298,22 @@ lst = [
     ("overlay history sa", "GET", REGS + "/{sa_on}/overlay_history", None, "admin_tok"),
 ]
 
-sets = {"lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
+# UNBIND=1: root and troot each hold a local copy of the allowed template
+unb = [
+    ("unbind teacher", "DELETE", REGS + "/{sa_allow}/bind", None, "teacher_tok"),
+    ("unbind sub-account", "DELETE", "/api/v1/accounts/{sub}/lti_registrations/{sa_allow}/bind", None, "admin_tok"),
+    ("unbind local copy", "DELETE", REGS + "/{sa_allow}/bind", None, "admin_tok"),
+    ("unbind again", "DELETE", REGS + "/{sa_allow}/bind", None, "admin_tok"),
+    ("unbind templates on", "DELETE", TREGS + "/{sa_allow}/bind", None, "admin_tok"),
+    ("show after unbind", "GET", REGS + "/{sa_allow}?include[]=overlay", None, "admin_tok"),
+    ("list after unbind", "GET", TREGS, None, "admin_tok"),
+    # `ContextExternalTool#destroy` from the external tools API
+    ("tool destroy teacher", "DELETE", "/api/v1/accounts/{root}/external_tools/{tool}", None, "teacher_tok"),
+    ("tool destroy", "DELETE", "/api/v1/accounts/{root}/external_tools/{tool}", None, "admin_tok"),
+    ("tool destroy again", "DELETE", "/api/v1/accounts/{root}/external_tools/{tool}", None, "admin_tok"),
+    ("tool destroy templates on", "DELETE", "/api/v1/accounts/{troot}/external_tools/{ttool}", None, "admin_tok"),
+]
+
+sets = {"unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

@@ -577,3 +577,106 @@ pub async fn reject_update_request(pool: &PgPool, id: i64, today: chrono::NaiveD
         .await
         .map(|_| ())
 }
+
+/// `rab.developer_key_account_binding_id`.
+pub async fn binding_dkab_id(pool: &PgPool, binding_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT developer_key_account_binding_id FROM public.lti_registration_account_bindings WHERE id = $1")
+        .bind(binding_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// A `developer_key_account_bindings` row and what its `after_update
+/// :update_tools!` reads off the key.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DkabRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub workflow_state: String,
+    pub root_account_id: Option<i64>,
+    pub developer_key_id: i64,
+    pub key_name: Option<String>,
+    pub key_account_id: Option<i64>,
+    /// `developer_key.tool_configuration.present?` (any state)
+    pub has_tool_configuration: bool,
+}
+
+pub async fn dkab(pool: &PgPool, id: i64) -> Result<Option<DkabRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT b.id, b.account_id, b.workflow_state, b.root_account_id, b.developer_key_id, k.name AS key_name, k.account_id AS key_account_id, \
+         EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id) AS has_tool_configuration \
+         FROM public.developer_key_account_bindings b JOIN public.developer_keys k ON k.id = b.developer_key_id WHERE b.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `registration.local_copies.find_by(template_registration:, account:)`
+/// (any state): its id and state.
+pub async fn local_copy(pool: &PgPool, template_id: i64, account_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, workflow_state FROM public.lti_registrations WHERE template_registration_id = $1 AND account_id = $2 LIMIT 1")
+        .bind(template_id)
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// What `Lti::Registration#destroy_associations` reaches from a
+/// registration: its `manual_configuration` (id, state), whether it has an
+/// `ims_registration` or a binding not yet deleted, and its deployments in
+/// any state (`app_deployments` with templates).
+pub struct Associations {
+    pub tool_configuration: Option<(i64, String)>,
+    pub has_ims_registration: bool,
+    pub has_live_binding: bool,
+    pub deployment_ids: Vec<i64>,
+}
+
+pub async fn associations(pool: &PgPool, registration_id: i64, templates: bool) -> Result<Associations, sqlx::Error> {
+    let tool_configuration = sqlx::query_as("SELECT id, workflow_state FROM public.lti_tool_configurations WHERE lti_registration_id = $1 LIMIT 1")
+        .bind(registration_id)
+        .fetch_optional(pool)
+        .await?;
+    let has_ims_registration = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.lti_ims_registrations WHERE lti_registration_id = $1)")
+        .bind(registration_id)
+        .fetch_one(pool)
+        .await?;
+    let has_live_binding = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.lti_registration_account_bindings WHERE registration_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(registration_id)
+    .fetch_one(pool)
+    .await?;
+    let column = if templates { "app_id" } else { "lti_registration_id" };
+    let deployment_ids = sqlx::query_scalar(&format!("SELECT id FROM public.context_external_tools WHERE {column} = $1 ORDER BY id"))
+        .bind(registration_id)
+        .fetch_all(pool)
+        .await?;
+    Ok(Associations { tool_configuration, has_ims_registration, has_live_binding, deployment_ids })
+}
+
+/// A soft delete's `save!` that changes only the state: `workflow_state`
+/// `deleted` and `updated_at`. `table` is one of this module's own.
+pub async fn mark_deleted(db: &mut sqlx::PgConnection, table: Deletable, id: i64, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    let table = match table {
+        Deletable::RegistrationAccountBinding => "lti_registration_account_bindings",
+        Deletable::DeveloperKeyAccountBinding => "developer_key_account_bindings",
+        Deletable::ToolConfiguration => "lti_tool_configurations",
+        Deletable::Registration => "lti_registrations",
+    };
+    sqlx::query(&format!("UPDATE public.{table} SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1"))
+        .bind(id)
+        .bind(now)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Deletable {
+    RegistrationAccountBinding,
+    DeveloperKeyAccountBinding,
+    ToolConfiguration,
+    Registration,
+}

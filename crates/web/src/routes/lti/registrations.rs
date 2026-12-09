@@ -263,7 +263,7 @@ fn binding_json_base(b: &BindingRow) -> Map<String, Value> {
     m
 }
 
-async fn binding_json(e: &Env<'_>, b: &BindingRow, account_id: i64) -> Result<Value, Fallback> {
+pub(super) async fn binding_json(e: &Env<'_>, b: &BindingRow, account_id: i64) -> Result<Value, Fallback> {
     let mut m = binding_json_base(b);
     if let Some(v) = by_user(e, b.created_by_id, account_id).await? {
         m.insert("created_by".into(), v);
