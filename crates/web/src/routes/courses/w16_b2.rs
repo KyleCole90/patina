@@ -113,7 +113,7 @@ async fn sis_publish_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let Some(me) = call.ctx.user_id() else {
-        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        return crate::routes::courses::web_require_user(&call, wants_json);
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
@@ -130,7 +130,7 @@ async fn sis_publish_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "manage_grades"))
         .await?;
     if !allowed {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#sis_publish unauthorized HTML");
+        return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
     let pool = call.ctx.app.db.default_pool();
     if let Some((parts, facts)) = publish {
@@ -235,7 +235,7 @@ async fn limit_user_action(
     facts: crate::rescue::RequestFacts,
 ) -> Outcome {
     let Some(me) = call.ctx.user_id() else {
-        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        return crate::routes::courses::web_require_user(&call, wants_json);
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
@@ -329,7 +329,7 @@ pub(crate) async fn offline_web_export_enabled(
     let acct_enabled = account_offline_web_export_enabled(pool, account_id).await?;
     let course_full = cdb::course_by_id(pool, course_id)
         .await?
-        .ok_or(Fallback("courses#offline_web_exports course missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let cset = canvas_policy::facts::Settings::parse(course_full.settings.as_deref());
     let course_enabled = if cset.get("enable_offline_web_export").is_some() {
         cset.truthy("enable_offline_web_export")

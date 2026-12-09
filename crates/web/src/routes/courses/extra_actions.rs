@@ -576,16 +576,11 @@ async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http:
     let course = cdb::course_by_id(pool, cid).await?.ok_or_else(|| Fallback::after_write("course row"))?;
     let me = shell.user.id;
     let domain_root_id = req.ctx.domain_root_account.id;
-    let mcc_id = sdb::manually_created_courses_account_id(pool, domain_root_id).await?;
-
-    let mut acct_ids = vec![
+    let acct_ids = vec![
         AccountId(course.account_id),
         AccountId(course.root_account_id),
         AccountId(domain_root_id),
     ];
-    if let Some(m) = mcc_id {
-        acct_ids.push(AccountId(m));
-    }
     let scope = GroupScope {
         users: vec![UserId(me)],
         courses: vec![CourseId(cid)],
@@ -603,26 +598,30 @@ async fn course_copy_page(mut req: Req, raw_course: String, headers: axum::http:
         local: req.ctx.app.test_mode,
     };
     let now = req.ctx.clock.now_naive();
-    let (can_manage_courses_admin, can_create_target) = PolicyFlags::new(&req.ctx.app.flags)
+    let (can_manage_courses_admin, can_create_on_course_account) = PolicyFlags::new(&req.ctx.app.flags)
         .settle(&fenv, |fl| {
             let policy = Policy::new(&facts, fl, now);
             let acct = &facts.accounts[&AccountId(course.account_id)];
-            let manage_admin = policy.grants(acct, Some(UserId(me)), "manage_courses_admin");
-            let create_on_acct = policy.grants(acct, Some(UserId(me)), "create_courses");
-            let target_acct_id = if create_on_acct || manage_admin {
-                Some(course.account_id)
-            } else {
-                mcc_id
-            };
-            let ok = target_acct_id.map(|tid| {
-                let target_acct = &facts.accounts[&AccountId(tid)];
-                policy.grants(target_acct, Some(UserId(me)), "create_courses")
-            });
-            (manage_admin, ok)
+            (
+                policy.grants(acct, Some(UserId(me)), "manage_courses_admin"),
+                policy.grants(acct, Some(UserId(me)), "create_courses"),
+            )
         })
         .await?;
-    let Some(can_create_target) = can_create_target else {
-        return Err(Fallback("courses#copy mcc account missing"));
+    // `account.grants_any_right?(.., :create_courses, :manage_courses_admin)`,
+    // else `@domain_root_account.manually_created_courses_account` (found or made)
+    let can_create_target = if can_manage_courses_admin || can_create_on_course_account {
+        can_create_on_course_account
+    } else {
+        let mcc = super::manually_created_courses_account(pool, domain_root_id, now).await?;
+        let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(mcc)], ..Default::default() };
+        let mcc_facts = load_groups(pool, &scope).await.map_err(Fallback::after_write)?;
+        PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |fl| {
+                Policy::new(&mcc_facts, fl, now).grants(&mcc_facts.accounts[&AccountId(mcc)], Some(UserId(me)), "create_courses")
+            })
+            .await
+            .map_err(Fallback::after_write)?
     };
     if !can_create_target {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
@@ -898,10 +897,6 @@ async fn course_copy_post_action(
         AccountId(initial_acct.root_account_id.filter(|&id| id != 0).unwrap_or(initial_acct.id)),
         AccountId(call.ctx.domain_root_account.id),
     ];
-    let manual_acct_id = sdb::manually_created_courses_account_id(pool, call.ctx.domain_root_account.id)
-        .await?
-        .unwrap_or(call.ctx.domain_root_account.id);
-    accounts_scope.push(AccountId(manual_acct_id));
 
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -927,17 +922,19 @@ async fn course_copy_post_action(
         return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
     }
 
+    // `account ||= @domain_root_account.manually_created_courses_account` (found or made).
+    // write-safety: find-or-create; a later fallback's Rails rerun finds it
     let target_acct_id = if can_initial_acct {
         initial_acct.id
     } else {
-        manual_acct_id
-    };
-    let Some(target_acct) = estore::account_by_id(pool, target_acct_id).await? else {
-        return Err(Fallback("copy_course target account missing"));
+        let mcc = super::manually_created_courses_account(pool, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
+        let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(mcc)], ..Default::default() };
+        perm = Perm::load(&call, &scope).await.map_err(Fallback::after_write)?;
+        mcc
     };
     let (can_create_courses, can_manage_courses_admin) = perm
         .ask(|p| {
-            let a = p.account(AccountId(target_acct.id));
+            let a = p.account(AccountId(target_acct_id));
             (
                 p.grants(a, Some(UserId(me)), "create_courses"),
                 p.grants(a, Some(UserId(me)), "manage_courses_admin"),
@@ -947,6 +944,9 @@ async fn course_copy_post_action(
     if !can_create_courses {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
     }
+    let target_acct = estore::account_by_id(pool, target_acct_id)
+        .await?
+        .ok_or_else(|| Fallback::after_write("copy_course target account missing"))?;
 
     // `@course[field] = Time.zone.parse(timestamp)`, an ArgumentError ignored
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
@@ -2051,7 +2051,7 @@ async fn reset_test_student_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(real)), "use_student_view"))
         .await?;
     if !allowed {
-        return Err(Fallback("courses#reset_test_student unauthorized html"));
+        return Err(Fallback::unauthorized_at(ErrorAt::new("Course", course.id, None)));
     }
     if estore::active_sections_for_course(pool, course.id).await?.len() != 1 {
         return Err(Fallback("courses#student_view sync multi-section test student"));

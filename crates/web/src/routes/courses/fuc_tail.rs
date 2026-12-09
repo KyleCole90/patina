@@ -260,7 +260,7 @@ async fn start_offline_web_export_page(
     let acct_enabled = super::w16_b2::account_offline_web_export_enabled(pool, ctx.course.account_id).await?;
     let course_full = canvas_db::courses_rows::course_by_id(pool, cid)
         .await?
-        .ok_or(Fallback("courses#start_offline_web_export course missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let cset = canvas_policy::facts::Settings::parse(course_full.settings.as_deref());
     let course_enabled = if cset.get("enable_offline_web_export").is_some() {
         cset.truthy("enable_offline_web_export")

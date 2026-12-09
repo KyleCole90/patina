@@ -662,6 +662,37 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     }
 }
 
+/// `@domain_root_account.manually_created_courses_account` for root
+/// `root_id`, found or made ([`crate::routes::dashboard::page_views::find_or_create_mcc_account`]).
+pub(crate) async fn manually_created_courses_account(
+    pool: &canvas_db::PgPool,
+    root_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let raw = canvas_db::accounts::layout(pool, root_id).await?.and_then(|a| a.settings);
+    let from_settings = Settings::parse(raw.as_deref()).int("manually_created_courses_account_id");
+    crate::routes::dashboard::page_views::find_or_create_mcc_account(pool, root_id, raw.as_deref(), from_settings, now).await
+}
+
+/// A web form's `render_unauthorized_action`: JSON as
+/// [`crate::routes::files::web_refuse`], HTML `shared/unauthorized` at `at`
+/// (the login page with nobody logged in).
+pub(crate) fn web_refuse_at(call: &Call, wants_json: bool, at: crate::page::error_pages::ErrorAt) -> Result<Response, Fallback> {
+    if wants_json {
+        return crate::routes::files::web_refuse(call, true, "");
+    }
+    Err(Fallback::unauthorized_at(at))
+}
+
+/// A web form's `require_user` with nobody logged in: JSON as
+/// [`crate::routes::files::web_refuse`], HTML `redirect_to_login`.
+pub(crate) fn web_require_user(call: &Call, wants_json: bool) -> Result<Response, Fallback> {
+    if wants_json {
+        return crate::routes::files::web_refuse(call, true, "");
+    }
+    Err(Fallback::LOGIN_REQUIRED)
+}
+
 /// One request's policy facts, with flags loaded as the rules ask for them.
 pub(crate) struct Perm<'a> {
     pub facts: Facts,

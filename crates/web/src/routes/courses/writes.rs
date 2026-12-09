@@ -56,32 +56,20 @@ pub async fn api_create(
 
 /// `POST /courses` (`courses#create` from the web): the domain root's
 /// manually-created courses account, no SIS or `offer` params (API only),
-/// audit source `manual`, and a redirect to the course for HTML. Creating
-/// that sub-account on first use goes to Rails before any write.
+/// audit source `manual`, and a redirect to the course for HTML. That
+/// sub-account is made on first use, as Rails does; a later fallback reruns
+/// in Rails, which finds it.
 pub async fn web_create(State(app): State<AppState>, req: Request) -> Response {
     let lang = accept_language(&req);
     let web = WebDestroy::from_req(&req, crate::routes::inbox::wants_json(&req));
     api::serve_json(app, req, move |call| async move {
         if call.ctx.login.is_none() {
-            return crate::routes::files::web_refuse(&call, web.accept_json, "courses#create web logged out");
+            return super::web_require_user(&call, web.accept_json);
         }
+        english(&call, lang.as_deref()).await?;
+        // `@domain_root_account.manually_created_courses_account`, found or made
         let pool = call.ctx.app.db.default_pool();
-        let root = call.ctx.domain_root_account.id;
-        // `manually_created_courses_account_from_settings`
-        let settings = canvas_db::accounts::layout(pool, root).await?.and_then(|a| a.settings);
-        let mcc_id = Settings::parse(settings.as_deref()).int("manually_created_courses_account_id");
-        let mcc = match mcc_id {
-            Some(id) => cdb::account_chain(pool, id)
-                .await?
-                .into_iter()
-                .next()
-                .filter(|a| a.workflow_state != "deleted" && a.parent_account_id == Some(root) && a.root_account_id == Some(root))
-                .map(|a| a.id),
-            None => None,
-        };
-        let Some(mcc) = mcc else {
-            return Err(Fallback("courses#create manually created courses account missing"));
-        };
+        let mcc = super::manually_created_courses_account(pool, call.ctx.domain_root_account.id, call.ctx.clock.now_naive()).await?;
         api_create_action(call, mcc.to_string(), lang, Some(web)).await
     })
     .await
@@ -369,7 +357,7 @@ async fn run_course_update(
         .await?;
     if !can_update_details {
         if !api_req && !accept_json {
-            return Err(Fallback("courses#update unauthorized html"));
+            return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, js_env_from_view: true, ..ErrorAt::default() }));
         }
         return Ok(unauthorized(&call));
     }
@@ -690,7 +678,7 @@ async fn run_course_update(
     if cm.contains_key("grade_passback_setting") {
         if !can_manage_grades {
             if !api_req && !accept_json {
-                return Err(Fallback("courses#update unauthorized html"));
+                return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, js_env_from_view: true, ..ErrorAt::default() }));
             }
             return Ok(unauthorized(&call));
         }
@@ -1000,7 +988,7 @@ async fn run_course_update(
             .await?;
         if !can_avail {
             if !api_req && !accept_json {
-                return Err(Fallback("courses#update unauthorized html"));
+                return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, js_env_from_view: true, ..ErrorAt::default() }));
             }
             return Ok(unauthorized(&call));
         }
@@ -2499,7 +2487,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             }
         }
         if let Some(w) = &web {
-            return crate::routes::files::web_refuse(&call, w.accept_json, "courses#create web unauthorized HTML");
+            return super::web_refuse_at(&call, w.accept_json, ErrorAt { no_context: true, js_env_from_view: true, ..ErrorAt::default() });
         }
         return Ok(unauthorized(&call));
     }
@@ -3837,7 +3825,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
     english(&call, lang.as_deref()).await?;
     if let Some(w) = &web {
         if call.ctx.login.is_none() {
-            return crate::routes::files::web_refuse(&call, w.accept_json, "courses#destroy web logged out");
+            return super::web_require_user(&call, w.accept_json);
         }
     }
     if let Some(res) = require_user(&call)? {
@@ -3879,7 +3867,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
             .await?;
     if !allowed || right == "nothing" {
         if let Some(w) = &web {
-            return crate::routes::files::web_refuse(&call, w.accept_json, "courses#destroy web unauthorized HTML");
+            return super::web_refuse_at(&call, w.accept_json, ErrorAt { no_badge: true, ..ErrorAt::new("Course", course.id, None) });
         }
         return Ok(unauthorized(&call));
     }
@@ -4644,7 +4632,7 @@ async fn web_update_action(
             .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "update_course_details"))
             .await?;
         if !ok {
-            return Err(Fallback("courses#update for_reload unauthorized HTML"));
+            return Err(Fallback::unauthorized_at(ErrorAt { no_context: true, js_env_from_view: true, ..ErrorAt::default() }));
         }
         return render_web_update_redirect(
             &call,

@@ -163,7 +163,7 @@ async fn link_validator_page(mut req: Req, raw_course: String, headers: axum::ht
     let ctx = CourseShell::load_any_root(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
     let allowed = LINK_VALIDATOR_RIGHTS.iter().any(|r| ctx.can(r));
     if !allowed {
-        return Err(Fallback("not authorized"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", cid, None)));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -236,8 +236,26 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
         )
         .await;
     }
+    // `log_asset_access(["roster", @context], "roster", "other")`
+    let membership_type = cdb::first_course_enrollment_type(pool, cid, me).await?;
+    let _ = cdb::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        course.root_account_id,
+        &format!("roster:course_{cid}"),
+        "roster",
+        "other",
+        membership_type.as_deref(),
+        course.name.as_deref().or(Some("")),
+        req.ctx.clock.now_naive(),
+    )
+    .await;
     if !ctx.tab_enabled(TAB_PEOPLE) {
-        return Err(Fallback("people tab disabled"));
+        // `render_tab_disabled`: the after_actions still log the access above
+        let msg = crate::i18n::t(&shell.locale, "application.notices.page_disabled_for_course", "That page has been disabled for this course", &[]);
+        let res = crate::routes::modules::redirect_302(&format!("{}/courses/{cid}", req.base_url()), true)?;
+        return Ok(crate::routes::auth::session_cookie::with_flash(&req.ctx, res, "notice", &msg));
     }
     let modernized_people = account_flag_enabled(&req, &shell, course.root_account_id, "people_page_modernization").await?;
     let course_root_settings = if course.root_account_id == shell.root.id {
@@ -607,21 +625,6 @@ async fn course_roster_page(mut req: Req, raw_course: String, headers: axum::htt
         .await?;
     }
 
-    // `log_asset_access(["roster", @context], "roster", "other")`
-    let membership_type = cdb::first_course_enrollment_type(pool, cid, me).await?;
-    let _ = cdb::log_course_asset_access(
-        pool,
-        me,
-        cid,
-        course.root_account_id,
-        &format!("roster:course_{cid}"),
-        "roster",
-        "other",
-        membership_type.as_deref(),
-        Some(&course_name),
-        req.ctx.clock.now_naive(),
-    )
-    .await;
 
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_PEOPLE))
         .then(|| format!("/courses/{cid}/student_view/1"));

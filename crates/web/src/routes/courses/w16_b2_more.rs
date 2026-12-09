@@ -191,7 +191,7 @@ async fn unconclude_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let Some(me) = call.ctx.user_id() else {
-        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        return crate::routes::courses::web_require_user(&call, wants_json);
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
@@ -214,7 +214,7 @@ async fn unconclude_action(
         })
         .await?;
     if !allowed {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#unconclude unauthorized HTML");
+        return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
     if course.workflow_state != "completed" {
         return Err(Fallback("courses#unconclude non-completed state"));
@@ -280,7 +280,7 @@ pub async fn link_enrollment(
 
 async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants_json: bool) -> Outcome {
     let Some(me) = call.ctx.user_id() else {
-        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        return crate::routes::courses::web_require_user(&call, wants_json);
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
@@ -297,10 +297,11 @@ async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "allow_course_admin_actions"))
         .await?;
     if !allowed {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#link_enrollment unauthorized");
+        return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
-    let Some(eid) = call.params.get("enrollment_id").and_then(|s| s.parse::<i64>().ok()) else {
-        return Err(Fallback("courses#link_enrollment missing enrollment_id"));
+    // `@context.observer_enrollments.find(params[:enrollment_id])`: no param is `find(nil)`
+    let Some(eid) = call.params.get("enrollment_id").map(crate::api::find::find_id).transpose()?.flatten() else {
+        return Err(course_nf(course.id));
     };
     let pool = call.ctx.app.db.default_pool();
     if !cdb::course_has_observer_enrollment(pool, course.id, eid).await? {
@@ -308,14 +309,17 @@ async fn link_enrollment_action(call: Call, raw_course: String, xhr: bool, wants
     }
     let student_id: Option<i64> = match call.params.get("student_id") {
         Some("none") => None,
-        Some(raw) => {
-            let sid = raw.parse::<i64>().map_err(|_| Fallback("courses#link_enrollment bad student_id"))?;
+        // `@context.students.find(params[:student_id])`, `find(nil)` without one
+        raw => {
+            let sid = raw.map(crate::api::find::find_id).transpose()?.flatten();
+            let Some(sid) = sid else {
+                return Err(course_nf(course.id));
+            };
             if !cdb::course_has_student(pool, course.id, sid).await? {
                 return Err(course_nf(course.id));
             }
             Some(sid)
         }
-        None => return Err(Fallback("courses#link_enrollment missing student_id")),
     };
     let now = call.ctx.clock.now_naive();
     cdb::set_enrollment_associated_user(pool, eid, student_id, now).await?;
@@ -365,14 +369,15 @@ async fn move_enrollment_action(
     wants_json: bool,
 ) -> Outcome {
     let Some(me) = call.ctx.user_id() else {
-        return crate::routes::files::web_refuse(&call, wants_json, "non-api route unauthenticated");
+        return crate::routes::courses::web_require_user(&call, wants_json);
     };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback::NOT_FOUND),
     };
-    let Ok(eid) = raw_eid.parse::<i64>() else {
-        return Err(Fallback("courses#move_enrollment bad eid"));
+    // `@context.enrollments.find(params[:id])`
+    let Some(eid) = crate::api::find::find_id(&raw_eid)? else {
+        return Err(course_nf(course.id));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(enr) = cdb::find_course_enrollment_basic(pool, course.id, eid).await? else {
@@ -401,10 +406,14 @@ async fn move_enrollment_action(
         })
         .await?;
     if !can_move {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#move_enrollment unauthorized");
+        return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
-    let Some(sec_id) = call.params.get("course_section_id").and_then(|s| s.parse::<i64>().ok()) else {
-        return Err(Fallback("courses#move_enrollment missing section_id"));
+    // no param: the dup check's `course_section_id=NULL` matches nothing, then
+    // `@context.course_sections.find(nil)` raises `RecordNotFound`; a string
+    // Postgres can't cast is a `StatementInvalid` 500
+    let sec_id = match call.params.get("course_section_id") {
+        None => return Err(course_nf(course.id)),
+        Some(s) => s.parse::<i64>().map_err(|_| Fallback("courses#move_enrollment non-integer section_id"))?,
     };
     if cdb::has_duplicate_section_enrollment(pool, course.id, eid, enr.user_id, sec_id, &enr.r#type, enr.associated_user_id).await? {
         let raw = cdb::enrollment_row_json(pool, eid)

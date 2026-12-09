@@ -108,7 +108,7 @@ async fn self_enrollment_action(
     };
     let pool = call.ctx.app.db.default_pool();
     let Some((short_code, long_code)) = cdb::course_self_enrollment_codes(pool, cid).await? else {
-        return Err(Fallback("courses#self_enrollment course not found HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     };
     let loc = match short_code {
         Some(sc) if !sc.is_empty() && (code == sc || code == long_code) => {
@@ -149,7 +149,7 @@ async fn self_unenrollment_action(
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(_) = cdb::course_self_enrollment_codes(pool, cid).await? else {
-        return Err(Fallback("courses#self_unenrollment course not found HTML"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::default()));
     };
     let enr = cdb::context_enrollment_for_user(pool, cid, me).await?;
     let matched = enr.filter(|e| {
@@ -215,7 +215,7 @@ async fn re_send_invitations_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let Some(login) = &call.ctx.login else {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#re_send_invitations unauthenticated");
+        return crate::routes::courses::web_require_user(&call, wants_json);
     };
     let me = login.user.id;
     let course = match find_course_full(&call, &raw_course, false).await? {
@@ -237,7 +237,7 @@ async fn re_send_invitations_action(
         })
         .await?;
     if !allowed {
-        return crate::routes::files::web_refuse(&call, wants_json, "courses#re_send_invitations unauthorized HTML");
+        return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
