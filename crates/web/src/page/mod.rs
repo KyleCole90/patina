@@ -103,6 +103,8 @@ pub struct Page {
     pub header_title: Option<String>,
     /// `provide :meta_description` (`<meta name="description">` in `_head`).
     pub meta_description: Option<String>,
+    /// `add_meta_tag`'s tags, HTML (`include_custom_meta_tags` in `_head`).
+    pub meta_tags: String,
     /// The action's `js_bundle` calls, in order.
     pub js_bundles: Vec<&'static str>,
     /// The action's `deferred_js_bundle` calls, in order (`window.deferredBundles`).
@@ -306,6 +308,12 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let outcome = match Ctx::build(&app, &parts).await {
+        Ok(ctx) if pending_otp_halts(&ctx, &parts, any_format) => {
+            return match crate::routes::auth::otp::pending_otp(&ctx, &parts).await {
+                Ok(res) => res,
+                Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
+            };
+        }
         Ok(ctx) => before_actions(&ctx, &parts, form.is_some(), any_format).map(|()| {
             let mut r = Req::new(ctx, &parts);
             if let Some(form) = &form {
@@ -404,6 +412,12 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
     Ok(res)
 }
 
+/// `check_pending_otp` answers a GET before the action (an exception page
+/// skips it); other methods stop at [`before_actions`].
+fn pending_otp_halts(ctx: &Ctx, parts: &Parts, any_format: bool) -> bool {
+    ctx.session.as_ref().is_some_and(|s| s.pending_otp) && !any_format && parts.method == axum::http::Method::GET
+}
+
 /// `ApplicationController` filters an HTML GET can trip that the port
 /// doesn't run.
 fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Result<(), Fallback> {
@@ -440,6 +454,28 @@ enum Format {
 
 /// `request.format` as `ActionDispatch::Http::MimeNegotiation` picks it:
 /// a browser-like Accept (`..., */*`) counts only on an XHR.
+/// `_set_vary_header` on a render: `Vary: Accept` when the format came
+/// from the Accept header (`should_apply_vary_header?`). API routes default
+/// `:format` to json and a path extension sets it.
+pub(crate) fn vary_accept(parts: &Parts, res: &mut Response) {
+    let path = parts.uri.path();
+    let format_param = path.starts_with("/api/") || path.rsplit('/').next().is_some_and(|seg| seg.contains('.'));
+    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let accept = h("accept");
+    let xhr = h("x-requested-with").eq_ignore_ascii_case("xmlhttprequest");
+    // `BROWSER_LIKE_ACCEPTS`: `*/*` next to another type
+    let browser_like = accept.split(',').count() > 1 && accept.split(',').any(|t| t.trim().starts_with("*/*"));
+    let valid = !accept.is_empty() && (xhr || !browser_like);
+    if !format_param && valid && !res.headers().contains_key(axum::http::header::VARY) {
+        res.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));
+    }
+}
+
+/// `respond_to` picks `format.html`.
+pub(crate) fn html_format(parts: &Parts) -> bool {
+    matches!(format_of(parts), Format::Html)
+}
+
 fn format_of(parts: &Parts) -> Format {
     let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("*/*");
     let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()) == Some("XMLHttpRequest");

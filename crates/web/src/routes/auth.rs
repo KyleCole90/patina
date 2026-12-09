@@ -21,7 +21,7 @@ pub(crate) mod login_redirect;
 mod login_pages;
 mod oauth2;
 mod oidc;
-mod otp;
+pub(crate) mod otp;
 mod provider_debugging;
 mod providers;
 mod pseudonyms;

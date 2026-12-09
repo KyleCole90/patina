@@ -215,7 +215,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         return Err(Fallback("non-HTML format on login/canvas"));
     }
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return Err(Fallback("check_pending_otp"));
+        return crate::routes::auth::otp::pending_otp(&ctx, &parts).await;
     }
     // `require_reacceptance_of_terms`, then `initiate_session_from_token`
     if ctx.session.as_ref().is_some_and(|s| s.require_terms) {

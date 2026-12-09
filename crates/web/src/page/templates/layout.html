@@ -8,6 +8,9 @@
   <meta name="description" content="{{ meta_description }}">
 {%- endif %}
   <meta name="robots" content="noindex,nofollow" />
+{%- if meta_tags %}
+  {{ meta_tags }}
+{%- endif %}
   <title>{{ title }}</title>
 
 {%- for f in font_preloads %}

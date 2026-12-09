@@ -27,14 +27,28 @@ pub async fn new(State(app): State<AppState>, req: Request) -> Response {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     match refused(&app, &parts).await {
-        Ok(Some((host, port, user_id))) => error_page(app, parts, bytes, host, port, user_id).await,
-        Ok(None) => crate::proxy::forward_parts(&app, parts, axum::body::Body::from(bytes), "login/otp").await,
+        Ok(Otp::Refused(host, port, user_id)) => error_page(app, parts, bytes, host, port, user_id).await,
+        // the action skips `check_pending_otp`, as an exception page does
+        Ok(Otp::App) => {
+            let p = parts.clone();
+            crate::page::serve_exception_page(app, parts, bytes, move |req| authenticator_page(req, p)).await
+        }
+        Ok(Otp::Sent) => crate::proxy::forward_parts(&app, parts, axum::body::Body::from(bytes), "login/otp").await,
         Err(Fallback(why)) => crate::proxy::forward_parts(&app, parts, axum::body::Body::from(bytes), why).await,
     }
 }
 
-/// `Some((smtp host, port, user))` when `send_otp` would fail to connect.
-async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<Option<(String, u16, i64)>, Fallback> {
+/// What `Login::OtpController#new` does for a configured factor.
+enum Otp {
+    /// `send_otp` fails to connect to (smtp host, port), for the user.
+    Refused(String, u16, i64),
+    /// An authenticator app: nothing is sent, the page asks for its code.
+    App,
+    /// `send_otp` delivers the code.
+    Sent,
+}
+
+async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<Otp, Fallback> {
     if parts.uri.query().is_some_and(|q| !q.is_empty()) || parts.uri.path().ends_with(".json") {
         return Err(Fallback("login/otp params or format"));
     }
@@ -66,7 +80,10 @@ async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<O
         return Err(Fallback("login/otp without a secret"));
     }
     let Some(cc_id) = user.otp_communication_channel_id else {
-        return Err(Fallback("login/otp authenticator app"));
+        if !crate::page::html_format(parts) {
+            return Err(Fallback("login/otp JSON"));
+        }
+        return Ok(Otp::App);
     };
     let Some(cc) = db::find_comm_channel_by_id_for_user(pool, user.id, cc_id, false).await? else {
         return Err(Fallback("login/otp channel row"));
@@ -103,10 +120,67 @@ async fn refused(app: &AppState, parts: &axum::http::request::Parts) -> Result<O
     .await;
     match attempt {
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            Ok(Some((mail.address.clone(), mail.port, user.id)))
+            Ok(Otp::Refused(mail.address.clone(), mail.port, user.id))
         }
-        _ => Ok(None),
+        _ => Ok(Otp::Sent),
     }
+}
+
+/// `login/otp/new.html.erb` for a factor without a channel.
+async fn authenticator_page(req: crate::page::Req, parts: axum::http::request::Parts) -> Result<Response, Fallback> {
+    use crate::page::{Page, Shell};
+    let shell = Shell::load(&req).await?;
+    let a = crate::page::assets::get().map_err(Fallback)?;
+    let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback("asset login logo"))?;
+    // `form_for` emits a token only while forgery protection is on
+    let csrf_input = if req.ctx.csrf.protect {
+        let token = crate::session::masked_csrf_token(&req.ctx.csrf.token);
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, crate::page::nav::esc(&token))
+    } else {
+        String::new()
+    };
+    let content = format!(
+        r#"<div id="modal-box" class="ic-Login-confirmation">
+  <header class="ic-Login-confirmation__header">
+    <img class="ic-Login-confirmation__logo" alt="Canvas by Instructure" src="{logo}" />
+  </header>
+  <div class="ic-Login-confirmation__content">
+    <h2 class="ic-Login-confirmation__headline">Multi-Factor Authentication</h2>
+      <div>
+        <p>Please enter the verification code shown by your token.</p>
+      </div>
+    <form id="login_form" class="ic-Form-group" action="/login/otp" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+      <div class="ic-Form-control">
+        <div class="ic-Input-group">
+          <label class="ic-Label" for="otp_login_verification_code">Verification Code:</label>
+          <input class="ic-Input" autocomplete="off" type="text" name="otp_login[verification_code]" id="otp_login_verification_code" />
+          <button type="submit" class="Button Button--primary">
+            Verify
+          </button>
+        </div>
+      </div>
+      <div>
+        <input name="otp_login[remember_me]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="otp_login[remember_me]" id="otp_login_remember_me" />
+        <label for="otp_login_remember_me">Remember this computer</label>
+      </div>
+</form>  </div>
+</div>
+"#,
+    );
+    let page = Page {
+        title: Some("Multi-Factor Authentication".into()),
+        css_bundles: vec!["otp_login"],
+        no_headers: true,
+        body_classes: vec!["full-width", "modal", "body--login-confirmation"],
+        meta_tags: r#"<meta name="viewport" id="vp" content="initial-scale=1.0,user-scalable=yes,width=device-width">"#.into(),
+        content,
+        // the action never calls `js_env`
+        js_env_from_view: true,
+        ..Default::default()
+    };
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    crate::page::vary_accept(&parts, &mut res);
+    Ok(res)
 }
 
 /// `CommunicationChannel#e164_path` is present.
@@ -138,4 +212,65 @@ async fn error_page(
         &[("controller", "login/otp"), ("action", "new")],
     )
     .await
+}
+
+/// `ApplicationController#check_pending_otp` for a request whose session
+/// waits on a one-time passcode, outside `Login::OtpController`: an XHR
+/// gets a 403, anything else `destroy_session` and the login redirect. It
+/// halts before `set_user_id_header` and `set_page_view`.
+pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::request::Parts) -> Result<Response, Fallback> {
+    use axum::http::{HeaderValue, header};
+    let pool = ctx.app.db.default_pool();
+    let site_admin = crate::site_admin::id(ctx).await?;
+    let env = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let root = canvas_flags::Target::account(&env, ctx.domain_root_account.id).await?;
+    // a JSON request's answer under the new login UI
+    if env.feature_enabled(&root, "login_registration_ui_identity").await? {
+        return Err(Fallback("check_pending_otp with login_registration_ui_identity"));
+    }
+    // the flash sweep needs the action's after_actions
+    if ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) {
+        return Err(Fallback("check_pending_otp with a flash"));
+    }
+    if let Some(pv) = &ctx.page_view {
+        pv.disable();
+    }
+    let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok());
+    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let mut res = if xhr {
+        let locale = crate::api::locale::infer(ctx, crate::api::locale::Context::None).await?;
+        let msg = crate::i18n::t_inferred(&locale, "Please finish logging in", &[]);
+        let mut res = (StatusCode::FORBIDDEN, msg).into_response();
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        crate::page::vary_accept(parts, &mut res);
+        res
+    } else {
+        // `destroy_session`: `@pseudonym_session.destroy` forgets a
+        // remember-me cookie too
+        if super::session_cookie::has_remember_me_cookie(&parts.headers) {
+            return Err(Fallback("check_pending_otp with remember me"));
+        }
+        if let Some(slot) = &ctx.session_writes {
+            slot.clear();
+        }
+        let origin = format!("{}://{}", h("x-forwarded-proto").unwrap_or("http"), crate::ctx::host_with_port(parts));
+        let mut res = crate::redirect::found(&format!("{origin}/login"));
+        let mut session = SessionHash::default();
+        let sid = session.ensure_session_id();
+        let now = ctx.clock.now().timestamp();
+        res.headers_mut().append(header::SET_COOKIE, session.to_set_cookie(&ctx.app.cookie_key, now));
+        if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+            rc.replace_session_id(&sid);
+        }
+        res
+    };
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+    Ok(res)
 }

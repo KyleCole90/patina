@@ -348,6 +348,16 @@ where
                             slot.note_interaction(params.get("page_view_token"), params.get("interaction_seconds"));
                         }
                         let anonymous = ctx.login.is_none().then(|| ctx.clone());
+                        // `check_pending_otp`; a write meets
+                        // `verify_authenticity_token` first
+                        if ctx.session.as_ref().is_some_and(|s| s.pending_otp) && parts.method == axum::http::Method::GET {
+                            return match crate::routes::auth::otp::pending_otp(&ctx, &parts).await {
+                                Ok(res) => res,
+                                Err(Fallback(why)) => {
+                                    proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), why).await
+                                }
+                            };
+                        }
                         match call(ctx, &parts, params, check_csrf) {
                             Ok(Ok(c)) => match (handler(c).await, anonymous) {
                                 (Ok(res), Some(ctx)) => locale::anonymous_401(&ctx, parts.uri.path(), res).await,

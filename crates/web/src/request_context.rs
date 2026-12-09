@@ -86,6 +86,11 @@ impl RequestContext {
         self.with(|i| i.session_id = None);
     }
 
+    /// `reset_session` gave the request a new session id.
+    pub(crate) fn replace_session_id(&self, id: &str) {
+        self.with(|i| i.session_id = Some(id.to_string()));
+    }
+
     pub(crate) fn session_id(&self) -> Option<String> {
         self.with(|i| i.session_id.clone())
     }

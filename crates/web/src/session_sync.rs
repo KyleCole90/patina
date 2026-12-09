@@ -86,6 +86,11 @@ impl UserIdSlot {
         changed
     }
 
+    /// `destroy_session`: nothing `load_user` saw reaches the response.
+    pub(crate) fn clear(&self) {
+        self.take();
+    }
+
     fn take(&self) -> Seen {
         self.0.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
     }
