@@ -5,7 +5,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::Sha256;
 
 /// Encodes `payload` as a Canvas symmetric encrypted Services JWT
@@ -243,6 +243,386 @@ pub fn aes256_gcm_encrypt(
     (ciphertext, tag)
 }
 
+/// `CanvasSecurity.base64_decode`: Ruby's lenient `Base64.decode64`, which
+/// skips characters outside the alphabet and stops at `=`.
+pub fn ruby_base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = [0u8; 4];
+    let mut n = 0usize;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buf[n] = val;
+        n += 1;
+        if n == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            n = 0;
+        }
+    }
+    if n >= 2 {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+    }
+    if n >= 3 {
+        out.push((buf[1] << 4) | (buf[2] >> 2));
+    }
+    out
+}
+
+/// AES-256-GCM decryption; `None` when the tag doesn't match
+/// (`OpenSSL::Cipher::CipherError` on `final`).
+pub fn aes256_gcm_decrypt(key: &[u8; 32], iv: &[u8; 12], aad: &[u8], ciphertext: &[u8], tag: &[u8; 16]) -> Option<Vec<u8>> {
+    // CTR mode is its own inverse: encrypting the ciphertext yields the
+    // plaintext, and the tag over the ciphertext is the one to check
+    let rk = aes256_expand_key(key);
+    let h = u128::from_be_bytes(aes256_encrypt_block(&rk, &[0u8; 16]));
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(iv);
+    j0[15] = 1;
+    let mut ghash = 0u128;
+    ghash_update(h, &mut ghash, aad);
+    ghash_update(h, &mut ghash, ciphertext);
+    let mut len_block = [0u8; 16];
+    len_block[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    len_block[8..].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
+    ghash ^= u128::from_be_bytes(len_block);
+    ghash = ghash_mul(ghash, h);
+    let expected = (ghash ^ u128::from_be_bytes(aes256_encrypt_block(&rk, &j0))).to_be_bytes();
+    if expected.iter().zip(tag).fold(0u8, |d, (a, b)| d | (a ^ b)) != 0 {
+        return None;
+    }
+    let (plain, _) = aes256_gcm_encrypt(key, iv, &[], ciphertext);
+    Some(plain)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding: json-jwt 1.17's `JSON::JWT.decode` and `CanvasSecurity`'s
+// `decode_jwt` / `decrypt_encrypted_jwt` / `verify_jwt`
+// ---------------------------------------------------------------------------
+
+/// What `JSON::JWT.decode` raises.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JoseError {
+    /// `JSON::JWT::InvalidFormat`, which the decode also raises for the
+    /// `JSON::ParserError` and `ArgumentError` it rescues.
+    InvalidFormat,
+    /// `JSON::JWE::DecryptionFailed`.
+    DecryptionFailed,
+    /// Another `JSON::JWT::VerificationFailed`: (class, message).
+    VerificationFailed(&'static str, &'static str),
+    /// Another `StandardError`: (class, message).
+    Raised(&'static str, &'static str),
+    /// An input whose exact exception the port doesn't model.
+    Unported(&'static str),
+}
+
+/// A decoded compact token.
+#[derive(Debug)]
+pub enum Jose {
+    /// A verified JWS's claims (`JSON::JWS`).
+    Jws(Map<String, Value>),
+    /// A decrypted JWE's `plain_text` (`JSON::JWE`).
+    Jwe(Vec<u8>),
+}
+
+/// `Base64.urlsafe_decode64`: pads a short segment, then decodes strictly.
+fn urlsafe_decode64(seg: &[u8]) -> Option<Vec<u8>> {
+    let mut s: Vec<u8> = seg.iter().map(|&b| match b {
+        b'-' => b'+',
+        b'_' => b'/',
+        b => b,
+    }).collect();
+    if !seg.ends_with(b"=") && seg.len() % 4 != 0 {
+        s.resize((seg.len() + 3) & !3, b'=');
+    }
+    STANDARD.decode(&s).ok()
+}
+
+/// `JSON.parse(segment).with_indifferent_access`.
+fn json_object(raw: &[u8]) -> Result<Map<String, Value>, JoseError> {
+    match serde_json::from_slice::<Value>(raw) {
+        Ok(Value::Object(m)) => Ok(m),
+        // `with_indifferent_access` on an Array or a scalar
+        Ok(_) => Err(JoseError::Unported("JOSE segment that isn't a JSON object")),
+        Err(_) => Err(JoseError::InvalidFormat),
+    }
+}
+
+/// A header's `alg` or `enc` (`&.to_sym`).
+fn header_word<'a>(header: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, JoseError> {
+    match header.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(JoseError::Unported("JOSE header word that isn't a string")),
+    }
+}
+
+fn hmac_digest(alg: &str, key: &[u8], input: &[u8]) -> Vec<u8> {
+    fn run<M: Mac + hmac::digest::KeyInit>(key: &[u8], input: &[u8]) -> Vec<u8> {
+        let mut m = <M as hmac::digest::KeyInit>::new_from_slice(key).expect("any key length");
+        m.update(input);
+        m.finalize().into_bytes().to_vec()
+    }
+    match alg {
+        "HS384" => run::<Hmac<sha2::Sha384>>(key, input),
+        "HS512" => run::<Hmac<sha2::Sha512>>(key, input),
+        _ => run::<Hmac<Sha256>>(key, input),
+    }
+}
+
+/// `JSON::JWT.decode(input, key)` for a compact token, with no `algorithms`
+/// or `encryption_methods`; `key` `None` is Ruby's `nil`.
+pub fn jose_decode(input: &[u8], key: Option<&[u8]>) -> Result<Jose, JoseError> {
+    let segs: Vec<&[u8]> = input.split(|&b| b == b'.').collect();
+    match segs.len() {
+        3 => jws_decode(&segs, key),
+        5 => jwe_decode(&segs, key),
+        _ => Err(JoseError::InvalidFormat),
+    }
+}
+
+/// `JSON::JWS.decode_compact_serialized` up to `verify!`: header, claims
+/// and signature.
+fn jws_parts(segs: &[&[u8]]) -> Result<(Map<String, Value>, Map<String, Value>, Vec<u8>), JoseError> {
+    let mut decoded: Vec<Vec<u8>> = segs.iter().map(|s| urlsafe_decode64(s)).collect::<Option<_>>().ok_or(JoseError::InvalidFormat)?;
+    let header = json_object(&decoded[0])?;
+    let claims = json_object(&decoded[1])?;
+    Ok((header, claims, decoded.remove(2)))
+}
+
+/// `JSON::JWS.decode_compact_serialized` and `verify!`.
+fn jws_decode(segs: &[&[u8]], key: Option<&[u8]>) -> Result<Jose, JoseError> {
+    let (header, claims, signature) = jws_parts(segs)?;
+    let signature = &signature;
+    let alg = header_word(&header, "alg")?;
+    if alg == Some("none") {
+        if key.is_some() {
+            return Err(JoseError::VerificationFailed("JSON::JWS::UnexpectedAlgorithm", "JSON::JWS::UnexpectedAlgorithm"));
+        }
+        return if signature.is_empty() {
+            Ok(Jose::Jws(claims))
+        } else {
+            Err(JoseError::VerificationFailed("JSON::JWS::VerificationFailed", "JSON::JWS::VerificationFailed"))
+        };
+    }
+    let failed = JoseError::VerificationFailed("JSON::JWS::VerificationFailed", "JSON::JWS::VerificationFailed");
+    let Some(key) = key else {
+        return Err(failed);
+    };
+    match alg {
+        Some(a @ ("HS256" | "HS384" | "HS512")) => {
+            // the signing input is the token's own first two segments
+            let base_len = segs[0].len() + 1 + segs[1].len();
+            let mut base = Vec::with_capacity(base_len);
+            base.extend_from_slice(segs[0]);
+            base.push(b'.');
+            base.extend_from_slice(segs[1]);
+            let expected = hmac_digest(a, key, &base);
+            // `fixed_length_secure_compare` raises on a length mismatch, which `secure_compare` turns into false
+            let same = expected.len() == signature.len()
+                && expected.iter().zip(signature).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0;
+            if same { Ok(Jose::Jws(claims)) } else { Err(failed) }
+        }
+        // `String#verify` on a secret
+        Some("RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384" | "ES512" | "ES256K") => {
+            Err(JoseError::Unported("JWS asymmetric alg verified with a secret"))
+        }
+        _ => Err(JoseError::VerificationFailed("JSON::JWS::UnexpectedAlgorithm", "Unknown Signature Algorithm")),
+    }
+}
+
+/// `JSON::JWE.decode_compact_serialized` and `decrypt!`.
+fn jwe_decode(segs: &[&[u8]], key: Option<&[u8]>) -> Result<Jose, JoseError> {
+    let decoded: Vec<Vec<u8>> = segs.iter().map(|s| urlsafe_decode64(s)).collect::<Option<_>>().ok_or(JoseError::DecryptionFailed)?;
+    let header = json_object(&decoded[0])?;
+    let (iv, cipher_text, tag) = (&decoded[2], &decoded[3], &decoded[4]);
+    let alg = header_word(&header, "alg")?;
+    let enc = header_word(&header, "enc")?;
+    match alg {
+        Some("dir") => {}
+        Some("RSA1_5" | "RSA-OAEP" | "A128KW" | "A256KW" | "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A256KW") => {
+            return Err(JoseError::Unported("JWE key-wrapping alg"));
+        }
+        _ => return Err(JoseError::VerificationFailed("JSON::JWE::UnexpectedAlgorithm", "Unknown Encryption Algorithm")),
+    }
+    match enc {
+        Some("A256GCM") => {}
+        Some("A128GCM" | "A128CBC-HS256" | "A256CBC-HS512") => return Err(JoseError::Unported("JWE enc other than A256GCM")),
+        _ => return Err(JoseError::VerificationFailed("JSON::JWE::UnexpectedAlgorithm", "Unknown Encryption Algorithm")),
+    }
+    // `cipher.key = encryption_key`
+    let Some(key) = key else {
+        return Err(JoseError::Raised("TypeError", "no implicit conversion of nil into String"));
+    };
+    let key: &[u8; 32] = key.try_into().map_err(|_| JoseError::InvalidFormat)?;
+    // `cipher.iv = iv`
+    let iv: &[u8; 12] = iv.as_slice().try_into().map_err(|_| JoseError::InvalidFormat)?;
+    if tag.len() < 16 {
+        return Err(JoseError::DecryptionFailed);
+    }
+    let tag: &[u8; 16] = tag.as_slice().try_into().map_err(|_| JoseError::Unported("JWE tag over 16 bytes"))?;
+    // `auth_data` is the token's first segment as sent
+    aes256_gcm_decrypt(key, iv, segs[0], cipher_text, tag).map(Jose::Jwe).ok_or(JoseError::DecryptionFailed)
+}
+
+/// Why `CanvasSecurity` refused a token, or what it let propagate.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TokenError {
+    /// `CanvasSecurity::TokenExpired`.
+    Expired,
+    /// `CanvasSecurity::InvalidToken`.
+    Invalid,
+    /// `JSON::JWT::InvalidFormat`, which `decrypt_encrypted_jwt` lets through.
+    InvalidFormat,
+    /// Any other exception that propagates: (class, message).
+    Raised(&'static str, &'static str),
+    /// An input whose exact exception the port doesn't model.
+    Unported(&'static str),
+}
+
+/// A numeric claim as `timestamp_as_integer` compares it; `Ok(None)` when
+/// it isn't `present?`.
+fn timestamp(claims: &Map<String, Value>, key: &str) -> Result<Option<f64>, TokenError> {
+    match claims.get(key) {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => Ok(None),
+        Some(Value::Object(o)) if o.is_empty() => Ok(None),
+        Some(Value::Number(n)) => Ok(n.as_f64()),
+        // comparing a String, true, an Array or a Hash with an Integer raises
+        Some(_) => Err(TokenError::Unported("services JWT timestamp claim that isn't a number")),
+    }
+}
+
+/// `CanvasSecurity.verify_jwt`.
+pub fn verify_jwt(claims: &Map<String, Value>, now: i64, ignore_expiration: bool) -> Result<(), TokenError> {
+    let mut verification_time = now as f64;
+    if let Some(iat) = timestamp(claims, "iat")?
+        && iat > now as f64
+        && iat < (now + 300) as f64
+    {
+        verification_time = iat;
+    }
+    // `verification_time.to_i`
+    let vt = verification_time.trunc();
+    if !ignore_expiration && timestamp(claims, "exp")?.is_some_and(|exp| exp < vt) {
+        return Err(TokenError::Expired);
+    }
+    if timestamp(claims, "nbf")?.is_some_and(|nbf| nbf > vt) {
+        return Err(TokenError::Invalid);
+    }
+    Ok(())
+}
+
+/// `CanvasSecurity.decode_jwt(token, keys)`: `keys` already has
+/// `jwt_encryption_keys` appended.
+pub fn decode_jwt(token: &[u8], keys: &[Option<&[u8]>], now: i64) -> Result<Map<String, Value>, TokenError> {
+    for key in keys {
+        match jose_decode(token, *key) {
+            Ok(Jose::Jws(claims)) => {
+                return match verify_jwt(&claims, now, false) {
+                    Ok(()) => Ok(claims),
+                    Err(TokenError::Expired) => Err(TokenError::Expired),
+                    // `rescue => e` turns any other error into InvalidToken
+                    Err(_) => Err(TokenError::Invalid),
+                };
+            }
+            // `verify_jwt` reads `body[:iat]`, which a JWE doesn't answer
+            Ok(Jose::Jwe(_)) => return Err(TokenError::Invalid),
+            Err(JoseError::VerificationFailed(..) | JoseError::DecryptionFailed) => continue,
+            // every other StandardError becomes InvalidToken
+            Err(_) => return Err(TokenError::Invalid),
+        }
+    }
+    Err(TokenError::Invalid)
+}
+
+/// The services JWT secrets: `Rails.application.credentials.canvas_security`.
+#[derive(Clone, Debug, Default)]
+pub struct Secrets {
+    pub signing: Option<Vec<u8>>,
+    pub previous_signing: Option<Vec<u8>>,
+    pub encryption: Option<Vec<u8>>,
+}
+
+impl Secrets {
+    /// The credentials, with the test harness's `RcsCredentials` override
+    /// (`X-Canvas-Test-Rcs-Host`, `stub_rcs_config`) of the signing and
+    /// encryption secrets.
+    pub fn load(test_mode: bool, rcs_host: bool) -> Secrets {
+        let creds = crate::inst_access::credentials_section("canvas_security", test_mode);
+        let get = |k: &str| creds.as_ref().and_then(|c| c[k].as_str()).map(|s| s.as_bytes().to_vec());
+        if test_mode && rcs_host {
+            let test = Some(super::rce::TEST_RCS_SECRET.to_vec());
+            return Secrets { signing: test.clone(), previous_signing: get("signing_secret_deprecated"), encryption: test };
+        }
+        Secrets {
+            signing: get("signing_secret"),
+            previous_signing: get("signing_secret_deprecated"),
+            encryption: get("encryption_secret"),
+        }
+    }
+}
+
+/// `ServicesJwt.decrypt` (`CanvasSecurity.decrypt_encrypted_jwt` with
+/// `"HS256" => [signing, previous]` and `"RS256" => KeyStorage.public_keyset`).
+pub fn decrypt(
+    token: &[u8],
+    secrets: &Secrets,
+    now: i64,
+    ignore_expiration: bool,
+) -> Result<Map<String, Value>, TokenError> {
+    let plain = match jose_decode(token, secrets.encryption.as_deref()) {
+        Ok(Jose::Jwe(plain)) => plain,
+        Ok(Jose::Jws(_)) => return Err(TokenError::Raised("NoMethodError", "undefined method 'plain_text' for an instance of JSON::JWS")),
+        Err(JoseError::DecryptionFailed) => return Err(TokenError::Invalid),
+        Err(JoseError::InvalidFormat) => return Err(TokenError::InvalidFormat),
+        Err(JoseError::VerificationFailed(c, m) | JoseError::Raised(c, m)) => return Err(TokenError::Raised(c, m)),
+        Err(JoseError::Unported(r)) => return Err(TokenError::Unported(r)),
+    };
+    // `JSON::JWT.decode(plain_text, :skip_verification).header["alg"]`
+    let segs: Vec<&[u8]> = plain.split(|&b| b == b'.').collect();
+    let alg = match segs.len() {
+        3 => match jws_parts(&segs) {
+            Ok((header, _, _)) => header.get("alg").cloned(),
+            Err(JoseError::InvalidFormat) => return Err(TokenError::InvalidFormat),
+            Err(_) => return Err(TokenError::Unported("services JWT inner segment that isn't an object")),
+        },
+        5 => return Err(TokenError::Unported("services JWT nesting a JWE")),
+        _ => return Err(TokenError::InvalidFormat),
+    };
+    let secrets_to_check: Vec<Option<&[u8]>> = match alg.as_ref().and_then(Value::as_str) {
+        Some("HS256") => vec![secrets.signing.as_deref(), secrets.previous_signing.as_deref()],
+        // the key storage's public keys (none in the test setup)
+        Some("RS256") => return Err(TokenError::Unported("services JWT signed RS256")),
+        _ => vec![],
+    };
+    for secret in secrets_to_check {
+        match jose_decode(&plain, secret) {
+            Ok(Jose::Jws(claims)) => {
+                verify_jwt(&claims, now, ignore_expiration)?;
+                return Ok(claims);
+            }
+            Ok(Jose::Jwe(_)) => unreachable!("three segments decode as a JWS"),
+            Err(JoseError::VerificationFailed(..) | JoseError::DecryptionFailed) => continue,
+            Err(JoseError::InvalidFormat) => return Err(TokenError::InvalidFormat),
+            Err(JoseError::Raised(c, m)) => return Err(TokenError::Raised(c, m)),
+            Err(JoseError::Unported(r)) => return Err(TokenError::Unported(r)),
+        }
+    }
+    Err(TokenError::Invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +632,80 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    /// `CanvasSecurity.base64_encode(create_jwt({user_token: ServicesJwt.generate({sub:}, base64: false, symmetric: true)}))`
+    /// from Rails with the test RCS secret for both keys.
+    const RAILS_WRAPPED: &str = "ZXlKMGVYQWlPaUpLVjFRaUxDSmhiR2NpT2lKSVV6STFOaUo5LmV5SjFjMlZ5WDNSdmEyVnVJam9pWlhsS2FHSkhZMmxQYVVwcllWaEphVXhEU214aWJVMXBUMmxLUWsxcVZUSlNNRTVPU1dsM2FWcFhOVEpoV0VwMlltMHhiR0p1VVdsUGFVb3dXbGhPTUVsdU1DNHVabk0wT0ZObE16UnJWRk5MT1ZCTE55NXBiMnA2U0RoUWIwaFlVWHBWU2tOTlJHdHNaRFpVU25OVVNFMHRhMVpTU0dOUlRWbDBTbFZzTmpkVk1WVjJkekJEVWxBNE1tZGZkRzF3T0VnemJUUm5XRlZFV1RaM1p5MHhaVXRQTTJaT1dVdG9hakpOV1hvNFVGQnRValJEUlRsRGJHTnpRMjQyUnpoR2VIZG5ibkJ5Um5Od2JrVXlkR0pwT0ZCTWRqWjVVbGhHYXpNM01qaFZVa2xaUjJsU1YzQnJZVEZZT1RsaFpuVklNMWRNWVZKc2NuRkZVVzVYUmswM1JHVnFTRnB1V0VSRGRqRkRSV3RLU0doYWFHUkpjams1ZUhBeWNHNVFUVFZWTURSS1MzbE1YMDlVUzJ3Mk9GaDRNemhGYlVzelFuRjNNakJNWWt0MFVVSjZVWEJrZEVJM2RrMDFXRTAwWVRKMWRHaE5PWGR0V2toQk9EZHBkV2x0UTFod05XWTJlblZ6ZUdoa1RXMXpURnAyUVZaT1ZEWnViVUl4WkhkbVJXWnFabFUwVUZnemNGbG9iVmxRV0RkU1JWTkhaVVkxVDFOYWRsSnNSRnBtWjFkZmVTMVlialZoY3pOSU9VeFpUVVZTVW1vMWJXbHdlR1paUTJReWJVUkdWamR6UVhOM1VFSnllbEJCWnpGaU5rUmplV2xWUTJ0aGVsQlllRTVTWlhJeE9FdHhXR3BQUWtWamNrMW9SREExZGxsaU5WWTNPVWx0VmpKYVpraEllbXRTV1RoS1dsUkJjVXhDWVd0MGVVZGxibXhCTjBWdmFVOUlNMWxTVVUxRU5XSTFXbkpVY1ZCTVlYazFUMHRNZVZoMFVGTlNNWEpYTkd4cmQweHRibGRMYVVobGRYSkJhblZZTTJGQlZtdHZaekp4VjNWS2JtWXdORFZYY0dSaFUwSjJVWFpRUTB0NGExVlhaak4wUkhsRmEweFhiVkZqWDNob2RHaFJUVnBIVFY5WmVqUk1aSFJVVG5kaFZFRktaMVkxVmtweE1XdzVVREZHUWxKWVVFRmpiWGxDYlV4MmExOXRlRk5DUTNwbWFsRkdXRTlNUWpCVlpXUXRTamxXVkdaMk4xcE1hRzlyV1VsUVJYb3ROM3BIT0ZnME5UaHJNMFZ3UzNBeFZUUnpaVXR0Y1dkTE9EUkphWHB6TkRsdU5qZGFUek5hVlV3NE1VbHlWMEpwYmpGdFRucEZOUzB5VDJSblpEZEtYMUZHVWpGUmVqUm9NbTlKYUVjNGNXZEpjMmxMTVZSTVh6VnZUbVphVW5CUmFtNXdZMHhSWnkxcE9ITlhlbU53YkZsbWJXOVVTWFU0TWtsT1REZHJaRkJSVlZFeU9URnhNMkp4WWkxU1lpMUpjV05SYmpkZmVqWTJTbU52U1V0dE4xSlpTRUZCYldKUFFscGhRVXBLUjNCWU1FRk1hamRmUVM1cVFqWjRVR2Q2UzBOdGRXbzRlRlZOYUhOWE5ITkJJbjAuandETnJaWjhRMmVKei1jbWFPVlFLNElOV3JoeXlHa0FMM0VXRGMwQmpPOA==";
+    /// `CanvasSecurity.base64_encode(CanvasSecurity.create_jwt(payload, nil, secret))`: a JWS, no JWE.
+    const RAILS_JWS: &str = "ZXlKMGVYQWlPaUpLVjFRaUxDSmhiR2NpT2lKSVV6STFOaUo5LmV5SnBjM01pT2lKRFlXNTJZWE1pTENKaGRXUWlPbHNpU1c1emRISjFZM1IxY21VaVhTd2laWGh3SWpveE56azJOelF6TWpFMExDSnVZbVlpT2pFM09UWTNNemsxT0RRc0ltbGhkQ0k2TVRjNU5qY3pPVFl4TkN3aWFuUnBJam9pWWpOa01UWTNZMkV0T0RBMk1DMDBNMkkyTFdFME9HSXROV1EwT1dWaVlXRTFaRE5rSWl3aWMzVmlJam95TmpRd09Td2laRzl0WVdsdUlqb2lZMkZ1ZG1GekxYUmxjM1F0YzJWeWRtVnlMVEU2TXpBd01DSXNJbmR2Y210bWJHOTNjeUk2V3lKeWFXTm9YMk52Ym5SbGJuUWlMQ0oxYVNKZGZRLkliRmpMZU5vTno4VnpGZFVXaHRyRnJKWWZKWDZnY3hCcUlKMm02ZlpzbU0=";
+    const SECRET: &[u8; 32] = b"astringthatisactually32byteslong";
+
+    fn test_secrets() -> Secrets {
+        Secrets { signing: Some(SECRET.to_vec()), previous_signing: None, encryption: Some(SECRET.to_vec()) }
+    }
+
+    #[test]
+    fn decodes_a_rails_wrapped_token() {
+        let raw = ruby_base64_decode(RAILS_WRAPPED);
+        let wrapper = decode_jwt(&raw, &[Some(SECRET)], 0).unwrap();
+        let user_token = wrapper["user_token"].as_str().unwrap();
+        // far past `exp`, which only `ignore_expiration` allows
+        let claims = decrypt(user_token.as_bytes(), &test_secrets(), 4_000_000_000, true).unwrap();
+        assert!(claims["sub"].as_i64().is_some());
+        assert_eq!(decrypt(user_token.as_bytes(), &test_secrets(), 4_000_000_000, false), Err(TokenError::Expired));
+        // another signing secret: the wrapper doesn't verify, nor the inner JWS
+        assert_eq!(decode_jwt(&raw, &[Some(b"b".repeat(32).as_slice()), None], 0), Err(TokenError::Invalid));
+        let other = Secrets { signing: Some(b"b".repeat(32)), ..test_secrets() };
+        assert_eq!(decrypt(user_token.as_bytes(), &other, 4_000_000_000, true), Err(TokenError::Invalid));
+        // no encryption secret: `cipher.key = nil`
+        let none = Secrets { encryption: None, ..test_secrets() };
+        assert!(matches!(decrypt(user_token.as_bytes(), &none, 0, true), Err(TokenError::Raised("TypeError", _))));
+    }
+
+    #[test]
+    fn round_trips_its_own_tokens() {
+        // at 60 the iat (within 300 seconds) is the verification time
+        let payload = json!({ "sub": 1, "exp": 200, "nbf": 120, "iat": 100 });
+        let b64 = encode_services_jwt_with_iv(&payload, SECRET, SECRET, Some("test"), &[3u8; 12]);
+        let raw = ruby_base64_decode(&b64);
+        assert_eq!(decrypt(&raw, &test_secrets(), 150, false).unwrap()["sub"], 1);
+        assert_eq!(decrypt(&raw, &test_secrets(), 201, false), Err(TokenError::Expired));
+        assert_eq!(decrypt(&raw, &test_secrets(), 60, false), Err(TokenError::Invalid));
+        // a flipped tag byte
+        let mut bad = raw.clone();
+        let n = bad.len() - 2;
+        bad[n] = if bad[n] == b'A' { b'B' } else { b'A' };
+        assert_eq!(decrypt(&bad, &test_secrets(), 150, false), Err(TokenError::Invalid));
+    }
+
+    #[test]
+    fn raises_what_json_jwt_raises() {
+        assert_eq!(decrypt(b"a.b.c.d.e", &test_secrets(), 0, true), Err(TokenError::Invalid));
+        assert_eq!(decrypt(b"a.b.c", &test_secrets(), 0, true), Err(TokenError::InvalidFormat));
+        assert_eq!(decrypt(b"1~abc", &test_secrets(), 0, true), Err(TokenError::InvalidFormat));
+        assert!(matches!(
+            decrypt(&ruby_base64_decode(RAILS_JWS), &test_secrets(), 0, true),
+            Err(TokenError::Raised("NoMethodError", _))
+        ));
+        let nil_key = Secrets { encryption: None, ..test_secrets() };
+        assert!(matches!(
+            decrypt(&ruby_base64_decode(RAILS_JWS), &nil_key, 0, true),
+            Err(TokenError::Raised("JSON::JWS::VerificationFailed", _))
+        ));
+        // an access token is no JWT
+        assert_eq!(decode_jwt(&ruby_base64_decode("1~headertok"), &[None, Some(SECRET)], 0), Err(TokenError::Invalid));
+    }
+
+    #[test]
+    fn verify_jwt_reads_iat_exp_and_nbf() {
+        let c = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(verify_jwt(&c(json!({ "exp": 99 })), 100, false), Err(TokenError::Expired));
+        assert_eq!(verify_jwt(&c(json!({ "exp": 99 })), 100, true), Ok(()));
+        // an `iat` up to 5 minutes ahead moves the clock forward
+        assert_eq!(verify_jwt(&c(json!({ "iat": 250, "nbf": 200 })), 100, false), Ok(()));
+        assert_eq!(verify_jwt(&c(json!({ "iat": 400, "nbf": 200 })), 100, false), Err(TokenError::Invalid));
+        assert_eq!(verify_jwt(&c(json!({ "exp": "", "nbf": null })), 100, false), Ok(()));
     }
 
     #[test]

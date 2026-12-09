@@ -41,6 +41,15 @@ pub enum Source {
     Token(AccessToken),
     /// Verified `InstAccess::Token` (`@authenticated_with_jwt = true`).
     InstAccess,
+    /// Verified `CanvasSecurity::ServicesJwt` (`@authenticated_with_jwt = true`).
+    ServicesJwt,
+}
+
+impl Login {
+    /// `@authenticated_with_jwt`.
+    pub fn authenticated_with_jwt(&self) -> bool {
+        matches!(self.source, Source::InstAccess | Source::ServicesJwt)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +69,9 @@ pub struct Request<'a> {
     pub test_pseudonym: Option<i64>,
     /// The handler ports `invalidate_session` ([`crate::ctx::AllowVoidedSession`]).
     pub allow_voided: bool,
+    /// `X-Canvas-Test-Rcs-Host` in test mode: the services JWT secrets are
+    /// the test harness's ([`crate::page::services_jwt::Secrets::load`]).
+    pub rcs_host: bool,
 }
 
 impl Request<'_> {
@@ -85,27 +97,6 @@ impl Request<'_> {
     }
 }
 
-/// A `CanvasSecurity::ServicesJwt`, as standard base64 of a compact token:
-/// Canvas' own (a JWE, `alg: "dir"`) or canvas-rce-api's wrapper around one
-/// (a JWS, `alg: "HS256"`). Access tokens (`id~random`) never decode to one.
-fn is_services_jwt(tok: &str) -> bool {
-    use base64::Engine;
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    let Ok(compact) = STANDARD.decode(tok) else {
-        return false;
-    };
-    let parts: Vec<&[u8]> = compact.split(|&b| b == b'.').collect();
-    let Some(alg) = URL_SAFE_NO_PAD
-        .decode(parts[0])
-        .ok()
-        .and_then(|h| serde_json::from_slice::<serde_json::Value>(&h).ok())
-        .and_then(|h| h["alg"].as_str().map(str::to_string))
-    else {
-        return false;
-    };
-    matches!((parts.len(), alg.as_str()), (5, "dir") | (3, "HS256"))
-}
-
 fn unauthorized(message: &str) -> CtxError {
     CtxError::Unauthorized {
         body: json!({ "errors": [{ "message": message }] }),
@@ -121,14 +112,20 @@ pub async fn load_user(
     req: &Request<'_>,
 ) -> Result<Option<Login>, CtxError> {
     let pool = app.db.default_pool();
-    let mut login = match req.access_token().filter(|_| req.api) {
+    // `load_pseudonym_from_access_token` also runs for `login#session_token`
+    let session_token = !req.api && req.method == "GET" && req.path == "/login/session_token";
+    let mut login = match req.access_token().filter(|_| req.api || session_token) {
+        Some(tok) if session_token => match token_login(app, pool, clock, root, &tok, req).await {
+            Ok(l) => Some(l),
+            // `AccessTokenError` outside the API
+            Err(_) => return Err(CtxError::Unsupported("session_token with a token Rails refuses")),
+        },
         Some(tok) => match crate::inst_access::load_login(app, clock, root, &tok).await? {
             Some(l) => Some(l),
-            // `load_pseudonym_from_jwt` tries `CanvasSecurity::ServicesJwt`
-            // (canvas-rce-api's callbacks) before access tokens; Rust can't
-            // decrypt one yet
-            None if is_services_jwt(&tok) => return Err(CtxError::Unsupported("services JWT auth")),
-            None => Some(token_login(app, pool, clock, root, &tok, req).await?),
+            None => match services_jwt_login(app, pool, clock, root, &tok, req.rcs_host).await? {
+                Some(l) => Some(l),
+                None => Some(token_login(app, pool, clock, root, &tok, req).await?),
+            },
         },
         None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
     };
@@ -143,6 +140,71 @@ pub async fn load_user(
         Some(target) => masquerade(app, clock, root, login, req.api, &target).await,
         None => Ok(login),
     }
+}
+
+/// `load_pseudonym_from_jwt`'s `CanvasSecurity::ServicesJwt` half: a
+/// wrapped token (canvas-rce-api's callbacks into Canvas). `None` where
+/// Rails rescues the decode and moves on to the access token.
+async fn services_jwt_login(
+    app: &App,
+    pool: &PgPool,
+    clock: &Clock,
+    root: &Account,
+    tok: &str,
+    rcs_host: bool,
+) -> Result<Option<Login>, CtxError> {
+    use crate::page::services_jwt::{self as sj, TokenError};
+    let secrets = sj::Secrets::load(app.test_mode, rcs_host);
+    // `wrapper_token`: `decode_jwt(base64_decode(token), [signing, previous])`
+    let mut keys: Vec<Option<&[u8]>> = vec![secrets.signing.as_deref()];
+    if let Some(p) = secrets.previous_signing.as_deref() {
+        keys.push(Some(p));
+    }
+    let jwt_keys = crate::security_yml::jwt_encryption_keys().map_err(|f| CtxError::Unsupported(f.0))?;
+    keys.extend(jwt_keys.iter().map(|k| Some(k.as_bytes())));
+    let now = clock.now().timestamp();
+    let Ok(wrapper) = sj::decode_jwt(&sj::ruby_base64_decode(tok), &keys, now) else {
+        return Ok(None);
+    };
+    // `ServicesJwt.decrypt(wrapper_token[:user_token])`
+    let Some(serde_json::Value::String(user_token)) = wrapper.get("user_token") else {
+        return Err(CtxError::Unsupported("services JWT user_token that isn't a string"));
+    };
+    let claims = match sj::decrypt(user_token.as_bytes(), &secrets, now, false) {
+        Ok(c) => c,
+        Err(TokenError::Expired | TokenError::Invalid | TokenError::InvalidFormat) => return Ok(None),
+        // an exception `load_pseudonym_from_jwt` doesn't rescue: Rails' 500
+        Err(TokenError::Raised(..)) => return Err(CtxError::Unsupported("services JWT decrypt raises")),
+        Err(TokenError::Unported(r)) => return Err(CtxError::Unsupported(r)),
+    };
+    let user = find_global_user(pool, claims.get("sub")).await?;
+    let Some(pseudonym) = pseudonyms::sis_for(pool, user.id, root.id).await? else {
+        return Err(unauthorized("Invalid access token."));
+    };
+    let real = match claims.get("masq_sub") {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => None,
+        masq => {
+            let user = find_global_user(pool, masq).await?;
+            Some(Real { pseudonym: pseudonyms::sis_for(pool, user.id, root.id).await?, user })
+        }
+    };
+    Ok(Some(Login { user, pseudonym: Some(pseudonym), source: Source::ServicesJwt, real }))
+}
+
+/// `User.find(global_id)` for a services JWT claim. A miss raises
+/// `RecordNotFound`, which `load_pseudonym_from_jwt` doesn't rescue.
+async fn find_global_user(pool: &PgPool, id: Option<&serde_json::Value>) -> Result<User, CtxError> {
+    let Some(id) = id.and_then(serde_json::Value::as_i64).filter(|&i| i > 0) else {
+        return Err(CtxError::Unsupported("services JWT user id that isn't an integer"));
+    };
+    let id = canvas_core::id::GlobalId(id);
+    let shard = canvas_db::default_shard_id(pool).await?;
+    if id.shard() != 0 && id.shard() != shard {
+        return Err(CtxError::Unsupported("services JWT user on another shard"));
+    }
+    users::find(pool, id.local())
+        .await?
+        .ok_or(CtxError::Unsupported("services JWT user not found"))
 }
 
 async fn token_login(
@@ -636,24 +698,6 @@ mod tests {
     use crate::api::Params;
 
     #[test]
-    fn services_jwt_shape() {
-        let tok = crate::page::services_jwt::encode_services_jwt(
-            &json!({ "sub": "1" }),
-            b"astringthatisactually32byteslong",
-            b"astringthatisactually32byteslong",
-            Some("test"),
-        );
-        assert!(super::is_services_jwt(&tok));
-        // canvas-rce-api's `Token#wrap`: base64 of an HS256 JWS
-        use base64::Engine;
-        let b64 = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
-        let jws = format!("{}.{}.sig", b64(r#"{"alg":"HS256"}"#), b64(r#"{"user_token":"x"}"#));
-        assert!(super::is_services_jwt(&base64::engine::general_purpose::STANDARD.encode(jws)));
-        assert!(!super::is_services_jwt("1~headertok"));
-        assert!(!super::is_services_jwt("not base64!"));
-    }
-
-    #[test]
     fn access_token_reads_bearer_query_form_and_json() {
         let form = Params::from_query("").with_form(b"user_id=2&access_token=1~bodytok");
         let req = Request {
@@ -664,6 +708,7 @@ mod tests {
             query: "",
             params: Some(&form),
             test_pseudonym: None,
+            rcs_host: false,
             allow_voided: false,
         };
         assert_eq!(req.access_token().as_deref(), Some("1~bodytok"));
@@ -683,6 +728,7 @@ mod tests {
             query: "access_token=1~querytok",
             params: Some(&both),
             test_pseudonym: None,
+            rcs_host: false,
             allow_voided: false,
         };
         assert_eq!(req_both.access_token().as_deref(), Some("1~querytok"));
@@ -696,6 +742,7 @@ mod tests {
             query: "",
             params: Some(&blank),
             test_pseudonym: None,
+            rcs_host: false,
             allow_voided: false,
         };
         assert_eq!(req_blank.access_token(), None);
@@ -710,6 +757,7 @@ mod tests {
             query: "",
             params: Some(&json_params),
             test_pseudonym: None,
+            rcs_host: false,
             allow_voided: false,
         };
         assert_eq!(req_json.access_token().as_deref(), Some("1~jsontok"));

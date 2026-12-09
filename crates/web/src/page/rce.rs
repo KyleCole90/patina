@@ -186,7 +186,6 @@ pub async fn apply_rcs_test_host(
     if !env.contains_key("JWT") {
         return Ok(());
     }
-    let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let can_upload_files = env
         .get("RICH_CONTENT_CAN_UPLOAD_FILES")
@@ -198,136 +197,8 @@ pub async fn apply_rcs_test_host(
         .map(|c| c.asset_string.as_str())
         .or_else(|| env.get("context_asset_string").and_then(Value::as_str));
 
-    let (context_type, context_id, usage_rights_required, can_create_pages) = match ctx_asset {
-        Some(s) if s.starts_with("course_") => {
-            // write-safety: the context the page loaded (asset string, row, group parent)
-            let cid: i64 = s["course_".len()..].parse().map_err(|_| Fallback("rcs course_id"))?;
-            let course = db::course_env(pool, cid)
-                .await?
-                // write-safety: the context the page loaded (asset string, row, group parent)
-                .ok_or(Fallback::NOT_FOUND)?;
-            let chain = db::account_chain_settings(pool, course.account_id).await?;
-            let usage_rights = course_inherited_bool(
-                course.settings.as_deref(),
-                &chain,
-                "usage_rights_required",
-                false,
-            );
-            let can_create_pages = if course.wiki_id.is_some() {
-                let facts = load_facts(
-                    pool,
-                    &Scope {
-                        users: vec![UserId(me)],
-                        accounts: vec![
-                            AccountId(shell.root.id),
-                            AccountId(shell.site_admin),
-                            AccountId(course.account_id),
-                        ],
-                        courses: vec![CourseId(cid)],
-                    },
-                )
-                .await?;
-                let c_row = &facts.courses[&CourseId(cid)];
-                let flag_env = FlagEnv {
-                    pool,
-                    registry: &req.ctx.app.flags,
-                    site_admin_id: Some(shell.site_admin),
-                    domain_root_account_id: Some(shell.root.id),
-                    local: req.ctx.app.test_mode,
-                };
-                let now = req.ctx.clock.now_naive();
-                let (manage_create, student) = PolicyFlags::new(&req.ctx.app.flags)
-                    .settle(&flag_env, |flags| {
-                        let p = Policy::new(&facts, flags, now);
-                        (
-                            p.grants(c_row, Some(UserId(me)), "manage_wiki_create"),
-                            p.grants(c_row, Some(UserId(me)), "participate_as_student"),
-                        )
-                    })
-                    .await?;
-                let allow_student = course
-                    .default_wiki_editing_roles
-                    .as_deref()
-                    .is_some_and(|r| r.split(',').any(|role| role == "students"));
-                manage_create || (student && allow_student)
-            } else {
-                false
-            };
-            (Some("Course"), Some(cid.to_string()), usage_rights, can_create_pages)
-        }
-        Some(s) if s.starts_with("account_") => {
-            // write-safety: the context the page loaded (asset string, row, group parent)
-            let aid: i64 = s["account_".len()..].parse().map_err(|_| Fallback("rcs account_id"))?;
-            let chain = db::account_chain_settings(pool, aid).await?;
-            let usage_rights = account_inherited_bool(&chain, "usage_rights_required", false);
-            (Some("Account"), Some(aid.to_string()), usage_rights, false)
-        }
-        Some(s) if s.starts_with("group_") => {
-            // write-safety: the context the page loaded (asset string, row, group parent)
-            let gid: i64 = s["group_".len()..].parse().map_err(|_| Fallback("rcs group_id"))?;
-            let (group_ctx_type, group_ctx_id, wiki_id): (Option<String>, Option<i64>, Option<i64>) =
-                db::group_context_wiki(pool, gid)
-                    .await?
-                    // write-safety: the context the page loaded (asset string, row, group parent)
-                    .ok_or(Fallback("rcs group row"))?;
-            // `tool_context = context.is_a?(Group) ? context.context : context`
-            let mut accounts = vec![AccountId(shell.root.id), AccountId(shell.site_admin)];
-            let mut courses = vec![];
-            let usage_rights = match (group_ctx_type.as_deref(), group_ctx_id) {
-                (Some("Course"), Some(cid)) => {
-                    let course = db::course_env(pool, cid)
-                        .await?
-                        // write-safety: the context the page loaded (asset string, row, group parent)
-                        .ok_or(Fallback::NOT_FOUND)?;
-                    let chain = db::account_chain_settings(pool, course.account_id).await?;
-                    accounts.push(AccountId(course.account_id));
-                    courses.push(CourseId(cid));
-                    course_inherited_bool(course.settings.as_deref(), &chain, "usage_rights_required", false)
-                }
-                (Some("Account"), Some(aid)) => {
-                    let chain = db::account_chain_settings(pool, aid).await?;
-                    accounts.push(AccountId(aid));
-                    account_inherited_bool(&chain, "usage_rights_required", false)
-                }
-                // write-safety: the context the page loaded (asset string, row, group parent)
-                _ => return Err(Fallback("rcs group context type")),
-            };
-            // `context.wiki_id && context.wiki.grants_right?(user, :create_page)`
-            let can_create_pages = match wiki_id {
-                Some(wid) => {
-                    let facts = canvas_policy::wiki_page::load_wiki(
-                        pool,
-                        &canvas_policy::wiki_page::WikiScope {
-                            users: vec![UserId(me)],
-                            accounts,
-                            courses,
-                            groups: vec![gid],
-                            wikis: vec![wid],
-                            wiki_pages: vec![],
-                        },
-                    )
-                    .await?;
-                    let flag_env = FlagEnv {
-                        pool,
-                        registry: &req.ctx.app.flags,
-                        site_admin_id: Some(shell.site_admin),
-                        domain_root_account_id: Some(shell.root.id),
-                        local: req.ctx.app.test_mode,
-                    };
-                    let now = req.ctx.clock.now_naive();
-                    PolicyFlags::new(&req.ctx.app.flags)
-                        .settle(&flag_env, |flags| {
-                            let p = Policy::new(&facts, flags, now);
-                            p.grants(p.wiki(wid), Some(UserId(me)), "create_page")
-                        })
-                        .await?
-                }
-                None => false,
-            };
-            (Some("Group"), Some(gid.to_string()), usage_rights, can_create_pages)
-        }
-        _ => (None, None, false, false),
-    };
+    let (context_type, context_id, usage_rights_required, can_create_pages) =
+        rich_content_context(&req.ctx, shell.root.id, shell.site_admin, me, ctx_asset).await?;
 
     let now = req.ctx.clock.now().timestamp();
     let mut payload = Map::new();
@@ -366,6 +237,150 @@ pub async fn apply_rcs_test_host(
     );
     env.insert("JWT".into(), Value::String(jwt));
     Ok(())
+}
+
+/// The `rich_content` `JWTWorkflow` state (`config/initializers/jwt_workflow.rb`)
+/// that doesn't come from the page's env, for the context named by
+/// `ctx_asset`: `(context_type, context_id, usage_rights_required,
+/// can_create_pages)`.
+pub async fn rich_content_context(
+    ctx: &crate::ctx::Ctx,
+    root_id: i64,
+    site_admin: i64,
+    me: i64,
+    ctx_asset: Option<&str>,
+) -> Result<(Option<&'static str>, Option<String>, bool, bool), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    Ok(match ctx_asset {
+        Some(s) if s.starts_with("course_") => {
+            // write-safety: the context the page loaded (asset string, row, group parent)
+            let cid: i64 = s["course_".len()..].parse().map_err(|_| Fallback("rcs course_id"))?;
+            let course = db::course_env(pool, cid)
+                .await?
+                // write-safety: the context the page loaded (asset string, row, group parent)
+                .ok_or(Fallback::NOT_FOUND)?;
+            let chain = db::account_chain_settings(pool, course.account_id).await?;
+            let usage_rights = course_inherited_bool(
+                course.settings.as_deref(),
+                &chain,
+                "usage_rights_required",
+                false,
+            );
+            let can_create_pages = if course.wiki_id.is_some() {
+                let facts = load_facts(
+                    pool,
+                    &Scope {
+                        users: vec![UserId(me)],
+                        accounts: vec![
+                            AccountId(root_id),
+                            AccountId(site_admin),
+                            AccountId(course.account_id),
+                        ],
+                        courses: vec![CourseId(cid)],
+                    },
+                )
+                .await?;
+                let c_row = &facts.courses[&CourseId(cid)];
+                let flag_env = FlagEnv {
+                    pool,
+                    registry: &ctx.app.flags,
+                    site_admin_id: Some(site_admin),
+                    domain_root_account_id: Some(root_id),
+                    local: ctx.app.test_mode,
+                };
+                let now = ctx.clock.now_naive();
+                let (manage_create, student) = PolicyFlags::new(&ctx.app.flags)
+                    .settle(&flag_env, |flags| {
+                        let p = Policy::new(&facts, flags, now);
+                        (
+                            p.grants(c_row, Some(UserId(me)), "manage_wiki_create"),
+                            p.grants(c_row, Some(UserId(me)), "participate_as_student"),
+                        )
+                    })
+                    .await?;
+                let allow_student = course
+                    .default_wiki_editing_roles
+                    .as_deref()
+                    .is_some_and(|r| r.split(',').any(|role| role == "students"));
+                manage_create || (student && allow_student)
+            } else {
+                false
+            };
+            (Some("Course"), Some(cid.to_string()), usage_rights, can_create_pages)
+        }
+        Some(s) if s.starts_with("account_") => {
+            // write-safety: the context the page loaded (asset string, row, group parent)
+            let aid: i64 = s["account_".len()..].parse().map_err(|_| Fallback("rcs account_id"))?;
+            let chain = db::account_chain_settings(pool, aid).await?;
+            let usage_rights = account_inherited_bool(&chain, "usage_rights_required", false);
+            (Some("Account"), Some(aid.to_string()), usage_rights, false)
+        }
+        Some(s) if s.starts_with("group_") => {
+            // write-safety: the context the page loaded (asset string, row, group parent)
+            let gid: i64 = s["group_".len()..].parse().map_err(|_| Fallback("rcs group_id"))?;
+            let (group_ctx_type, group_ctx_id, wiki_id): (Option<String>, Option<i64>, Option<i64>) =
+                db::group_context_wiki(pool, gid)
+                    .await?
+                    // write-safety: the context the page loaded (asset string, row, group parent)
+                    .ok_or(Fallback("rcs group row"))?;
+            // `tool_context = context.is_a?(Group) ? context.context : context`
+            let mut accounts = vec![AccountId(root_id), AccountId(site_admin)];
+            let mut courses = vec![];
+            let usage_rights = match (group_ctx_type.as_deref(), group_ctx_id) {
+                (Some("Course"), Some(cid)) => {
+                    let course = db::course_env(pool, cid)
+                        .await?
+                        // write-safety: the context the page loaded (asset string, row, group parent)
+                        .ok_or(Fallback::NOT_FOUND)?;
+                    let chain = db::account_chain_settings(pool, course.account_id).await?;
+                    accounts.push(AccountId(course.account_id));
+                    courses.push(CourseId(cid));
+                    course_inherited_bool(course.settings.as_deref(), &chain, "usage_rights_required", false)
+                }
+                (Some("Account"), Some(aid)) => {
+                    let chain = db::account_chain_settings(pool, aid).await?;
+                    accounts.push(AccountId(aid));
+                    account_inherited_bool(&chain, "usage_rights_required", false)
+                }
+                // write-safety: the context the page loaded (asset string, row, group parent)
+                _ => return Err(Fallback("rcs group context type")),
+            };
+            // `context.wiki_id && context.wiki.grants_right?(user, :create_page)`
+            let can_create_pages = match wiki_id {
+                Some(wid) => {
+                    let facts = canvas_policy::wiki_page::load_wiki(
+                        pool,
+                        &canvas_policy::wiki_page::WikiScope {
+                            users: vec![UserId(me)],
+                            accounts,
+                            courses,
+                            groups: vec![gid],
+                            wikis: vec![wid],
+                            wiki_pages: vec![],
+                        },
+                    )
+                    .await?;
+                    let flag_env = FlagEnv {
+                        pool,
+                        registry: &ctx.app.flags,
+                        site_admin_id: Some(site_admin),
+                        domain_root_account_id: Some(root_id),
+                        local: ctx.app.test_mode,
+                    };
+                    let now = ctx.clock.now_naive();
+                    PolicyFlags::new(&ctx.app.flags)
+                        .settle(&flag_env, |flags| {
+                            let p = Policy::new(&facts, flags, now);
+                            p.grants(p.wiki(wid), Some(UserId(me)), "create_page")
+                        })
+                        .await?
+                }
+                None => false,
+            };
+            (Some("Group"), Some(gid.to_string()), usage_rights, can_create_pages)
+        }
+        _ => (None, None, false, false),
+    })
 }
 
 /// Placements whose tools are handled by `page/nav.rs`, `page/rce.rs`, or

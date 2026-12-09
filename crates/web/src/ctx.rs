@@ -339,6 +339,7 @@ impl Ctx {
             params,
             test_pseudonym: test.pseudonym,
             allow_voided: parts.extensions.get::<AllowVoidedSession>().is_some(),
+            rcs_host: test.rcs_host.is_some(),
         };
         let mut voided_session = false;
         let login = auth::load_user(
@@ -489,7 +490,7 @@ impl Ctx {
                 account_id: domain_root_account.id,
                 developer_key_id: match &l.source {
                     Source::Token(t) => Some(t.developer_key_id),
-                    Source::Session | Source::InstAccess => None,
+                    Source::Session | Source::InstAccess | Source::ServicesJwt => None,
                 },
                 session_id: session_id.clone().unwrap_or_default(),
                 api,
@@ -565,7 +566,7 @@ fn random() -> [u8; csrf::TOKEN_LEN] {
 }
 
 /// `request.host_with_port`: the Host header without the scheme's default port.
-fn host_with_port(parts: &Parts) -> &str {
+pub(crate) fn host_with_port(parts: &Parts) -> &str {
     let host = parts.headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let https = parts.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
     let default_port = if https { ":443" } else { ":80" };
