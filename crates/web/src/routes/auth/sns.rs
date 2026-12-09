@@ -67,7 +67,7 @@ pub(crate) enum SnsResult {
 /// `Aws::ARNParser.parse(arn).region`.
 pub(crate) fn arn_region(arn: &str) -> Option<&str> {
     let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    (parts.len() == 6 && parts[0] == "arn").then_some(parts[3]).filter(|r| !r.is_empty())
+    (parts.len() == 6 && parts[0] == "arn").then(|| parts[3]).filter(|r| !r.is_empty())
 }
 
 /// `sns_client.create_platform_endpoint(platform_application_arn:, token:, custom_user_data:)`.
