@@ -754,11 +754,11 @@ fn host_and_port(origin: &str) -> (&str, u16) {
 }
 
 /// `root_account.feature_enabled?(:allow_attachment_association_creation)`.
-async fn association_creation_enabled(req: &Req<'_>) -> Result<bool, Fallback> {
-    let app = &req.ctx.app;
+pub async fn association_creation_enabled(ctx: &crate::ctx::Ctx) -> Result<bool, Fallback> {
+    let app = &ctx.app;
     let pool = app.db.default_pool();
-    let root = req.ctx.domain_root_account.id;
-    let site_admin = crate::site_admin::id(&req.ctx).await?;
+    let root = ctx.domain_root_account.id;
+    let site_admin = crate::site_admin::id(ctx).await?;
     let fenv = Env {
         pool,
         registry: &app.flags,
@@ -833,7 +833,7 @@ pub async fn plan_associations(
     }
     let to_delete: Vec<i64> = current.iter().copied().filter(|id| !wanted.contains(id)).collect();
     let to_create: Vec<i64> = wanted.into_iter().filter(|id| !current.contains(id)).collect();
-    if (to_create.is_empty() && to_delete.is_empty()) || !association_creation_enabled(req).await? {
+    if (to_create.is_empty() && to_delete.is_empty()) || !association_creation_enabled(&req.ctx).await? {
         return Ok(plan);
     }
     let Some(uid) = user else {
