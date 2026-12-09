@@ -120,6 +120,8 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/gradebook_uploads/{id}/edit", ported(get(nf)))
         // context_modules#edit
         .route("/courses/{course_id}/modules/{id}/edit", ported(get(nf)))
+        // wiki_pages#create
+        .route("/courses/{course_id}/pages", post(nf))
         // assessment_questions#index
         .route("/courses/{course_id}/question_banks/{question_bank_id}/assessment_questions", get(nf))
         // assessment_questions#new
@@ -164,6 +166,8 @@ pub fn routes() -> Router<AppState> {
         .route("/groups/{group_id}/files", post(nf))
         // folders#edit
         .route("/groups/{group_id}/folders/{id}/edit", ported(get(nf)))
+        // wiki_pages#create
+        .route("/groups/{group_id}/pages", post(nf))
         // groups#edit
         .route("/groups/{id}/edit", ported(get(nf)))
         // files#create

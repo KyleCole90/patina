@@ -9,11 +9,11 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use serde_json::{Map, Value, json};
 
-use super::html::{eval_page_locked_deep, eval_wiki_and_page_rights, flag_env, flag_on, resolve_effective_url};
+use super::html::{eval_wiki_and_page_rights, flag_env, flag_on, resolve_effective_url};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::env_helpers::{
-    account_inherited_bool, insert_conditional_release_service_env, insert_js_rights,
+    account_inherited_bool, insert_js_rights,
     insert_tutorial_js_env,
 };
 use crate::page::rce::{RceInputs, insert_rce_js_env};
@@ -49,13 +49,9 @@ async fn group_index_inner(
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
     let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
-    if raw_group != gid.to_string() {
-        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
-        return Err(Fallback("group page with a non-canonical id"));
-    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
-    let course = ctx.parent_course.as_ref().ok_or(Fallback("wiki_pages#index account group"))?;
-    let course_id = course.id;
+    // an account group has no course
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let me = UserId(shell.user.id);
@@ -81,7 +77,7 @@ async fn group_index_inner(
                 AccountId(ctx.account_id),
                 AccountId(ctx.group.root_account_id),
             ],
-            courses: vec![CourseId(course_id)],
+            courses: course_id.map(CourseId).into_iter().collect(),
             groups: vec![gid],
             wikis: vec![wiki.id],
             wiki_pages: vec![],
@@ -120,17 +116,12 @@ async fn group_index_inner(
         )
         .await;
     }
-    if !ctx.tab_enabled(page::nav::GROUP_TAB_PAGES) {
-        return Err(Fallback("wiki_pages#index group tab disabled"));
-    }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }
 
-    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
 
     ddb::log_asset_access(
@@ -163,7 +154,8 @@ async fn group_index_inner(
         },
     )
     .await?;
-    insert_conditional_release_service_env(&mut env, &course_env, &course_chain);
+    // `ConditionalRelease::Service.env_for(@context)`: never enabled for a Group
+    env.insert("CONDITIONAL_RELEASE_SERVICE_ENABLED".into(), json!(false));
     env.insert("wiki_page_menu_tools".into(), json!([]));
     env.insert("wiki_index_menu_tools".into(), json!([]));
     env.insert("DISPLAY_SHOW_ALL_LINK".into(), json!(true));
@@ -183,7 +175,8 @@ async fn group_index_inner(
     if shell.flag(Owner::SiteAdmin, "permanent_page_links") {
         env.insert(
             "TITLE_AVAILABILITY_PATH".into(),
-            json!(format!("/api/v1/groups/{gid}/page_title_availability")),
+            // `api_v1_group_page_title_availability_path` reuses `params[:group_id]` as given
+            json!(format!("/api/v1/groups/{}/page_title_availability", super::json::escape_url_segment(&raw_group))),
         );
     }
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
@@ -249,16 +242,9 @@ async fn group_page_inner(
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
     let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
-    if raw_group != gid.to_string() {
-        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
-        return Err(Fallback("group page with a non-canonical id"));
-    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
-    let course_id = ctx
-        .parent_course
-        .as_ref()
-        .map(|c| c.id)
-        .ok_or(Fallback("wiki_pages#show account group"))?;
+    // an account group has no course
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let me = UserId(shell.user.id);
@@ -282,7 +268,7 @@ async fn group_page_inner(
             AccountId(ctx.account_id),
             AccountId(ctx.group.root_account_id),
         ],
-        courses: vec![CourseId(course_id)],
+        courses: course_id.map(CourseId).into_iter().collect(),
         groups: vec![gid],
         wikis: vec![wiki.id],
         wiki_pages: pages,
@@ -318,7 +304,7 @@ async fn group_page_inner(
     if pg.id != 0 && effective_url != raw_id {
         return Err(Fallback("wiki_pages#show non-canonical fallback"));
     }
-    if pg.assignment_id.is_some() || pg.only_visible_to_overrides || pg.could_be_locked == Some(true) {
+    if pg.assignment_id.is_some() || pg.only_visible_to_overrides {
         return Err(Fallback("wiki_pages#show group page visibility"));
     }
 
@@ -337,9 +323,9 @@ async fn group_page_inner(
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }
-    if pg.id != 0 && eval_page_locked_deep(&req, &fenv, &facts, pg.id, me, now).await? {
-        return Err(Fallback("wiki_pages#show group locked page"));
-    }
+    // `locked_for?(deep_check_if_needed: true)`: a locked page shows its lock, not its body
+    let deep_lock = super::html::eval_page_lock_deep_for(&req, &fenv, &facts, pg.id, Some(me), now).await?;
+    let page_locked = deep_lock != canvas_policy::wiki_page::WikiPageLockInfo::Unlocked;
 
     // `wiki_page_json(@page, include_body: true, deep_check_if_needed: true)`
     let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -359,26 +345,14 @@ async fn group_page_inner(
     .await?;
     let has_brand_overrides =
         canvas_db::pages_store::account_has_brand_config(pool, ctx.group.root_account_id).await?;
-    let root_ref = canvas_db::feature_flags::ContextRef::Account(shell.root.id);
-    let disable_verifiers = flag_on(&fenv, root_ref, "disable_adding_uuid_verifier_in_api").await?;
-    let file_assoc_flag = flag_on(&fenv, root_ref, "file_association_access").await?;
-    let is_file_admin = ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
-        .iter()
-        .any(|r| ctx.try_can(r).unwrap_or(false));
-    let rewritten_body = super::json::resolve_api_user_content(
-        pool,
-        &shell.base_url,
-        "Group",
-        gid,
-        Some(me.0),
-        is_file_admin,
-        false,
-        disable_verifiers,
-        file_assoc_flag,
-        has_brand_overrides,
-        pg.body.as_deref(),
-    )
-    .await?;
+    // `api_user_content(wiki_page.body, wiki_page.context, location: wiki_page.asset_string)`
+    let ucreq = crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false };
+    let rewritten_body = if page_locked {
+        None
+    } else {
+        super::json::resolve_page_body(&ucreq, "Group", gid, pg.id, Some(me.0), has_brand_overrides, pg.body.as_deref())
+            .await?
+    };
     let bce_enabled = if let Some(ref c) = ctx.parent_course {
         flag_on(&fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
             && flag_on(&fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?
@@ -392,6 +366,7 @@ async fn group_page_inner(
         permanent_page_links: perm_links,
         has_brand_overrides,
         deep_check_if_needed: true,
+        deep_lock: Some(deep_lock),
         rewritten_body: Some(rewritten_body),
         master_course_data: None,
     };
@@ -420,8 +395,6 @@ async fn group_page_inner(
     let latest_revision =
         if pg.id == 0 { None } else { pedb::wiki_page_max_version(pool, pg.id).await? };
 
-    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
 
     if !edit {
@@ -471,8 +444,12 @@ async fn group_page_inner(
             },
         )
         .await?;
-        insert_conditional_release_service_env(&mut env, &course_env, &course_chain);
-    } else {
+        // `ConditionalRelease::Service.env_for(@context)`: never enabled for a Group
+        env.insert("CONDITIONAL_RELEASE_SERVICE_ENABLED".into(), json!(false));
+    } else if let Some(course_id) = course_id {
+        // `conditional_release_js_env` asks the group's course
+        let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
+        let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
         crate::page::env_helpers::insert_conditional_release_js_env(
             &mut env,
             pool,
@@ -505,7 +482,8 @@ async fn group_page_inner(
     if perm_links {
         env.insert(
             "TITLE_AVAILABILITY_PATH".into(),
-            json!(format!("/api/v1/groups/{gid}/page_title_availability")),
+            // `api_v1_group_page_title_availability_path` reuses `params[:group_id]` as given
+            json!(format!("/api/v1/groups/{}/page_title_availability", super::json::escape_url_segment(&raw_group))),
         );
     }
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
@@ -690,16 +668,9 @@ async fn group_front_page_inner(
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
     let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
-    if raw_group != gid.to_string() {
-        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
-        return Err(Fallback("group page with a non-canonical id"));
-    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
-    let course_id = ctx
-        .parent_course
-        .as_ref()
-        .map(|c| c.id)
-        .ok_or(Fallback("wiki_pages#front_page account group"))?;
+    // an account group has no course
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let me = UserId(shell.user.id);
@@ -730,7 +701,7 @@ async fn group_front_page_inner(
                 AccountId(ctx.account_id),
                 AccountId(ctx.group.root_account_id),
             ],
-            courses: vec![CourseId(course_id)],
+            courses: course_id.map(CourseId).into_iter().collect(),
             groups: vec![gid],
             wikis: vec![wiki.id],
             wiki_pages: pages_vec,
@@ -747,10 +718,9 @@ async fn group_front_page_inner(
         now,
     )
     .await?;
-    if !can_read_wiki {
-        if front_page.is_some() {
-            return Err(Fallback("wiki_pages#front_page unauthorized with front page"));
-        }
+    // `set_js_rights` and `set_js_wiki_data` run before `authorized_action`;
+    // with a front page the denied render carries `WIKI_PAGE` (built below).
+    if !can_read_wiki && front_page.is_none() {
         let mut env = Map::new();
         insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
         if let Some(ref pr) = page_rights {
@@ -769,9 +739,6 @@ async fn group_front_page_inner(
         )
         .await;
     }
-    if !ctx.tab_enabled(page::nav::GROUP_TAB_PAGES) {
-        return Err(Fallback("wiki_pages#front_page group tab disabled"));
-    }
     let Some(pg) = front_page else {
         let mut res = crate::redirect::found(&format!("{}/groups/{gid}/pages", shell.base_url));
         let h = res.headers_mut();
@@ -779,7 +746,7 @@ async fn group_front_page_inner(
         h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
         return Ok(res);
     };
-    if pg.assignment_id.is_some() || pg.only_visible_to_overrides || pg.could_be_locked == Some(true) {
+    if pg.assignment_id.is_some() || pg.only_visible_to_overrides {
         return Err(Fallback("wiki_pages#front_page group visibility"));
     }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
@@ -805,26 +772,15 @@ async fn group_front_page_inner(
     .await?;
     let has_brand_overrides =
         canvas_db::pages_store::account_has_brand_config(pool, ctx.group.root_account_id).await?;
-    let root_ref = canvas_db::feature_flags::ContextRef::Account(shell.root.id);
-    let disable_verifiers = flag_on(&fenv, root_ref, "disable_adding_uuid_verifier_in_api").await?;
-    let file_assoc_flag = flag_on(&fenv, root_ref, "file_association_access").await?;
-    let is_file_admin = ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
-        .iter()
-        .any(|r| ctx.try_can(r).unwrap_or(false));
-    let rewritten_body = super::json::resolve_api_user_content(
-        pool,
-        &shell.base_url,
-        "Group",
-        gid,
-        Some(me.0),
-        is_file_admin,
-        false,
-        disable_verifiers,
-        file_assoc_flag,
-        has_brand_overrides,
-        pg.body.as_deref(),
-    )
-    .await?;
+    // `api_user_content(wiki_page.body, wiki_page.context, location: wiki_page.asset_string)`
+    let ucreq = crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false };
+    let deep_lock = super::html::eval_page_lock_deep_for(&req, &fenv, &facts, pg.id, Some(me), now).await?;
+    let rewritten_body = if deep_lock != canvas_policy::wiki_page::WikiPageLockInfo::Unlocked {
+        None
+    } else {
+        super::json::resolve_page_body(&ucreq, "Group", gid, pg.id, Some(me.0), has_brand_overrides, pg.body.as_deref())
+            .await?
+    };
     let bce_enabled = if let Some(ref c) = ctx.parent_course {
         flag_on(&fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
             && flag_on(&fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?
@@ -838,6 +794,7 @@ async fn group_front_page_inner(
         permanent_page_links: perm_links,
         has_brand_overrides,
         deep_check_if_needed: true,
+        deep_lock: Some(deep_lock),
         rewritten_body: Some(rewritten_body),
         master_course_data: None,
     };
@@ -869,7 +826,9 @@ async fn group_front_page_inner(
     let needs_prereq_js = super::html::needs_prerequisites_lookup(&page_json);
     let mut env = Map::new();
     insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
-    insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights.expect("page rights"));
+    if let Some(ref pr) = page_rights {
+        insert_js_rights(&mut env, "PAGE_RIGHTS", pr);
+    }
     env.insert("WIKI_PAGES_PATH".into(), json!(format!("/groups/{gid}/pages")));
     env.insert("WIKI_PAGE".into(), page_json);
     env.insert(
@@ -882,6 +841,19 @@ async fn group_front_page_inner(
         "WIKI_PAGE_HISTORY_PATH".into(),
         json!(format!("/groups/{gid}/pages/{esc}/revisions")),
     );
+    if !can_read_wiki {
+        return crate::routes::discussions::pages::render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            env,
+            Some("pages"),
+            false,
+            false,
+        )
+        .await;
+    }
     env.insert("wiki_page_menu_tools".into(), json!([]));
     env.insert("wiki_index_menu_tools".into(), json!([]));
     env.insert("DISPLAY_SHOW_ALL_LINK".into(), json!(true));
@@ -904,7 +876,8 @@ async fn group_front_page_inner(
     if perm_links {
         env.insert(
             "TITLE_AVAILABILITY_PATH".into(),
-            json!(format!("/api/v1/groups/{gid}/page_title_availability")),
+            // `api_v1_group_page_title_availability_path` reuses `params[:group_id]` as given
+            json!(format!("/api/v1/groups/{}/page_title_availability", super::json::escape_url_segment(&raw_group))),
         );
     }
     env.insert("ai_alt_text_generation_url".into(), Value::Null);
@@ -956,16 +929,9 @@ async fn group_revisions_inner(
     let shell = Shell::load(&req).await?;
     // `get_context`: `api_find(Group.active, params[:group_id])`
     let gid = crate::api::find::group_id(&req.ctx, &raw_group).await?.ok_or(Fallback::NOT_FOUND)?;
-    if raw_group != gid.to_string() {
-        // Rails echoes the raw id (` 1`, `01`, SIS) into the page's URLs
-        return Err(Fallback("group page with a non-canonical id"));
-    }
     let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
-    let course_id = ctx
-        .parent_course
-        .as_ref()
-        .map(|c| c.id)
-        .ok_or(Fallback("wiki_pages#revisions account group"))?;
+    // an account group has no course
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let me = UserId(shell.user.id);
@@ -994,7 +960,7 @@ async fn group_revisions_inner(
                 AccountId(ctx.account_id),
                 AccountId(ctx.group.root_account_id),
             ],
-            courses: vec![CourseId(course_id)],
+            courses: course_id.map(CourseId).into_iter().collect(),
             groups: vec![gid],
             wikis: vec![wiki.id],
             wiki_pages: vec![pg.id],
@@ -1032,26 +998,11 @@ async fn group_revisions_inner(
     .await?;
     let has_brand_overrides =
         canvas_db::pages_store::account_has_brand_config(pool, ctx.group.root_account_id).await?;
-    let root_ref = canvas_db::feature_flags::ContextRef::Account(shell.root.id);
-    let disable_verifiers = flag_on(&fenv, root_ref, "disable_adding_uuid_verifier_in_api").await?;
-    let file_assoc_flag = flag_on(&fenv, root_ref, "file_association_access").await?;
-    let is_file_admin = ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
-        .iter()
-        .any(|r| ctx.try_can(r).unwrap_or(false));
-    let rewritten_body = super::json::resolve_api_user_content(
-        pool,
-        &shell.base_url,
-        "Group",
-        gid,
-        Some(me.0),
-        is_file_admin,
-        false,
-        disable_verifiers,
-        file_assoc_flag,
-        has_brand_overrides,
-        pg.body.as_deref(),
-    )
-    .await?;
+    // `api_user_content(wiki_page.body, wiki_page.context, location: wiki_page.asset_string)`
+    let ucreq = crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false };
+    let rewritten_body =
+        super::json::resolve_page_body(&ucreq, "Group", gid, pg.id, Some(me.0), has_brand_overrides, pg.body.as_deref())
+            .await?;
     let bce_enabled = if let Some(ref c) = ctx.parent_course {
         flag_on(&fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
             && flag_on(&fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?
@@ -1065,6 +1016,7 @@ async fn group_revisions_inner(
         permanent_page_links: perm_links,
         has_brand_overrides,
         deep_check_if_needed: true,
+        deep_lock: None,
         rewritten_body: Some(rewritten_body),
         master_course_data: None,
     };

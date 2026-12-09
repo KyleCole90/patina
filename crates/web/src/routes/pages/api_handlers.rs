@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use super::a11y_rules;
 use super::json::{
     PageJsonOpts, build_revision_json, build_wiki_page_json, decode_version_yaml,
-    encode_version_yaml, has_mobile_brand_overrides, load_serializer_rows, lookup_map, opt_time,
+    has_mobile_brand_overrides, load_serializer_rows, lookup_map, opt_time,
     safe_incoming_html,
 };
 use super::{
@@ -267,9 +267,6 @@ pub(crate) async fn index(
     let page_asg_ids: Vec<i64> = pages.iter().filter_map(|p| p.assignment_id).collect();
     let asg_json = super::assignment_json::page_assignments_json(&call, &ctx, &page_asg_ids).await?;
     let pages_with_tags = if include_body { db::pages_with_module_tags(pool, &page_ids).await? } else { vec![] };
-    if perm.horizon_block_content_editor(&ctx).await? {
-        return Err(Fallback("horizon_block_content_editor"));
-    }
     let bce_enabled = perm.block_content_editor_enabled(&ctx).await?;
     let be_flag = perm
         .feature_enabled(ContextRef::Account(ctx.account_id()), "block_editor")
@@ -378,6 +375,7 @@ pub(crate) async fn index(
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
         deep_check_if_needed: false,
+        deep_lock: None,
         rewritten_body: None,
         master_course_data: None,
     };
@@ -479,8 +477,35 @@ pub(crate) async fn show(
     if !can_read {
         return Ok(unauthorized(&call));
     }
+    let res = render_single_page(&call, &ctx, &wiki, &page, &mut perm).await?;
+    // `log_asset_access(@page, "wiki", @wiki)`
+    if let Some(uid) = me {
+        use canvas_db::discussions_store as ddb;
+        let pool = call.ctx.app.db.default_pool();
+        let membership = match &ctx {
+            PageContext::Course(c) => ddb::user_course_enrollment_feed(pool, c.id, uid.0).await?.map(|(_, t)| t),
+            PageContext::Group(g) => {
+                ddb::user_group_membership_uuid(pool, g.id, uid.0).await?.map(|_| "GroupMembership".to_string())
+            }
+        };
+        ddb::log_asset_access(
+            pool,
+            uid.0,
+            ctx.context_type(),
+            ctx.id(),
+            ctx.root_account_id(),
+            &format!("wiki_page_{}", page.id),
+            "wiki",
+            &format!("wiki_{}", wiki.id),
+            page.title.as_deref(),
+            membership.as_deref(),
+            call.ctx.clock.now_naive(),
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+    }
 
-    render_single_page(&call, &ctx, &wiki, &page, &mut perm, true).await
+    Ok(res)
 }
 
 // ============================================================================
@@ -499,9 +524,6 @@ pub(crate) async fn create(
     };
     let wiki = ensure_wiki(&call, &ctx).await?;
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
-    if perm.horizon_block_content_editor(&ctx).await? {
-        return Err(Fallback("horizon_block_content_editor"));
-    }
     // `wiki_page[assignment]` isn't a permitted page field (`get_update_params`), and
     // `assignment_params` is never applied, so the API ignores it
     // Only a horizon course permits `estimated_duration_attributes`; a new page's
@@ -589,9 +611,6 @@ pub(crate) async fn update(
     let wiki = ensure_wiki(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
-    if perm.horizon_block_content_editor(&ctx).await? {
-        return Err(Fallback("horizon_block_content_editor"));
-    }
     // `wiki_page[assignment]` isn't a permitted page field (`get_update_params`), and
     // `assignment_params` is never applied, so the API ignores it
     let permanent_links = perm
@@ -609,9 +628,6 @@ pub(crate) async fn update(
     if let Some(ref pg) = existing {
         if let Some(res) = check_da_single(&call, &ctx, pg, &mut perm).await? {
             return Ok(res);
-        }
-        if db::page_has_attachment_associations(pool, pg.id).await? {
-            return Err(Fallback("versioned attachment_associations"));
         }
     }
 
@@ -916,13 +932,15 @@ async fn perform_save(
     // Apply allowed fields
     let field_allowed = |name: &str| allowed_fields.is_empty() || allowed_fields.contains(name);
 
-    let new_title = if field_allowed("title") && params.has("wiki_page[title]") {
+    let title_assigned = field_allowed("title") && params.has("wiki_page[title]");
+    let body_assigned = field_allowed("body") && params.has("wiki_page[body]");
+    let new_title = if title_assigned {
         params.get("wiki_page[title]").map(str::to_string)
     } else {
         draft.title.clone()
     };
 
-    let new_body = if field_allowed("body") && params.has("wiki_page[body]") {
+    let new_body = if body_assigned {
         let raw_body = params.get("wiki_page[body]");
         safe_incoming_html(&crate::user_content::Req::from(call), raw_body).await?
     } else {
@@ -1057,7 +1075,7 @@ async fn perform_save(
         None
     };
     let mut mc_changed_cols: Vec<&'static str> = Vec::new();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
 
     // `ensure_unique_title` (when permanent_page_links is OFF)
     if !permanent_links {
@@ -1240,9 +1258,21 @@ async fn perform_save(
         saved.current_lookup_id = Some(lid);
     }
 
-    // `simply_versioned` after_save
+    // `LinkedAttachmentHandler`'s after_save runs before `simply_versioned`'s, which
+    // captures the associations it left
+    if let Some(a) = &associations {
+        a.apply(&ucreq, saved.id).await?;
+    }
     if should_version {
-        let yaml = encode_version_yaml(&saved);
+        // an update's `attributes` list what it read or assigned before the save first
+        let assigned = [("title", title_assigned), ("body", body_assigned)];
+        let mut leading = vec!["wiki_id", "context_id", "context_type"];
+        leading.extend(assigned.iter().filter(|a| a.1).map(|a| a.0));
+        leading.extend(["user_id", "url", "publish_at"]);
+        leading.extend(assigned.iter().filter(|a| !a.1).map(|a| a.0));
+        leading.push("revised_at");
+        let leading = if existing.is_some() { leading } else { vec![] };
+        let yaml = super::json::page_version_yaml(&mut tx, &saved, existing.is_none(), &leading, &zone).await?;
         db::insert_version(&mut tx, saved.id, &yaml, now).await?;
     }
 
@@ -1305,10 +1335,6 @@ async fn perform_save(
         )
         .await?;
     }
-    if let Some(a) = &associations {
-        a.apply(&ucreq, saved.id).await?;
-    }
-
     // `@page.context_module_action(@current_user, @context, :contributed)`
     if let (PageContext::Course(c), Some(uid)) = (ctx, call.ctx.login.as_ref().map(|l| l.user.id)) {
         crate::routes::discussions::module_action::context_module_action(
@@ -1358,7 +1384,7 @@ async fn perform_save(
     }
 
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await.map_err(Fallback::after_write)?;
-    render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true)
+    render_single_page(call, ctx, &updated_wiki, &saved, &mut perm)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1495,7 +1521,8 @@ pub(crate) async fn destroy(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     // `has_many :versions, dependent: :destroy` runs in `before_destroy` inside `SoftDeletable#destroy`,
     // then `save!` runs `set_revised_at` + `simply_versioned_create_version` creating version #1.
     db::delete_versions_for_page(&mut tx, page.id).await?;
@@ -1519,7 +1546,7 @@ pub(crate) async fn destroy(
     if !permanent_links {
         db::delete_lookups(&mut tx, deleted.id).await?;
     }
-    let yaml = encode_version_yaml(&deleted);
+    let yaml = super::json::page_version_yaml(&mut tx, &deleted, false, &[], &zone).await?;
     db::insert_version(&mut tx, deleted.id, &yaml, now).await?;
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
@@ -1536,7 +1563,7 @@ pub(crate) async fn destroy(
     .await?;
 
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[deleted.id]).await.map_err(Fallback::after_write)?;
-    render_single_page(&call, &ctx, &wiki, &deleted, &mut perm, false)
+    render_single_page(&call, &ctx, &wiki, &deleted, &mut perm)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1584,7 +1611,7 @@ pub(crate) async fn duplicate(
     let now = call.ctx.clock.now_naive();
     let dup = duplicate_page_rows(&call, &ctx, &wiki, &page, now).await?;
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await.map_err(Fallback::after_write)?;
-    render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false)
+    render_single_page(&call, &ctx, &wiki, &dup, &mut perm)
         .await
         .map_err(crate::api::Fallback::after_write)
 }
@@ -1611,7 +1638,8 @@ pub(crate) async fn duplicate_page_rows(
         ),
         None => None,
     };
-    let mut tx = pool.begin().await.map_err(|_| Fallback::after_write(Fallback("db tx")))?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let mut tx = pool.begin().await.map_err(|e| Fallback::after_write(crate::api::raised::db_err(e)))?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, None)
             .await?;
@@ -1680,7 +1708,7 @@ pub(crate) async fn duplicate_page_rows(
         .await?;
     }
 
-    let yaml = encode_version_yaml(&dup);
+    let yaml = super::json::page_version_yaml(&mut tx, &dup, true, &[], &zone).await?;
     db::insert_version(&mut tx, dup.id, &yaml, now).await?;
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
@@ -1804,7 +1832,7 @@ pub(crate) async fn revisions(
             versions
                 .iter()
                 .zip(decoded.iter())
-                .map(|(v, m)| build_revision_json(&call, &ctx, v, m, false, latest, p, &rows, false))
+                .map(|(v, m)| build_revision_json(&call, &ctx, v, m, false, latest, p, &rows, None))
                 .collect::<Result<Vec<_>, Fallback>>()
         })
         .await??;
@@ -1884,10 +1912,14 @@ pub(crate) async fn show_revision(
     let model = decode_version_yaml(raw)?;
     let user_ids = model.user_id.into_iter().collect();
     let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
-    let has_brand = if include_content {
-        has_mobile_brand_overrides(&call, &ctx).await?
+    let content = if include_content {
+        let has_brand = has_mobile_brand_overrides(&call, &ctx).await?;
+        let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+        let ucreq = crate::user_content::Req::from(&call);
+        super::json::resolve_page_body(&ucreq, ctx.context_type(), ctx.id(), page.id, viewer, has_brand, model.body.as_deref())
+            .await?
     } else {
-        false
+        None
     };
     let body = perm
         .ask(|p| {
@@ -1900,7 +1932,7 @@ pub(crate) async fn show_revision(
                 latest,
                 p,
                 &rows,
-                has_brand,
+                content.clone(),
             )
         })
         .await??;
@@ -1981,7 +2013,22 @@ pub(crate) async fn revert(
     }
 
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    // `@page.saving_user = @current_user`: the save links the reverted body's files
+    let ucreq = crate::user_content::Req::from(&call);
+    let associations = if body_changed {
+        let owner = crate::user_content::Owner {
+            class: "WikiPage",
+            id: Some(page.id),
+            context: Some((ctx.context_type(), ctx.id())),
+            root_account_id: Some(ctx.root_account_id()),
+            concern: None,
+        };
+        Some(crate::user_content::plan_associations(&ucreq, rev_model.body.as_deref(), &owner, me_id).await?)
+    } else {
+        None
+    };
+    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &rev_url, Some(page.id))
             .await?;
@@ -2042,8 +2089,11 @@ pub(crate) async fn revert(
         || body_changed
         || page.url.as_deref() != Some(final_url.as_str())
         || page.revised_at != revised_at;
+    if let Some(a) = &associations {
+        a.apply(&ucreq, saved.id).await?;
+    }
     let new_ver = if worth_versioning {
-        let yaml = encode_version_yaml(&saved);
+        let yaml = super::json::page_version_yaml(&mut tx, &saved, false, &[], &zone).await?;
         db::insert_version(&mut tx, saved.id, &yaml, now).await?
     } else {
         db::latest_version(pool, saved.id)
@@ -2070,6 +2120,10 @@ pub(crate) async fn revert(
     let user_ids = model.user_id.into_iter().collect();
     let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
     let has_brand = has_mobile_brand_overrides(&call, &ctx).await?;
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let content = super::json::resolve_page_body(&ucreq, ctx.context_type(), ctx.id(), saved.id, viewer, has_brand, model.body.as_deref())
+        .await
+        .map_err(Fallback::after_write)?;
     let body = perm
         .ask(|p| {
             build_revision_json(
@@ -2081,7 +2135,7 @@ pub(crate) async fn revert(
                 new_ver.number,
                 p,
                 &rows,
-                has_brand,
+                content.clone(),
             ).map_err(Fallback::after_write)
         })
         .await??;
@@ -2202,7 +2256,7 @@ pub(crate) async fn accessibility_scan(
 
     let body_html = page.body.as_deref().unwrap_or("");
     let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
     let scan = db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;
 
     let (final_scan, issues) = if body_html.len() > MAX_A11Y_HTML_SIZE {
@@ -2634,21 +2688,22 @@ async fn render_single_page(
     wiki: &WikiRow,
     page: &WikiPageRow,
     perm: &mut WikiPerm<'_>,
-    use_block_editor: bool,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let page_asg_ids: Vec<i64> = page.assignment_id.into_iter().collect();
     let asg_json = super::assignment_json::page_assignments_json(call, ctx, &page_asg_ids).await?;
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
-    let page_is_locked = perm
-        .ask(|p| {
-            p.facts
-                .wiki
-                .wiki_pages
-                .get(&page.id)
-                .is_some_and(|wp| p.wiki_page_locked_for(wp, me, true))
-        })
-        .await?;
+    let lock = perm
+        .ask(|p| p.facts.wiki.wiki_pages.get(&page.id).map(|wp| p.wiki_page_lock_info(wp, me, true, false)))
+        .await?
+        .unwrap_or(canvas_policy::wiki_page::WikiPageLockInfo::Unlocked);
+    let page_is_locked = lock != canvas_policy::wiki_page::WikiPageLockInfo::Unlocked;
+    // `available_for?` creates the user's progression even without a deep check
+    use canvas_policy::wiki_page::WikiPageLockInfo as L;
+    if let (L::Module { .. } | L::NeedsEvaluation, Some(uid)) = (&lock, me) {
+        let lf = &perm.facts.wiki.module_locks;
+        crate::routes::modules::progression::item_locked(&call.ctx, lf, "WikiPage", page.id, uid.0, false).await?;
+    }
     if !page_is_locked {
         if let PageContext::Course(c) = ctx {
             if let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) {
@@ -2663,11 +2718,8 @@ async fn render_single_page(
             }
         }
     }
-    if use_block_editor && perm.horizon_block_content_editor(ctx).await? {
-        if !db::pages_with_external_refs(pool, &[page.id]).await?.is_empty() {
-            return Err(Fallback("horizon external_content_reference"));
-        }
-    }
+    // `@context.account.horizon_block_content_editor?` needs `ContentServiceClient.enabled?`,
+    // which is false in this Canvas, so `block_editor_data` is never read
     let bce_enabled = perm.block_content_editor_enabled(ctx).await?;
     let be_flag = perm
         .feature_enabled(ContextRef::Account(ctx.account_id()), "block_editor")
@@ -2717,6 +2769,7 @@ async fn render_single_page(
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
         deep_check_if_needed: false,
+        deep_lock: None,
         rewritten_body,
         master_course_data: None,
     };

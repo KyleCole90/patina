@@ -614,17 +614,6 @@ impl<'a> WikiPerm<'a> {
         }
         self.feature_enabled(ContextRef::Course(c.id), "block_content_editor_eap").await
     }
-
-    pub async fn horizon_block_content_editor(&self, ctx: &PageContext) -> Result<bool, Fallback> {
-        let root_id = ctx.root_account_id();
-        let is_horizon_acct = self.facts.accounts.get(&AccountId(root_id)).is_some_and(|a| {
-            a.settings.truthy("horizon_account")
-        });
-        if !is_horizon_acct {
-            return Ok(false);
-        }
-        self.feature_enabled(ContextRef::Account(root_id), "horizon_block_content_editor").await
-    }
 }
 
 /// Checks `tab_enabled?(@context.class::TAB_PAGES)` for Course/Group.

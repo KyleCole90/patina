@@ -945,36 +945,6 @@ pub async fn course_has_master_course(pool: &PgPool, course_id: i64) -> Result<b
     .await
 }
 
-pub async fn pages_with_external_refs(
-    pool: &PgPool,
-    page_ids: &[i64],
-) -> Result<Vec<i64>, sqlx::Error> {
-    if page_ids.is_empty() {
-        return Ok(vec![]);
-    }
-    sqlx::query_scalar(
-        "SELECT wiki_page_id FROM public.external_content_references WHERE wiki_page_id = ANY($1)",
-    )
-    .bind(page_ids)
-    .fetch_all(pool)
-    .await
-}
-
-pub async fn page_has_attachment_associations(
-    pool: &PgPool,
-    page_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-           SELECT 1 FROM public.attachment_associations
-           WHERE context_type = 'WikiPage' AND context_id = $1
-         )",
-    )
-    .bind(page_id)
-    .fetch_one(pool)
-    .await
-}
-
 /// Existing non-deleted page titles in context matching `title` (excluding `exclude_id`).
 pub async fn existing_title_match(
     conn: &mut PgConnection,

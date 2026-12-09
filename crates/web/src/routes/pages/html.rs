@@ -356,18 +356,19 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[pg.id]).await?;
     let now = req.ctx.clock.now_naive();
     let (wiki_rights, page_rights, can_read_wiki) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
-    if !can_read_wiki || !ctx.tab_enabled(page::nav::TAB_PAGES) {
-        return Err(Fallback("front_page not authorized or tab disabled"));
+    let pages_tab_enabled = ctx.tab_enabled(page::nav::TAB_PAGES);
+    if !can_read_wiki && shell.anonymous {
+        // `authorized_action` sends nobody to the login page (the before_actions wrote nothing)
+        let at = crate::page::error_pages::ErrorAt { login_no_store: true, ..crate::page::error_pages::ErrorAt::new("Course", cid, Some("pages")) };
+        return Err(Fallback::unauthorized_at(at));
     }
 
-    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
-    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
-    let sections = pedb::active_course_sections(pool, cid).await?;
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
     if editor_feature == EditorFeature::BlockEditor {
         return Err(Fallback("block_editor feature flag"));
     }
 
+    // `set_js_wiki_data` runs `wiki_page_json` before the action's checks
     let (page_json, effective_url) = build_html_wiki_page_json(
         &req,
         &shell,
@@ -402,6 +403,18 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
             }),
         },
     );
+    if !can_read_wiki {
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts { env, active_tab: Some("pages"), ..Default::default() };
+        return crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
+    }
+    if !pages_tab_enabled {
+        // `render_tab_disabled`
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, cid);
+    }
+
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?;
+    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let sections = pedb::active_course_sections(pool, cid).await?;
     insert_wiki_pages_js_env(
         &mut env,
         &WikiPagesEnvInputs {
@@ -410,7 +423,7 @@ async fn front_page_inner(mut req: Req, raw_course: String, headers: header::Hea
             course: &course_env,
             account_chain: &account_chain,
             sections: &sections,
-            pages_tab_enabled: ctx.tab_enabled(page::nav::TAB_PAGES),
+            pages_tab_enabled,
             can_set_todo_date: ctx.can("manage_content") || ctx.can("manage_course_content_edit"),
             can_manage_differentiation_tags: can_manage_tags(&ctx),
             editor_feature,
@@ -751,7 +764,7 @@ async fn course_show_inner(
         return redirect_with_flash(&req, &headers, &loc, "error", &msg);
     }
 
-    let page_is_locked = eval_page_locked_deep_for(&req, &fenv, &facts, pg.id, me, now).await?;
+    let page_is_locked = eval_page_lock_deep_for(&req, &fenv, &facts, pg.id, me, now).await? != WikiPageLockInfo::Unlocked;
     let zone = shell.zone()?;
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
@@ -2029,47 +2042,31 @@ async fn eval_wiki_and_page_rights_for(
     Ok(res)
 }
 
-pub(super) async fn eval_page_locked_deep(
-    req: &Req,
-    fenv: &Env<'_>,
-    facts: &canvas_policy::facts::Facts,
-    page_id: i64,
-    me: UserId,
-    now: chrono::NaiveDateTime,
-) -> Result<bool, Fallback> {
-    eval_page_locked_deep_for(req, fenv, facts, page_id, Some(me), now).await
-}
-
-/// [`eval_page_locked_deep`] for a user or nobody.
-async fn eval_page_locked_deep_for(
+/// `locked_for?(user, check_policies: true, deep_check_if_needed: true)` for a user or
+/// nobody. Where the facts can't decide, the module progressions are evaluated as Rails
+/// does and the `lock_at` check follows.
+pub(super) async fn eval_page_lock_deep_for(
     req: &Req,
     fenv: &Env<'_>,
     facts: &canvas_policy::facts::Facts,
     page_id: i64,
     me: Option<UserId>,
     now: chrono::NaiveDateTime,
-) -> Result<bool, Fallback> {
-    if page_id == 0 {
-        return Ok(false);
+) -> Result<WikiPageLockInfo, Fallback> {
+    let Some(wp) = facts.wiki.wiki_pages.get(&page_id).filter(|_| page_id != 0) else {
+        return Ok(WikiPageLockInfo::Unlocked);
+    };
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    let outcome = flags.settle(fenv, |fl| Policy::new(facts, fl, now).wiki_page_lock_info(wp, me, true, true)).await?;
+    // (nobody is locked out before any evaluation, so only a user gets here)
+    let (WikiPageLockInfo::NeedsEvaluation, Some(uid)) = (&outcome, me) else {
+        return Ok(outcome);
+    };
+    let lf = &facts.wiki.module_locks;
+    if let Some(module) = crate::routes::modules::progression::item_locked_deep(&req.ctx, lf, "WikiPage", page_id, uid.0).await? {
+        return Ok(WikiPageLockInfo::Module { asset_string: format!("wiki_page_{page_id}"), module });
     }
-    let outcome = PolicyFlags::new(&req.ctx.app.flags)
-        .settle(fenv, |fl| {
-            let p = Policy::new(facts, fl, now);
-            facts
-                .wiki
-                .wiki_pages
-                .get(&page_id)
-                .map(|wp| p.wiki_page_lock_info(wp, me, true, true))
-                .unwrap_or(WikiPageLockInfo::Unlocked)
-        })
-        .await?;
-    match outcome {
-        WikiPageLockInfo::Unlocked => Ok(false),
-        WikiPageLockInfo::NeedsEvaluation => {
-            Err(Fallback("wiki_page locked_for deep_check needs eval"))
-        }
-        _ => Ok(true),
-    }
+    Ok(flags.settle(fenv, |fl| Policy::new(facts, fl, now).wiki_page_lock_after_modules(wp, me)).await?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2088,7 +2085,8 @@ async fn build_html_wiki_page_json(
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let me = (!shell.anonymous).then_some(UserId(shell.user.id));
-    let page_is_locked = eval_page_locked_deep_for(req, fenv, facts, pg.id, me, now).await?;
+    let deep_lock = eval_page_lock_deep_for(req, fenv, facts, pg.id, me, now).await?;
+    let page_is_locked = deep_lock != WikiPageLockInfo::Unlocked;
     // `context_module_action(nil, ...)` does nothing
     if pg.id != 0 && !page_is_locked && me.is_some() {
         let _ = is_student;
@@ -2170,6 +2168,7 @@ async fn build_html_wiki_page_json(
         permanent_page_links: perm_links,
         has_brand_overrides,
         deep_check_if_needed: true,
+        deep_lock: Some(deep_lock),
         rewritten_body,
         master_course_data,
     };

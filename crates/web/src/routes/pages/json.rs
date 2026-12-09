@@ -389,6 +389,9 @@ pub(crate) struct PageJsonOpts {
     pub permanent_page_links: bool,
     pub has_brand_overrides: bool,
     pub deep_check_if_needed: bool,
+    /// The caller's resolved `locked_for?` answer (`deep_check_if_needed` evaluates
+    /// progressions, which only an async caller can do); `None` asks the policy.
+    pub deep_lock: Option<WikiPageLockInfo>,
     /// When `Some`, overrides `safe_api_user_content(page.body)` with pre-rewritten HTML.
     pub rewritten_body: Option<Option<String>>,
     /// Extra `master_course_api_restriction_data` keys merged into `wiki_page_json`.
@@ -422,253 +425,6 @@ pub(crate) async fn resolve_page_body(
         is_public: false,
     };
     crate::user_content::rewrite_in(req, s, &c).await.map(Some)
-}
-
-/// Async `api_user_content` resolver for wiki page bodies: handles static HTML5 fragments,
-/// plain `/files/:id` URLs, and `<iframe ... src="/media_attachments_iframe/:id?..." loading="lazy">`
-/// embeds with exact `Addressable::URI` sorted query params + `UrlProxy` origin prefixing.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_api_user_content(
-    pool: &canvas_db::PgPool,
-    origin: &str,
-    ctx_type: &str,
-    ctx_id: i64,
-    viewer: Option<i64>,
-    is_file_admin: bool,
-    no_verifiers: bool,
-    disable_verifiers_flag: bool,
-    file_assoc_flag: bool,
-    has_brand_overrides: bool,
-    html: Option<&str>,
-) -> Result<Option<String>, Fallback> {
-    if let Ok(res) = safe_api_user_content(html, has_brand_overrides) {
-        return Ok(res);
-    }
-    let Some(s) = html else {
-        return Ok(None);
-    };
-    if has_brand_overrides {
-        return Err(Fallback("api_user_content brand overrides"));
-    }
-    if file_assoc_flag {
-        return Err(Fallback("api_user_content file_association_access"));
-    }
-    // Pattern 1: plain single Canvas file URL (no HTML tags/entities/whitespace)
-    if !s.contains(['<', '>', '&', ' ', '\t', '\n', '\r']) {
-        if let Some(rewritten) = try_rewrite_single_file_url(
-            pool,
-            ctx_type,
-            ctx_id,
-            viewer,
-            is_file_admin,
-            no_verifiers || disable_verifiers_flag,
-            s,
-        )
-        .await?
-        {
-            return Ok(Some(rewritten));
-        }
-    }
-    // Pattern 2: full HTML5 fragment rewrite (`UserContent::HtmlRewriter` + `UrlProxy`)
-    if !s.contains("instructure_inline_media_comment")
-        && !s.contains("equation_image")
-        && !s.contains("user_content")
-        && !s.contains("media_comment_")
-        && !s.contains("$CANVAS_")
-        && !s.contains("$WIKI_")
-        && !s.contains("data-mathml")
-        && !s.contains("<script")
-        && !s.contains("<style")
-        && !s.contains("<svg")
-        && !s.contains("<math")
-    {
-        if let Some(rewritten) = try_rewrite_html_fragment(
-            pool,
-            origin,
-            ctx_type,
-            ctx_id,
-            viewer,
-            is_file_admin,
-            no_verifiers || disable_verifiers_flag,
-            s,
-        )
-        .await?
-        {
-            return Ok(Some(rewritten));
-        }
-    }
-    // Fall back with the original reason from `safe_api_user_content`
-    safe_api_user_content(Some(s), has_brand_overrides)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn try_rewrite_html_fragment(
-    pool: &canvas_db::PgPool,
-    origin: &str,
-    ctx_type: &str,
-    ctx_id: i64,
-    viewer: Option<i64>,
-    is_file_admin: bool,
-    skip_verifier: bool,
-    s: &str,
-) -> Result<Option<String>, Fallback> {
-    use canvas_a11y::user_content::{finish_api_user_content, prepare_api_user_content};
-    let ctx_table = if ctx_type == "Course" {
-        "courses"
-    } else {
-        "groups"
-    };
-    let Ok((stage1, file_matches)) = prepare_api_user_content(s, ctx_table, ctx_id) else {
-        return Ok(None);
-    };
-    let mut replacements: HashMap<String, String> = HashMap::new();
-    for m in &file_matches {
-        if replacements.contains_key(&m.raw_match) {
-            continue;
-        }
-        if let Some(h) = m.host.as_deref() {
-            if h != origin {
-                return Ok(None);
-            }
-        }
-        let Some(att) = canvas_db::pages_store::find_attachment_for_rewrite(pool, m.obj_id).await?
-        else {
-            replacements.insert(m.raw_match.clone(), m.raw_match.replace("&amp;", "&"));
-            continue;
-        };
-        if att.file_state == "deleted" {
-            return Ok(None);
-        }
-        let can_access =
-            is_file_admin || (att.context_type == "User" && Some(att.context_id) == viewer);
-        if !can_access {
-            return Ok(None);
-        }
-        let unescaped_rest = m.rest.replace("&amp;", "&");
-        let (tail_path, raw_query) = match unescaped_rest.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (unescaped_rest.as_str(), None),
-        };
-        let mut qv: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        if let Some(q) = raw_query {
-            for (k, v) in form_urlencoded::parse(q.as_bytes()) {
-                qv.insert(k.into_owned(), v.into_owned());
-            }
-        }
-        qv.remove("location");
-        if !skip_verifier {
-            if let Some(uuid) = att.uuid.as_deref() {
-                qv.insert("verifier".to_string(), uuid.to_string());
-            }
-        }
-        let host_prefix = m.host.as_deref().unwrap_or("");
-        let ctx_prefix = match (m.context_type.as_deref(), m.context_id.as_deref()) {
-            (Some(ct), Some(cid)) => format!("/{ct}/{cid}"),
-            _ => String::new(),
-        };
-        let eff_id = if att.id != m.obj_id && tail_path.starts_with('/') {
-            att.id
-        } else {
-            m.obj_id
-        };
-        let mut rebuilt = format!("{host_prefix}{ctx_prefix}/{}/{eff_id}{tail_path}", m.kind);
-        if !qv.is_empty() {
-            let mut ser = form_urlencoded::Serializer::new(String::new());
-            for (k, v) in &qv {
-                ser.append_pair(k, v);
-            }
-            rebuilt.push('?');
-            rebuilt.push_str(&ser.finish());
-        }
-        replacements.insert(m.raw_match.clone(), rebuilt);
-    }
-    let Ok(out) = finish_api_user_content(&stage1, ctx_table, ctx_id, origin, &replacements) else {
-        return Ok(None);
-    };
-    Ok(Some(out))
-}
-
-async fn try_rewrite_single_file_url(
-    pool: &canvas_db::PgPool,
-    ctx_type: &str,
-    ctx_id: i64,
-    viewer: Option<i64>,
-    is_file_admin: bool,
-    skip_verifier: bool,
-    url: &str,
-) -> Result<Option<String>, Fallback> {
-    let (path, raw_query) = match url.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (url, None),
-    };
-    let expected_prefix = format!(
-        "/{}/{ctx_id}",
-        if ctx_type == "Course" { "courses" } else { "groups" }
-    );
-    let (prefix, rest) = if let Some(r) = path.strip_prefix(&expected_prefix) {
-        (expected_prefix.as_str(), r)
-    } else if path.starts_with("/users/") {
-        let segs: Vec<&str> = path.split('/').collect();
-        if segs.len() >= 5 && segs[3] == "files" {
-            let p_end = "/users/".len() + segs[2].len();
-            (&path[..p_end], &path[p_end..])
-        } else {
-            return Ok(None);
-        }
-    } else if path.starts_with("/media_attachments_iframe/") {
-        ("", path)
-    } else {
-        return Ok(None);
-    };
-
-    let (kind, after_kind) = if let Some(r) = rest.strip_prefix("/files/") {
-        ("files", r)
-    } else if let Some(r) = rest.strip_prefix("/media_attachments_iframe/") {
-        ("media_attachments_iframe", r)
-    } else {
-        return Ok(None);
-    };
-    let (raw_id, tail) = match after_kind.find('/') {
-        Some(idx) => (&after_kind[..idx], &after_kind[idx..]),
-        None => (after_kind, ""),
-    };
-    let Ok(att_id) = raw_id.parse::<i64>() else {
-        return Ok(None);
-    };
-    let Some(att) = canvas_db::pages_store::find_attachment_for_rewrite(pool, att_id).await? else {
-        return Ok(None);
-    };
-    if att.file_state == "deleted" {
-        return Ok(None);
-    }
-    let can_access = is_file_admin
-        || (att.context_type == "User" && Some(att.context_id) == viewer);
-    if !can_access {
-        return Ok(None);
-    }
-
-    let mut qv: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    if let Some(q) = raw_query {
-        for (k, v) in form_urlencoded::parse(q.as_bytes()) {
-            qv.insert(k.into_owned(), v.into_owned());
-        }
-    }
-    qv.remove("location");
-    if !skip_verifier {
-        if let Some(uuid) = att.uuid.as_deref() {
-            qv.insert("verifier".to_string(), uuid.to_string());
-        }
-    }
-    let new_path = format!("{prefix}/{kind}/{}{tail}", att.id);
-    if qv.is_empty() {
-        Ok(Some(new_path))
-    } else {
-        let mut ser = form_urlencoded::Serializer::new(String::new());
-        for (k, v) in &qv {
-            ser.append_pair(k, v);
-        }
-        Ok(Some(format!("{new_path}?{}", ser.finish())))
-    }
 }
 
 /// Builds `wiki_page_json` in Rails' exact key order (`lib/api/v1/wiki_page.rb`).
@@ -733,7 +489,11 @@ pub(crate) fn build_wiki_page_json_raw(
 
     // Check locked_for?(current_user, check_policies: true, deep_check_if_needed:)
     let lock_info: Option<LockInfo> = if let Some(wp) = policy.facts.wiki.wiki_pages.get(&page.id) {
-        match policy.wiki_page_lock_info(wp, viewer.map(UserId), true, opts.deep_check_if_needed) {
+        let info = match &opts.deep_lock {
+            Some(info) => info.clone(),
+            None => policy.wiki_page_lock_info(wp, viewer.map(UserId), true, opts.deep_check_if_needed),
+        };
+        match info {
             WikiPageLockInfo::Unlocked => None,
             WikiPageLockInfo::UnlockAt {
                 asset_string,
@@ -1012,6 +772,60 @@ fn yaml_to_naive_utc(v: &YVal) -> Result<NaiveDateTime, Fallback> {
     }
 }
 
+/// `simply_versioned_create_version` for a saved page: its attributes except
+/// `SIMPLY_VERSIONED_EXCLUDE_FIELDS`, then its `attachment_associations` as the
+/// save left them (`LinkedAttachmentHandler`'s after_save runs first), Psych
+/// anchors and times in `Time.zone`. A new record's `created_at` and
+/// `updated_at` are one `Time`.
+pub(crate) async fn page_version_yaml(
+    conn: &mut canvas_db::PgConnection,
+    page: &WikiPageRow,
+    new_record: bool,
+    leading: &[&str],
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Result<String, Fallback> {
+    use canvas_db::assignment_versions::{RowAttrs, attachment_association_rows, yaml_time};
+    let s = |o: &Option<String>| o.clone().map_or(YVal::Nil, YVal::Str);
+    let i = |o: Option<i64>| o.map_or(YVal::Nil, YVal::Int);
+    let b = |o: Option<bool>| o.map_or(YVal::Nil, YVal::Bool);
+    let t = |o: Option<NaiveDateTime>| o.map_or(YVal::Nil, yaml_time);
+    let attrs = vec![
+        ("id", YVal::Int(page.id)),
+        ("wiki_id", YVal::Int(page.wiki_id)),
+        ("title", s(&page.title)),
+        ("body", s(&page.body)),
+        ("user_id", i(page.user_id)),
+        ("created_at", yaml_time(page.created_at)),
+        ("updated_at", yaml_time(page.updated_at)),
+        ("url", s(&page.url)),
+        ("protected_editing", b(page.protected_editing)),
+        ("revised_at", t(page.revised_at)),
+        ("could_be_locked", b(page.could_be_locked)),
+        ("cloned_item_id", i(page.cloned_item_id)),
+        ("migration_id", s(&page.migration_id)),
+        ("assignment_id", i(page.assignment_id)),
+        ("old_assignment_id", i(page.old_assignment_id)),
+        ("todo_date", t(page.todo_date)),
+        ("context_id", YVal::Int(page.context_id)),
+        ("context_type", YVal::Str(page.context_type.clone())),
+        ("root_account_id", i(page.root_account_id)),
+        ("publish_at", t(page.publish_at)),
+        ("current_lookup_id", i(page.current_lookup_id)),
+        ("unlock_at", t(page.unlock_at)),
+        ("lock_at", t(page.lock_at)),
+        ("only_visible_to_overrides", YVal::Bool(page.only_visible_to_overrides)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let assocs = attachment_association_rows(&mut *conn, "WikiPage", page.id).await?;
+    let mut row = RowAttrs::from_parts("wiki_pages", page.id, attrs, Some(assocs));
+    if !zone.is_utc() {
+        row.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+    }
+    Ok(if new_record { row.new_record_version_yaml() } else { row.version_yaml(leading) })
+}
+
 /// Encodes a `WikiPageRow` into `SimplyVersioned::Version#yaml` format
 /// (matching `attributes.except("workflow_state", "editing_roles", "notify_of_update")`).
 pub(crate) fn encode_version_yaml(page: &WikiPageRow) -> String {
@@ -1108,7 +922,8 @@ pub(crate) fn build_revision_json(
     latest_number: Option<i32>,
     policy: &Policy<'_>,
     rows: &Rows,
-    has_brand_overrides: bool,
+    // `api_user_content(page.body, location: page.asset_string)`, rewritten by the caller
+    body: Option<String>,
 ) -> Result<Value, Fallback> {
     let number = ver.number.unwrap_or(0);
     let mut h = Map::new();
@@ -1120,7 +935,6 @@ pub(crate) fn build_revision_json(
     if include_content {
         h.insert("url".into(), opt_str(model.url.as_deref()));
         h.insert("title".into(), opt_str(model.title.as_deref()));
-        let body = safe_api_user_content(model.body.as_deref(), has_brand_overrides)?;
         h.insert("body".into(), opt_str(body.as_deref()));
     }
     if let Some(uid) = model.user_id {
