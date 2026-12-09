@@ -123,12 +123,8 @@ async fn preview_show_action(
     raw_anon: Option<String>,
 ) -> Result<Response, Fallback> {
     let is_anon = raw_anon.is_some();
-    let Some(cid) = parse_local_id(&raw_course)? else {
-        return Err(Fallback("submissions/previews#show invalid course id"));
-    };
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Err(Fallback("submissions/previews#show invalid assignment id"));
-    };
+    let cid = parse_local_id(&raw_course)?;
+    let asg_id = parse_local_id(&raw_asg)?;
 
     // PreviewsBaseController has no K5Mode, and the frame renders without
     // headers: a K-5 user or course only changes the layout's ENV.
@@ -147,7 +143,7 @@ async fn preview_show_action(
     let now = req.ctx.clock.now_naive();
 
     let Some(asg) = sdb::find_preview_assignment(pool, cid, asg_id).await? else {
-        return Err(Fallback("submissions/previews#show missing assignment"));
+        return show::render_user_not_found(&req, &shell.base_url, cid, None, &raw_asg, false).await;
     };
 
     // Resolve target user & root submission matching SubmissionForShow / AnonymousSubmissionForShow
@@ -162,11 +158,16 @@ async fn preview_show_action(
         };
         (u, Some(sub))
     } else if let Some(ref user_raw) = raw_user {
-        let Some(uid) = parse_local_id(user_raw)? else {
-            return Err(Fallback("submissions/previews#show invalid user id"));
-        };
+        let uid = parse_local_id(user_raw)?;
         let Some(u) = sdb::find_course_student_user(pool, cid, uid).await? else {
-            return Err(Fallback("submissions/previews#show user not student"));
+            // `anonymize_students?` runs first and can load the user before
+            // `@assignment` is set: a student viewer on anonymous peer reviews,
+            // or an observer
+            let viewer_types = canvas_db::speedgrader_rows::viewer_enrollment_types(pool, cid, viewer).await?;
+            if asg.anonymous_peer_reviews || viewer_types.iter().any(|(t, _)| t == "ObserverEnrollment") {
+                return Err(Fallback("submissions/previews#show user not student"));
+            }
+            return show::render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, false).await;
         };
         let sub = sdb::find_preview_submission_by_user(pool, asg.id, uid).await?;
         (u, sub)

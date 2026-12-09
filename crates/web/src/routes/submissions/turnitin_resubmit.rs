@@ -65,7 +65,7 @@ fn ruby_as_json(v: &R) -> R {
 
 /// `account.turnitin_settings` up the chain: set where an account has an id and a
 /// secret and `enable_turnitin`; an account with both but not enabled stops the walk.
-async fn turnitin_settings(pool: &canvas_db::PgPool, mut account_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn turnitin_settings(pool: &canvas_db::PgPool, mut account_id: i64) -> Result<bool, Fallback> {
     for _ in 0..64 {
         let Some(a) = tdb::account(pool, account_id).await? else { return Ok(false) };
         if a.turnitin_account_id.as_deref().is_some_and(|i| !i.trim().is_empty()) && a.has_secret {

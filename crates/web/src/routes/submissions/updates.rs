@@ -582,9 +582,7 @@ async fn api_update_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let is_anon = raw_anon.is_some();
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await?
     else {
@@ -2284,9 +2282,7 @@ async fn create_submission_action(
         viewer
     };
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -2950,9 +2946,7 @@ async fn web_update_action(
     }
     english_context(&call, &ctx.course).await?;
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let pool = call.ctx.app.db.default_pool();
     if sdb::find_active_assignment(pool, ctx.course.id, asg_id, true)
         .await?
@@ -2960,9 +2954,7 @@ async fn web_update_action(
     {
         return Ok(call.error(ApiError::NotFound));
     }
-    let Some(uid) = parse_local_id(&raw_user)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let uid = parse_local_id(&raw_user)?;
     web_comment(call, ctx.course.id, asg_id, uid, wants_json, upload, text).await
 }
 

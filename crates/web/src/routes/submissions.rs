@@ -22,6 +22,7 @@ mod peer_reviews;
 mod pending;
 mod plagiarism;
 mod show_vericite;
+mod support_helpers;
 pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;
@@ -402,13 +403,24 @@ pub fn routes() -> Router<AppState> {
             ported(get(files_and_comments::web_submissions_index).post(updates::web_create)),
         )
         .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions.json",
+            ported(get(files_and_comments::web_submissions_index)),
+        )
+        .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}",
             ported(
                 get(previews::preview_show)
                     .put(updates::web_update)
                     .patch(updates::web_update)
-                    .post(updates::web_update_override),
+                    .post(updates::web_update_override)
+                    // submissions#destroy: no such action
+                    .delete(super::chrome::routing_not_found_route),
             ),
+        )
+        // submissions#edit: no such action
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{id}/edit",
+            ported(get(super::chrome::routing_not_found_route)),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
@@ -487,9 +499,11 @@ pub fn routes() -> Router<AppState> {
                 get(audit_and_aliases::course_submissions_show)
                     .put(audit_and_aliases::course_submissions_update)
                     .patch(audit_and_aliases::course_submissions_update)
-                    .post(audit_and_aliases::course_submissions_update_override),
+                    .post(audit_and_aliases::course_submissions_update_override)
+                    .delete(super::chrome::routing_not_found_route),
             ),
         )
+        .route("/courses/{course_id}/submissions/{id}/edit", ported(get(super::chrome::routing_not_found_route)))
         .route(
             "/accounts/{account_id}/submissions",
             ported(
@@ -502,12 +516,37 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(audit_and_aliases::account_submissions_show)
                     .put(audit_and_aliases::account_submissions_update)
-                    .patch(audit_and_aliases::account_submissions_update),
+                    .patch(audit_and_aliases::account_submissions_update)
+                    .delete(super::chrome::routing_not_found_route),
             ),
         )
+        .route("/accounts/{account_id}/submissions/{id}/edit", ported(get(super::chrome::routing_not_found_route)))
         .route(
             "/submissions/{submission_id}/comments",
             ported(get(comments_pdf::index_pdf)),
+        )
+        // SupportHelpers controllers (site admin fixers)
+        .route("/api/v1/support_helpers/turnitin/md5", ported(get(support_helpers::tii_md5)))
+        .route("/api/v1/support_helpers/turnitin/error2305", ported(get(support_helpers::tii_error2305)))
+        .route("/api/v1/support_helpers/turnitin/shard", ported(get(support_helpers::tii_shard)))
+        .route("/api/v1/support_helpers/turnitin/pending", ported(get(support_helpers::tii_pending)))
+        .route("/api/v1/support_helpers/turnitin/expired", ported(get(support_helpers::tii_expired)))
+        .route("/api/v1/support_helpers/turnitin/assignment", ported(get(support_helpers::tii_assignment)))
+        .route(
+            "/api/v1/support_helpers/turnitin/refresh_lti_attachment",
+            ported(get(support_helpers::tii_lti_attachment)),
+        )
+        .route(
+            "/api/v1/support_helpers/submission_lifecycle_manage/course",
+            ported(get(support_helpers::slm_course)),
+        )
+        .route(
+            "/api/v1/support_helpers/plagiarism_platform/add_service",
+            ported(get(support_helpers::plagiarism_add_service)),
+        )
+        .route(
+            "/api/v1/support_helpers/plagiarism_platform/resubmit_for_assignment/{assignment_id}",
+            ported(get(support_helpers::plagiarism_resubmit)),
         )
 }
 
@@ -550,9 +589,7 @@ pub(crate) async fn resolve_course_or_section(
             };
             sec
         } else {
-            let Some(sid) = parse_local_id(sec_raw)? else {
-                return Ok(Err(call.error(ApiError::NotFound)));
-            };
+            let sid = parse_local_id(sec_raw)?;
             let Some(sec) = sdb::section_by_id(pool, sid).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
@@ -602,12 +639,13 @@ pub(crate) fn strip_json_suffix(raw: &str) -> &str {
 }
 
 /// Parses a numeric local-shard ID (bails to Rails on SIS/non-numeric or cross-shard IDs).
-pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
+/// An id no row can have (`no_row`) parses to one that matches nothing.
+pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
     let raw = strip_json_suffix(raw);
-    let Some(id) = GlobalId::parse(raw).map(|g| g.0).or_else(|| crate::api::find::no_row(raw)) else {
-        return Err(Fallback("api_find with a non-numeric id"));
-    };
-    Ok(Some(id))
+    GlobalId::parse(raw)
+        .map(|g| g.0)
+        .or_else(|| crate::api::find::no_row(raw))
+        .ok_or(Fallback("api_find with a non-numeric id"))
 }
 
 /// `api_find` with a `sis_user_id:` / `sis_login_id:` / `sis_integration_id:` id in
@@ -636,8 +674,7 @@ pub(crate) fn parse_user_id_param(call: &Call, raw: &str) -> Result<i64, Fallbac
             .map(|l| l.user.id)
             .ok_or(Fallback("self without login"));
     }
-    let id = parse_local_id(raw)?.expect("parse_local_id gives Some or an error");
-    Ok(id)
+    parse_local_id(raw)
 }
 
 /// `Api.map_ids(student_ids, User, @domain_root_account, @current_user)`: `self` and numeric ids

@@ -390,9 +390,7 @@ async fn change_read_state_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -512,9 +510,7 @@ async fn mark_item_read_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -728,9 +724,7 @@ async fn pref_read_state_action(
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -793,9 +787,7 @@ async fn mark_pref_read_action(
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };

@@ -185,15 +185,13 @@ async fn index_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
     let sub_filter = match raw_sub {
-        Some(ref s) => parse_local_id(s)?,
+        Some(ref s) => Some(parse_local_id(s)?),
         None => None,
     };
 
@@ -262,15 +260,11 @@ async fn create_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(sub_id) = parse_local_id(&raw_sub)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let sub_id = parse_local_id(&raw_sub)?;
     let Some((_, student_id)) = sdb::submission_by_id_in_assignment(pool, asg.id, sub_id).await?
     else {
         return Ok(call.error(ApiError::NotFound));
@@ -278,9 +272,7 @@ async fn create_action(
     let Some(raw_reviewer) = call.params.get("user_id") else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(reviewer_id) = parse_local_id(raw_reviewer)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let reviewer_id = parse_local_id(raw_reviewer)?;
 
     // Check `peer_review_assets`: both reviewer & student must be in `students_visible_to(viewer)`
     let gscope = GroupScope {
@@ -509,15 +501,11 @@ async fn destroy_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(sub_id) = parse_local_id(&raw_sub)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let sub_id = parse_local_id(&raw_sub)?;
     let Some((_, student_id)) = sdb::submission_by_id_in_assignment(pool, asg.id, sub_id).await?
     else {
         return Ok(call.error(ApiError::NotFound));
@@ -525,9 +513,7 @@ async fn destroy_action(
     let Some(raw_reviewer) = call.params.get("user_id") else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(reviewer_id) = parse_local_id(raw_reviewer)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let reviewer_id = parse_local_id(raw_reviewer)?;
 
     let gscope = GroupScope {
         users: vec![UserId(viewer)],
@@ -618,9 +604,7 @@ async fn allocate_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };

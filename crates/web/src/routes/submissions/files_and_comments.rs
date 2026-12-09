@@ -220,8 +220,10 @@ pub(super) async fn web_submissions_index(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"))
         || req.uri().path().ends_with(".json");
-    api::serve(app, req, move |call| {
-        web_submissions_index_action(call, course_id, assignment_id, lang, wants_json)
+    let xhr = crate::page::error_pages::is_xhr(req.headers());
+    api::serve(app, req, move |call| async move {
+        let res = web_submissions_index_action(call, course_id, assignment_id, lang, wants_json).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -351,9 +353,7 @@ async fn bulk_update_action(
     // Parse all assignment IDs (bailing on SIS IDs so Rails handles api_find_all SIS lookup).
     let mut parsed_ids: Vec<(String, i64)> = Vec::with_capacity(raw_asg_keys.len());
     for raw_key in &raw_asg_keys {
-        let Some(id) = parse_local_id(raw_key)? else {
-            return Err(Fallback("bulk_update non-numeric assignment id"));
-        };
+        let id = parse_local_id(raw_key)?;
         parsed_ids.push((raw_key.clone(), id));
     }
 
@@ -564,7 +564,7 @@ async fn annotation_notification_action(
 
     // `api_find`: an id that is neither numeric nor `sis_*:` form matches nothing
     let asg_id = match parse_local_id(&raw_asg) {
-        Ok(id) => id,
+        Ok(id) => Some(id),
         Err(_) if !raw_asg.contains(':') => None,
         Err(e) => return Err(e),
     };
@@ -578,9 +578,7 @@ async fn annotation_notification_action(
     let Some(raw_author) = call.params.get("author_id") else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(author_id) = parse_local_id(raw_author)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let author_id = parse_local_id(raw_author)?;
     let Some((_, author_name)) = sdb::find_active_user_name(pool, author_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -776,11 +774,10 @@ async fn web_submissions_index_action(
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_assignment_action_meta(pool, ctx.course.id, asg_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        // outside /api, the HTML 404 page whatever the format
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", ctx.course.id, None)));
     };
 
     let gscope = GroupScope {
@@ -801,10 +798,8 @@ async fn web_submissions_index_action(
         return Ok(unauthorized(&call));
     }
 
-    if call.params.get("zip").is_some_and(|s| !s.is_empty()) {
-        if !wants_json {
-            return Err(Fallback("submissions#index zip html/file"));
-        }
+    // `if params[:zip]`: an empty value is truthy in Ruby
+    if call.params.get("zip").is_some() {
         // Compute `assignment.anonymize_students?`
         let need = AssignmentNeed {
             course: Some(ctx.course.id),
@@ -835,8 +830,8 @@ async fn web_submissions_index_action(
 
         let mut atts = sdb::find_submission_zip_attachments(pool, asg.id, viewer).await?;
         let mut attachment = atts.pop();
-        if atts.iter().any(|a| a.filename.is_some()) {
-            return Err(Fallback("submissions#index zip destroy stored file"));
+        for a in &atts {
+            zip_destroy_check(pool, a.id).await?;
         }
 
         // whether the kept zip is stale, decided before anything is destroyed
@@ -868,19 +863,26 @@ async fn web_submissions_index_action(
                 }
             }
             if stale {
-                if att.filename.is_some() {
-                    return Err(Fallback("submissions#index zip destroy stale stored file"));
-                }
-                stale_att = Some(att.id);
+                zip_destroy_check(pool, att.id).await?;
+                stale_att = Some((att.id, att.filename.clone()));
             }
         }
-        if !atts.is_empty() {
-            let old_ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
-            sdb::delete_attachments_permanently(pool, &old_ids).await?;
+        // a kept zip that's ready is a download (`safe_send_file` or a redirect to
+        // the stored file): decided before the older zips are destroyed
+        let kept_zipped =
+            stale_att.is_none() && attachment.as_ref().is_some_and(|a| a.workflow_state.as_deref() == Some("zipped"));
+        if kept_zipped && !wants_json {
+            return Err(Fallback("submissions#index zip download"));
         }
-        if let Some(id) = stale_att {
-            sdb::delete_attachments_permanently(pool, &[id]).await?;
-            attachment = None;
+        if !atts.is_empty() || stale_att.is_some() {
+            let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+            for a in &atts {
+                zip_destroy_permanently_plus(pool, &store, a.id, a.filename.as_deref()).await?;
+            }
+            if let Some((id, filename)) = stale_att {
+                zip_destroy_permanently_plus(pool, &store, id, filename.as_deref()).await?;
+                attachment = None;
+            }
         }
 
         let att = match attachment {
@@ -898,9 +900,20 @@ async fn web_submissions_index_action(
                     now,
                 )
                 .await?;
+                // `touch_context_if_appropriate`
+                canvas_db::files_store::touch_context(pool, "Assignment", asg.id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
                 let default_shard = canvas_db::default_shard_id(pool).await?;
                 let shard_id = shard_id_from_default(default_shard);
                 let (job, opts) = ruby_jobs::content_zipper_process_attachment(created.id, shard_id);
+                // `ContentZipper.delay` from the controller: an outside sender in test
+                let job = match job {
+                    ruby_jobs::RubyJob::PerformableMethod(pm) => {
+                        ruby_jobs::RubyJob::PerformableMethod(pm.sender(ruby_jobs::Sender::Other))
+                    }
+                    other => other,
+                };
                 let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
                 ruby_jobs::enqueue(&mut conn, &job, &opts, now)
                     .await
@@ -909,11 +922,52 @@ async fn web_submissions_index_action(
             }
         };
 
-        return Ok(call.json(zip_attachment_json(&att, now)));
+        let loc = format!("{}/courses/{}/assignments/{}", call.origin, ctx.course.id, asg.id);
+        if att.workflow_state.as_deref() == Some("zipped") {
+            return Ok(call.json(zip_attachment_json(&att, now)));
+        }
+        // `flash[:notice]` before `respond_to`, for every format
+        let msg = "File zipping still in process...";
+        let res = if wants_json { call.json(zip_attachment_json(&att, now)) } else { crate::redirect::found(&loc) };
+        return Ok(crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", msg));
     }
 
+    if wants_json {
+        // `respond_to` has only `format.html`
+        return Err(Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new("Course", ctx.course.id, None)));
+    }
     let loc = format!("{}/courses/{}/assignments/{}", call.origin, ctx.course.id, asg.id);
     Ok(crate::redirect::found(&loc))
+}
+
+/// What `destroy_permanently_plus` of an old `submissions.zip` can't do in
+/// Rust, checked before the first write: `make_childless`, InstFS, and the
+/// `lti_assets` that reference it.
+async fn zip_destroy_check(pool: &canvas_db::PgPool, id: i64) -> Result<(), Fallback> {
+    let Some((root, _, instfs, children, lti_assets)) =
+        canvas_db::quizzes_store::report_attachment_for_destroy(pool, id).await?
+    else {
+        return Err(Fallback("submissions#index zip attachment row"));
+    };
+    if root.is_some() || instfs.is_some() || children > 0 || lti_assets > 0 {
+        return Err(Fallback("submissions#index zip destroy linked attachment"));
+    }
+    Ok(())
+}
+
+/// `destroy_permanently_plus` of a checked zip: `destroy_content`
+/// (`FileUtils.rm_f(full_filename)` on local storage), then the row.
+async fn zip_destroy_permanently_plus(
+    pool: &canvas_db::PgPool,
+    store: &LocalStore,
+    id: i64,
+    filename: Option<&str>,
+) -> Result<(), Fallback> {
+    if let Some(name) = filename {
+        let _ = std::fs::remove_file(store.full_filename(id, name));
+    }
+    canvas_db::quizzes_store::destroy_attachment_row(pool, id).await?;
+    Ok(())
 }
 
 fn random_attachment_token() -> String {
@@ -1021,9 +1075,7 @@ async fn web_redo_submission_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_assignment_action_meta(pool, ctx.course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1112,9 +1164,7 @@ async fn web_resubmit_to_turnitin_action(
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_assignment_action_meta(pool, ctx.course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1245,7 +1295,7 @@ async fn submission_create_file_action(
 
     // `api_find`: an id that is neither numeric nor `sis_*:` form matches nothing
     let asg_id = match parse_local_id(&raw_asg) {
-        Ok(id) => id,
+        Ok(id) => Some(id),
         Err(_) if !raw_asg.contains(':') => None,
         Err(e) => return Err(e),
     };
@@ -1405,7 +1455,7 @@ async fn comment_create_file_action(
 
     // `api_find`: an id that is neither numeric nor `sis_*:` form matches nothing
     let asg_id = match parse_local_id(&raw_asg) {
-        Ok(id) => id,
+        Ok(id) => Some(id),
         Err(_) if !raw_asg.contains(':') => None,
         Err(e) => return Err(e),
     };
@@ -1504,9 +1554,7 @@ async fn comment_api_update_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(cid) = parse_local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let cid = parse_local_id(&raw_id)?;
     let Some(comment) = sdb::submission_comment_by_id(pool, cid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1618,9 +1666,7 @@ async fn comment_api_destroy_action(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    let Some(cid) = parse_local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let cid = parse_local_id(&raw_id)?;
     let Some(comment) = sdb::submission_comment_by_id(pool, cid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1806,9 +1852,7 @@ async fn web_comment_update_action(
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    let Some(cid) = parse_local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let cid = parse_local_id(&raw_id)?;
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
@@ -1956,9 +2000,7 @@ async fn web_comment_destroy_action(
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    let Some(cid) = parse_local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let cid = parse_local_id(&raw_id)?;
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();

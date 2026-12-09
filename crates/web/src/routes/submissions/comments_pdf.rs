@@ -361,9 +361,7 @@ async fn index_pdf_action(
     english(&call, lang.as_deref()).await?;
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
-    let Some(sub_id) = parse_local_id(&raw_sub_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let sub_id = parse_local_id(&raw_sub_id)?;
     let Some(info) = sdb::find_submission_comments_pdf_info(pool, sub_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };

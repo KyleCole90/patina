@@ -402,9 +402,7 @@ async fn for_students_action(
         sdb::published_course_assignment_ids(pool, ctx.course.id, filter_asg, post_to_sis).await?;
     // `GradingPeriod.active.find(grading_period_id).assignments(@context, assignment_scope)`
     if let Some(gp) = call.params.get("grading_period_id").filter(|g| !g.is_empty()) {
-        let Some(gp_id) = parse_local_id(gp)? else {
-            return Ok(call.error(ApiError::NotFound));
-        };
+        let gp_id = parse_local_id(gp)?;
         let Some(in_period) = sdb::grading_period_assignment_ids(pool, ctx.course.id, gp_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
@@ -799,9 +797,7 @@ async fn index_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1123,9 +1119,7 @@ async fn show_action(
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1338,9 +1332,7 @@ async fn gradeable_students_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -1874,9 +1866,7 @@ async fn submission_summary_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let asg_id = parse_local_id(&raw_asg)?;
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };

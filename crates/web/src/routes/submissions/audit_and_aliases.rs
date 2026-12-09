@@ -100,9 +100,7 @@ async fn audit_events_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(sub_id) = parse_local_id(&raw_sub)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let sub_id = parse_local_id(&raw_sub)?;
     let Some(meta) = sdb::find_audit_submission_meta(pool, sub_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -310,9 +308,7 @@ async fn resolve_anon_user_id(
         Ok(c) => c,
         Err(_) => return Ok(None),
     };
-    let Some(asg_id) = parse_local_id(raw_asg)? else {
-        return Ok(None);
-    };
+    let asg_id = parse_local_id(raw_asg)?;
     let pool = call.ctx.app.db.default_pool();
     if sdb::find_active_assignment(pool, ctx.course.id, asg_id, include_peer_review)
         .await?
@@ -361,14 +357,8 @@ pub(super) async fn course_submissions_create(
     let lang = accept_language(&req);
     let wants_json = accepts_json(&req);
     serve_web(app, req, true, move |call| async move {
-        let Some(asg_id) = call
-            .params
-            .get("assignment_id")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-        else {
-            return Err(Fallback("course submissions#create missing assignment_id"));
-        };
+        // `find(nil)` / `api_find(scope, nil)` raise `RecordNotFound` like an unknown id
+        let asg_id = call.params.get("assignment_id").unwrap_or_default().to_string();
         super::updates::web_create_action_pub(call, course_id, asg_id, wants_json, lang).await
     })
     .await
@@ -394,14 +384,8 @@ pub(super) async fn course_submissions_update(
     let json = accepts_json(&req);
     let (id, text) = split_text_format(id);
     serve_web(app, req, true, move |call| async move {
-        let Some(asg_id) = call
-            .params
-            .get("assignment_id")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-        else {
-            return Err(Fallback("course submissions#update missing assignment_id"));
-        };
+        // `find(nil)` / `api_find(scope, nil)` raise `RecordNotFound` like an unknown id
+        let asg_id = call.params.get("assignment_id").unwrap_or_default().to_string();
         super::updates::web_update_action_pub(call, course_id, asg_id, id, lang, json, None, text)
             .await
     })
@@ -418,14 +402,8 @@ pub(super) async fn course_submissions_update_override(
     let (id, text) = split_text_format(id);
     serve_web(app, req, true, move |call| async move {
         super::require_put_override(&call)?;
-        let Some(asg_id) = call
-            .params
-            .get("assignment_id")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-        else {
-            return Err(Fallback("course submissions#update missing assignment_id"));
-        };
+        // `find(nil)` / `api_find(scope, nil)` raise `RecordNotFound` like an unknown id
+        let asg_id = call.params.get("assignment_id").unwrap_or_default().to_string();
         super::updates::web_update_action_pub(call, course_id, asg_id, id, lang, json, None, text)
             .await
     })

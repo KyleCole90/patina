@@ -105,12 +105,8 @@ async fn download_show_action(
     raw_user: Option<String>,
     raw_anon: Option<String>,
 ) -> Result<Response, Fallback> {
-    let Some(cid) = parse_local_id(&raw_course)? else {
-        return Err(Fallback("submissions/downloads#show invalid course id"));
-    };
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Err(Fallback("submissions/downloads#show invalid assignment id"));
-    };
+    let cid = parse_local_id(&raw_course)?;
+    let asg_id = parse_local_id(&raw_asg)?;
     let download_raw = call
         .params
         .get("download")
@@ -141,9 +137,7 @@ async fn download_show_action(
         };
         s
     } else if let Some(ref user_raw) = raw_user {
-        let Some(uid) = parse_local_id(user_raw)? else {
-            return Err(Fallback("submissions/downloads#show invalid user id"));
-        };
+        let uid = parse_local_id(user_raw)?;
         let Some(_u) = sdb::find_course_student_user(pool, cid, uid).await? else {
             return Err(Fallback("submissions/downloads#show user not student"));
         };
@@ -275,6 +269,41 @@ async fn download_show_action(
     Ok(crate::redirect::found(&loc))
 }
 
+
+/// `Submissions::ShowHelper#render_user_not_found` as HTML: with `@assignment`
+/// set, the user wasn't a student; without, the assignment wasn't found (or
+/// is a deleted discussion). Both flash and redirect. `after_actions` is false
+/// from a `rescue_from` (the previews), which skips `cache_buster`.
+pub(super) async fn render_user_not_found(
+    req: &Req,
+    base_url: &str,
+    course_id: i64,
+    assignment_id: Option<i64>,
+    raw_assignment_id: &str,
+    after_actions: bool,
+) -> Result<Response, Fallback> {
+    let (loc, kind, msg) = match assignment_id {
+        Some(aid) => (
+            format!("{base_url}/courses/{course_id}/assignments/{aid}"),
+            "error",
+            "The specified user is not a student in this course",
+        ),
+        None => {
+            let pool = req.ctx.app.db.default_pool();
+            // `Assignment.find_by(id: params.fetch(:assignment_id))` in any course
+            let id = crate::api::paginate::ruby_to_i(strip_json_suffix(raw_assignment_id));
+            let deleted_discussion = sdb::assignment_is_deleted_discussion(pool, id).await?;
+            let (kind, msg) = if deleted_discussion {
+                ("notice", "This Discussion has been deleted")
+            } else {
+                ("error", "The specified assignment could not be found")
+            };
+            (format!("{base_url}/courses/{course_id}"), kind, msg)
+        }
+    };
+    crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &loc, kind, msg, after_actions)
+}
+
 // ============================================================================
 // SubmissionsController#show & AnonymousSubmissionsController#show
 // ============================================================================
@@ -291,12 +320,8 @@ async fn submission_show_action(
     // `layout: (params[:embed] == "true") ? "mobile_embed" : true`
     let mobile_embed = req.params.get("embed") == Some("true");
 
-    let Some(cid) = parse_local_id(&raw_course)? else {
-        return Err(Fallback("submissions#show invalid course id"));
-    };
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
-        return Err(Fallback("submissions#show invalid assignment id"));
-    };
+    let cid = parse_local_id(&raw_course)?;
+    let asg_id = parse_local_id(&raw_asg)?;
 
     let shell = if mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load_k5(&req).await? };
     let course_shell = CourseShell::load_k5(
@@ -341,7 +366,7 @@ async fn submission_show_action(
         return Err(Fallback::NOT_FOUND);
     };
     let Some(asg) = sgdb::assignment_in_course(pool, cid, asg_id, true).await? else {
-        return Err(Fallback("submissions#show missing assignment"));
+        return render_user_not_found(&req, &shell.base_url, cid, None, &raw_asg, true).await;
     };
 
     // `Assignment#checkpoints_parent?`
@@ -362,11 +387,9 @@ async fn submission_show_action(
         };
         (u, sub)
     } else if let Some(ref user_raw) = raw_user {
-        let Some(uid) = parse_local_id(user_raw)? else {
-            return Err(Fallback("submissions#show invalid user id"));
-        };
+        let uid = parse_local_id(user_raw)?;
         let Some(u) = sdb::find_course_student_user(pool, cid, uid).await? else {
-            return Err(Fallback("submissions#show user not student"));
+            return render_user_not_found(&req, &shell.base_url, cid, Some(asg.id), &raw_asg, true).await;
         };
         // `assignment.submissions.where(user_id:).first_or_initialize`
         let sub = match sgdb::find_submission_by_user(pool, asg.id, uid).await? {
