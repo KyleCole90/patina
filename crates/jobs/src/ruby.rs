@@ -1240,3 +1240,35 @@ mod tests {
         );
     }
 }
+
+/// `DeveloperKey#manage_external_tools` for one non-Site-Admin account:
+/// `delay(**tool_management_enqueue_args).manage_external_tools_on_shard(method, account, start_time)`
+/// (`app/models/developer_key.rb:544`). `owner_global_id` is the key's
+/// account's global id, `None` for a Site Admin key.
+pub fn developer_key_manage_external_tools(
+    developer_key_id: i64,
+    owner_global_id: Option<i64>,
+    method: &str,
+    account_id: i64,
+    start_time: i64,
+    shard_id: Option<i64>,
+) -> (RubyJob, RubyOptions) {
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("DeveloperKey", developer_key_id, "manage_external_tools_on_shard")
+            .args(vec![
+                RubyValue::Symbol(method.into()),
+                RubyValue::ActiveRecord { class: "Account".into(), id: account_id },
+                RubyValue::Int(start_time),
+            ])
+            .sender(Sender::SelfObject),
+    );
+    let ext = owner_global_id.map_or_else(|| "site_admin".to_string(), |id| id.to_string());
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        max_attempts: 4,
+        strand: Strand::N("developer_key_tool_management".into(), Some(ext)),
+        shard_id,
+        ..RubyOptions::default()
+    };
+    (job, opts)
+}
