@@ -1988,6 +1988,8 @@ struct SaveOpts<'a> {
     loaded_version_leading: Option<&'a [&'a str]>,
     /// `@already_sent_to_stream`: an earlier save of the same instance sent it
     already_sent_to_stream: bool,
+    /// `update_submissions` suspends `update_assignment` and `touch_graders`
+    suspend_assignment_callbacks: bool,
 }
 
 /// `update_muted_status!`'s save: `muted`, then what Assignment's
@@ -2430,6 +2432,7 @@ async fn save_submission_with_callbacks(
         &crate::submission_callbacks::SavedChanges {
             attempt_changed: sub.attempt != before.attempt,
             body_changed: sub.body != before.body,
+            suspend_assignment_callbacks: opts.suspend_assignment_callbacks,
         },
         now,
     )
@@ -2730,6 +2733,7 @@ pub async fn save_provisional_grade_submission_as(
             request_id,
             loaded_version_leading: None,
             already_sent_to_stream: false,
+            suspend_assignment_callbacks: false,
         },
         now,
     )
@@ -2751,7 +2755,8 @@ pub async fn update_submission_score(
 }
 
 /// `submission.save!` with nothing assigned (`AbstractAssignment#update_submissions`
-/// after a `points_possible` change): its callbacks still run.
+/// after a `points_possible` change): its callbacks run, but for
+/// `update_assignment` and `touch_graders`, which it suspends.
 pub async fn resave_submission(
     pool: &PgPool,
     submission_id: i64,
@@ -2779,6 +2784,8 @@ async fn save_loaded_submission(
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let mut sub = before.clone();
+    // `update_submissions` saves with nothing assigned
+    let resave = score.is_none();
     if let Some(score) = score {
         sub.score = Some(score);
     }
@@ -2795,6 +2802,7 @@ async fn save_loaded_submission(
             discussion_checkpoints_enabled,
             request_id,
             loaded_version_leading: Some(&["score", "workflow_state", "grade"][..]),
+            suspend_assignment_callbacks: resave,
             ..SaveOpts::default()
         },
         now,
@@ -3073,6 +3081,7 @@ async fn grade_student_full(
                 request_id: opts.request_id,
                 loaded_version_leading: Some(&leading),
                 already_sent_to_stream: false,
+                suspend_assignment_callbacks: false,
             },
             now,
         )
@@ -3243,6 +3252,7 @@ pub async fn save_quiz_submission_grade(
                 f.instance,
                 QuizSubmissionInstance::AfterExplicitSave { sent_to_stream: true }
             ),
+            suspend_assignment_callbacks: false,
         },
         now,
     )
@@ -3476,6 +3486,7 @@ pub async fn apply_status_and_sticker(
                 request_id: opts.request_id,
                 loaded_version_leading: None,
                 already_sent_to_stream: false,
+                suspend_assignment_callbacks: false,
             },
             now,
         )
@@ -4651,6 +4662,7 @@ pub async fn submit_homework(
             request_id: opts.request_id,
             loaded_version_leading: Some(SUBMIT_LEADING),
             already_sent_to_stream: false,
+            suspend_assignment_callbacks: false,
         };
         save_submission_with_callbacks(
             pool,

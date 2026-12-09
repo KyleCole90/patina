@@ -263,6 +263,8 @@ pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Resu
 pub struct SavedChanges {
     pub attempt_changed: bool,
     pub body_changed: bool,
+    /// `Submission.suspend_callbacks(:update_assignment, :touch_graders)`
+    pub suspend_assignment_callbacks: bool,
 }
 
 /// The after_save jobs, in callback order: `update_body_word_count_later`,
@@ -295,6 +297,9 @@ pub async fn enqueue_after_save_jobs(
             now,
         )
         .await?;
+    }
+    if changes.suspend_assignment_callbacks {
+        return queue_websnap(pool, sub, changes, now).await;
     }
     // `touch_graders`: `course.clear_todo_list_cache_later(:admins)`
     enqueue(
@@ -330,7 +335,16 @@ pub async fn enqueue_after_save_jobs(
         now,
     )
     .await?;
-    // `queue_websnap`
+    queue_websnap(pool, sub, changes, now).await
+}
+
+/// `queue_websnap`
+async fn queue_websnap(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    changes: &SavedChanges,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     if sub.attachment_id.is_none()
         && changes.attempt_changed
         && sub.url.is_some()
