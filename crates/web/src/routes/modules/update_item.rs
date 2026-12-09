@@ -198,9 +198,10 @@ pub(crate) async fn update_item_action(
         match p("indent") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.indent,
             Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
+            // `@tag.save` raises before it writes
             Some(Param::Str(s) | Param::Num(s)) => Some(
-                i32::try_from(ruby_to_i(s))
-                    .map_err(|_| Fallback("context_modules#update_item indent range"))?,
+                crate::api::raised::int4(crate::api::paginate::ruby_to_i128(s))
+                    .map_err(crate::api::raised::before_write)?,
             ),
             Some(_) => return Err(Fallback("context_modules#update_item indent shape")),
         }

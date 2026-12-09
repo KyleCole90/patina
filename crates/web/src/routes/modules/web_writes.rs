@@ -3,6 +3,8 @@
 //! - `POST /courses/:course_id/modules/:module_id/reorder` (`reorder_items`)
 //! - `POST /courses/:course_id/modules/:id` and `/modules/items/:id` with `_method=delete`
 
+use crate::api::paginate::ruby_to_i128;
+use crate::api::raised::{before_write, int4};
 use std::collections::{HashMap, HashSet};
 
 use canvas_db::modules_rows::{self as mdb, ContentTagRow, ContextModuleRow, CourseRow, uniq_i64};
@@ -128,7 +130,8 @@ pub(crate) async fn create_module_action(
         None | Some(Param::Null) => None,
         Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
         Some(Param::Str(s) | Param::Num(s)) if s.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(s.parse::<i32>().map_err(|_| Fallback("requirement_count range"))?)
+            // the module's save raises before it writes
+            Some(int4(ruby_to_i128(s)).map_err(before_write)?)
         }
         Some(_) => return Err(Fallback("context_modules#create requirement_count value")),
     };
@@ -716,7 +719,8 @@ pub(crate) async fn update_module_action(
         Some(Param::Null) => None,
         Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
         Some(Param::Str(s) | Param::Num(s)) if s.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(s.parse().map_err(|_| Fallback("requirement_count range"))?)
+            // `update` raises before it writes; publish/unpublish are proxied
+            Some(int4(ruby_to_i128(s)).map_err(before_write)?)
         }
         Some(_) => return Err(Fallback("context_modules#update requirement_count value")),
     };

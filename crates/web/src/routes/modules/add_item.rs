@@ -226,9 +226,10 @@ pub(crate) async fn add_item_action(
             .unwrap_or_else(|| "No title".to_string()),
     };
     let indent = match p("indent") {
-        None => Some(0),
+        None => Some(Ok(0)),
         Some("") => None,
-        Some(s) => Some(i32::try_from(ruby_to_i(s)).map_err(|_| Fallback("add_item indent range"))?),
+        // raises on the tag's insert, unless validation fails first
+        Some(s) => Some(crate::api::raised::int4(crate::api::paginate::ruby_to_i128(s))),
     };
     let (url, new_tab) = if kind == "external_url" || is_tool {
         let url: Option<String> = match p("url") {
@@ -257,11 +258,13 @@ pub(crate) async fn add_item_action(
     } else {
         title
     };
-    let requested = p("position").map(ruby_to_i).filter(|n| *n > 0);
+    let requested = p("position").map(crate::api::paginate::ruby_to_i128).filter(|n| *n > 0);
     let position = match requested {
         Some(n) => {
             let used = mdb::module_tag_positions(pool, cm.id).await?;
-            let mut target = i32::try_from(n).map_err(|_| Fallback("add_item position range"))?;
+            // no stored position is past the column's range, so a larger
+            // one is free and raises on the insert, which writes `position` first
+            let mut target = crate::api::raised::int4(n).map_err(crate::api::raised::before_write)?;
             while used.contains(&target) {
                 target += 1;
             }
@@ -269,6 +272,7 @@ pub(crate) async fn add_item_action(
         }
         None => mdb::max_tag_position(pool, cm.id).await? + 1,
     };
+    let indent = indent.transpose().map_err(crate::api::raised::before_write)?;
 
     let now = call.ctx.clock.now_naive();
     // Decided before the write, so a fallback can't make Rails add the tag again.

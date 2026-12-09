@@ -55,16 +55,14 @@ async fn parse_unlock_at(call: &Call, v: &Param) -> Result<Option<NaiveDateTime>
     }
 }
 
+/// `@module.requirement_count = params[:module][:requirement_count]`: the
+/// integer cast, whose overflow raises on the module's first save, before
+/// any write.
 fn parse_req_count(v: &Param) -> Result<Option<i32>, Fallback> {
-    match v {
-        Param::Null => Ok(None),
-        Param::Str(s) | Param::Num(s) if s.trim().is_empty() => Ok(None),
-        Param::Str(s) | Param::Num(s) if s.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(
-            s.parse()
-                .map_err(|_| Fallback("context_modules_api requirement_count range"))?,
-        )),
-        _ => Err(Fallback("context_modules_api requirement_count value")),
-    }
+    crate::api::raised::ar_integer(v)
+        .map(crate::api::raised::int4)
+        .transpose()
+        .map_err(crate::api::raised::before_write)
 }
 
 fn parse_prereq_ids(v: &Param) -> Result<Vec<i64>, Fallback> {
@@ -120,29 +118,45 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
         return Ok(unauthorized(&call));
     }
 
-    let Some(raw_mod) = call.params.value("module") else {
-        return Ok(bad_request_msg(&call, "missing module parameter"));
+    let m = match call.params.value("module") {
+        None | Some(Param::Null | Param::Bool(false)) => {
+            return Ok(bad_request_msg(&call, "missing module parameter"));
+        }
+        Some(Param::Hash(m)) => m,
+        // `params[:module][:name]`
+        Some(Param::Str(_) | Param::List(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".to_string()));
+        }
+        Some(v @ (Param::Bool(true) | Param::Num(_))) if !matches!(crate::api::raised::receiver(v), "an instance of Integer") => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method '[]' for {}", crate::api::raised::receiver(v)),
+            ));
+        }
+        Some(_) => return Err(Fallback("context_modules_api create module as an integer")),
     };
-    let Param::Hash(m) = raw_mod else {
-        return Err(Fallback("context_modules_api create module shape"));
-    };
+    if matches!(m.get("name"), Some(Param::List(l)) if !l.is_empty()) || matches!(m.get("name"), Some(Param::Hash(h)) if !h.is_empty()) {
+        // present, so past the name check, then dropped by `permit`
+        return Err(Fallback("context_modules_api create with a list or hash name"));
+    }
     let name = m.get("name").and_then(Param::text).unwrap_or("");
     if name.trim().is_empty() {
         return Ok(bad_request_msg(&call, "missing module name"));
     }
 
     let unlock_at = match m.get("unlock_at") {
-        None => None,
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
         Some(v) => parse_unlock_at(&call, v).await?,
     };
+    // `permit` drops a list or hash
     let req_seq = match m.get("require_sequential_progress") {
-        None => None,
-        Some(v) => match v {
-            Param::List(_) | Param::Hash(_) => return Err(Fallback("context_modules_api non-scalar boolean")),
-            v => v.ar_bool(),
-        },
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
+        Some(v) => v.ar_bool(),
     };
-    let pub_final = m.get("publish_final_grade").is_some_and(value_to_bool);
+    let pub_final = m
+        .get("publish_final_grade")
+        .filter(|v| !matches!(v, Param::List(_) | Param::Hash(_)))
+        .is_some_and(value_to_bool);
     let comp_events = pub_final.then_some("publish_final_grade");
 
     let is_horizon = is_horizon_course(&perm, &course).await?;
@@ -155,17 +169,11 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
         None
     };
 
+    // `set_position`: `insert_at(params[:module][:position].to_i)` after the
+    // module's save, so its `to_i` and its `RangeError` raise after a write
     let explicit_pos = match m.get("position") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => None,
-        Some(v) => {
-            let raw = v
-                .text()
-                .ok_or(Fallback("context_modules_api create position shape"))?;
-            Some(
-                i32::try_from(ruby_to_i(raw))
-                    .map_err(|_| Fallback("context_modules_api create position range"))?,
-            )
-        }
+        Some(v) => Some(crate::api::raised::param_to_i(v).and_then(crate::api::raised::int4)),
     };
 
     let prereq_ids = match m.get("prerequisite_module_ids") {
@@ -217,12 +225,18 @@ pub(super) async fn create_action(call: Call, raw_course: String, lang: Option<S
     )
     .await?;
 
-    if let Some(pos) = explicit_pos {
-        move_module_position(pool, course.id, created.id, Some(my_init_pos), pos, now)
-            .await
-            .map_err(crate::api::Fallback::after_write)?;
-    } else {
-        mdb::touch_course(pool, course.id, now).await?;
+    match explicit_pos {
+        Some(Ok(pos)) => {
+            move_module_position(pool, course.id, created.id, Some(my_init_pos), pos, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+        }
+        // the save's `touch_context` ran; `insert_at` rolls back its own writes
+        Some(Err(e)) => {
+            mdb::touch_course(pool, course.id, now).await.map_err(Fallback::after_write)?;
+            return Err(Fallback::after_write(e));
+        }
+        None => mdb::touch_course(pool, course.id, now).await?,
     }
 
     render_single_module_json(&call, &course, created.id, me, now)
@@ -294,32 +308,38 @@ pub(super) async fn update_action(
     }
     let me_id = me.expect("require_user returned without a login");
 
-    let Some(raw_mod) = call.params.value("module") else {
+    if matches!(call.params.value("module"), None | Some(Param::Null | Param::Bool(false))) {
         return Ok(bad_request_msg(&call, "missing module parameter"));
-    };
-    let Param::Hash(m) = raw_mod else {
-        return Err(Fallback("context_modules_api update module shape"));
+    }
+    // `params.require(:module).permit(...)`
+    let m = match call.params.require("module") {
+        Ok(Param::Hash(m)) => m,
+        Ok(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
+        Err(e) => return Ok(call.error(e)),
     };
 
     let name = match m.get("name") {
-        None => cm.name.clone(),
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.name.clone(),
         Some(Param::Null) => None,
         Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
         Some(_) => return Err(Fallback("context_modules_api update name shape")),
     };
     let unlock_at = match m.get("unlock_at") {
-        None => cm.unlock_at,
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.unlock_at,
         Some(v) => parse_unlock_at(&call, v).await?,
     };
+    // `permit` drops a list or hash
     let require_seq = match m.get("require_sequential_progress") {
-        None => cm.require_sequential_progress,
-        Some(v) => match v {
-            Param::List(_) | Param::Hash(_) => return Err(Fallback("context_modules_api non-scalar boolean")),
-            v => v.ar_bool(),
-        },
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.require_sequential_progress,
+        Some(v) => v.ar_bool(),
     };
     let completion_events = match m.get("publish_final_grade") {
-        None => cm.completion_events.clone(),
+        None | Some(Param::List(_) | Param::Hash(_)) => cm.completion_events.clone(),
         Some(v) => {
             if value_to_bool(v) {
                 Some("publish_final_grade".to_string())
@@ -339,17 +359,11 @@ pub(super) async fn update_action(
         cm.requirement_count
     };
 
+    // `set_position`: `insert_at(params[:module][:position].to_i)` after the
+    // module's save, so its `to_i` and its `RangeError` raise after a write
     let explicit_pos = match m.get("position") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => None,
-        Some(v) => {
-            let raw = v
-                .text()
-                .ok_or(Fallback("context_modules_api update position shape"))?;
-            Some(
-                i32::try_from(ruby_to_i(raw))
-                    .map_err(|_| Fallback("context_modules_api update position range"))?,
-            )
-        }
+        Some(v) => Some(crate::api::raised::param_to_i(v).and_then(crate::api::raised::int4)),
     };
 
     // Prerequisites
@@ -603,7 +617,7 @@ pub(super) async fn update_action(
     .await?;
 
     // 3. Position change (`set_position`)
-    if let Some(pos) = explicit_pos {
+    if let Some(Ok(pos)) = explicit_pos {
         move_module_position(pool, course.id, cm.id, cm.position, pos, now)
             .await
             .map_err(crate::api::Fallback::after_write)?;
@@ -628,6 +642,12 @@ pub(super) async fn update_action(
                     .await.map_err(Fallback::after_write)?;
             }
         }
+    }
+
+    // `set_position` raised after the update's commit (whose progressions
+    // were invalidated above)
+    if let Some(Err(e)) = explicit_pos {
+        return Err(Fallback::after_write(e));
     }
 
     // 5. `relock_warning` calculation

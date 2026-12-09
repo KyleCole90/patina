@@ -21,6 +21,7 @@ use super::{
     parse_id, require_user, unauthorized,
 };
 use crate::api::params::Param;
+use crate::api::raised::{before_write, int4, param_to_i};
 use crate::api::{ApiError, Call, Fallback};
 
 const VALID_REQ_TYPES: &[&str] = &[
@@ -466,31 +467,40 @@ pub(super) async fn create_action(
         };
 
         let indent = match item.get("indent") {
-            None | Some(Param::Null) => Some(0),
-            Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
-            Some(Param::Str(s) | Param::Num(s)) => Some(
-                i32::try_from(ruby_to_i(s.as_str()))
-                    .map_err(|_| Fallback("module_items_api indent range"))?,
-            ),
+            None | Some(Param::Null) => Ok(Some(0)),
+            Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => Ok(None),
+            Some(v @ (Param::Str(_) | Param::Num(_))) => param_to_i(v).and_then(int4).map(Some),
             Some(_) => return Err(Fallback("module_items_api indent shape")),
         };
 
+        // `determine_position` only takes a positive `to_i`; a larger one than
+        // the column holds matches no conflict and raises on the tag's insert.
         let explicit_position = match item.get("position") {
             None | Some(Param::Null) => None,
-            Some(Param::Str(s) | Param::Num(s)) => Some(
-                i32::try_from(ruby_to_i(s.as_str()))
-                    .map_err(|_| Fallback("module_items_api position range"))?,
-            ),
+            Some(v @ (Param::Str(_) | Param::Num(_))) => Some(param_to_i(v).and_then(int4)),
             Some(_) => return Err(Fallback("module_items_api position shape")),
         };
         if invalid_url {
             // `add_item` resolves a position conflict before the save fails
-            if explicit_position.is_some_and(|p| p > 0) {
+            if matches!(explicit_position, Some(Ok(p)) if p > 0) {
                 return Err(Fallback("module_items_api invalid url at a position"));
             }
             plans.push(CreatePlan::InvalidUrl { index });
             continue;
         }
+        // A raise rolls back the whole `ContextModule.transaction`, so nothing
+        // is written. The insert serializes `position` (a positive one) before
+        // `indent`; `set_position`'s `insert_at` raises for a negative one.
+        let explicit_position = match explicit_position {
+            Some(Err(e)) if !e.message.starts_with('-') => return Err(before_write(e)),
+            Some(Err(e)) => {
+                indent.map_err(before_write)?;
+                return Err(before_write(e));
+            }
+            None => None,
+            Some(Ok(p)) => Some(p),
+        };
+        let indent = indent.map_err(before_write)?;
 
         let comp_req = parse_comp_req(item.get("completion_requirement"))?;
         if let (Some(a), "discussion_topic") = (&resolved_asset, kind.as_str()) {
@@ -779,13 +789,18 @@ pub(super) async fn update_action(
         tag.url.clone()
     };
 
+    let mut indent_err = None;
     let new_indent = match mi.get("indent") {
         None | Some(Param::Null) | Some(Param::Bool(false)) => tag.indent,
         Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
-        Some(Param::Str(s) | Param::Num(s)) => Some(
-            i32::try_from(ruby_to_i(s))
-                .map_err(|_| Fallback("module_items_api update indent range"))?,
-        ),
+        Some(v @ (Param::Str(_) | Param::Num(_))) => match param_to_i(v).and_then(int4) {
+            Ok(n) => Some(n),
+            // the first save raises; only a move of an unlisted tag writes first
+            Err(e) => {
+                indent_err = Some(e);
+                tag.indent
+            }
+        },
         Some(_) => return Err(Fallback("module_items_api update indent shape")),
     };
 
@@ -845,11 +860,14 @@ pub(super) async fn update_action(
             let raw = v
                 .text()
                 .ok_or(Fallback("module_items_api update position shape"))?;
-            Some(
-                i32::try_from(ruby_to_i(raw))
-                    .map_err(|_| Fallback("module_items_api update position range"))?,
-            )
+            // `insert_at`'s `update_attribute` raises after `@tag.save`
+            Some(int4(crate::api::paginate::ruby_to_i128(raw)))
         }
+    };
+    let (explicit_position, position_err) = match explicit_position {
+        Some(Ok(p)) => (Some(p), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
     };
 
     let mut comp_req = parse_comp_req(mi.get("completion_requirement"))?;
@@ -937,6 +955,11 @@ pub(super) async fn update_action(
         pace_saves.push(SavedTag { id: tag.id, deleted: false, position_changed: true });
     }
 
+    // `remove_from_list`'s `update_attribute` saves the dirty indent too,
+    // so the overflow raises in its transaction before anything is written
+    if indent_err.is_some() && (!moving_module || cur_position.is_some()) {
+        return Err(before_write(indent_err.take().expect("checked")));
+    }
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     if moving_module {
         mdb::tag_remove_from_list(&mut tx, old_cm_id, tag.id, cur_position, now).await?;
@@ -963,6 +986,16 @@ pub(super) async fn update_action(
         } else {
             mdb::touch_context_modules_conn(&mut tx, &[old_cm_id, target_cm_id], now).await?;
         }
+    }
+    if let Some(e) = indent_err {
+        // a tag outside the list: the old module's save! commits first
+        tx.commit().await.map_err(Fallback::after_write)?;
+        for mid in uniq_i64(need_reval_mods) {
+            reevaluate_stale_progressions(pool, &mut perm, &course, mid, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        return Err(Fallback::after_write(e));
     }
 
     let tag_changed = new_title != tag.title
@@ -1032,8 +1065,9 @@ pub(super) async fn update_action(
         mdb::touch_course_conn(&mut tx, course.id, now).await?;
     }
 
-    let invalid_req = matches!(comp_req, CompReqOp::Invalid);
-    if !matches!(comp_req, CompReqOp::None | CompReqOp::Invalid) {
+    // a raising `set_position` skips `set_completion_requirement`
+    let invalid_req = position_err.is_none() && matches!(comp_req, CompReqOp::Invalid);
+    if position_err.is_none() && !matches!(comp_req, CompReqOp::None | CompReqOp::Invalid) {
         apply_comp_req_conn(&mut tx, target_cm_id, tag.id, &comp_req, now).await?;
         need_reval_mods.push(target_cm_id);
     }
@@ -1056,6 +1090,14 @@ pub(super) async fn update_action(
     )
     .await?;
 
+    if let Some(e) = position_err {
+        for mid in uniq_i64(need_reval_mods) {
+            reevaluate_stale_progressions(pool, &mut perm, &course, mid, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
+        return Err(Fallback::after_write(e));
+    }
     if invalid_req {
         // `@tag.save && set_position && set_completion_requirement` fails on the last step:
         // the tag's changes stay, `update_asset_name!` is skipped, and the errors render.
