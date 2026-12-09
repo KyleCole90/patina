@@ -2811,7 +2811,8 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
         Err(out) => return out,
     };
     if target_user_id != req.user_id {
-        return Err(Fallback("graphql: GetConversationsQuery other user"));
+        // `conversations_connection` is nil for another user
+        return other_user_node(req, target_user_id, apollo, &["_id", "id"], "conversationsConnection").await;
     }
 
 
@@ -3656,7 +3657,7 @@ async fn get_user_inbox_labels(req: &GqlRequest, apollo: bool) -> Outcome {
         Err(out) => return out,
     };
     if target_user_id != req.user_id {
-        return Err(Fallback("graphql: GetUserInboxLabels other user"));
+        return other_user_node(req, target_user_id, apollo, &["id"], "inboxLabels").await;
     }
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -5485,7 +5486,7 @@ async fn get_address_book_recipients(
         Err(out) => return out,
     };
     if target_user_id != req.user_id {
-        return Err(Fallback("graphql: address book other user"));
+        return other_user_node(req, target_user_id, apollo, &["id"], "recipients").await;
     }
 
     let after_user = var_str(&req.variables, "afterUser").filter(|s| !s.is_empty());
@@ -5801,7 +5802,20 @@ async fn get_total_recipients(req: &GqlRequest, apollo: bool) -> Outcome {
         Err(out) => return out,
     };
     if target_user_id != req.user_id {
-        return Err(Fallback("graphql: GetTotalRecipients other user"));
+        // `total_recipients` is nil for another user, and the field is `Int!`
+        if !other_user_loads(req, target_user_id).await? {
+            return null_field(req, "legacyNode");
+        }
+        let (line, column) = super::helpers::field_path_pos(&req.raw_query, &["legacyNode", "totalRecipients"])
+            .ok_or(Fallback("graphql: id argument position"))?;
+        return Ok(req.call.json(json!({
+            "errors": [{
+                "message": "Cannot return null for non-nullable field User.totalRecipients",
+                "locations": [{"line": line, "column": column}],
+                "path": ["legacyNode", "totalRecipients"],
+            }],
+            "data": {"legacyNode": null},
+        })));
     }
 
     let context = var_str(&req.variables, "context");
@@ -5879,4 +5893,32 @@ mod tests {
         assert_eq!(c.ratings[0].0, "Exceeds Expectations");
         assert_eq!(c.ratings[0].1, 5.0);
     }
+}
+
+/// `GraphQLNodeLoader.load("User")` of another user's id: the row exists
+/// and the viewer may see it.
+async fn other_user_loads(req: &GqlRequest, user_id: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    Ok(canvas_db::graphql_grading::user_exists(pool, user_id).await.map_err(super::raised::db_err)?
+        && super::helpers::user_node_visible(req, user_id).await?)
+}
+
+/// `legacyNode(_id:, type: User) { ... on User { <ids> <field> } }` for
+/// another user, whose `<field>` is nil.
+async fn other_user_node(req: &GqlRequest, user_id: i64, apollo: bool, ids: &[&str], field: &str) -> Outcome {
+    if !other_user_loads(req, user_id).await? {
+        return null_field(req, "legacyNode");
+    }
+    let mut node = Map::new();
+    for k in ids {
+        let v = if *k == "_id" { user_id.to_string() } else { encode_relay_id("User", user_id) };
+        node.insert((*k).into(), Value::String(v));
+    }
+    node.insert(field.into(), Value::Null);
+    if apollo {
+        node.insert("__typename".into(), Value::String("User".into()));
+    }
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), Value::Object(node));
+    Ok(req.call.json(data_response(data)))
 }

@@ -1578,11 +1578,11 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
-    let (can_read, can_read_roster, can_see_student_view) = flags
+    let (can_read, can_read_roster, (has_read_roster, has_admin)) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let Some(c) = facts.courses.get(&CourseId(course.id)) else {
-                return (false, false, false);
+                return (false, false, (false, false));
             };
             let u = Some(UserId(req.user_id));
             let r = p.grants(c, u, "read");
@@ -1592,13 +1592,13 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
                 u,
                 &["read_roster", "view_all_grades", "manage_grades"],
             );
-            let sv = grants_any(
+            let admin = grants_any(
                 &p,
                 c,
                 u,
-                &["manage_grades", "view_all_grades", "manage_course_content_edit"],
+                &["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"],
             );
-            (r, rr, sv)
+            (r, rr, (p.grants(c, u, "read_roster"), admin))
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -1612,16 +1612,13 @@ async fn gradebook_enrollments(req: &GqlRequest) -> Outcome {
         data.insert("course".into(), Value::Object(c_obj));
         return Ok(req.call.json(data_response(data)));
     }
-    if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: section-limited gradebook enrollments"));
-    }
-
-    let rows = gdb::gradebook_enrollments(pool, course.id, can_see_student_view)
+    // `course.apply_enrollment_visibility(course.all_enrollments, current_user)`
+    let vis = super::helpers::EnrollmentVisibility::load(pool, course.id, req.user_id, has_read_roster, has_admin).await?;
+    let mut rows = gdb::gradebook_enrollments(pool, course.id, vis.sees_student_view())
         .await
         .map_err(super::raised::db_err)?;
+    // only student types: `limit_privileges_to_course_section` never admits one
+    rows.retain(|r| vis.admits(r.course_section_id.unwrap_or_default(), "StudentEnrollment", true, r.user_id));
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -1777,11 +1774,11 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
-    let (can_read, can_read_roster) = flags
+    let (can_read, can_read_roster, has_read_roster, has_admin) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let Some(c) = facts.courses.get(&CourseId(course.id)) else {
-                return (false, false);
+                return (false, false, false, false);
             };
             let u = Some(UserId(req.user_id));
             (
@@ -1792,6 +1789,13 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
                     u,
                     &["read_roster", "view_all_grades", "manage_grades"],
                 ),
+                p.grants(c, u, "read_roster"),
+                grants_any(
+                    &p,
+                    c,
+                    u,
+                    &["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"],
+                ),
             )
         })
         .await
@@ -1801,15 +1805,19 @@ async fn get_course_user(req: &GqlRequest, with_typename: bool) -> Outcome {
     }
 
     let users_conn = if can_read_roster {
-        if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
+        // `UserSearch.scope_for(course, current_user, include_inactive_enrollments: true)`
+        let vis = super::helpers::EnrollmentVisibility::load(pool, course.id, req.user_id, has_read_roster, has_admin).await?;
+        let mut rows: Vec<gdb::SimpleUserRow> = Vec::new();
+        for e in gdb::course_current_user_enrollments(pool, course.id)
             .await
             .map_err(super::raised::db_err)?
         {
-            return Err(Fallback("graphql: section-limited course users"));
+            if vis.user_scope_admits(e.course_section_id, &e.enrollment_type, &e.workflow_state, e.id)
+                && rows.last().is_none_or(|r| r.id != e.id)
+            {
+                rows.push(gdb::SimpleUserRow { id: e.id, name: e.name });
+            }
         }
-        let rows = gdb::course_current_users_ordered(pool, course.id)
-            .await
-            .map_err(super::raised::db_err)?;
         let page = paginate_connection(&rows, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
         let nodes: Vec<Value> = page
             .edges

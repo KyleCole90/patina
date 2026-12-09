@@ -18,14 +18,13 @@ use canvas_db::accounts_ext_rows::{self as edb, AccountNotificationRow, Notifica
 use canvas_db::accounts_rows as adb;
 use canvas_db::dashboard_rows as ddb;
 use canvas_db::graphql_dashboard as gdb_dash;
-use canvas_db::graphql_rows as gdb;
 use canvas_flags::Target;
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{DateTime, NaiveDateTime, TimeDelta};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
 use crate::routes::enrollments::current_state::{BasedOnDate, Stored, state_based_on_date};
@@ -685,30 +684,35 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
 // Shared helpers
 // ============================================================================
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"))
+/// `GraphQLNodeLoader.load("User")` of another user's id: the row exists
+/// and the viewer may see it.
+async fn other_user_loads(req: &GqlRequest, user_id: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    Ok(canvas_db::graphql_grading::user_exists(pool, user_id).await.map_err(db_err)?
+        && super::helpers::user_node_visible(req, user_id).await?)
 }
 
-async fn check_utc_request_tz(req: &GqlRequest, reason: &'static str) -> Result<(), Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let user_tz = gdb::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc_tz(user_tz.as_deref()) {
-        return Err(Fallback(reason));
+fn null_legacy_node(req: &GqlRequest) -> Outcome {
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), Value::Null);
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `legacyNode(_id:, type: User) { ... on User { _id <field> } }` for
+/// another user, whose `<field>` resolves to `value`.
+async fn other_user_node(req: &GqlRequest, user_id: i64, include_typename: bool, field: &str, value: Value) -> Outcome {
+    if !other_user_loads(req, user_id).await? {
+        return null_legacy_node(req);
     }
-    if user_tz.as_deref().is_none_or(str::is_empty) {
-        let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
-            .await
-            .map_err(db_err)?;
-        let root_tz = root_layout
-            .as_ref()
-            .and_then(|a| a.default_time_zone.as_deref());
-        if !is_utc_tz(root_tz) {
-            return Err(Fallback(reason));
-        }
+    let mut node = Map::new();
+    node.insert("_id".into(), Value::String(user_id.to_string()));
+    node.insert(field.into(), value);
+    if include_typename {
+        node.insert("__typename".into(), json!("User"));
     }
-    Ok(())
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), Value::Object(node));
+    Ok(req.call.json(data_response(data)))
 }
 
 /// `observed_user_id.present?`, then `User.find_by(id: observed_user_id)`:
@@ -1069,10 +1073,6 @@ async fn handle_get_dashboard_notifications(req: &GqlRequest, include_typename: 
 
     let notifications =
         load_notifications_for_user_and_account(req, &root_account, site_admin_id).await?;
-
-    if !notifications.is_empty() {
-        check_utc_request_tz(req, "graphql: GetDashboardNotifications non-UTC timezone").await?;
-    }
 
     let notif_account_ids: Vec<i64> = {
         let mut ids: Vec<i64> = notifications.iter().map(|n| n.account_id).collect();
@@ -1599,10 +1599,25 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
         Err(out) => return out,
     };
     if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetUserCourseWork non-self user"));
+        // `course_work_submissions_connection`: `[] unless object == current_user`
+        let mut pi = Map::new();
+        pi.insert("hasNextPage".into(), Value::Bool(false));
+        pi.insert("hasPreviousPage".into(), Value::Bool(false));
+        pi.insert("endCursor".into(), Value::Null);
+        pi.insert("startCursor".into(), Value::Null);
+        pi.insert("totalCount".into(), json!(0));
+        if include_typename {
+            pi.insert("__typename".into(), json!("TotalCountPageInfo"));
+        }
+        let mut conn = Map::new();
+        conn.insert("nodes".into(), json!([]));
+        conn.insert("pageInfo".into(), Value::Object(pi));
+        if include_typename {
+            conn.insert("__typename".into(), json!("SubmissionConnection"));
+        }
+        return other_user_node(req, target_uid, include_typename, "courseWorkSubmissionsConnection", Value::Object(conn)).await;
     }
 
-    check_utc_request_tz(req, "graphql: GetUserCourseWork non-UTC timezone").await?;
 
     let first = var_i64(&req.variables, "first");
     let after = var_str(&req.variables, "after");
@@ -2078,6 +2093,9 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
         Err(out) => return out,
     };
     if target_uid != req.user_id {
+        if !other_user_loads(req, target_uid).await? {
+            return null_legacy_node(req);
+        }
         return Err(Fallback("graphql: GetUserCourses non-self user"));
     }
 
@@ -2491,7 +2509,8 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
         Err(out) => return out,
     };
     if target_uid != req.user_id {
-        return Err(Fallback("graphql: GetUserAnnouncements non-self user"));
+        // `discussion_participants_connection` is nil for another user
+        return other_user_node(req, target_uid, include_typename, "discussionParticipantsConnection", Value::Null).await;
     }
 
     let Some(first) = var_i64(&req.variables, "first") else {
@@ -2501,7 +2520,6 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
     let read_state = var_str(&req.variables, "readState");
     let observed_uid = observed_user_find_by(&req.variables);
 
-    check_utc_request_tz(req, "graphql: GetUserAnnouncements non-UTC timezone").await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
@@ -3051,6 +3069,9 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
         Err(out) => return out,
     };
     if target_uid != req.user_id {
+        if !other_user_loads(req, target_uid).await? {
+            return null_legacy_node(req);
+        }
         return Err(Fallback("graphql: GetUserCourseStatistics non-self user"));
     }
 

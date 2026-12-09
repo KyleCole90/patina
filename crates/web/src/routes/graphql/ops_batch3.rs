@@ -398,33 +398,15 @@ async fn comment_bank_count(req: &GqlRequest, with_typename: bool) -> Outcome {
 }
 
 /// `GraphQLNodeLoader.load("User")` for another user: `nil` when the user
-/// doesn't exist; the node when `read_full_profile` or `read` is granted. The
-/// shared-course roster branch (cached) still goes to Rails.
+/// doesn't exist or isn't visible ([`super::helpers::user_node_visible`]).
 async fn other_user_comment_bank(req: &GqlRequest, user_id: i64, with_typename: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     if !canvas_db::graphql_grading::user_exists(pool, user_id)
         .await
         .map_err(db_err)?
+        || !super::helpers::user_node_visible(req, user_id).await?
     {
         return null_field(req, "legacyNode");
-    }
-    let me = UserId(req.user_id);
-    let scope = GroupScope { users: vec![me, UserId(user_id)], ..Default::default() };
-    let facts = load_groups(pool, &scope).await.map_err(db_err)?;
-    let env = flag_env(&req.call).await?;
-    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-    let now = req.call.ctx.clock.now_naive();
-    let visible = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            facts.users.get(&UserId(user_id)).is_some_and(|u| {
-                p.grants(u, Some(me), "read_full_profile") || p.grants(u, Some(me), "read")
-            })
-        })
-        .await
-        .map_err(db_err)?;
-    if !visible {
-        return Err(Fallback("graphql: commentBankItemsCount other user shared courses"));
     }
     let mut user_obj = Map::new();
     user_obj.insert("commentBankItemsConnection".into(), Value::Null);
@@ -725,14 +707,6 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         return null_field(req, "legacyNode");
     };
 
-    // UTC timezone check (same as GetModulesQuery)
-    let user_tz = gdb::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
-    let tz = user_tz.as_deref().or(course.time_zone.as_deref()).unwrap_or("UTC");
-    if tz != "UTC" && tz != "Etc/UTC" {
-        return Err(Fallback("graphql: non-UTC timezone"));
-    }
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],

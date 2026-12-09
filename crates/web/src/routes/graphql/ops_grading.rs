@@ -2746,7 +2746,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let mut facts = load_groups(pool, &scope)
+    let facts = load_groups(pool, &scope)
         .await
         .map_err(super::raised::db_err)?;
     let env = flag_env(&req.call).await?;
@@ -2859,28 +2859,9 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
                     .await
                     .map_err(super::raised::db_err)?
             {
-                let cw_scope = CourseworkScope {
-                    assignments: list.iter().map(|a| a.id).collect(),
-                    ..Default::default()
-                };
-                coursework_facts::load(pool, &mut facts, &cw_scope)
-                    .await
-                    .map_err(super::raised::db_err)?;
-                let visible_ids: HashSet<i64> = flags
-                    .settle(&env, |f| {
-                        let p = Policy::new(&facts, f, now);
-                        let stu = Some(UserId(student_id));
-                        list.iter()
-                            .filter(|a| {
-                                facts
-                                    .coursework
-                                    .assignments
-                                    .get(&a.id)
-                                    .is_some_and(|pa| p.assignment_visible_to_user(pa, stu))
-                            })
-                            .map(|a| a.id)
-                            .collect()
-                    })
+                // `AssignmentVisibilityService`: module overrides reach quizzes and
+                // graded discussions through their own module items
+                let visible_ids = canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course.id, &[student_id])
                     .await
                     .map_err(super::raised::db_err)?;
                 list.retain(|a| visible_ids.contains(&a.id));
@@ -3429,15 +3410,12 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let can_manage_or_view = can_manage_grades || can_view_all_grades;
 
     let allowed_user_ids = if can_manage_or_view {
-        if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
-            .await
-            .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: section-limited gradebook submissions"));
-        }
-        ggdb::course_all_student_user_ids(pool, course.id)
-            .await
-            .map_err(super::raised::db_err)?
+        // `CourseVisibleStudentUserIdsLoader`; managing or viewing grades is an admin right
+        let vis = super::helpers::EnrollmentVisibility::load(pool, course.id, req.user_id, false, true).await?;
+        let mut ids = vis.visible_student_user_ids(pool, course.id).await?;
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     } else if can_read_grades {
         vec![req.user_id]
     } else {
@@ -3762,37 +3740,16 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         .map_err(super::raised::db_err)?;
 
     if !is_teacher_role
-        && ggdb::course_includes_user(pool, course.id, req.user_id)
-            .await
-            .map_err(super::raised::db_err)?
-    {
-        if rows.iter().any(|a| a.only_visible_to_overrides)
+        && (rows.iter().any(|a| a.only_visible_to_overrides)
             || ggdb::course_has_module_or_cr_overrides(pool, course.id)
                 .await
-                .map_err(super::raised::db_err)?
-        {
-            let cw_scope = CourseworkScope {
-                assignments: rows.iter().map(|a| a.id).collect(),
-                ..Default::default()
-            };
-            coursework_facts::load(pool, &mut facts, &cw_scope)
-                .await
-                .map_err(super::raised::db_err)?;
-            let visible_ids: HashSet<i64> = flags
-                .settle(&env, |f| {
-                    let p = Policy::new(&facts, f, now);
-                    let u = Some(UserId(req.user_id));
-                    rows.iter()
-                        .filter(|a| {
-                            facts
-                                .coursework
-                                .assignments
-                                .get(&a.id)
-                                .is_some_and(|pa| p.assignment_visible_to_user(pa, u))
-                        })
-                        .map(|a| a.id)
-                        .collect()
-                })
+                .map_err(super::raised::db_err)?)
+    {
+        // `DifferentiableAssignment.scope_filter`: the viewer and, for an
+        // observer, their students; module overrides reach quizzes and
+        // graded discussions through their own module items
+        if let Some(ids) = super::ops_modules::da_filter_user_ids(req, &facts, course.id).await? {
+            let visible_ids = canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course.id, &ids)
                 .await
                 .map_err(super::raised::db_err)?;
             rows.retain(|a| visible_ids.contains(&a.id));
@@ -8374,12 +8331,9 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let students_conn_val = if !can_manage_grades {
         Value::Null
     } else {
-        if gdb::user_has_section_limit_in_course(pool, asgn.context_id, req.user_id)
-            .await
-            .map_err(super::raised::db_err)?
-        {
-            return Err(Fallback("graphql: section-limited assigned students"));
-        }
+        // `apply_enrollment_visibility(participating_students_by_date, current_user)`;
+        // `manage_grades` is an admin right
+        let vis = super::helpers::EnrollmentVisibility::load(pool, asgn.context_id, req.user_id, false, true).await?;
         if asgn.only_visible_to_overrides
             || ggdb::course_has_module_or_cr_overrides(pool, asgn.context_id)
                 .await
@@ -8388,7 +8342,7 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
             return Err(Fallback("graphql: differentiated assigned students"));
         }
         let students =
-            ggdb::assigned_students_for_course(pool, asgn.context_id, search_term.as_deref())
+            ggdb::assigned_students_for_course(pool, asgn.context_id, search_term.as_deref(), vis.student_sections())
                 .await
                 .map_err(super::raised::db_err)?;
         let page = paginate_connection(&students, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);

@@ -885,6 +885,42 @@ async fn load_readable_course(
     Ok(Some((course, facts)))
 }
 
+/// `DifferentiableAssignment.filter`'s user ids: `None` for a teacher or a
+/// user outside the course (no filter), else the user and, for an
+/// observer, the students they observe (`None` when there are none).
+pub(super) async fn da_filter_user_ids(
+    req: &GqlRequest,
+    facts: &canvas_policy::facts::Facts,
+    course_id: i64,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let uid = req.user_id;
+    // `teacher_or_public_user?`
+    if !mdb::course_includes_user(pool, course_id, uid).await.map_err(db_err)?
+        || course_has_any_right(req, facts, course_id, &[
+            "read_as_admin",
+            "manage_grades",
+            "manage_assignments_add",
+            "manage_assignments_edit",
+            "manage_assignments_delete",
+            "manage_course_content_add",
+            "manage_course_content_edit",
+            "manage_course_content_delete",
+        ])
+        .await?
+    {
+        return Ok(None);
+    }
+    if !mdb::course_user_has_been_observer(pool, course_id, uid).await.map_err(db_err)? {
+        return Ok(Some(vec![uid]));
+    }
+    let observed = mdb::observed_student_ids(pool, course_id, uid).await.map_err(db_err)?;
+    if observed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(std::iter::once(uid).chain(observed).collect()))
+}
+
 async fn course_has_any_right(
     req: &GqlRequest,
     facts: &canvas_policy::facts::Facts,
@@ -906,21 +942,6 @@ async fn course_has_any_right(
         })
         .await
         .map_err(db_err)
-}
-
-async fn check_utc_timezone(req: &GqlRequest, course: &gdb::CourseRow) -> Result<(), Fallback> {
-    let is_utc = |tz: Option<&str>| matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"));
-    if !is_utc(course.time_zone.as_deref()) {
-        return Err(Fallback("graphql: non-UTC course time zone"));
-    }
-    let pool = req.call.ctx.app.db.default_pool();
-    let user_tz = gdb::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc(user_tz.as_deref()) {
-        return Err(Fallback("graphql: non-UTC user time zone"));
-    }
-    Ok(())
 }
 
 fn yaml_setting_id_str(settings_raw: Option<&str>, key: &str) -> Value {
@@ -1237,9 +1258,18 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
     let pages = gdb::course_wiki_pages(pool, wiki_id, can_view_unpub, search_like.as_deref())
         .await
         .map_err(db_err)?;
-    if !can_view_unpub && pages.iter().any(|p| p.only_visible_to_overrides) {
-        return Err(Fallback("graphql: page DA overrides for student"));
-    }
+    // `WikiPages::ScopedToUser`: `DifferentiableAssignment.scope_filter`
+    let pages = match da_filter_user_ids(req, &facts, course.id).await? {
+        Some(ids) => {
+            let visible: HashSet<i64> = canvas_db::pages_store::visible_wiki_page_ids_for_students(pool, course.id, &ids)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .collect();
+            pages.into_iter().filter(|p| visible.contains(&p.id)).collect()
+        }
+        None => pages,
+    };
 
     let page = paginate_connection(
         &pages,
@@ -1303,16 +1333,35 @@ async fn get_discussions(req: &GqlRequest) -> Outcome {
     let after = var_str(&req.variables, "after");
 
     let pool = req.call.ctx.app.db.default_pool();
-    let topics = gdb::course_discussions(pool, course.id, can_admin, search_like.as_deref())
+    // `course.discussion_topics.active`, then `DiscussionTopic::ScopedToUser`'s
+    // `DifferentiableAssignment.scope_filter` (which drops unpublished topics)
+    let topics = gdb::course_discussions(pool, course.id, true, search_like.as_deref())
         .await
         .map_err(db_err)?;
-    if !can_admin
-        && topics
-            .iter()
-            .any(|t| t.only_visible_to_overrides || t.is_section_specific || t.assignment_id.is_some())
-    {
-        return Err(Fallback("graphql: discussion student DA/section scoping"));
-    }
+    let da_users = if can_admin { None } else { da_filter_user_ids(req, &facts, course.id).await? };
+    let topics = match da_users {
+        Some(ids) => {
+            // `DiscussionTopic.visible_to_students_in_course_with_da`: graded
+            // topics by assignment visibility, union ungraded visibility of
+            // topics without an assignment
+            let ungraded: HashSet<i64> = canvas_db::discussions_store::ungraded_discussion_topics_visible(pool, &ids, &[course.id])
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .collect();
+            let assignments = canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course.id, &ids)
+                .await
+                .map_err(db_err)?;
+            topics
+                .into_iter()
+                .filter(|t| match t.assignment_id {
+                    Some(a) => assignments.contains(&a),
+                    None => ungraded.contains(&t.id),
+                })
+                .collect()
+        }
+        None => topics,
+    };
 
     let page = paginate_connection(
         &topics,
@@ -1533,13 +1582,12 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
     let all_quizzes = gdb::course_quizzes(pool, course.id, search_like.as_deref())
         .await
         .map_err(db_err)?;
-    if !can_admin
-        && all_quizzes
-            .iter()
-            .any(|q| q.only_visible_to_overrides || q.workflow_state == "created")
-    {
-        return Err(Fallback("graphql: quiz student DA scoping"));
-    }
+    // `DifferentiableAssignment.scope_filter` for a user without `read_as_admin`
+    let da_users = if can_admin { None } else { da_filter_user_ids(req, &facts, course.id).await? };
+    let visible_quizzes = match &da_users {
+        Some(ids) => Some(mdb::visible_quiz_ids_for_students(pool, course.id, ids).await.map_err(db_err)?),
+        None => None,
+    };
 
     let env = flag_env(&req.call).await?;
     let nq_enabled = {
@@ -1573,7 +1621,7 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
 
     let mut merged: Vec<MergedQuizItem> = all_quizzes
         .into_iter()
-        .filter(|q| can_admin || q.workflow_state == "available")
+        .filter(|q| visible_quizzes.as_ref().is_none_or(|v| v.contains(&q.id)))
         .map(|q| MergedQuizItem {
             id: q.id,
             title: q.title,
@@ -1587,11 +1635,12 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
         let lti_quizzes = gmdb::course_lti_quizzes(pool, course.id, search_like.as_deref())
             .await
             .map_err(db_err)?;
-        if !can_admin && lti_quizzes.iter().any(|a| a.only_visible_to_overrides) {
-            return Err(Fallback("graphql: quiz student DA scoping"));
-        }
+        let visible = match &da_users {
+            Some(ids) => Some(mdb::visible_assignment_ids_for_students(pool, course.id, ids).await.map_err(db_err)?),
+            None => None,
+        };
         for a in lti_quizzes {
-            if !can_admin && a.workflow_state != "published" {
+            if visible.as_ref().is_some_and(|v| !v.contains(&a.id)) {
                 continue;
             }
             merged.push(MergedQuizItem {
@@ -1686,7 +1735,6 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
     };
-    check_utc_timezone(req, &course).await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     if gdb::course_has_grading_periods(pool, course.id, course.root_account_id)
@@ -1850,7 +1898,6 @@ async fn get_modules(req: &GqlRequest) -> Outcome {
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "legacyNode");
     };
-    check_utc_timezone(req, &course).await?;
 
     let pool = req.call.ctx.app.db.default_pool();
     // Teachers/admins do not trigger `ModuleProgressionLoader#evaluate!` writes
@@ -2960,7 +3007,6 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     else {
         return null_legacy_node(req, "legacyNode");
     };
-    check_utc_timezone(req, &course).await?;
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -3914,7 +3960,6 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
     let Some((course, facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
     };
-    check_utc_timezone(req, &course).await?;
 
     let can_view_unpub =
         course_has_any_right(req, &facts, course.id, &["view_unpublished_items"]).await?;

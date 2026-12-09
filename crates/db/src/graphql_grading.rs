@@ -1790,6 +1790,7 @@ pub async fn assigned_students_for_course(
     pool: &PgPool,
     course_id: i64,
     cleaned_search: Option<&str>,
+    sections: Option<&[i64]>,
 ) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
     if let Some(term) = cleaned_search.filter(|s| !s.is_empty()) {
         let pattern = format!("%{term}%");
@@ -1803,6 +1804,7 @@ pub async fn assigned_students_for_course(
                AND e.workflow_state = 'active'
                AND es.state = 'active'
                AND es.restricted_access = false
+               AND ($3::int8[] IS NULL OR e.course_section_id = ANY($3))
                AND (
                  REPLACE(REPLACE(COALESCE(u.sortable_name, ''), ',', ''), ' ', '') ILIKE $2
                  OR REPLACE(COALESCE(u.name, ''), ' ', '') ILIKE $2
@@ -1811,6 +1813,7 @@ pub async fn assigned_students_for_course(
         )
         .bind(course_id)
         .bind(pattern)
+        .bind(sections)
         .fetch_all(pool)
         .await
     } else {
@@ -1824,9 +1827,11 @@ pub async fn assigned_students_for_course(
                AND e.workflow_state = 'active'
                AND es.state = 'active'
                AND es.restricted_access = false
+             AND ($2::int8[] IS NULL OR e.course_section_id = ANY($2))
              ORDER BY u.id ASC",
         )
         .bind(course_id)
+        .bind(sections)
         .fetch_all(pool)
         .await
     }
