@@ -1539,8 +1539,6 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             req,
             context_id,
             list,
-            delayed_post_at,
-            lock_at,
         )
         .await?;
     }
@@ -3078,7 +3076,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             {
                 return fb("graphql: UpdateDiscussionTopic overrides");
             }
-            super::ops_w12_writes::check_create_ungraded_overrides(req, course.id, list, unlock_at, lock_at).await.map_err(Fallback::after_write)?;
+            super::ops_w12_writes::check_create_ungraded_overrides(req, course.id, list).await.map_err(Fallback::after_write)?;
             (None, Some(list.as_slice()))
         }
         Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),

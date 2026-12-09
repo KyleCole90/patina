@@ -1297,7 +1297,11 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     )
     .await?
     {
-        Ok(p) if p.title.chars().count() > 255 => return Err(Fallback("override title length validation")),
+        // `validates :title, length: { maximum: 255 }`
+        Ok(p) if p.title.chars().count() > 255 => {
+            let err = json!([{ "attribute": "title", "type": "too_long", "message": "is too long (maximum is 255 characters)" }]);
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "title": err } })));
+        }
         Ok(p) => p,
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
@@ -1486,7 +1490,11 @@ async fn update_action(
     )
     .await?
     {
-        Ok(p) if p.title.chars().count() > 255 => return Err(Fallback("override title length validation")),
+        // `validates :title, length: { maximum: 255 }`
+        Ok(p) if p.title.chars().count() > 255 => {
+            let err = json!([{ "attribute": "title", "type": "too_long", "message": "is too long (maximum is 255 characters)" }]);
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "title": err } })));
+        }
         Ok(p) => p,
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
@@ -2217,9 +2225,6 @@ pub(super) async fn prepare_sync_object_overrides(
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
-    base_due: Option<NaiveDateTime>,
-    base_unlock: Option<NaiveDateTime>,
-    base_lock: Option<NaiveDateTime>,
     tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
     prepare_sync_object_overrides_inner(
@@ -2232,9 +2237,6 @@ pub(super) async fn prepare_sync_object_overrides(
         raw_param,
         perm,
         me,
-        base_due,
-        base_unlock,
-        base_lock,
         tz,
     )
     .await
@@ -2251,9 +2253,6 @@ async fn prepare_sync_object_overrides_inner(
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
-    base_due: Option<NaiveDateTime>,
-    base_unlock: Option<NaiveDateTime>,
-    base_lock: Option<NaiveDateTime>,
     tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
     let Some(items) = deserialize_overrides_param(raw_param) else {
@@ -2393,40 +2392,6 @@ async fn prepare_sync_object_overrides_inner(
             }
         }
 
-        // Validate date ordering on effective override dates
-        let eff_due = if !allow_due_at {
-            None
-        } else if parsed.due_at_overridden {
-            parsed.due_at_fm()
-        } else {
-            base_due
-        };
-        let eff_unlock = if parsed.unlock_at_overridden {
-            parsed.unlock_at
-        } else {
-            base_unlock
-        };
-        let eff_lock = if parsed.lock_at_overridden {
-            parsed.lock_at_fm()
-        } else {
-            base_lock
-        };
-        if let (Some(u), Some(d)) = (eff_unlock, eff_due) {
-            if u > d {
-                return Err(Fallback("sync_overrides date ordering validation"));
-            }
-        }
-        if let (Some(d), Some(l)) = (eff_due, eff_lock) {
-            if d > l {
-                return Err(Fallback("sync_overrides date ordering validation"));
-            }
-        }
-        if let (Some(u), Some(l)) = (eff_unlock, eff_lock) {
-            if u > l {
-                return Err(Fallback("sync_overrides date ordering validation"));
-            }
-        }
-
         match matched {
             Some(ex) => to_update.push((ex.id, ex, parsed)),
             None => to_create.push(parsed),
@@ -2554,9 +2519,6 @@ pub(crate) async fn prepare_sync_assignment_overrides(
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
-    base_due: Option<NaiveDateTime>,
-    base_unlock: Option<NaiveDateTime>,
-    base_lock: Option<NaiveDateTime>,
     tz: &ZoneNow,
 ) -> Result<PreparedOverrideSync, Fallback> {
     let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
@@ -2570,9 +2532,6 @@ pub(crate) async fn prepare_sync_assignment_overrides(
         raw_param,
         perm,
         me,
-        base_due,
-        base_unlock,
-        base_lock,
         tz,
     )
     .await

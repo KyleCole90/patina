@@ -1337,9 +1337,6 @@ pub(crate) async fn plan_graded_remove(
             ov_params.value("assignment_overrides"),
             &mut perm,
             me,
-            asg_meta.due_at,
-            asg_meta.unlock_at,
-            asg_meta.lock_at,
             &crate::routes::assignments::ZoneNow::of(&call.ctx).await?,
         )
         .await?;
@@ -1575,11 +1572,9 @@ pub(super) async fn check_create_ungraded_overrides(
     req: &GqlRequest,
     course_id: i64,
     overrides: &[Value],
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
 ) -> Result<(), Fallback> {
     let call = overrides_call(req, overrides)?;
-    crate::routes::assignments::check_new_topic_overrides(&call, course_id, unlock_at, lock_at).await
+    crate::routes::assignments::check_new_topic_overrides(&call, course_id).await
 }
 
 // ---- Discussion checkpoints ----

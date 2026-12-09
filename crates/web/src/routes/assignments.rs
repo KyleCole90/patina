@@ -630,6 +630,35 @@ pub(super) fn parse_api_time(zone: &CalTz, raw: &str, now: NaiveDateTime) -> Opt
     crate::time_parse::zone_parse(zone, raw, now).ok().flatten()
 }
 
+/// `assignment_dates_valid?` over `keys` (in Rails' order): each present value
+/// that isn't `Api::ISO8601_REGEX` adds `assignment[<key>]`'s error. `Ok(None)`
+/// when all are valid; a value Rust can't read the way Ruby would falls back.
+pub(super) fn invalid_assignment_dates(
+    params: &crate::api::Params,
+    keys: &[&str],
+    zone: &CalTz,
+    now: NaiveDateTime,
+) -> Result<Option<serde_json::Value>, Fallback> {
+    let mut errors = serde_json::Map::new();
+    for &key in keys {
+        let raw = match params.value(key) {
+            None | Some(Param::Null) => continue,
+            Some(p) => p.text().ok_or(Fallback("assignment date not a string"))?,
+        };
+        // `present?`
+        if raw.trim().is_empty() || parse_api_time(zone, raw, now).is_some() {
+            continue;
+        }
+        if raw.contains('\n') {
+            return Err(Fallback("assignment date with a newline"));
+        }
+        let msg = format!("Invalid datetime for {key}");
+        let attr = format!("assignment[{key}]");
+        errors.insert(attr.clone(), serde_json::json!([{ "attribute": attr, "type": msg, "message": msg }]));
+    }
+    Ok((!errors.is_empty()).then(|| serde_json::json!({ "errors": errors })))
+}
+
 pub(super) fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
     let s = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {

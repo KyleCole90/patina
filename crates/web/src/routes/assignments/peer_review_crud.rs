@@ -269,29 +269,52 @@ fn parse_raw_pr_override(
     })
 }
 
+/// Why [`plan_peer_review_sync`] refused: a request Rust leaves to Rails, or a
+/// `PeerReview::PeerReviewError` whose message Rails reports as the parent's
+/// `base` error (`"Peer Review: #{e.message}"`) after rolling the save back.
+#[derive(Debug)]
+pub(super) enum PrPlanError {
+    Fallback(Fallback),
+    Invalid(&'static str),
+}
+
+impl From<Fallback> for PrPlanError {
+    fn from(f: Fallback) -> Self {
+        PrPlanError::Fallback(f)
+    }
+}
+
+impl From<canvas_db::Error> for PrPlanError {
+    fn from(e: canvas_db::Error) -> Self {
+        PrPlanError::Fallback(e.into())
+    }
+}
+
+/// `validate_peer_review_dates`: `unlock_at <= due_at <= lock_at`.
 fn validate_pr_dates(
     due_at: Option<NaiveDateTime>,
     unlock_at: Option<NaiveDateTime>,
     lock_at: Option<NaiveDateTime>,
-) -> Result<(), Fallback> {
+) -> Result<(), &'static str> {
     if let (Some(d), Some(u)) = (due_at, unlock_at) {
         if d < u {
-            return Err(Fallback("peer_review date ordering validation"));
+            return Err("Due date cannot be before available from date");
         }
     }
     if let (Some(d), Some(l)) = (due_at, lock_at) {
         if d > l {
-            return Err(Fallback("peer_review date ordering validation"));
+            return Err("Due date cannot be after until date");
         }
     }
     if let (Some(u), Some(l)) = (unlock_at, lock_at) {
         if u > l {
-            return Err(Fallback("peer_review date ordering validation"));
+            return Err("Available from date cannot be after until date");
         }
     }
     Ok(())
 }
 
+/// `validate_dates_within_parent_boundaries(is_override: false)`.
 fn validate_dates_within_parent(
     parent_unlock: Option<NaiveDateTime>,
     parent_due: Option<NaiveDateTime>,
@@ -299,41 +322,41 @@ fn validate_dates_within_parent(
     child_unlock: Option<NaiveDateTime>,
     child_due: Option<NaiveDateTime>,
     child_lock: Option<NaiveDateTime>,
-) -> Result<(), Fallback> {
+) -> Result<(), &'static str> {
     if let (Some(pu), Some(pd)) = (parent_unlock, parent_due) {
         if pu > pd {
-            return Err(Fallback("peer_review parent date ordering validation"));
+            return Err("Assignment due date cannot be before assignment available from date");
         }
     }
     if let Some(pd) = parent_due {
         if let Some(cu) = child_unlock {
             if pd > cu {
-                return Err(Fallback("peer_review unlock before parent due validation"));
+                return Err("Peer review available from date cannot be before assignment due date");
             }
         }
     } else if let (Some(pu), Some(cu)) = (parent_unlock, child_unlock) {
         if pu > cu {
-            return Err(Fallback("peer_review unlock before parent unlock validation"));
+            return Err("Peer review available from date cannot be before assignment available from date");
         }
     }
     if let (Some(pu), Some(cd)) = (parent_unlock, child_due) {
         if pu > cd {
-            return Err(Fallback("peer_review due before parent unlock validation"));
+            return Err("Peer review due date cannot be before assignment available from date");
         }
     }
     if let (Some(pd), Some(cd)) = (parent_due, child_due) {
         if pd > cd {
-            return Err(Fallback("peer_review due before parent due validation"));
+            return Err("Peer review due date cannot be before assignment due date");
         }
     }
     if let (Some(cd), Some(pl)) = (child_due, parent_lock) {
         if cd > pl {
-            return Err(Fallback("peer_review due after parent lock validation"));
+            return Err("Peer review due date cannot be after assignment until date");
         }
     }
     if let (Some(cl), Some(pl)) = (child_lock, parent_lock) {
         if cl > pl {
-            return Err(Fallback("peer_review lock after parent lock validation"));
+            return Err("Peer review until date cannot be after assignment until date");
         }
     }
     Ok(())
@@ -419,11 +442,13 @@ pub(super) async fn plan_peer_review_sync(
     existing_sub: Option<store::PeerReviewSubFullRow>,
     parsed: &ParsedPrParams,
     parent_overrides_after_sync: &[PlannedParentOverride],
-) -> Result<PlannedPeerReviewSync, Fallback> {
-    if parent.submission_types == "discussion_topic"
-        || parent.submission_types.contains("external_tool")
-    {
-        return Err(Fallback("peer_review invalid parent submission_types"));
+) -> Result<PlannedPeerReviewSync, PrPlanError> {
+    // `validate_assignment_submission_types`
+    if parent.submission_types == "external_tool" {
+        return Err(PrPlanError::Invalid("Peer reviews cannot be used with External Tool assignments"));
+    }
+    if parent.submission_types == "discussion_topic" {
+        return Err(PrPlanError::Invalid("Peer reviews cannot be used with Discussion Topic assignments"));
     }
 
     // Validate base peer review dates (only if at least one date field was explicitly provided).
@@ -440,8 +465,8 @@ pub(super) async fn plan_peer_review_sync(
             FieldUpdate::Set(v) => v,
             FieldUpdate::NotProvided => None,
         };
-        validate_pr_dates(d, u, l)?;
-        validate_dates_within_parent(parent.unlock_at, parent.due_at, parent.lock_at, u, d, l)?;
+        validate_pr_dates(d, u, l).map_err(PrPlanError::Invalid)?;
+        validate_dates_within_parent(parent.unlock_at, parent.due_at, parent.lock_at, u, d, l).map_err(PrPlanError::Invalid)?;
     }
 
     let (mode, eff_points, eff_gt, eff_due, eff_unlock, eff_lock, existing_pr_ovs) =
@@ -531,7 +556,8 @@ pub(super) async fn plan_peer_review_sync(
                 FieldUpdate::Set(v) => v,
                 FieldUpdate::NotProvided => None,
             };
-            validate_pr_dates(d, u, l)?;
+            // `DateOverriderService` reports these with its own messages
+            validate_pr_dates(d, u, l).map_err(|_| Fallback("peer_review_override date ordering validation"))?;
 
             let ex_row = if let Some(oid) = raw.id {
                 Some(
@@ -550,12 +576,12 @@ pub(super) async fn plan_peer_review_sync(
                     .set_type
                     .clone()
                     .ok_or(Fallback("peer_review_override missing set_type"))?,
-                (None, None) => return Err(Fallback("peer_review_override set_type required")),
+                (None, None) => return Err(Fallback("peer_review_override set_type required").into()),
             };
 
             if let Some(ref ex) = ex_row {
                 if ex.set_type.as_deref() != Some(set_type.as_str()) {
-                    return Err(Fallback("peer_review_override set_type mismatch"));
+                    return Err(Fallback("peer_review_override set_type mismatch").into());
                 }
             }
 
@@ -614,14 +640,14 @@ pub(super) async fn plan_peer_review_sync(
                         .ok_or(Fallback("peer_review_override group not found"))?;
                     if grp.non_collaborative {
                         if !allow_tags {
-                            return Err(Fallback("peer_review_override diff tags disabled"));
+                            return Err(Fallback("peer_review_override diff tags disabled").into());
                         }
                     } else {
                         let Some(gc_id) = parent.group_category_id else {
-                            return Err(Fallback("peer_review_override not a group assignment"));
+                            return Err(Fallback("peer_review_override not a group assignment").into());
                         };
                         if grp.group_category_id != Some(gc_id) {
-                            return Err(Fallback("peer_review_override group category mismatch"));
+                            return Err(Fallback("peer_review_override group category mismatch").into());
                         }
                     }
                     let pov = parent_overrides_after_sync
@@ -651,7 +677,7 @@ pub(super) async fn plan_peer_review_sync(
                         }
                     };
                     if raw_sids.is_empty() {
-                        return Err(Fallback("peer_review_override student_ids required"));
+                        return Err(Fallback("peer_review_override student_ids required").into());
                     }
                     let mut valid_sids =
                         store::course_all_student_ids_matching(pool, parent.course_id, &raw_sids)
@@ -659,7 +685,7 @@ pub(super) async fn plan_peer_review_sync(
                     valid_sids.sort();
                     valid_sids.dedup();
                     if valid_sids.is_empty() {
-                        return Err(Fallback("peer_review_override student_ids not in course"));
+                        return Err(Fallback("peer_review_override student_ids not in course").into());
                     }
                     let pov = parent_overrides_after_sync
                         .iter()
@@ -668,7 +694,7 @@ pub(super) async fn plan_peer_review_sync(
                     let title = title_from_student_count(valid_sids.len());
                     (None, Some(valid_sids), title, pov)
                 }
-                _ => return Err(Fallback("peer_review_override unsupported set_type")),
+                _ => return Err(Fallback("peer_review_override unsupported set_type").into()),
             };
 
             validate_dates_within_parent(
@@ -678,7 +704,8 @@ pub(super) async fn plan_peer_review_sync(
                 u,
                 d,
                 l,
-            )?;
+            )
+            .map_err(|_| Fallback("peer_review_override parent date validation"))?;
 
             let op = PlannedPrOverrideOp {
                 existing_id: raw.id,

@@ -1507,9 +1507,6 @@ async fn classic_quizzes_update_action(
                 quiz.id,
                 linked.as_ref().and_then(|a| a.group_category_id),
                 Some(raw.unwrap_or(&EMPTY_LIST)),
-                quiz.due_at,
-                quiz.unlock_at,
-                quiz.lock_at,
             )
             .await?,
         )

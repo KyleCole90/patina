@@ -106,8 +106,6 @@ pub(crate) async fn update_discussion_overrides(call: Call, course_id: i64, topi
 pub(crate) async fn check_new_topic_overrides(
     call: &Call,
     course_id: i64,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("date_details overrides no user"))?;
@@ -128,9 +126,6 @@ pub(crate) async fn check_new_topic_overrides(
         call.params.value("assignment_overrides"),
         &mut perm,
         me,
-        None,
-        unlock_at,
-        lock_at,
         &super::overrides::ZoneNow::of(&call.ctx).await?,
     )
     .await?;
@@ -160,16 +155,12 @@ impl QuizOverrideBatch {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_quiz_override_batch(
     call: &Call,
     course_id: i64,
     quiz_id: i64,
     group_category_id: Option<i64>,
     raw: Option<&Param>,
-    due_at: Option<NaiveDateTime>,
-    unlock_at: Option<NaiveDateTime>,
-    lock_at: Option<NaiveDateTime>,
 ) -> Result<QuizOverrideBatch, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("date_details overrides no user"))?;
@@ -184,7 +175,7 @@ pub(crate) async fn prepare_quiz_override_batch(
     let module_ids = store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz_id).await?;
     let existing = store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz_id, &module_ids).await?;
     let plan = super::overrides::prepare_sync_object_overrides(
-        pool, course_id, existing, group_category_id, true, raw, &mut perm, me, due_at, unlock_at, lock_at,
+        pool, course_id, existing, group_category_id, true, raw, &mut perm, me,
         &super::overrides::ZoneNow::of(&call.ctx).await?,
     )
     .await?;
@@ -1437,12 +1428,15 @@ async fn update_assignment_inner(
     {
         return Ok((unauthorized(call), None, None));
     }
-    if store::any_notifications_exist(pool).await? {
-        return Err(Fallback("learning_object_dates update assignment notifications"));
-    }
+    let notifications_exist = store::any_notifications_exist(pool).await?;
     // `update_api_assignment`: `fancy_midnight`, `infer_all_day` and
     // `time_zone_edited` read `Time.zone`
     let (zone, zone_name) = super::assignment_zone(call).await?;
+    // `update_parameters_valid?`'s `assignment_dates_valid?` (the keys
+    // `object_update_params` permits); `render json: assignment.errors`
+    if let Some(errors) = super::invalid_assignment_dates(&call.params, &["due_at", "lock_at", "unlock_at"], &zone, now)? {
+        return Ok((call.enc.render(StatusCode::BAD_REQUEST, errors), None, None));
+    }
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
         if !call.params.has(key) {
             return Ok(cur);
@@ -1470,20 +1464,13 @@ async fn update_assignment_inner(
     let unlock_mem = assigned(parse_dt("unlock_at", existing.unlock_at)?, existing.unlock_at, false);
     let lock_mem = assigned(parse_dt("lock_at", existing.lock_at)?, existing.lock_at, true);
     let (new_due, new_unlock, new_lock) = (due_mem.map(super::micros), unlock_mem.map(super::micros), lock_mem.map(super::micros));
-    if let (Some(u), Some(d)) = (new_unlock, new_due) {
-        if u > d {
+    // `due_date_ok?` (skipped once the assignment has overrides); `save!`
+    // raises, and `update_api_assignment` adds `invalid_record`
+    if super::api_crud::due_outside_availability(new_due, new_unlock, new_lock) {
+        if call.params.has("assignment_overrides") || store::any_override_row(pool, asg_id).await? {
             return Err(Fallback("date_details assignment date ordering validation"));
         }
-    }
-    if let (Some(d), Some(l)) = (new_due, new_lock) {
-        if d > l {
-            return Err(Fallback("date_details assignment date ordering validation"));
-        }
-    }
-    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
-        if u > l {
-            return Err(Fallback("date_details assignment date ordering validation"));
-        }
+        return Ok((call.enc.render(StatusCode::BAD_REQUEST, super::api_crud::due_at_range_errors(true)), None, None));
     }
     let mut new_ov = call
         .params
@@ -1522,9 +1509,6 @@ async fn update_assignment_inner(
                 call.params.value("assignment_overrides"),
                 &mut perm,
                 uid,
-                new_due,
-                new_unlock,
-                new_lock,
                 &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
@@ -1539,6 +1523,37 @@ async fn update_assignment_inner(
     {
         return Err(Fallback("date_details assignment graded recomputation"));
     }
+
+    // `Assignment`'s broadcast policy on the save. Only dates change here, so
+    // only `Assignment Due Date Changed` can fire; overrides broadcast their own.
+    let broadcast = if notifications_exist {
+        if ov_plan.is_some()
+            || existing.only_visible_to_overrides
+            || new_ov
+            || canvas_db::graphql_wave7::has_active_overrides_for_assignment(pool, asg_id).await?
+        {
+            return Err(Fallback("learning_object_dates update assignment override notifications"));
+        }
+        // `context_sendable?`; `plan_assignment` refuses a concluded course
+        if cmeta.workflow_state == "available"
+            && existing.workflow_state == "published"
+            && existing.due_at.map(|d| d.and_utc().timestamp().div_euclid(60))
+                != new_due.map(|d| d.and_utc().timestamp().div_euclid(60))
+            && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
+        {
+            crate::notifications::plan_assignment(
+                pool,
+                crate::notifications::AssignmentNote::DueDateChanged,
+                course.id,
+                course.root_account_id,
+            )
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // `update_api_assignment` records `Time.zone.name` with an ISO 8601 `due_at`
     let due_given = call.params.value("due_at").and_then(Param::text).is_some_and(|s| !s.is_empty());
@@ -1619,7 +1634,11 @@ async fn update_assignment_inner(
         &pre_override_stamps,
         (!zone.is_utc()).then_some(&zone),
         &precise,
-        super::api_crud::RestLead::Plain { due_at: call.params.has("due_at") || !call.params.has("assignment_overrides") },
+        if call.params.has("due_at") {
+            super::api_crud::RestLead::DatesDueAssigned
+        } else {
+            super::api_crud::RestLead::Plain { due_at: !call.params.has("assignment_overrides") }
+        },
         &[],
         now,
     )
@@ -1659,6 +1678,25 @@ async fn update_assignment_inner(
             )
             .await?;
         }
+    }
+
+    // `update_due_date_smart_alerts` when `update_cached_due_dates?`
+    if (new_due != existing.due_at || new_ov != existing.only_visible_to_overrides)
+        && existing.workflow_state == "published"
+        && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
+    {
+        canvas_db::quizzes_store::sync_due_date_smart_alert(pool, asg_id, new_due, now).await?;
+    }
+    // `broadcast_notifications` after the save commits, before `SubmissionLifecycleManager.recompute`
+    if let Some(b) = broadcast {
+        let msg = crate::notifications::AssignmentMsg {
+            course_id: course.id,
+            assignment_id: asg_id,
+            title: existing.title.clone().unwrap_or_default(),
+            due_at: new_due,
+        };
+        let base = crate::notifications::base_url(&call.ctx);
+        b.send(pool, &base, &msg, now).await.map_err(Fallback::after_write)?;
     }
 
     if inline_slm {
@@ -1794,9 +1832,11 @@ async fn update_page_action(
     };
     let new_unlock = parse_dt("unlock_at", page.unlock_at)?;
     let new_lock = parse_dt("lock_at", page.lock_at)?;
+    // `WikiPage` doesn't validate its dates, but its version's key order isn't
+    // modeled: these stay with Rails until the page write is
     if let (Some(u), Some(l)) = (new_unlock, new_lock) {
         if u > l {
-            return Err(Fallback("date_details page unlock_at > lock_at validation"));
+            return Err(Fallback("date_details page unlock_at > lock_at"));
         }
     }
     let new_ov = call
@@ -1828,9 +1868,6 @@ async fn update_page_action(
                 call.params.value("assignment_overrides"),
                 &mut perm,
                 uid,
-                None,
-                new_unlock,
-                new_lock,
                 &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
@@ -1984,9 +2021,11 @@ async fn update_discussion_action(
     };
     let new_unlock = parse_dt("unlock_at", topic.unlock_at.or(topic.delayed_post_at))?;
     let new_lock = parse_dt("lock_at", topic.lock_at)?;
+    // not validated by Rails either; kept there until the topic's
+    // `update_based_on_date` job is modeled
     if let (Some(u), Some(l)) = (new_unlock, new_lock) {
         if u > l {
-            return Err(Fallback("date_details discussion unlock_at > lock_at validation"));
+            return Err(Fallback("date_details discussion unlock_at > lock_at"));
         }
     }
 
@@ -2026,9 +2065,6 @@ async fn update_discussion_action(
                 call.params.value("assignment_overrides"),
                 &mut perm,
                 uid,
-                None,
-                new_unlock,
-                new_lock,
                 &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
@@ -2177,20 +2213,11 @@ async fn update_quiz_action(
     } else {
         quiz.lock_at
     };
-    if let (Some(u), Some(d)) = (new_unlock, new_due) {
-        if u > d {
-            return Err(Fallback("date_details quiz date ordering validation"));
-        }
-    }
-    if let (Some(d), Some(l)) = (new_due, new_lock) {
-        if d > l {
-            return Err(Fallback("date_details quiz date ordering validation"));
-        }
-    }
-    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
-        if u > l {
-            return Err(Fallback("date_details quiz date ordering validation"));
-        }
+    // the quiz doesn't validate its dates, but its version and jobs aren't
+    // modeled yet: out-of-order dates stay with Rails
+    let after = |a: Option<chrono::NaiveDateTime>, b: Option<chrono::NaiveDateTime>| matches!((a, b), (Some(a), Some(b)) if a > b);
+    if after(new_unlock, new_due) || after(new_due, new_lock) || after(new_unlock, new_lock) {
+        return Err(Fallback("date_details quiz date ordering validation"));
     }
     let new_ov = call
         .params
@@ -2213,9 +2240,6 @@ async fn update_quiz_action(
                 call.params.value("assignment_overrides"),
                 &mut perm,
                 uid,
-                new_due,
-                new_unlock,
-                new_lock,
                 &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,

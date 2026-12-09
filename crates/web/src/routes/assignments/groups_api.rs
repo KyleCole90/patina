@@ -274,26 +274,26 @@ fn check_integration_data(params: &crate::api::Params) -> Result<bool, Fallback>
     }
 }
 
-/// Convert `params[:rules]` hash into the DB newline format and validate bounds.
+/// Convert `params[:rules]` hash into the DB newline format, with
+/// `validate_assignment_group_rules`' messages for out-of-range drops.
 fn parse_and_validate_rules(
     param: Option<&Param>,
     active_assignment_count: i64,
-) -> Result<Option<String>, Fallback> {
+) -> Result<(Option<String>, Vec<&'static str>), Fallback> {
     let Some(p) = param else {
-        return Ok(None);
+        return Ok((None, vec![]));
     };
     let Param::Hash(map) = p else {
         return Err(Fallback("assignment_group non-hash rules"));
     };
     let mut out = String::new();
+    let mut drops = vec![];
     if let Some(dl) = map.get("drop_lowest") {
         let v = dl
             .text()
             .and_then(|s| s.trim().parse::<i64>().ok())
             .ok_or(Fallback("assignment_group non-integer drop_lowest"))?;
-        if v < 0 || v > active_assignment_count {
-            return Err(Fallback("assignment_group rules validation error"));
-        }
+        drops.push(v);
         out.push_str(&format!("drop_lowest:{v}\n"));
     }
     if let Some(dh) = map.get("drop_highest") {
@@ -301,9 +301,7 @@ fn parse_and_validate_rules(
             .text()
             .and_then(|s| s.trim().parse::<i64>().ok())
             .ok_or(Fallback("assignment_group non-integer drop_highest"))?;
-        if v < 0 || v > active_assignment_count {
-            return Err(Fallback("assignment_group rules validation error"));
-        }
+        drops.push(v);
         out.push_str(&format!("drop_highest:{v}\n"));
     }
     if let Some(nd) = map.get("never_drop") {
@@ -318,7 +316,32 @@ fn parse_and_validate_rules(
             _ => return Err(Fallback("assignment_group non-list never_drop")),
         }
     }
-    Ok(Some(out))
+    let mut errors = vec![];
+    if drops.iter().any(|v| *v < 0) {
+        errors.push("Drop rules must be a positive number");
+    }
+    if drops.iter().any(|v| *v > active_assignment_count) {
+        errors.push("Drop rules cannot be higher than the number of assignments");
+    }
+    Ok((Some(out), errors))
+}
+
+/// `render json: @assignment_group.errors` for the name length and rules
+/// validations, in declaration order; None when the group is valid.
+fn group_errors(name: Option<&str>, rule_errors: &[&str]) -> Option<Value> {
+    let mut errors = serde_json::Map::new();
+    if name.is_some_and(|n| n.chars().count() > 255) {
+        errors.insert(
+            "name".into(),
+            json!([{ "attribute": "name", "type": "too_long", "message": "is too long (maximum is 255 characters)" }]),
+        );
+    }
+    if !rule_errors.is_empty() {
+        let list: Vec<Value> =
+            rule_errors.iter().map(|m| json!({ "attribute": "rules", "type": m, "message": m })).collect();
+        errors.insert("rules".into(), Value::Array(list));
+    }
+    (!errors.is_empty()).then(|| json!({ "errors": errors }))
 }
 
 fn render_group_row(call: &Call, g: &adb::AssignmentGroup) -> Result<Response, Fallback> {
@@ -377,12 +400,12 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
 
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
-    let rules = parse_and_validate_rules(call.params.value("rules"), 0)?;
+    let (rules, rule_errors) = parse_and_validate_rules(call.params.value("rules"), 0)?;
+    if let Some(errors) = group_errors(call.params.get("name"), &rule_errors) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors));
+    }
 
     let raw_name = call.params.get("name").unwrap_or("").trim();
-    if raw_name.chars().count() > 255 {
-        return Err(Fallback("assignment_group name length validation"));
-    }
     let name = if raw_name.is_empty() { "Assignments" } else { raw_name };
     let default_name = singularize_en(name);
     let group_weight = match call.params.value("group_weight") {
@@ -467,10 +490,10 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     }
 
     let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
-    let new_rules = if call.params.has("rules") {
+    let (new_rules, rule_errors) = if call.params.has("rules") {
         parse_and_validate_rules(call.params.value("rules"), active_count)?
     } else {
-        existing.rules.clone()
+        (existing.rules.clone(), vec![])
     };
     let rules_changed = new_rules != existing.rules;
 
@@ -498,11 +521,11 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     let needs_recompute =
         (weight_changed || rules_changed) && store::course_has_student_enrollments(pool, course.id).await?;
 
+    if let Some(errors) = group_errors(call.params.get("name"), &rule_errors) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors));
+    }
     let name_owned: String = if call.params.has("name") {
         let raw = call.params.get("name").unwrap_or("").trim();
-        if raw.chars().count() > 255 {
-            return Err(Fallback("assignment_group name length validation"));
-        }
         if raw.is_empty() {
             "Assignments".into()
         } else {

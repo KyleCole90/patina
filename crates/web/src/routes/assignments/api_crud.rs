@@ -1293,6 +1293,17 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         return Err(Fallback("assignment complex param annotatable_attachment_id"));
     }
 
+    let submission_types_str = match &sub_types {
+        _ if quiz_tool.is_some() => "external_tool".to_string(),
+        Some(list) if !list.is_empty() => list.join(","),
+        _ if grading_type == "not_graded" => "not_graded".to_string(),
+        _ => "none".to_string(),
+    };
+    // `gradeable?`; `before_validation` clears points_possible for an ungradeable one
+    let gradeable = !matches!(submission_types_str.as_str(), "not_graded" | "wiki_page");
+    // `save!`'s validations; a failed create writes nothing
+    let mut invalid = ModelErrors::default();
+
     // Validate dates (ISO 8601).
     let parse_opt_date = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
         match ap.get(key) {
@@ -1319,7 +1330,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         if ap.contains_key("assignment_overrides") || !matches!(caller, CreateCaller::Rest) {
             return Err(Fallback("assignment create date ordering validation"));
         }
-        return Ok(call.enc.render(StatusCode::BAD_REQUEST, due_at_range_errors(false)));
+        invalid.add(Check::DueDate, "must be between availability dates", None);
     }
 
     // Points possible: defaults to 0 on create when blank (a bare topic sync save
@@ -1333,7 +1344,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                 Some(0.0)
             } else {
                 let v = param_to_f64(p).ok_or(Fallback("assignment create non-numeric points_possible"))?;
-                if v < 0.0 || v > 1_000_000_000.0 || v.is_nan() {
+                if !v.is_finite() {
                     return Err(Fallback("assignment create points_possible validation"));
                 }
                 Some(v)
@@ -1354,9 +1365,8 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         None
     };
     let ldb_settings = lockdown_browser_settings(ap, None)?;
-    if hide_in_gradebook && (!omit_from_final_grade || points_possible.is_some_and(|p| p > 0.0)) {
-        return Err(Fallback("assignment create hide_in_gradebook validation"));
-    }
+    invalid.points(points_possible, None, gradeable);
+    invalid.hide_in_gradebook(hide_in_gradebook, omit_from_final_grade, points_possible.filter(|_| gradeable));
 
     let allowed_attempts = match ap.get("allowed_attempts") {
         None | Some(Param::Null) => None,
@@ -1364,13 +1374,34 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             let v = param_to_i32(p).ok_or(Fallback("assignment create non-int allowed_attempts"))?;
             if v == -1 {
                 None
-            } else if v <= 0 {
-                return Err(Fallback("assignment create allowed_attempts validation"));
             } else {
+                if v <= 0 {
+                    invalid.allowed_attempts();
+                }
                 Some(v)
             }
         }
     };
+
+    let title = ap.get("name").and_then(Param::text).ok_or(Fallback("assignment create blank name"))?;
+    if title.trim().is_empty() {
+        invalid.title_blank();
+    }
+    // `assignment_name_length_ok?`; see the update
+    if title.chars().count() > 255 {
+        if grading_type == "not_graded" || ap.get("post_to_sis").is_some_and(param_to_bool) {
+            return Err(Fallback("assignment create name length validation"));
+        }
+        invalid.title_too_long();
+    }
+    if !invalid.is_empty() {
+        // `update_parameters_valid?` and the extensions check return first
+        let bad_group = ap.get("assignment_group_id").and_then(Param::text).is_some_and(|s| !s.is_empty());
+        if bad_group || ap.contains_key("allowed_extensions") || !matches!(caller, CreateCaller::Rest) {
+            return Err(Fallback("assignment create validation errors with pre-save checks"));
+        }
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(false)));
+    }
 
     // Assignment group resolution.
     let group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
@@ -1399,23 +1430,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             .id
     };
 
-    let title = ap
-        .get("name")
-        .and_then(Param::text)
-        .filter(|s| !s.is_empty())
-        .ok_or(Fallback("assignment create blank name"))?;
-    if title.chars().count() > 255 {
-        return Err(Fallback("assignment create name length validation"));
-    }
-
-    let submission_types_str = match sub_types {
-        _ if quiz_tool.is_some() => "external_tool".to_string(),
-        Some(list) if !list.is_empty() => list.join(","),
-        _ if grading_type == "not_graded" => "not_graded".to_string(),
-        _ => "none".to_string(),
-    };
-    // `gradeable?`; `before_validation` clears points_possible for an ungradeable one
-    let gradeable = !matches!(submission_types_str.as_str(), "not_graded" | "wiki_page");
     let points_possible = if gradeable { points_possible } else { None };
     let effective_allowed_attempts = if matches!(submission_types_str.as_str(), "none" | "on_paper") {
         None
@@ -1574,9 +1588,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                     Some(ov_param),
                     &mut perm,
                     uid,
-                    due_at,
-                    unlock_at,
-                    lock_at,
                     &super::overrides::ZoneNow::of(&call.ctx).await?,
                 )
                 .await?,
@@ -1608,7 +1619,12 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                 pr_parsed,
                 &parent_ovs_after,
             )
-            .await?,
+            .await
+            .map_err(|e| match e {
+                super::peer_review_crud::PrPlanError::Fallback(f) => f,
+                // Rails rolls back the save, and the default group it made with it
+                super::peer_review_crud::PrPlanError::Invalid(_) => Fallback("assignment create peer review validation"),
+            })?,
         )
     } else {
         None
@@ -1823,7 +1839,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     // `workflow_change_refresh_content_partication_counts`: the column default is
     // "published"; from a topic, its sync save publishes and both saves see it
     let refreshes = match caller {
-        CreateCaller::Rest => usize::from(!published),
+        CreateCaller::Rest => usize::from(!published) + usize::from(submission_types_str == "not_graded"),
         CreateCaller::Topic { .. } => if published { 2 } else { 0 },
     };
     super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
@@ -2155,10 +2171,12 @@ async fn update_action_as(
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     let has_subs = store::assignment_has_any_submissions(pool, asg_id).await?;
 
+    // `save!`'s validations, rendered before the first write
+    let mut invalid = ModelErrors::default();
     let new_title: String = if let Some(p) = ap.get("name") {
-        let s = p.text().unwrap_or("");
-        if s.is_empty() || s.chars().count() > 255 {
-            return Err(Fallback("assignment update name validation"));
+        let s = p.text().ok_or(Fallback("assignment update name validation"))?;
+        if s.trim().is_empty() && existing.title.as_deref() != Some(s) {
+            invalid.title_blank();
         }
         s.to_string()
     } else {
@@ -2182,7 +2200,7 @@ async fn update_action_as(
             Some(0.0)
         } else {
             let v = param_to_f64(p).ok_or(Fallback("assignment update non-numeric points_possible"))?;
-            if v < 0.0 || v > 1_000_000_000.0 || v.is_nan() {
+            if !v.is_finite() {
                 return Err(Fallback("assignment update points_possible validation"));
             }
             Some(v)
@@ -2351,7 +2369,7 @@ async fn update_action_as(
         if !api_update || ap.contains_key("assignment_overrides") || store::any_override_row(pool, asg_id).await? {
             return Err(Fallback("assignment update date ordering validation"));
         }
-        return Ok(call.enc.render(StatusCode::BAD_REQUEST, due_at_range_errors(true)));
+        invalid.add(Check::DueDate, "must be between availability dates", None);
     }
 
     // Validate & plan `assignment_overrides` BEFORE mutating anything.
@@ -2370,9 +2388,6 @@ async fn update_action_as(
                 ap.get("assignment_overrides"),
                 &mut perm,
                 uid,
-                new_due,
-                new_unlock,
-                new_lock,
                 &super::overrides::ZoneNow::of(&call.ctx).await?,
             )
             .await?,
@@ -2656,10 +2671,17 @@ async fn update_action_as(
                 &parsed_pr,
                 &parent_ovs_after,
             )
-            .await?,
+            .await,
         )
     } else {
         None
+    };
+    // a `PeerReviewError` rolls the save back after the parent's own validations
+    let (pr_plan, pr_invalid) = match pr_plan {
+        None => (None, None),
+        Some(Ok(p)) => (Some(p), None),
+        Some(Err(super::peer_review_crud::PrPlanError::Fallback(f))) => return Err(f),
+        Some(Err(super::peer_review_crud::PrPlanError::Invalid(msg))) => (None, Some(msg)),
     };
 
     if pr_plan.is_some() && matches!(caller, UpdateCaller::Topic { .. }) {
@@ -2667,13 +2689,23 @@ async fn update_action_as(
     }
     let new_omit = ap.get("omit_from_final_grade").map(param_to_bool).unwrap_or(existing.omit_from_final_grade);
     let new_hide = ap.get("hide_in_gradebook").map(param_to_bool).unwrap_or(existing.hide_in_gradebook);
-    if new_hide && (!new_omit || new_points.is_some_and(|p| p > 0.0)) {
-        return Err(Fallback("assignment update hide_in_gradebook validation"));
-    }
+    // `before_validation` clears an ungradeable assignment's points
+    let gradeable = !matches!(new_sub_types.as_str(), "not_graded" | "wiki_page");
+    let new_points = new_points.filter(|_| gradeable);
+    invalid.points(new_points, existing.points_possible, true);
+    invalid.hide_in_gradebook(new_hide, new_omit, new_points);
 
     let new_position = ap.get("position").and_then(param_to_i32).or(existing.position);
     let new_post_to_sis = ap.get("post_to_sis").map(param_to_bool).unwrap_or(existing.post_to_sis)
         && new_grading_type != "not_graded";
+    // `assignment_name_length_ok?`: `max_name_length` is the account's SIS
+    // limit with `post_to_sis`; a not-graded title past the column raises
+    if new_title.chars().count() > 255 {
+        if new_post_to_sis || new_grading_type == "not_graded" {
+            return Err(Fallback("assignment update name validation"));
+        }
+        invalid.title_too_long();
+    }
     let new_important_dates = ap.get("important_dates").map(param_to_bool).unwrap_or(existing.important_dates);
 
     let new_allowed_attempts = if let Some(p) = ap.get("allowed_attempts") {
@@ -2685,9 +2717,10 @@ async fn update_action_as(
                     None
                 } else if v == -1 {
                     Some(-1)
-                } else if v <= 0 {
-                    return Err(Fallback("assignment update allowed_attempts validation"));
                 } else {
+                    if v <= 0 {
+                        invalid.allowed_attempts();
+                    }
                     Some(v)
                 }
             }
@@ -2861,14 +2894,21 @@ async fn update_action_as(
     if new_workflow_state != existing.workflow_state {
         mc_changed.push("workflow_state");
     }
-    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+    let restricted = crate::master_courses::check_child_write_restrictions(
         pool,
         asg_mid.as_deref(),
         canvas_db::master_courses::RestrictedModel::Assignment,
         &mc_changed,
     )
-    .await?
-    {
+    .await?;
+    if !invalid.is_empty() {
+        // the other callers render their own errors
+        if restricted.is_some() || !api_update || !matches!(caller, UpdateCaller::Rest) {
+            return Err(Fallback("assignment update validation errors"));
+        }
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(true)));
+    }
+    if let Some(msg) = restricted {
         let inv = format!("Validation failed: {msg}");
         return Ok(call.enc.render(
             StatusCode::BAD_REQUEST,
@@ -2878,6 +2918,13 @@ async fn update_action_as(
                     "invalid_record": [{ "attribute": "invalid_record", "message": inv, "type": inv }]
                 }
             }),
+        ));
+    }
+    if let Some(msg) = pr_invalid {
+        let msg = format!("Peer Review: {msg}");
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": { "base": [{ "attribute": Value::Null, "message": msg, "type": msg }] } }),
         ));
     }
     // `Assignment`'s broadcast policy on the save. Only a plain REST save is
@@ -3099,9 +3146,13 @@ async fn update_action_as(
         }
     }
 
-    if new_workflow_state != existing.workflow_state && matches!(new_workflow_state.as_str(), "published" | "unpublished") {
-        super::refresh_participation_counts(pool, course.id, 1, now).await?;
-    }
+    // `workflow_change_refresh_content_partication_counts`, then
+    // `submission_types_change_refresh_content_participation_counts`
+    let old_sub_types = existing.submission_types.as_deref().unwrap_or("none");
+    let refreshes = usize::from(
+        new_workflow_state != existing.workflow_state && matches!(new_workflow_state.as_str(), "published" | "unpublished"),
+    ) + usize::from(new_sub_types != old_sub_types && (old_sub_types == "not_graded" || new_sub_types == "not_graded"));
+    super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
     if canvas_db::master_courses::is_child_content(asg_mid.as_deref()) && !mc_changed.is_empty() {
         let (target_type, target_id) =
             canvas_db::master_courses::find_assignment_submittable(
@@ -3320,6 +3371,8 @@ pub(crate) enum RestLead {
     Api { due_at: bool },
     /// the API update assigned `due_at` before `only_visible_to_overrides`
     ApiDueAssigned,
+    /// `learning_object_dates#update` with a `due_at`
+    DatesDueAssigned,
 }
 
 /// The versions an update's saves create. `UpdateAssignment` from a topic
@@ -3406,6 +3459,7 @@ pub(super) async fn write_update_versions_in(
                     RestLead::Api { due_at: true } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides", "due_at"],
                     RestLead::Api { due_at: false } => &["context_id", "hide_in_gradebook", "only_visible_to_overrides"],
                     RestLead::ApiDueAssigned => &["context_id", "hide_in_gradebook", "due_at", "only_visible_to_overrides"],
+                    RestLead::DatesDueAssigned => &["context_id", "due_at", "only_visible_to_overrides"],
                 };
                 let mut out = post.clone();
                 for (k, v) in precise {
@@ -3811,7 +3865,7 @@ async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fallback
 
 /// `AssignmentUtil.in_date_range?` failing for `due_date_ok?`: dates compare
 /// to the minute (`due_date_compare_value`), and only a set due date is checked.
-fn due_outside_availability(
+pub(super) fn due_outside_availability(
     due: Option<chrono::NaiveDateTime>,
     unlock: Option<chrono::NaiveDateTime>,
     lock: Option<chrono::NaiveDateTime>,
@@ -3823,14 +3877,104 @@ fn due_outside_availability(
 
 /// The 400 body for `due_date_ok?`'s error; an update's `save!` also adds
 /// `invalid_record`.
-fn due_at_range_errors(update: bool) -> Value {
-    let msg = "must be between availability dates";
-    let mut errors = json!({ "due_at": [{ "attribute": "due_at", "message": msg, "type": msg }] });
-    if update {
-        let inv = format!("Validation failed: Due at {msg}");
-        errors["invalid_record"] = json!([{ "attribute": "invalid_record", "message": inv, "type": inv }]);
+pub(super) fn due_at_range_errors(update: bool) -> Value {
+    let mut errors = ModelErrors::default();
+    errors.add(Check::DueDate, "must be between availability dates", None);
+    errors.render(update)
+}
+
+/// The `Assignment` validations Rust models, in the order Rails declares them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Check {
+    DueDate,
+    PointsPossible,
+    TitleLength,
+    AllowedAttempts,
+    TitlePresence,
+    HideInGradebook,
+}
+
+impl Check {
+    /// The attribute, and `human_attribute_name` for the full message.
+    fn attribute(self) -> (&'static str, &'static str) {
+        match self {
+            Check::DueDate => ("due_at", "Due at"),
+            Check::PointsPossible => ("points_possible", "Points possible"),
+            Check::TitleLength | Check::TitlePresence => ("title", "Title"),
+            Check::AllowedAttempts => ("allowed_attempts", "Allowed attempts"),
+            Check::HideInGradebook => ("hide_in_gradebook", "Hide in gradebook"),
+        }
     }
-    json!({ "errors": errors })
+}
+
+/// `assignment.errors` after a failed validation.
+#[derive(Default)]
+pub(super) struct ModelErrors(Vec<(Check, &'static str, &'static str)>);
+
+impl ModelErrors {
+    /// `errors.add`; `kind` is the error type, else the message is.
+    pub(super) fn add(&mut self, check: Check, message: &'static str, kind: Option<&'static str>) {
+        self.0.push((check, message, kind.unwrap_or(message)));
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `render json: assignment.errors`; `save!`'s `RecordInvalid` adds
+    /// `invalid_record` with the full messages.
+    pub(super) fn render(mut self, invalid_record: bool) -> Value {
+        self.0.sort_by_key(|e| e.0);
+        let mut errors = serde_json::Map::new();
+        for (check, message, kind) in &self.0 {
+            let (attr, _) = check.attribute();
+            let list = errors.entry(attr).or_insert_with(|| json!([]));
+            if let Value::Array(list) = list {
+                list.push(json!({ "attribute": attr, "message": message, "type": kind }));
+            }
+        }
+        if invalid_record {
+            let full: Vec<String> =
+                self.0.iter().map(|(check, message, _)| format!("{} {message}", check.attribute().1)).collect();
+            let inv = format!("Validation failed: {}", full.join(", "));
+            errors.insert("invalid_record".into(), json!([{ "attribute": "invalid_record", "message": inv, "type": inv }]));
+        }
+        json!({ "errors": errors })
+    }
+
+    /// `positive_points_possible?` and `reasonable_points_possible?`: on a
+    /// change, by `to_i`; an ungradeable assignment has its points cleared.
+    pub(super) fn points(&mut self, new: Option<f64>, old: Option<f64>, gradeable: bool) {
+        let Some(v) = new.filter(|_| gradeable && new != old) else { return };
+        if v.trunc() < 0.0 {
+            self.add(Check::PointsPossible, "The value of possible points for this assignment must be zero or greater.", None);
+        }
+        if v.trunc() >= 1_000_000_000.0 {
+            self.add(Check::PointsPossible, "The value of possible points for this assignment cannot exceed 999999999.", None);
+        }
+    }
+
+    /// `hide_in_gradebook`'s comparison and inclusion validations.
+    pub(super) fn hide_in_gradebook(&mut self, hide: bool, omit: bool, points: Option<f64>) {
+        if hide && !omit {
+            self.add(Check::HideInGradebook, "must be equal to false", Some("equal_to"));
+        }
+        if hide && points.is_some_and(|p| p > 0.0) {
+            self.add(Check::HideInGradebook, "is not included in the list", Some("inclusion"));
+        }
+    }
+
+    pub(super) fn allowed_attempts(&mut self) {
+        self.add(Check::AllowedAttempts, "must be greater than 0", Some("greater_than"));
+    }
+
+    pub(super) fn title_blank(&mut self) {
+        self.add(Check::TitlePresence, "can't be blank", Some("blank"));
+    }
+
+    pub(super) fn title_too_long(&mut self) {
+        self.add(Check::TitleLength, "The title cannot be longer than 255 characters", None);
+    }
 }
 
 /// `LinkedAttachmentHandler` for an assignment's `description`.
