@@ -22,6 +22,7 @@ use super::parse_local_id;
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::error_pages::ErrorAt;
+use crate::routes::calendar::tz::CalTz;
 use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::pages::course_roles_json;
@@ -107,8 +108,14 @@ const USER_RIGHTS: &[&str] = &[
 
 struct EnrollmentView {
     row: sdb::ShowEnrollmentRow,
+    /// the viewer's `course_nickname`, which `long_name` shows over the name
+    nickname: Option<String>,
     user_id: i64,
     can_delete: bool,
+    /// `state_based_on_date` and `readable_state_based_on_date`, filled in
+    /// once nothing is left to fall back on (they may save the state).
+    state: String,
+    display: String,
 }
 
 /// `Enrollment::STATE_RANK` and `TYPE_RANKS[:default]`.
@@ -170,7 +177,11 @@ async fn show_page(
     if ["account_id", "course_id", "group_id", "include_deleted_users"].iter().any(|k| req.params.has(k)) {
         return Err(Fallback("users#show with context params"));
     }
-    let shell = Shell::load(&req).await?;
+    // the page reads the viewer's course nicknames itself (`long_name`)
+    let shell = Shell::load_k5_nicknames(&req).await?;
+    if shell.k5_user {
+        return Err(Fallback("k5 user"));
+    }
     let target_id = parse_local_id(&raw_id)?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -306,35 +317,107 @@ async fn show_page(
     if shell.avatars_enabled {
         return Err(Fallback("users#show avatars"));
     }
-    if user.pronouns.as_deref().is_some_and(|p| !p.is_empty()) {
-        return Err(Fallback("users#show pronouns"));
-    }
-    if user.time_zone.as_deref().is_some_and(|t| !t.is_empty()) {
-        return Err(Fallback("users#show target time zone"));
-    }
+    // `User#pronouns`: only when the domain root `can_add_pronouns?`, the
+    // default ones translated
+    let pronouns = match user.pronouns.as_deref() {
+        Some(p) if shell.root_settings.truthy("can_add_pronouns") => Some(match p {
+            "she_her" => crate::i18n::t_inferred(&shell.locale, "She/Her", &[]),
+            "he_him" => crate::i18n::t_inferred(&shell.locale, "He/Him", &[]),
+            "they_them" => crate::i18n::t_inferred(&shell.locale, "They/Them", &[]),
+            other => other.to_string(),
+        }),
+        _ => None,
+    };
+    // `@user.time_zone.try(:name)`
+    let time_zone = user
+        .time_zone
+        .as_deref()
+        .and_then(crate::time_parse::rails_zone_name);
+    // `Time.zone`, for `datetime_string`
+    let zone = shell.zone()?;
+    // `@context` is the user: `CONTEXT_TIMEZONE` is `User#time_zone`, when set
+    let context_zone = match user.time_zone.as_deref().and_then(crate::time_parse::known_zone) {
+        Some(z) if account_id.is_none() => {
+            crate::page::layout::preflight_zone(&z.iana)?;
+            Some(z.iana)
+        }
+        _ => None,
+    };
     if user.has_otp {
         return Err(Fallback("users#show reset_mfa"));
     }
-    if user.sortable_name.is_none() {
-        return Err(Fallback("users#show computed sortable_name"));
-    }
-    let extras = sdb::show_extras(pool, target_id, root_id).await?;
+    // `User#sortable_name`: the column, else `last_name_first(name)`
+    let sortable_name = match user.sortable_name.clone() {
+        Some(s) => s,
+        None => super::profile_api::sortable_name_of(user.name.as_deref()),
+    };
+    // `UserMergeData.split_time`
+    let split_days = canvas_db::accounts_ext_rows::setting_get(pool, "user_merge_to_split_time")
+        .await?
+        .map_or(180, |v| crate::api::paginate::ruby_to_i(&v));
+    let extras = sdb::show_extras(pool, target_id, root_id, split_days).await?;
     // account_users render nothing on the page; their rights are in the facts
-    if extras.group_memberships || extras.observers || extras.splittable || extras.root_outcomes {
-        return Err(Fallback("users#show admin, group, observer, merge or outcome rows"));
+    // `users/_observers`, for `can_do(@user, @current_user, :manage, :manage_user_details)`
+    let observers = if extras.observers && (ur("manage") || ur("manage_user_details")) {
+        let trusted = if root_id == shell.site_admin { vec![root_id] } else { vec![root_id, shell.site_admin] };
+        let observers = sdb::show_observers(pool, target_id, &trusted).await?;
+        if observers.iter().any(|o| o.pseudonym_account_id.is_none()) {
+            return Err(Fallback("users#show observer with no login"));
+        }
+        observers
+    } else {
+        Vec::new()
+    };
+    // `cached_current_group_memberships_by_date`, and for someone else only
+    // those whose group roster the viewer reads (`GroupMembership` `:read`)
+    let mut groups = if extras.group_memberships {
+        sdb::show_group_memberships(pool, target_id).await?
+    } else {
+        Vec::new()
+    };
+    if me != target_id && !groups.is_empty() {
+        let scope = canvas_policy::enrollment_facts::GroupScope {
+            users: vec![UserId(me)],
+            groups: groups.iter().map(|g| g.group_id).collect(),
+            ..Default::default()
+        };
+        let gfacts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+        let readable: Vec<bool> = PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |flags| {
+                let p = Policy::new(&gfacts, flags, now);
+                groups
+                    .iter()
+                    .map(|m| {
+                        p.facts
+                            .group_facts
+                            .groups
+                            .get(&m.group_id)
+                            .is_some_and(|g| {
+                                !g.non_collaborative && p.grants(g, me_id, "read_roster")
+                            })
+                    })
+                    .collect()
+            })
+            .await?;
+        let mut keep = readable.into_iter();
+        groups.retain(|_| keep.next().unwrap_or(false));
     }
-    if canvas_db::serializer_course_rows::has_course_nicknames(pool, me).await? {
-        return Err(Fallback("users#show course nicknames"));
-    }
+    // `Enrollment#long_name(@current_user)`: the viewer's course nicknames
+    let course_ids: Vec<i64> = enrollments.iter().map(|e| e.course_id).collect();
+    let Some(nicknames) = canvas_db::serializer_course_rows::course_nicknames(pool, me, &course_ids).await? else {
+        return Err(Fallback("users#show inline course nicknames"));
+    };
     if shell.root_settings.get("password_policy").is_some() || shell.root_settings.truthy("admins_can_change_passwords") {
         return Err(Fallback("users#show password policy"));
     }
-    if shell.root_settings.get("self_registration").is_some() {
-        return Err(Fallback("users#show self registration"));
-    }
-    if sdb::has_non_canvas_auth(pool, root_id).await? {
-        return Err(Fallback("users#show delegated auth"));
-    }
+    // the sidebar's pairing code: `generate_observer_pairing_code`, a student
+    // enrollment, and `root_account.self_registration?`
+    let pairing = ur("generate_observer_pairing_code")
+        && canvas_db::calendar_rows::user_has_student_enrollment(pool, target_id).await?
+        && sdb::account_has_self_registration(pool, root_id).await?;
+    // `account.canvas_authentication?`; other providers change only the
+    // logins they back, which fall back below
+    let canvas_auth = sdb::canvas_auth_provider_self_registration(pool, root_id).await?.is_some();
     let pv_mode = canvas_db::page_views::mode(pool).await?;
     let show_page_views = match pv_mode {
         canvas_db::page_views::PageViewMode::Disabled => false,
@@ -350,12 +433,6 @@ async fn show_page(
         if p.unique_ids.as_deref().is_some_and(|u| u != "{}") {
             return Err(Fallback("users#show login unique_ids"));
         }
-        if p.last_request_at.is_some() || p.last_login_at.is_some() || p.current_login_at.is_some() {
-            return Err(Fallback("users#show login history"));
-        }
-    }
-    if logins.len() > 1 {
-        return Err(Fallback("users#show several logins"));
     }
 
     // pseudonym rights (`Pseudonym#set_policy`); every login is in the root
@@ -376,17 +453,8 @@ async fn show_page(
         if e.temporary_source.is_some() || e.associated_user_id.is_some() || e.kind == "StudentViewEnrollment" {
             return Err(Fallback("users#show temporary, linked or fake student enrollment"));
         }
-        // `creation_pending` (a student in an unpublished course) renders its
-        // workflow state and `get_display_state`'s "Pending"
-        let cached = e.state_current
-            && !e.restricted_access
-            && matches!(e.workflow_state.as_str(), "active" | "invited" | "completed" | "creation_pending")
-            && e.date_state.as_deref() == Some(e.workflow_state.as_str());
-        if !cached || !e.role_built_in || e.course_name.is_none() {
-            return Err(Fallback("users#show enrollment state or role"));
-        }
-        if e.section_name.as_deref().is_some_and(|s| Some(s) != e.course_name.as_deref()) {
-            return Err(Fallback("users#show enrollment section name"));
+        if e.date_state.is_none() {
+            return Err(Fallback("enrollment without an enrollment_states row"));
         }
         let can_delete = match e.kind.as_str() {
             "TeacherEnrollment" => cr[1],
@@ -395,7 +463,14 @@ async fn show_page(
             "ObserverEnrollment" => cr[4],
             _ => cr[5],
         } && (target_id != me || acct.can("allow_course_admin_actions"));
-        views.push(EnrollmentView { row: e, user_id: target_id, can_delete });
+        views.push(EnrollmentView {
+            nickname: nicknames.iter().find(|(c, _)| *c == e.course_id).map(|(_, n)| n.clone()),
+            row: e,
+            user_id: target_id,
+            can_delete,
+            state: String::new(),
+            display: String::new(),
+        });
     }
     let key = |v: &EnrollmentView| {
         (
@@ -417,13 +492,46 @@ async fn show_page(
     let base = req.base_url();
     let name = user.name.clone().unwrap_or_default();
     let short = user.short_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| name.clone());
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
-        return Err(Fallback("users#show message link escaping"));
+    // rendering each enrollment brings its `enrollment_states` row up to date
+    for v in &mut views {
+        use crate::routes::enrollments::current_state as cs;
+        let e = &v.row;
+        let stored = cs::Stored {
+            state: e.date_state.as_deref(),
+            restricted_access: e.restricted_access,
+            state_is_current: e.state_is_current,
+            access_is_current: e.access_is_current,
+            state_valid_until: e.state_valid_until,
+        };
+        let cur = cs::current(pool, e.id, stored, now).await?;
+        v.state = if matches!(
+            e.workflow_state.as_str(),
+            "invited" | "active" | "completed"
+        ) {
+            cur.effective().to_string()
+        } else {
+            e.workflow_state.clone()
+        };
+        v.display = cur.display().to_string();
     }
 
     let mut o = String::new();
     o.push_str("<div>\n<h1 class=\"screenreader-only\">User Profile</h1>\n");
-    o.push_str(&format!("<h2>{} </h2>\n", esc(&short)));
+    // `@context_account.has_outcomes?`: the context account is the root
+    if extras.root_outcomes {
+        o.push_str(&format!(
+            "<div style=\"float: right;\">\n<div>\n<a href=\"/accounts/{root_id}/outcomes/users/{target_id}\" class=\"\">See Outcome Results for {}</a>\n</div>\n</div>\n",
+            esc(&short)
+        ));
+    }
+    o.push_str(&format!(
+        "<h2>{} {}</h2>\n",
+        esc(&short),
+        pronouns
+            .as_deref()
+            .map(|p| format!("<i>({})</i>", esc(p)))
+            .unwrap_or_default()
+    ));
     o.push_str("<style type=\"text/css\" media=\"screen\">\n  #user-info-fieldsets{\n    margin-bottom: 2em;\n  }\n  #user-info-fieldsets table th{\n    text-align: left;\n    padding-right: 2em;\n  }\n  ul.context_list .subtitle {\n    line-height: 1.0em;\n  }\n</style>\n");
     o.push_str("<div id=\"user-info-fieldsets\">\n");
 
@@ -433,7 +541,7 @@ async fn show_page(
         "<tr>\n<th>Full Name:</th>\n<td class=\"name\">{}</td>\n</tr>\n<tr>\n<th>Display Name:</th>\n<td class=\"short_name\">{}</td>\n</tr>\n<tr>\n<th>Sortable Name:</th>\n<td class=\"sortable_name\">{}</td>\n</tr>\n",
         esc(&name),
         esc(&short),
-        esc(user.sortable_name.as_deref().unwrap_or("")),
+        esc(&sortable_name),
     ));
     if ur("read_email_addresses") {
         let email = cdb::user_primary_email(pool, target_id).await?;
@@ -442,7 +550,10 @@ async fn show_page(
             esc(email.as_deref().unwrap_or(""))
         ));
     }
-    o.push_str("<tr>\n<th>Time Zone:</th>\n<td class=\"time_zone\">None</td>\n</tr>\n");
+    o.push_str(&format!(
+        "<tr>\n<th>Time Zone:</th>\n<td class=\"time_zone\">{}</td>\n</tr>\n",
+        esc(time_zone.as_deref().unwrap_or("None"))
+    ));
     o.push_str("<td class=\"links\" colspan=\"2\" style=\"text-align: right; font-size: 0.8em; padding-top: 10px;\">\n");
     let mut links: Vec<String> = Vec::new();
     if ur("rename") {
@@ -452,7 +563,11 @@ async fn show_page(
         links.push(format!("<a href=\"{base}/?become_user_id={target_id}\"> Act as User</a>"));
     }
     if ur("merge") {
-        links.push(format!("<a class=\"merge_user_link\" href=\"{base}/users/{target_id}/admin_merge\">Merge with Another User</a>"));
+        let mut merge = format!("<a class=\"merge_user_link\" href=\"{base}/users/{target_id}/admin_merge\">Merge with Another User</a>");
+        if extras.splittable {
+            merge.push_str(&format!("\n| <a class=\"split_user_link\" href=\"{base}/users/{target_id}/admin_split\">Split Merged Users</a>"));
+        }
+        links.push(merge);
     }
     if ur("manage_user_details") {
         links.push("<div style=\"display: inline;\" id=\"suspend-reactivate-link\"></div>".into());
@@ -484,7 +599,11 @@ async fn show_page(
     }
     o.push_str(&links.join("\n|\n"));
     o.push_str("\n</td>\n</table>\n</td>\n<td>\n");
-    o.push_str(LAST_LOGIN_NEVER);
+    let when = |t: Option<chrono::NaiveDateTime>| match t {
+        Some(t) => crate::i18n::datetime_string_event(&shell.locale, zone.utc_to_local(t), zone.utc_to_local(now)),
+        None => "never".to_string(),
+    };
+    o.push_str(&last_login_html(&when, &LoginTimes::aggregated(&logins)));
     o.push_str("</td>\n</tr>\n</table>\n</fieldset>\n<div id=\"edit_user_details_mount_point\"></div>\n");
 
     // users/_logins
@@ -496,11 +615,29 @@ async fn show_page(
         css_bundles.push("user_logins");
         js_bundles.push("user_logins");
         // `:change_password` on the user's own Canvas login (`passwordable?`;
-        // non-Canvas auth and `admins_can_change_passwords` fell back above)
-        let passwordable = target_id == me;
-        o.push_str(&logins_fieldset(&base, target_id, &logins, ps_update, ps_manage_sis, can_add_login, shell.root.name.as_deref().unwrap_or(""), passwordable));
+        // `admins_can_change_passwords` fell back above)
+        let passwordable = target_id == me && canvas_auth;
+        o.push_str(&logins_fieldset(&zone, &when, &base, target_id, &logins, ps_update, ps_manage_sis, can_add_login, shell.root.name.as_deref().unwrap_or(""), passwordable, canvas_auth));
     }
     js_bundles.push("user");
+
+    if !observers.is_empty() {
+        o.push_str(&format!(
+            "<fieldset>\n<legend>Observers</legend>\n<table class=\"ic-Table\">\n<caption class=\"screenreader-only\">List of observers for {}</caption>\n<thead>\n<tr>\n<th scope=\"col\">Name</th>\n<th scope=\"col\">Email</th>\n<th scope=\"col\">Last Request</th>\n</tr>\n</thead>\n<tbody>\n",
+            esc(&name)
+        ));
+        for ob in &observers {
+            o.push_str(&format!(
+                "<tr>\n<td>\n<a href=\"{base}/accounts/{}/users/{}\">\n{}\n</a>\n</td>\n<td>{}</td>\n<td>{}</td>\n</tr>\n",
+                ob.pseudonym_account_id.unwrap_or(root_id),
+                ob.id,
+                esc(ob.name.as_deref().unwrap_or("")),
+                esc(ob.email.as_deref().unwrap_or("")),
+                esc(&when(ob.last_request_at)),
+            ));
+        }
+        o.push_str("</tbody>\n</table>\n</fieldset>\n");
+    }
 
     // enrollments
     o.push_str("<fieldset id=\"courses\" class=\"\">\n<legend>Enrollments</legend>\n<div style=\"overflow: hidden; font-size: 0.8em;\" id=\"content\">\n");
@@ -527,7 +664,22 @@ async fn show_page(
         }
         o.push_str("</ul>\n</div>\n");
     }
-    if views.is_empty() && adminable.is_empty() {
+    if !groups.is_empty() {
+        o.push_str(&format!(
+            "<h3>Groups ({})</h3>\n<div class=\"groups\" style=\"font-size: 1.2em\">\n<ul class=\"unstyled_list context_list\" style=\"margin-left: 5px; font-size: 0.9em; max-width: 800px; margin-bottom: 10px; max-height: 200px; overflow: auto; position: relative;\">\n",
+            groups.len()
+        ));
+        for g in &groups {
+            o.push_str(&format!(
+                "<li>\n<a href=\"/groups/{}\">\n<span\nclass=\"name\"\nstyle=\"word-break: break-word\">\n{}\n</span>\n<span\nclass=\"subtitle\"\nstyle=\"word-break: break-word\">\n{}\n</span>\n</a>\n</li>\n",
+                g.group_id,
+                esc(g.group_name.as_deref().unwrap_or("")),
+                esc(g.context_name.as_deref().unwrap_or(""))
+            ));
+        }
+        o.push_str("</ul>\n</div>\n");
+    }
+    if views.is_empty() && adminable.is_empty() && groups.is_empty() {
         o.push_str("<div style=\"font-size: 1.2em;\">None yet.</div>\n");
     }
     o.push_str("</div>\n</fieldset>\n");
@@ -543,9 +695,17 @@ async fn show_page(
     // sidebar
     let mut right = format!(
         "<div>\n<a href=\"{}\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-email\"></i>\nMessage {}\n</a>\n<div id=\"dsr-modal-mount-point\"></div>\n<div id=\"manage-temp-enrollments-mount-point\"></div>\n",
+        // `message_user_path`: the name goes in unescaped, then the view's `h`
         esc(&format!("/conversations?context_id=&user_id={target_id}&user_name={name}")),
-        esc(&short),
+        // `context_user_name_display`
+        esc(&match &pronouns {
+            Some(p) => format!("{short} ({p})"),
+            None => short.clone(),
+        }),
     );
+    if pairing {
+        right.push_str("<div id=\"pairing-code\"></div>\n");
+    }
     right.push_str("</div>\n");
 
     // ENV
@@ -611,6 +771,10 @@ async fn show_page(
         }
     }
 
+    if let Some(z) = context_zone {
+        env.insert("CONTEXT_TIMEZONE".into(), json!(z));
+    }
+
     let crumb_url = if target_id == me { format!("/about/{me}") } else { format!("/users/{target_id}") };
     let page = Page {
         title: Some(short.clone()),
@@ -637,14 +801,13 @@ async fn show_page(
     page::render(&req, &shell, page).await
 }
 
-const LAST_LOGIN_NEVER: &str = "<ul class=\"login_details_list\">\n<li class='login_details'>\n<span class=\"login_details_label\">Last request:</span>\n<span class=\"login_details_value\">never</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Current login:</span>\n<span class=\"login_details_value\">never</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Current login IP:</span>\n<span class=\"login_details_value\">none</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Last login:</span>\n<span class=\"login_details_value\">never</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Last login IP:</span>\n<span class=\"login_details_value\">none</span>\n</li>\n</ul>\n<a href=\"#\" class=\"login_details_link\">more...</a>\n";
 
-fn ts(t: Option<chrono::NaiveDateTime>) -> Value {
-    t.map_or(Value::Null, |t| json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+fn ts(zone: &CalTz, t: Option<chrono::NaiveDateTime>) -> Value {
+    t.map_or(Value::Null, |t| json!(crate::time_parse::oj_time(zone, t)))
 }
 
 /// `pseudonyms.to_json(except: extension_exclusions)` for one login.
-fn login_json(p: &cdb::LoginPseudonymRow) -> Value {
+fn login_json(zone: &CalTz, p: &cdb::LoginPseudonymRow) -> Value {
     let stuck: Vec<&str> = p.stuck_sis_fields.as_deref().map_or(vec![], |s| s.split(',').filter(|f| !f.is_empty()).collect());
     let mut m = Map::new();
     m.insert("id".into(), json!(p.id));
@@ -654,16 +817,16 @@ fn login_json(p: &cdb::LoginPseudonymRow) -> Value {
     m.insert("unique_id".into(), json!(p.unique_id));
     m.insert("login_count".into(), json!(p.login_count));
     m.insert("failed_login_count".into(), json!(p.failed_login_count));
-    m.insert("last_request_at".into(), ts(p.last_request_at));
-    m.insert("last_login_at".into(), ts(p.last_login_at));
-    m.insert("current_login_at".into(), ts(p.current_login_at));
+    m.insert("last_request_at".into(), ts(zone, p.last_request_at));
+    m.insert("last_login_at".into(), ts(zone, p.last_login_at));
+    m.insert("current_login_at".into(), ts(zone, p.current_login_at));
     m.insert("last_login_ip".into(), json!(p.last_login_ip));
     m.insert("current_login_ip".into(), json!(p.current_login_ip));
     m.insert("position".into(), json!(p.position));
-    m.insert("created_at".into(), ts(Some(p.created_at)));
-    m.insert("updated_at".into(), ts(Some(p.updated_at)));
+    m.insert("created_at".into(), ts(zone, Some(p.created_at)));
+    m.insert("updated_at".into(), ts(zone, Some(p.updated_at)));
     m.insert("password_auto_generated".into(), json!(p.password_auto_generated));
-    m.insert("deleted_at".into(), ts(p.deleted_at));
+    m.insert("deleted_at".into(), ts(zone, p.deleted_at));
     m.insert("sis_batch_id".into(), json!(p.sis_batch_id));
     m.insert("sis_user_id".into(), json!(p.sis_user_id));
     m.insert("communication_channel_id".into(), json!(p.communication_channel_id));
@@ -677,9 +840,77 @@ fn login_json(p: &cdb::LoginPseudonymRow) -> Value {
     json!({ "pseudonym": Value::Object(m) })
 }
 
-/// `users/_logins` for at most one login, all in the domain root account,
-/// Canvas-authenticated, with no login history.
+/// The times and addresses `users/_last_login` shows of one login.
+#[derive(Default)]
+struct LoginTimes<'a> {
+    last_request_at: Option<chrono::NaiveDateTime>,
+    current_login_at: Option<chrono::NaiveDateTime>,
+    current_login_ip: Option<&'a str>,
+    last_login_at: Option<chrono::NaiveDateTime>,
+    last_login_ip: Option<&'a str>,
+}
+
+impl<'a> LoginTimes<'a> {
+    fn of(p: &'a cdb::LoginPseudonymRow) -> Self {
+        LoginTimes {
+            last_request_at: p.last_request_at,
+            current_login_at: p.current_login_at,
+            current_login_ip: p.current_login_ip.as_deref(),
+            last_login_at: p.last_login_at,
+            last_login_ip: p.last_login_ip.as_deref(),
+        }
+    }
+
+    /// `UsersHelper#aggregated_login_details`.
+    fn aggregated(logins: &'a [cdb::LoginPseudonymRow]) -> Self {
+        match logins {
+            [] => LoginTimes::default(),
+            [p] => LoginTimes::of(p),
+            _ => {
+                // `max_by` keeps the first of equal maxima
+                let current = logins
+                    .iter()
+                    .filter(|p| p.current_login_at.is_some())
+                    .fold(None::<&cdb::LoginPseudonymRow>, |best, p| match best {
+                        Some(b) if b.current_login_at >= p.current_login_at => Some(b),
+                        _ => Some(p),
+                    });
+                let mut logins_at: Vec<(chrono::NaiveDateTime, Option<&str>)> = logins
+                    .iter()
+                    .flat_map(|p| [(p.current_login_at, p.current_login_ip.as_deref()), (p.last_login_at, p.last_login_ip.as_deref())])
+                    .filter_map(|(t, ip)| t.map(|t| (t, ip)))
+                    .collect();
+                logins_at.sort_by_key(|(t, _)| *t);
+                let last = logins_at.len().checked_sub(2).map(|i| logins_at[i]);
+                LoginTimes {
+                    last_request_at: logins.iter().filter_map(|p| p.last_request_at).max(),
+                    current_login_at: current.and_then(|p| p.current_login_at),
+                    current_login_ip: current.and_then(|p| p.current_login_ip.as_deref()),
+                    last_login_at: last.map(|(t, _)| t),
+                    last_login_ip: last.and_then(|(_, ip)| ip),
+                }
+            }
+        }
+    }
+}
+
+/// `users/_last_login`.
+fn last_login_html(when: &dyn Fn(Option<chrono::NaiveDateTime>) -> String, t: &LoginTimes) -> String {
+    format!(
+        "<ul class=\"login_details_list\">\n<li class='login_details'>\n<span class=\"login_details_label\">Last request:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Current login:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Current login IP:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Last login:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n<li class='login_details' style=\"display: none;\">\n<span class=\"login_details_label\">Last login IP:</span>\n<span class=\"login_details_value\">{}</span>\n</li>\n</ul>\n<a href=\"#\" class=\"login_details_link\">more...</a>\n",
+        esc(&when(t.last_request_at)),
+        esc(&when(t.current_login_at)),
+        esc(t.current_login_ip.unwrap_or("none")),
+        esc(&when(t.last_login_at)),
+        esc(t.last_login_ip.unwrap_or("none")),
+    )
+}
+
+/// `users/_logins`, every login Canvas-authenticated in the domain root
+/// account.
 fn logins_fieldset(
+    zone: &CalTz,
+    when: &dyn Fn(Option<chrono::NaiveDateTime>) -> String,
     base: &str,
     target: i64,
     logins: &[cdb::LoginPseudonymRow],
@@ -688,6 +919,7 @@ fn logins_fieldset(
     can_add: bool,
     root_name: &str,
     passwordable: bool,
+    canvas_auth: bool,
 ) -> String {
     let mut o = String::from(
         "<fieldset\nid=\"login_information\"\nclass=\"responsive\"\n>\n<legend>\n<h4 class=\"profileHeader\">\nLogin Information\n</h4>\n</legend>\n<table class=\"ic-Table\">\n",
@@ -715,18 +947,20 @@ fn logins_fieldset(
             ));
         }
         o.push_str(&format!(
-            "</th>\n<td class='account'>\n<a class=\"account_name\" href=\"{base}/accounts/{}\">{}</a>\n</td>\n<td class='details'>\n</td>\n",
+            "</th>\n<td class='account'>\n<a class=\"account_name\" href=\"{base}/accounts/{}\">{}</a>\n</td>\n<td class='details'>\n{}</td>\n",
             p.account_id,
-            esc(root_name)
+            esc(root_name),
+            if rows > 2 { last_login_html(when, &LoginTimes::of(p)) } else { String::new() },
         ));
         if update {
             let delete = if p.sis_user_id.is_some() { manage_sis } else { update };
             o.push_str(&format!(
-                "<td class='links {pw} '>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"edit_pseudonym_link\" data-account-id=\"{aid}\"><i class=\"icon-edit standalone-icon\"></i></a>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"delete_pseudonym_link\" style=\"{hide}\"><i class=\"icon-end standalone-icon\"></i></a>\n<div id=\"edit_pseudonym_mount_point\"></div>\n</td>\n",
+                "<td class='links {pw} {da}'>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"edit_pseudonym_link\" data-account-id=\"{aid}\"><i class=\"icon-edit standalone-icon\"></i></a>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"delete_pseudonym_link\" style=\"{hide}\"><i class=\"icon-end standalone-icon\"></i></a>\n<div id=\"edit_pseudonym_mount_point\"></div>\n</td>\n",
                 id = p.id,
                 aid = p.account_id,
                 hide = if rows <= 2 || !delete { "display: none;" } else { "" },
                 pw = if passwordable { "passwordable" } else { "" },
+                da = if canvas_auth { "" } else { "delegated-auth" },
             ));
         } else {
             o.push_str("<td>&nbsp;</td>\n");
@@ -742,7 +976,7 @@ fn logins_fieldset(
             "<tr class=\"add_holder\">\n<td colspan=\"5\">\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms\" data-can-manage-sis=\"{manage_sis}\"  class=\"add_pseudonym_link\">Add Login</a>\n<div id=\"add_pseudonym_mount_point\"></div>\n</td>\n</tr>\n"
         ));
     }
-    let mut details: Vec<Value> = logins.iter().map(login_json).collect();
+    let mut details: Vec<Value> = logins.iter().map(|p| login_json(zone, p)).collect();
     details.push(Value::Null);
     o.push_str(&format!(
         "</table>\n<div class='inst-extension-login-information' data-extension-details=\"{}\"></div>\n</fieldset>\n",
@@ -755,8 +989,13 @@ fn logins_fieldset(
 fn enrollment_li(base: &str, v: &EnrollmentView, read_reports: bool) -> String {
     let e = &v.row;
     let unpublished = matches!(e.course_state.as_str(), "created" | "claimed");
-    let name = esc(e.course_name.as_deref().unwrap_or(""));
-    let state = e.workflow_state.as_str();
+    // `long_name`: the course name, then the section's when it differs
+    let course_name = v.nickname.as_deref().or(e.course_name.as_deref()).unwrap_or("Course");
+    let name = esc(&match e.section_name.as_deref() {
+        Some(s) if s != course_name => format!("{course_name}, {s}"),
+        _ => course_name.to_string(),
+    });
+    let state = v.state.as_str();
     let mut o = format!(
         "<li class=\"{} {state} clearfix\">\n<a href=\"/courses/{cid}/users/{uid}\" style=\"float: left; max-width: 800px;\">\n<span\nclass=\"name\"\ntitle=\"{name}\"\nstyle=\"word-break: break-word\">\n{name}\n",
         if unpublished { "unpublished" } else { "" },
@@ -773,15 +1012,25 @@ fn enrollment_li(base: &str, v: &EnrollmentView, read_reports: bool) -> String {
             esc(e.term_name.as_deref().unwrap_or(""))
         ));
     }
-    let readable_state = match state {
+    // `Enrollment.workflow_readable_type`
+    let readable_state = match v.display.as_str() {
         "active" => "Active",
         "completed" => "Completed",
-        "creation_pending" => "Pending",
-        _ => "Invited",
+        "deleted" => "Deleted",
+        "invited" => "Invited",
+        "pending" | "creation_pending" => "Pending",
+        "rejected" => "Rejected",
+        "inactive" => "Inactive",
+        _ => "",
+    };
+    // `readable_role_name`
+    let role = if e.role_built_in {
+        readable_type(&e.kind).to_string()
+    } else {
+        esc(&e.role_name)
     };
     o.push_str(&format!(
-        "<span\nclass=\"subtitle\"\nstyle=\"word-break: break-word\">\n{readable_state},\nEnrolled as: {}\n</span>\n</a>\n<span style=\"float: right; margin-right: 5px; margin-top: 3px;\">\n",
-        readable_type(&e.kind)
+        "<span\nclass=\"subtitle\"\nstyle=\"word-break: break-word\">\n{readable_state},\nEnrolled as: {role}\n</span>\n</a>\n<span style=\"float: right; margin-right: 5px; margin-top: 3px;\">\n"
     ));
     if v.can_delete {
         o.push_str(&format!(

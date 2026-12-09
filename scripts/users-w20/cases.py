@@ -13,6 +13,14 @@ def show(s):
         F.append((f"account users#edit as {who}", lambda d, w=who: d.req("GET", f"/accounts/{s['root']}/users/{s['s1']}/edit", who=w)))
     return F
 
+def showx(s):
+    F = []
+    for who in ("admin", "t", "s1", None):
+        for tgt in ("s1", "s2", "t"):
+            F.append((f"users#show {tgt} as {who}", lambda d, w=who, x=tgt: d.req("GET", f"/users/{s[x]}", who=w)))
+    F.append(("users#show in account", lambda d: d.req("GET", f"/accounts/{s['root']}/users/{s['s2']}", who="admin")))
+    return F
+
 def dash(s):
     F = []
     for who in ("admin", "t", "s1", None):
@@ -81,4 +89,4 @@ def career(s):
     F.append(("destroy anon", lambda d: d.req("DELETE", P, accept=J, headers=r2)))
     return F
 
-SETS = {"show": show, "dash": dash, "grades": grades, "avatar": avatar, "bookmarks": bookmarks, "career": career}
+SETS = {"show": show, "showx": showx, "dash": dash, "grades": grades, "avatar": avatar, "bookmarks": bookmarks, "career": career}

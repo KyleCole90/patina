@@ -409,6 +409,12 @@ pub(crate) async fn map_courses_for_menu_parts(
         obj.insert("canChangeCoursePublishState".into(), json!(can_publish));
         obj.insert("defaultView".into(), json!(c.default_view));
         obj.insert("pagesUrl".into(), json!(format!("{origin}/courses/{}/pages", c.id)));
+        // `course&.wiki` creates a missing wiki (`Wiki.wiki_for_context`)
+        if c.wiki_id.is_none() {
+            // write-safety: a lazy find-or-create; Rails' rerun finds the row
+            canvas_db::pages_store::ensure_wiki_for_context(pool, "Course", c.id, c.name.as_deref().unwrap_or(""), c.root_account_id, now)
+                .await?;
+        }
         obj.insert("frontPageTitle".into(), json!(c.front_page_title));
 
         mapped.push((position, idx, Value::Object(obj)));

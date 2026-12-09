@@ -26,7 +26,9 @@ use canvas_jobs::ruby::{self as ruby_jobs, PerformableMethod, RubyJob, RubyOptio
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_serializers::avatar::{avatar_fallback_url, avatar_url_json, gravatar_url};
+use canvas_serializers::avatar::{
+    avatar_fallback_url, avatar_location, avatar_url_json, gravatar_url,
+};
 use canvas_serializers::user::{name_parts, sortable_name};
 use canvas_serializers::{Need, Rows, Unported, View};
 use chrono::NaiveDateTime;
@@ -330,9 +332,10 @@ struct ExtraUserData {
     avatar_state: Option<String>,
     can_manage_user_details: bool,
     can_read_email_in_context: bool,
-    /// `avatar_location` returns attachment/external URLs unchanged: no
-    /// associated root account has `file_association_access`.
-    avatar_location_plain: bool,
+    /// Whether an associated root account has `file_association_access`,
+    /// which `avatar_location` reads for attachment/external avatars
+    /// (`None`: not looked up).
+    avatar_file_assoc: Option<bool>,
     viewer_locale: String,
 }
 
@@ -407,7 +410,7 @@ fn build_user_json_full(
 
     if user_avatars_on {
         if has(includes, "avatar_url") {
-            let av = resolve_avatar_url(view, u, extra.avatar_location_plain)?;
+            let av = resolve_avatar_url(view, u, extra.avatar_file_assoc)?;
             json.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
         }
         if has(includes, "avatar_state") && extra.can_manage_user_details {
@@ -508,7 +511,7 @@ fn build_user_json_full(
 fn resolve_avatar_url(
     view: &View<'_>,
     u: &canvas_db::serializer_rows::User,
-    location_plain: bool,
+    file_assoc: Option<bool>,
 ) -> Result<Option<String>, Unported> {
     let fallback = format!("{}/images/messages/avatar-50.png", view.origin);
     let root = &view.rows.accounts[&view.domain_root];
@@ -524,10 +527,14 @@ fn resolve_avatar_url(
     let mut url = None;
     if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
         if let Some(image) = &u.avatar_image_url {
-            if matches!(source, Some("attachment" | "external")) && !location_plain {
-                return Err(Unported("avatar_url attachment/external check"));
-            }
-            url = Some(image.clone());
+            url = Some(match (source, file_assoc) {
+                (Some("attachment" | "external"), None) => {
+                    return Err(Unported("avatar_url attachment/external check"));
+                }
+                (Some("attachment" | "external"), Some(true)) => avatar_location(u.id, image)
+                    .ok_or(Unported("avatar_location unparsable URL"))?,
+                _ => image.clone(),
+            });
         }
     }
     if url.is_none() && setting == "enabled" && source == Some("gravatar") {
@@ -645,7 +652,7 @@ async fn load_extra_user_data(
         avatar_state: user.avatar_state.clone(),
         can_manage_user_details,
         can_read_email_in_context: can_read_email,
-        avatar_location_plain: false,
+        avatar_file_assoc: None,
         viewer_locale: effective_locale(call).await?,
     })
 }
@@ -1079,10 +1086,11 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
 
     // If name changed and sortable_name wasn't explicitly set, Rails recalculates sortable_name if needed
     // `User#infer_defaults`: a renamed user's sortable_name is recalculated
-    // when it was derived from the old name (or is blank)
-    if user_hash.contains_key("name")
+    // when it was derived from the old name, and a blank one on any save
+    let blank_sortable = user.sortable_name.as_deref().is_none_or(str::is_empty);
+    if (user_hash.contains_key("name") || blank_sortable)
         && !user_hash.contains_key("sortable_name")
-        && (new_sortable_name.is_none() || new_name != user.name)
+        && (new_sortable_name.as_deref().is_none_or(str::is_empty) || new_name != user.name)
     {
         let derived = |sn: &str| {
             let (g, s, x) = name_parts(Some(sn), true);
@@ -1238,13 +1246,16 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         Some(a) => (a.source.clone(), a.url.clone()),
         None => (user.avatar_image_source.clone(), user.avatar_image_url.clone()),
     };
-    let location_plain = if final_url.is_some() && matches!(final_source.as_deref(), Some("attachment" | "external")) {
-        if file_association_access_any(&call, target_id).await? {
-            return Err(Fallback("users#update avatar_location file_association_access"));
+    let file_assoc = match (&final_url, final_source.as_deref()) {
+        (Some(url), Some("attachment" | "external")) => {
+            let any = file_association_access_any(&call, target_id).await?;
+            // the rendered `avatar_url` must not fail after the writes
+            if any && avatar_location(target_id, url).is_none() {
+                return Err(Fallback("avatar_location unparsable URL"));
+            }
+            Some(any)
         }
-        true
-    } else {
-        false
+        _ => None,
     };
     if let Some(ev) = event.as_deref().filter(|e| matches!(*e, "suspend" | "unsuspend")) {
         if target_id != me {
@@ -1298,7 +1309,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     let rows2 = Rows::load(pool, &need, root_id).await?;
     let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await.map_err(Fallback::after_write)?;
     extra.viewer_locale = pre_save_locale;
-    extra.avatar_location_plain = location_plain;
+    extra.avatar_file_assoc = file_assoc;
     if let Some(mut sess) = redirect_sess {
         let key = &call.ctx.app.cookie_key;
         // `redirect_back_or_to(user_url(@user))`, other hosts allowed
@@ -1714,7 +1725,7 @@ async fn account_users_index_action(
             avatar_state: None,
             can_manage_user_details: false,
             can_read_email_in_context: can_read_email,
-            avatar_location_plain: false,
+            avatar_file_assoc: None,
             viewer_locale: viewer_locale.clone(),
         };
         let obj = perm2
@@ -1909,10 +1920,12 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                 "avatars",
             );
             if user_avatars_on {
-                let av = resolve_avatar_url(&view, u, false)?;
+                let av = resolve_avatar_url(&view, u, None)?;
                 full.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
             }
-            // Slice to exact keys in order
+            // Slice to exact keys in order. `login_id` never comes from
+            // `user_json` here: its context is the `UserProfile`, which grants
+            // no `view_user_logins`, so it's added after `primary_email`
             let mut sliced = Map::new();
             for k in [
                 "id",
@@ -1921,7 +1934,6 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                 "sortable_name",
                 "sis_user_id",
                 "sis_login_id",
-                "login_id",
                 "avatar_url",
                 "integration_id",
                 "pronouns",
@@ -2214,10 +2226,15 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
         if (setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only")
             && user.avatar_image_url.is_some()
         {
-            if matches!(source, Some("attachment" | "external")) {
-                return Err(Fallback("avatar_image attachment/external location"));
-            }
-            avatar_fallback_url(user.avatar_image_url.as_deref(), &call.origin)
+            let image_url = user.avatar_image_url.as_deref().unwrap_or_default();
+            let located = if matches!(source, Some("attachment" | "external"))
+                && file_association_access_any(&call, uid).await?
+            {
+                avatar_location(uid, image_url).ok_or(Fallback("avatar_location unparsable URL"))?
+            } else {
+                image_url.to_string()
+            };
+            avatar_fallback_url(Some(&located), &call.origin)
         } else if setting == "enabled" && source == Some("gravatar") {
             let email = canvas_db::users::email(pool, uid).await?;
             gravatar_url(email.as_deref(), 50, None, &call.origin)
@@ -3678,8 +3695,10 @@ async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, n
 /// `user.associated_root_accounts.any? { |a| a.feature_enabled?(:file_association_access) }`.
 async fn file_association_access_any(call: &Call, user_id: i64) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let roots = db::user_associated_root_account_ids(pool, user_id).await?;
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let roots = db::user_associated_active_root_account_ids(pool, user_id).await?;
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
     let env = canvas_flags::Env {
         pool,
         registry: &call.ctx.app.flags,

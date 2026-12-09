@@ -37,8 +37,16 @@ pub async fn admin_merge(
 }
 
 pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
-    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    crate::routes::auth::login_redirect::serve_user(app, req, move |r| grades_page(r, cookie)).await
+    let cookie = req
+        .headers()
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| {
+        grades_page(r, cookie, headers, None)
+    })
+    .await
 }
 
 pub async fn user_grades(
@@ -46,14 +54,14 @@ pub async fn user_grades(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
-        let me = r.ctx.login.as_ref().expect("serve_user requires a login").user.id;
-        let is_self = user_id == "self" || user_id.parse::<i64>().ok() == Some(me);
-        if !is_self {
-            return Err(Fallback("users#grades other user"));
-        }
-        grades_page(r, cookie).await
+    let cookie = req
+        .headers()
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let headers = req.headers().clone();
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| {
+        grades_page(r, cookie, headers, Some(user_id))
     })
     .await
 }
@@ -375,10 +383,15 @@ fn gp_dropdown(locale: &str, gp: &CourseGradingPeriods, enrollment_gid: i64) -> 
 }
 
 /// `GET /grades` (`users#grades`, 38 check-suite reqs).
-async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, Fallback> {
-    if req.params.get("user_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("grades query user_id"));
-    }
+/// `users#grades`: `@user` is `User.where(id: params[:user_id]).first` (the
+/// route's or the query's), else the viewer.
+async fn grades_page(
+    mut req: Req,
+    cookie: Option<String>,
+    headers: axum::http::HeaderMap,
+    path_user: Option<String>,
+) -> Result<Response, Fallback> {
+    let raw_user = path_user.or_else(|| req.params.get("user_id").map(str::to_string));
     req.ctx.localized = true;
     let query_course_id: Option<i64> = req
         .params
@@ -396,8 +409,50 @@ async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, F
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
+    let target = match raw_user.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let id = crate::api::paginate::ruby_to_i(raw);
+            if db::find_user(pool, id).await?.is_some() {
+                id
+            } else {
+                me
+            }
+        }
+        None => me,
+    };
+    // `authorized_action(@user, @current_user, :read_grades)`
+    if target != me {
+        let scope = GroupScope {
+            users: vec![UserId(me), UserId(target)],
+            ..GroupScope::default()
+        };
+        let facts = load_groups(pool, &scope).await?;
+        let fenv = canvas_flags::Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let allowed = PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |f| {
+                let p = Policy::new(&facts, f, now);
+                p.grants(
+                    &p.facts.users[&UserId(target)],
+                    Some(UserId(me)),
+                    "read_grades",
+                )
+            })
+            .await?;
+        if !allowed {
+            return crate::routes::groups_collab::pages::render_unauthorized_no_context(
+                &req, &shell, &headers,
+            )
+            .await;
+        }
+    }
 
-    let all_enrolls = db::user_current_enrollments_for_grades(pool, me).await?;
+    let all_enrolls = db::user_current_enrollments_for_grades(pool, target).await?;
     let active_enrolls: Vec<&db::GlobalGradeEnrollmentRow> = all_enrolls
         .iter()
         .filter(|e| enrollment_active_by_date(e, now))
@@ -420,7 +475,8 @@ async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, F
                     student_by_course.push(e);
                 }
             }
-            "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" => {
+            // `instructor?`: teachers and TAs (designers show nowhere)
+            "TeacherEnrollment" | "TaEnrollment" => {
                 if let Some(pos) = seen_teacher_courses.iter().position(|&c| c == e.course_id) {
                     teacher_by_course[pos] = e;
                 } else {
@@ -548,7 +604,7 @@ async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, F
 
     // Check view_statistics right for user crumb link + grader rights for student courses
     let scope = GroupScope {
-        users: vec![UserId(me)],
+        users: vec![UserId(me), UserId(target)],
         accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
         courses: student_by_course.iter().copied().chain(observed.iter()).map(|e| CourseId(e.course_id)).collect(),
         ..GroupScope::default()
@@ -558,15 +614,20 @@ async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, F
     let (can_view_stats, grader_courses) = flags
         .settle(&fenv, |f| {
             let p = Policy::new(&facts, f, now);
-            let vs = p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "view_statistics");
+            let vs = p.grants(
+                &p.facts.users[&UserId(target)],
+                Some(UserId(me)),
+                "view_statistics",
+            );
             let gc: HashMap<i64, bool> = student_by_course
                 .iter()
                 .copied()
                 .chain(observed.iter())
                 .map(|e| {
                     let c = &p.facts.courses[&CourseId(e.course_id)];
-                    let is_g = p.grants(c, Some(UserId(me)), "manage_grades")
-                        || p.grants(c, Some(UserId(me)), "view_all_grades");
+                    // `course.grants_any_right?(@user, ...)`: the page's user
+                    let is_g = p.grants(c, Some(UserId(target)), "manage_grades")
+                        || p.grants(c, Some(UserId(target)), "view_all_grades");
                     (e.course_id, is_g)
                 })
                 .collect();

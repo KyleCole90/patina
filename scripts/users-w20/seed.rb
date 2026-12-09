@@ -100,6 +100,34 @@ Timecop.freeze(now) do
   active_cu, active_cu_p = mkuser.call("Ace", root2)
   CanvasCareer::UserExperience.create!(user: active_cu, root_account: root2)
 
+  if ENV["CASESET"] == "showx"
+    # a splittable merge on s2 and one past user_merge_to_split_time on s1;
+    # an outcome linked in the root account
+    gone, = mkuser.call("Gone")
+    UserMergeData.create!(user: s2, from_user: gone, workflow_state: "active")
+    UserMergeData.create!(user: s1, from_user: gone, workflow_state: "active", created_at: now - 200.days)
+    UserMergeData.create!(user: t, from_user: gone, workflow_state: "failed")
+    lo = root.created_learning_outcomes.create!(short_description: "Outcome")
+    root.root_outcome_group.add_outcome(lo)
+    # login history, shown in a viewer's own zone
+    s2_p.update_columns(last_request_at: now - 1.day - 3.hours, current_login_at: now - 2.days, current_login_ip: "10.0.0.1",
+                        last_login_at: now - 400.days + 30.minutes, last_login_ip: "10.0.0.2")
+    o_p.update_columns(last_request_at: now - 5.days)
+    admin.update!(time_zone: "Eastern Time (US & Canada)")
+    # several logins: aggregated details, one list per login, delete links
+    s2.pseudonyms.create!(account: root, unique_id: "sue2@example.com", password: "password123", password_confirmation: "password123")
+      .update_columns(last_request_at: now - 3.hours, current_login_at: now - 1.day, current_login_ip: "10.0.1.1", last_login_at: now - 3.days, last_login_ip: "10.0.1.2")
+    s2.pseudonyms.create!(account: root, unique_id: "sue3@example.com", sis_user_id: "SUE3", password: "password123", password_confirmation: "password123")
+    # self registration: the pairing code mount point for a student
+    root.canvas_authentication_provider.update!(self_registration: "all")
+    # a delegated provider beside Canvas changes nothing for Canvas logins
+    root.authentication_providers.create!(auth_type: "cas", auth_base: "https://cas.example.com")
+    # the viewer's course nickname shows over the course name
+    admin.set_preference(:course_nicknames, c.id, "Admin's <Nick>")
+    # a name that message_user_path escapes
+    s2.update!(name: "Sue O'Neil-Ünal & Co.")
+  end
+
   puts JSON.generate({ root: root.id, root2: root2.id, course: c.id, t_p: t_p.id, s1_p: s1_p.id, s2_p: s2_p.id, o_p: o_p.id, u_p: u_p.id,
                        admin_p: admin_p.id, cu_p: cu_p.id, dcu_p: deleted_cu_p.id, acu_p: active_cu_p.id,
                        s1: s1.id, s2: s2.id, t: t.id, o: o.id, u: u.id, admin: admin.id,

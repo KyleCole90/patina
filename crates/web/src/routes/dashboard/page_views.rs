@@ -134,9 +134,22 @@ async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>, headers
                 "registration_success" => {
                     has_reg_success = true;
                 }
+                // `load_user`: `as_user_id` counts only on API requests
+                "become_user_id" | "as_user_id" => {}
                 _ => return Err(Fallback("dashboard query params")),
             }
         }
+    }
+    if let Some(res) = crate::routes::users::become_user_redirect_at(
+        &req.ctx,
+        &req.params,
+        &req.base_url(),
+        &headers,
+        "/",
+    )
+    .await?
+    {
+        return Ok(res);
     }
     req.ctx.localized = true;
     let shell = Shell::load_k5_observed(&req, None, cookie_hdr.as_deref()).await?;

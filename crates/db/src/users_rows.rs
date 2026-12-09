@@ -2292,6 +2292,23 @@ pub async fn user_associated_root_account_ids(pool: &PgPool, user_id: i64) -> Re
     .await
 }
 
+/// `User#associated_root_accounts` (`Account.root_accounts.active`) ids.
+pub async fn user_associated_active_root_account_ids(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM public.user_account_associations uaa
+         JOIN public.accounts a ON a.id = uaa.account_id
+         WHERE uaa.user_id = $1 AND (a.root_account_id IS NULL OR a.root_account_id = 0)
+           AND a.workflow_state = 'active'
+         ORDER BY a.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// `Course.active.where(id:)` name for profile common contexts.
 pub async fn active_course_name(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT name FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted'")
@@ -3483,9 +3500,12 @@ pub struct ShowEnrollmentRow {
     pub course_state: String,
     pub term_name: Option<String>,
     pub section_name: Option<String>,
+    /// The stored `enrollment_states` columns, current or not.
     pub date_state: Option<String>,
-    pub state_current: bool,
-    pub restricted_access: bool,
+    pub restricted_access: Option<bool>,
+    pub state_is_current: Option<bool>,
+    pub access_is_current: Option<bool>,
+    pub state_valid_until: Option<chrono::NaiveDateTime>,
 }
 
 pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnrollmentRow>, sqlx::Error> {
@@ -3494,9 +3514,8 @@ pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnr
                 r.workflow_state = 'built_in' AS role_built_in, e.associated_user_id,
                 e.temporary_enrollment_source_user_id AS temporary_source,
                 c.name AS course_name, c.workflow_state AS course_state, t.name AS term_name,
-                cs.name AS section_name, es.state AS date_state,
-                COALESCE(es.state_is_current AND es.access_is_current, false) AS state_current,
-                COALESCE(es.restricted_access, false) AS restricted_access
+                cs.name AS section_name, es.state AS date_state, es.restricted_access,
+                es.state_is_current, es.access_is_current, es.state_valid_until
          FROM public.enrollments e
          JOIN public.courses c ON c.id = e.course_id
          JOIN public.roles r ON r.id = e.role_id
@@ -3529,9 +3548,44 @@ pub async fn show_enrollment_order(pool: &PgPool, user_id: i64) -> Result<Vec<i6
     Ok(rows.iter().map(|r| r.get::<i64, _>(0)).collect())
 }
 
-/// What the page lists or checks that the Rust port leaves to Rails when
-/// present: admin accounts, group memberships, linked observers, splittable
-/// merges, account outcomes.
+/// One of users#show's `linked_observers.active.where(workflow_state:
+/// 'registered').linked_through_root_account(root)`.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowObserver {
+    pub id: i64,
+    pub name: Option<String>,
+    /// `User#email`
+    pub email: Option<String>,
+    /// `pseudonyms.maximum(:last_request_at)`
+    pub last_request_at: Option<NaiveDateTime>,
+    /// `User#pseudonym`'s account
+    pub pseudonym_account_id: Option<i64>,
+}
+
+/// `root_ids` is the root and its `trusted_account_ids`.
+pub async fn show_observers(pool: &PgPool, student_id: i64, root_ids: &[i64]) -> Result<Vec<ShowObserver>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name,
+           (SELECT path FROM public.communication_channels WHERE user_id = u.id AND path_type = 'email'
+              AND workflow_state <> 'retired' ORDER BY position, id LIMIT 1) AS email,
+           (SELECT max(last_request_at) FROM public.pseudonyms WHERE user_id = u.id) AS last_request_at,
+           (SELECT account_id FROM public.pseudonyms WHERE user_id = u.id AND workflow_state <> 'deleted'
+              ORDER BY position, id LIMIT 1) AS pseudonym_account_id
+         FROM public.users u
+         WHERE u.workflow_state = 'registered'
+           AND EXISTS (SELECT 1 FROM public.user_observers l WHERE l.user_id = $1 AND l.observer_id = u.id
+                       AND l.workflow_state <> 'deleted' AND (l.root_account_id = ANY($2) OR l.root_account_id IS NULL))
+         ORDER BY u.id",
+    )
+    .bind(student_id)
+    .bind(root_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// What the page lists or checks only when present: admin accounts, group
+/// memberships, linked observers (left to Rails), splittable merges, account
+/// outcomes.
 #[derive(Clone, Debug, FromRow)]
 pub struct ShowExtras {
     pub account_users: bool,
@@ -3541,20 +3595,70 @@ pub struct ShowExtras {
     pub root_outcomes: bool,
 }
 
-pub async fn show_extras(pool: &PgPool, user_id: i64, root_id: i64) -> Result<ShowExtras, sqlx::Error> {
+/// `split_days` is `Setting.get("user_merge_to_split_time", "180").to_i`.
+pub async fn show_extras(pool: &PgPool, user_id: i64, root_id: i64, split_days: i64) -> Result<ShowExtras, sqlx::Error> {
     sqlx::query_as(
         "SELECT
            EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND workflow_state <> 'deleted') AS account_users,
            EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted') AS group_memberships,
            EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $1 AND workflow_state <> 'deleted') AS observers,
-           EXISTS (SELECT 1 FROM public.user_merge_data WHERE user_id = $1 AND workflow_state <> 'deleted') AS splittable,
-           EXISTS (SELECT 1 FROM public.content_tags WHERE context_type = 'Account' AND context_id = $2
-                   AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted') AS root_outcomes",
+           EXISTS (SELECT 1 FROM public.user_merge_data WHERE user_id = $1 AND workflow_state NOT IN ('deleted', 'failed')
+                   AND created_at > now() - make_interval(days => $3::int)) AS splittable,
+           EXISTS (SELECT 1 FROM public.content_tags ct JOIN public.learning_outcomes lo ON lo.id = ct.content_id
+                   WHERE ct.context_type = 'Account' AND ct.context_id = $2 AND ct.content_type = 'LearningOutcome'
+                   AND ct.tag_type = 'learning_outcome_association' AND ct.workflow_state <> 'deleted') AS root_outcomes",
     )
     .bind(user_id)
     .bind(root_id)
+    .bind(split_days)
     .fetch_one(pool)
     .await
+}
+
+/// One of `User#cached_current_group_memberships_by_date`, with what
+/// users#show renders of its group.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowGroupMembership {
+    pub group_id: i64,
+    pub group_name: Option<String>,
+    pub context_name: Option<String>,
+}
+
+/// `User#cached_current_group_memberships_by_date`: the same joins and WHERE
+/// (an enrollment per course row, no ORDER BY), so the same rows in the same
+/// order; then each group's name and its context's.
+pub async fn show_group_memberships(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<ShowGroupMembership>, sqlx::Error> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT \"group_memberships\".* FROM \"public\".\"group_memberships\"
+         INNER JOIN \"public\".\"groups\" ON \"groups\".\"id\" = \"group_memberships\".\"group_id\"
+         LEFT OUTER JOIN \"public\".\"enrollments\" ON enrollments.user_id=group_memberships.user_id AND enrollments.course_id=groups.context_id AND groups.context_type='Course'
+         LEFT OUTER JOIN \"public\".\"enrollment_states\" ON enrollment_states.enrollment_id=enrollments.id
+         WHERE \"group_memberships\".\"user_id\" = $1
+           AND (group_memberships.workflow_state='accepted' AND groups.workflow_state<>'deleted' AND COALESCE(enrollment_states.state,'active') IN ('invited','active'))",
+    )
+    .bind(user_id)
+    .persistent(false)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let group_id: i64 = r.try_get("group_id")?;
+        let g: ShowGroupMembership = sqlx::query_as(
+            "SELECT g.id AS group_id, g.name AS group_name,
+                    CASE g.context_type WHEN 'Course' THEN (SELECT name FROM public.courses WHERE id = g.context_id)
+                                        WHEN 'Account' THEN (SELECT name FROM public.accounts WHERE id = g.context_id) END AS context_name
+             FROM public.groups g WHERE g.id = $1",
+        )
+        .bind(group_id)
+        .fetch_one(pool)
+        .await?;
+        out.push(g);
+    }
+    Ok(out)
 }
 
 /// `Account#canvas_authentication?` inputs: whether the account has any
@@ -5229,4 +5333,72 @@ pub async fn default_shard_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error>
     sqlx::query_scalar(r#"SELECT id FROM public.switchman_shards WHERE "default" ORDER BY id LIMIT 1"#)
         .fetch_optional(pool)
         .await
+}
+
+/// `CanvasCareer::UserExperience.where(user:, root_account:).first`: its id
+/// and `workflow_state`.
+pub async fn career_experience_first(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state FROM public.canvas_career_user_experiences
+         WHERE user_id = $1 AND root_account_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `UserExperience.active.find_by(user:, root_account:)`'s id.
+pub async fn career_experience_active(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.canvas_career_user_experiences
+         WHERE user_id = $1 AND root_account_id = $2 AND workflow_state = 'active' LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A new active `UserExperience`.
+pub async fn career_experience_create(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.canvas_career_user_experiences (user_id, root_account_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, 'active', $3, $3)",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `destroy` / `undestroy`: the soft-delete state and `updated_at`.
+pub async fn career_experience_set_state(
+    pool: &PgPool,
+    id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.canvas_career_user_experiences SET workflow_state = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(state)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
 }

@@ -23,7 +23,7 @@ mod prefs;
 pub(crate) mod profile_api;
 mod profile_settings;
 pub(crate) use profile_settings::{other_profile_form, own_profile_main};
-pub(crate) use extra_actions::become_user_redirect;
+pub(crate) use extra_actions::{become_user_redirect, become_user_redirect_at};
 mod profile_update;
 mod show_page;
 pub(crate) mod user_list_v1;
@@ -106,6 +106,9 @@ pub fn routes() -> Router<AppState> {
             ported(post(extra_actions::split_user)),
         )
         .route("/api/v1/users/{id}/split/", ported(post(extra_actions::split_user)))
+        // users#edit: `resources :users` routes it, the controller has no such action
+        .route("/users/{id}/edit", ported(get(action_not_found)))
+        .route("/accounts/{account_id}/users/{id}/edit", ported(get(action_not_found)))
         .route("/api/v1/users/mobile_sessions", ported(delete(profile_api::expire_mobile_sessions)))
         .route(
             "/api/v1/users/{id}/mobile_sessions",
@@ -764,4 +767,22 @@ pub(crate) fn registration_incomplete(call: &Call, json_format: bool, xhr: bool)
         serde_json::json!({ "status": "unauthorized", "message": "You need to confirm your email address before you can view this page" }),
     ));
     Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+}
+
+/// `AbstractController::ActionNotFound`: the routing 404 page, raised inside
+/// the controller's dispatch, so no session cookie is written.
+async fn action_not_found(state: axum::extract::State<crate::AppState>, req: axum::extract::Request) -> axum::response::Response {
+    let slot = req.extensions().get::<crate::session_sync::UserIdSlot>().cloned();
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    let mut res = crate::routes::chrome::routing_not_found_route(state, req).await;
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        res.headers_mut().remove(axum::http::header::SET_COOKIE);
+        if let Some(s) = slot {
+            s.clear();
+        }
+        if let Some(r) = rc {
+            r.forget_session_id();
+        }
+    }
+    res
 }

@@ -25,7 +25,10 @@ pub fn routes() -> Router<AppState> {
         .route("/ada_chat_popup", ported(get(ada_chat_popup)))
         .route("/api/v1/courses/{course_id}/study_assist", ported(post(study_assist)))
         .route("/api/v1/career/enabled", ported(get(career_enabled)))
-        .route("/api/v1/career/user_experiences", ported(post(user_experiences).delete(user_experiences)))
+        .route(
+            "/api/v1/career/user_experiences",
+            ported(post(create_user_experience).delete(destroy_user_experience)),
+        )
         .route("/api/v1/plugins/{id}", ported(get(plugin_api).put(plugin_api)))
         .route("/plugins", ported(get(plugins_index)))
 }
@@ -109,19 +112,70 @@ async fn career_enabled(State(app): State<AppState>, req: Request) -> Response {
     .await
 }
 
-/// `CanvasCareer::UserExperiencesController`: `require_feature_flag`'s
-/// `not_found` (a `RoutingError`) for an institution with no career accounts.
-async fn user_experiences(State(app): State<AppState>, req: Request) -> Response {
+/// `CanvasCareer::UserExperiencesController#create`, behind
+/// `require_feature_flag`'s `not_found` (a `RoutingError`) for an
+/// institution with no career accounts: the user's experience under the
+/// domain root, created or undestroyed.
+async fn create_user_experience(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, |call| async move {
-        if let Some(res) = require_user(&call)? {
-            return Ok(res);
+        let me = match career_user(&call).await? {
+            Ok(me) => me,
+            Err(res) => return Ok(res),
+        };
+        use canvas_db::users_rows as db;
+        let root = call.ctx.domain_root_account.id;
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        // `first_or_initialize`, then `undestroy` or `save!`
+        match db::career_experience_first(pool, me, root).await? {
+            None => db::career_experience_create(pool, me, root, now).await?,
+            Some((id, state)) if state == "deleted" => {
+                // `undestroy`'s `save!` runs the uniqueness validation over active rows
+                if db::career_experience_active(pool, me, root).await?.is_some() {
+                    return Err(Fallback("career user experience undestroy over an active one"));
+                }
+                db::career_experience_set_state(pool, id, "active", now).await?;
+            }
+            Some(_) => {}
         }
-        if career_affiliated(&call).await? {
-            return Err(Fallback("career user experiences at a career institution"));
-        }
-        Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)))
+        Ok(call.error(ApiError::Json(StatusCode::CREATED, json!({ "workflow_state": "active" }))))
     })
     .await
+}
+
+/// `CanvasCareer::UserExperiencesController#destroy`: the active experience
+/// soft-deleted, else a 404 of its own.
+async fn destroy_user_experience(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |call| async move {
+        let me = match career_user(&call).await? {
+            Ok(me) => me,
+            Err(res) => return Ok(res),
+        };
+        use canvas_db::users_rows as db;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(id) = db::career_experience_active(pool, me, call.ctx.domain_root_account.id).await? else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "user experience not found" }),
+            )));
+        };
+        db::career_experience_set_state(pool, id, "deleted", call.ctx.clock.now_naive()).await?;
+        Ok(call.json(json!({ "workflow_state": "deleted" })))
+    })
+    .await
+}
+
+/// The global `require_user`, then `require_feature_flag`: the user's id,
+/// or the response either refusal renders.
+async fn career_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
+    if let Some(res) = require_user(call)? {
+        return Ok(Err(res));
+    }
+    if !career_affiliated(call).await? {
+        return Ok(Err(call.error(ApiError::Status(StatusCode::NOT_FOUND))));
+    }
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback::LOGIN_REQUIRED)?;
+    Ok(Ok(me))
 }
 
 /// `ExperienceResolver.career_affiliated_institution?`:
