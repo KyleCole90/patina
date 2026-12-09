@@ -204,7 +204,8 @@ async fn raised_page(
     let request_parameters =
         crate::api::error_report::inspect_body(h("content-type").as_deref(), &body).unwrap_or_else(|| "{}".into());
     crate::page::serve_exception_page(app, parts, body, move |mut req| async move {
-        let json_request = !req.html_format;
+        // a registered path extension (`.atom`) decides the format before Accept
+        let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
         if xhr {
             // `render_xhr_exception`: the report's id in a JSON body
             let routed = crate::api::error_report::route_path_parameters(&parts2);
