@@ -15,8 +15,9 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::pacing_rows::{self as db, CoursePaceRow, CourseRow, EnrollmentRow, PaceModuleItemWriteInput, PaceWriteInput, SectionRow};
 use serde_json::{Map, Value, json};
 
-use super::presenter::{PaceItemModel, PaceModel, TagBundle, fmt_date_midnight_utc, fmt_opt_time, fmt_time, pace_start_and_end_dates, progress_json, round_if_whole};
-use super::{Outcome, authorize_course, course_flags, enqueue_course_pace_publish, ensure_utc_course, find_course};
+use super::presenter::{PaceItemModel, PaceModel, PaceZones, TagBundle, fmt_opt_time, pace_start_and_end_dates, progress_json, round_if_whole};
+use crate::time_parse::oj_time;
+use super::{Outcome, authorize_course, course_flags, enqueue_course_pace_publish, find_course};
 use crate::api::{ApiError, Call, Fallback, Param};
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,8 @@ impl Context {
 }
 
 pub(super) async fn run(call: Call, kind: Kind, raw_course: String, raw_context: String, action: Action) -> Outcome {
+    // `PacesApiController` loads its contexts without `get_context`
+    crate::after_write::note_no_context();
     let (course, ctx) = match load(&call, kind, &raw_course, &raw_context).await? {
         Ok(v) => v,
         Err(res) => return Ok(res),
@@ -70,9 +73,6 @@ async fn load(call: &Call, kind: Kind, raw_course: &str, raw_context: &str) -> R
         Ok(c) => c,
         Err(res) => return Ok(Err(res)),
     };
-    if course.workflow_state == "deleted" {
-        return Err(Fallback("pace context in a deleted course"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let ctx = match kind {
         Kind::Section => {
@@ -106,8 +106,6 @@ async fn load(call: &Call, kind: Kind, raw_course: &str, raw_context: &str) -> R
     if let Some(res) = authorize_course(call, &course, &["manage_course_content_edit"]).await? {
         return Ok(Err(res));
     }
-    let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(call, &course, &chain).await?;
     Ok(Ok((course, ctx)))
 }
 
@@ -262,7 +260,8 @@ async fn pace_json(call: &Call, course: &CourseRow, pace: &PaceModel, persisted:
     let modules = modules_json(pool, course, pace, persisted).await?;
     let term = db::find_term(pool, course.enrollment_term_id).await?.ok_or(Fallback("enrollment term"))?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
-    let (start, start_ctx, end, end_ctx) = pace_start_and_end_dates(pool, pace, course, &term, &all_paces, now).await?;
+    let zones = PaceZones::load(&call.ctx, course).await?;
+    let (start, start_ctx, end, end_ctx) = pace_start_and_end_dates(pool, pace, course, &term, &all_paces, &zones, now).await?;
     let (context_id, context_type, extra_key, extra) = if let Some(sid) = pace.course_section_id {
         let section = db::find_section(pool, sid).await?.ok_or(Fallback("pace section"))?;
         // `section.student_enrollments.count`; whether STI counts student
@@ -295,25 +294,27 @@ async fn pace_json(call: &Call, course: &CourseRow, pace: &PaceModel, persisted:
     o.insert("modules".into(), modules);
     o.insert("context_id".into(), json!(context_id));
     o.insert("context_type".into(), json!(context_type));
-    o.insert("start_date".into(), Value::String(fmt_time(start)));
+    o.insert("start_date".into(), json!(oj_time(&zones.course, start)));
     o.insert("start_date_context".into(), json!(start_ctx));
-    o.insert("end_date".into(), end.map_or(Value::Null, |d| Value::String(fmt_date_midnight_utc(d))));
+    o.insert("end_date".into(), json!(end.map(|d| oj_time(&zones.course, zones.course_midnight(d)))));
     o.insert("end_date_context".into(), json!(end_ctx));
     o.insert(extra_key.into(), extra);
     Ok(Value::Object(o))
 }
 
 /// What `PaceService.progress(pace, publish:)` will do, decided before any
-/// write so its 500 (no progress and no publish) falls back cleanly.
+/// write.
 enum ProgressPlan {
     Create,
     Touch(db::ProgressRow, i64),
     Existing(db::ProgressRow),
+    /// No progress and no publish: `nil.queued?` raises.
+    Nil,
 }
 
 async fn plan_progress(pool: &canvas_db::PgPool, pace_id: i64, publish: bool) -> Result<ProgressPlan, Fallback> {
     let Some(p) = db::latest_publish_progress(pool, pace_id).await? else {
-        return if publish { Ok(ProgressPlan::Create) } else { Err(Fallback("pace progress on nil")) };
+        return Ok(if publish { ProgressPlan::Create } else { ProgressPlan::Nil });
     };
     if p.workflow_state != "queued" {
         return Ok(ProgressPlan::Existing(p));
@@ -326,6 +327,9 @@ async fn plan_progress(pool: &canvas_db::PgPool, pace_id: i64, publish: bool) ->
 
 /// Runs the plan and renders `progress_json`.
 async fn run_progress(call: &Call, pace_id: i64, plan: ProgressPlan) -> Result<Value, Fallback> {
+    if let ProgressPlan::Nil = plan {
+        return Err(Fallback::nil_method("queued?"));
+    }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     match plan {
@@ -335,6 +339,7 @@ async fn run_progress(call: &Call, pace_id: i64, plan: ProgressPlan) -> Result<V
             progress_json(&p, &call.origin).map_err(Fallback::after_write)
         }
         ProgressPlan::Existing(p) => progress_json(&p, &call.origin),
+        ProgressPlan::Nil => unreachable!("raised above"),
     }
 }
 
@@ -373,9 +378,6 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
     if !valid_context(pool, course, ctx).await? {
         return not_found(call);
     }
-    if call.params.value("workflow_state").is_some_and(|v| v.text().is_none()) {
-        return Err(Fallback("non-scalar workflow_state"));
-    }
     let draft = course_flags(call, course).await?.draft_state;
     let should_publish = call.params.get("workflow_state") != Some("unpublished") || !draft;
     // `context.course_paces.not_deleted.take`: a student's paces in every course
@@ -387,9 +389,6 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
         let plan = plan_progress(pool, p.id, should_publish).await?;
         let progress = run_progress(call, p.id, plan).await?;
         return created(call, course, p, progress).await.map_err(Fallback::after_write);
-    }
-    if !should_publish {
-        return Err(Fallback("unpublished pace create raises after the write"));
     }
     let (input, items) = match primary_pace(pool, course, true).await? {
         Some(t) => {
@@ -408,8 +407,8 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
                 user_id: uid,
                 workflow_state: "unpublished".into(),
                 end_date: t.end_date,
-                exclude_weekends: t.exclude_weekends,
-                hard_end_dates: t.hard_end_dates,
+                exclude_weekends: Some(t.exclude_weekends),
+                hard_end_dates: Some(t.hard_end_dates),
                 root_account_id: t.root_account_id,
                 selected_days_to_skip: t.selected_days_to_skip.clone(),
                 assignments_weighting: t.assignments_weighting.clone(),
@@ -430,8 +429,8 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
                 user_id: uid,
                 workflow_state: "unpublished".into(),
                 end_date: None,
-                exclude_weekends: true,
-                hard_end_dates: false,
+                exclude_weekends: Some(true),
+                hard_end_dates: Some(false),
                 root_account_id: course.root_account_id,
                 selected_days_to_skip: vec!["sat".into(), "sun".into()],
                 assignments_weighting: None,
@@ -441,7 +440,8 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
         }
     };
     let pace = db::create_course_pace(pool, &input, &items, call.ctx.clock.now_naive()).await?;
-    let progress = run_progress(call, pace.id, ProgressPlan::Create).await.map_err(Fallback::after_write)?;
+    let plan = if should_publish { ProgressPlan::Create } else { ProgressPlan::Nil };
+    let progress = run_progress(call, pace.id, plan).await.map_err(Fallback::after_write)?;
     created(call, course, pace, progress).await.map_err(Fallback::after_write)
 }
 
@@ -464,7 +464,13 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
     // `params.require(:pace)`: missing or blank is `ParameterMissing`
     match call.params.require("pace") {
         Ok(Param::Hash(_)) => {}
-        Ok(_) => return Err(Fallback("non-hash pace param")),
+        // `update_params`' `permit`, before `update_pace` writes
+        Ok(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
         Err(e) => return Ok(call.error(e)),
     }
     if existing.migration_id.is_some() {
@@ -531,8 +537,8 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
         user_id: existing.user_id,
         workflow_state,
         end_date: if has("end_date") { parsed.end_date } else { existing.end_date },
-        exclude_weekends: if has("exclude_weekends") { parsed.exclude_weekends } else { existing.exclude_weekends },
-        hard_end_dates: if has("hard_end_dates") { parsed.hard_end_dates } else { existing.hard_end_dates },
+        exclude_weekends: parsed.exclude_weekends.unwrap_or(Some(existing.exclude_weekends)),
+        hard_end_dates: parsed.hard_end_dates.unwrap_or(Some(existing.hard_end_dates)),
         root_account_id: existing.root_account_id,
         selected_days_to_skip: parsed.selected_days_to_skip.clone().unwrap_or_else(|| existing.selected_days_to_skip.clone()),
         assignments_weighting: existing.assignments_weighting.clone(),

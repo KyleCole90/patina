@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::presenter::blackout_date_json;
 use super::{GRANULAR_MANAGE_COURSE_CONTENT, Outcome, authorize_course, find_course, local_id};
+use crate::api::error::RecordError;
 use crate::api::{ApiError, Call, Fallback, Param};
 use crate::policy_flags::PolicyFlags;
 use crate::routes::groups_collab::find_account;
@@ -107,7 +108,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             if !errors.is_empty() {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({ "success": false, "errors": errors }),
+                    json!({ "success": false, "errors": full_messages(&errors) }),
                 )));
             }
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
@@ -129,7 +130,7 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             let title = input.event_title.clone().unwrap_or(Some(old.event_title.clone()));
             let errors = validate(start, end, title.as_deref()).map_err(Fallback::after_write)?;
             if !errors.is_empty() {
-                return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!(errors))));
+                return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!(full_messages(&errors)))));
             }
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
                 unreachable!("validate rejects a missing start, end or title");
@@ -148,35 +149,48 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
     }
 }
 
-/// `params.require(:blackout_date).permit(:start_date, :end_date, :event_title)`.
-/// Outer `None`: not given; inner `None`: given as nil (or cast to nil).
-struct Input {
-    start_date: Option<Option<NaiveDate>>,
-    end_date: Option<Option<NaiveDate>>,
-    event_title: Option<Option<String>>,
+/// `permit(:start_date, :end_date, :event_title)` on one hash, each
+/// attribute cast. Outer `None`: not given (or dropped, as a list or hash
+/// is); inner `None`: given as nil, or cast to nil.
+pub(super) struct Input {
+    pub(super) start_date: Option<Option<NaiveDate>>,
+    pub(super) end_date: Option<Option<NaiveDate>>,
+    pub(super) event_title: Option<Option<String>>,
 }
 
-fn permitted(call: &Call) -> Result<Result<Input, Response>, Fallback> {
-    let h = match call.params.require("blackout_date") {
-        Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash blackout_date param")),
-        Err(e) => return Ok(Err(call.error(e))),
-    };
+pub(super) fn cast_attrs(h: &Param) -> Result<Input, Fallback> {
+    let given = |k: &str| h.get(k).filter(|v| !matches!(v, Param::List(_) | Param::Hash(_)));
+    // `ActiveModel::Type::Date`: a string parses; anything else is nil
     let date = |k: &str| -> Result<Option<Option<NaiveDate>>, Fallback> {
-        match h.get(k) {
-            None => Ok(None),
-            Some(Param::Null) => Ok(Some(None)),
-            Some(Param::Str(s)) => Ok(Some(cast_date(s)?)),
-            Some(_) => Err(Fallback("non-string blackout date")),
-        }
+        Ok(match given(k) {
+            None => None,
+            Some(Param::Str(s)) => Some(cast_date(s)?),
+            // the Integer stays uncast and the INSERT raises PG::DatatypeMismatch
+            Some(Param::Num(_)) => return Err(Fallback("blackout date as a number")),
+            Some(_) => Some(None),
+        })
     };
-    let event_title = match h.get("event_title") {
+    let event_title = match given("event_title") {
         None => None,
         Some(Param::Null) => Some(None),
-        Some(Param::Str(s) | Param::Num(s)) => Some(Some(s.clone())),
-        Some(_) => return Err(Fallback("non-string event_title")),
+        Some(Param::Str(s)) => Some(Some(s.clone())),
+        Some(Param::Bool(b)) => Some(Some(if *b { "t" } else { "f" }.to_string())),
+        Some(Param::Num(n)) if n.bytes().all(|b| b.is_ascii_digit() || b == b'-') => Some(Some(n.clone())),
+        Some(_) => return Err(Fallback("blackout date event_title as a float")),
     };
-    Ok(Ok(Input { start_date: date("start_date")?, end_date: date("end_date")?, event_title }))
+    Ok(Input { start_date: date("start_date")?, end_date: date("end_date")?, event_title })
+}
+
+/// `params.require(:blackout_date).permit(...)`.
+fn permitted(call: &Call) -> Result<Result<Input, Response>, Fallback> {
+    match call.params.require("blackout_date") {
+        Ok(h @ Param::Hash(_)) => Ok(Ok(cast_attrs(h)?)),
+        Ok(other) => Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'permit' for {}", crate::api::raised::receiver(other)),
+        )),
+        Err(e) => Ok(Err(call.error(e))),
+    }
 }
 
 /// ActiveModel's Date cast of a string.
@@ -184,31 +198,52 @@ fn cast_date(s: &str) -> Result<Option<NaiveDate>, Fallback> {
     Ok(crate::time_parse::date_cast(s)?)
 }
 
-/// `BlackoutDate`'s validations, in declaration order, as `full_messages`.
-fn validate(start: Option<NaiveDate>, end: Option<NaiveDate>, title: Option<&str>) -> Result<Vec<&'static str>, Fallback> {
-    let mut errors = Vec::new();
+/// `BlackoutDate`'s validations, in declaration order.
+pub(super) fn validate(
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    title: Option<&str>,
+) -> Result<Vec<RecordError<'static>>, Fallback> {
+    let mut errors: Vec<RecordError<'static>> = Vec::new();
     if start.is_none() {
-        errors.push("Start date can't be blank");
+        errors.push(("start_date", "can't be blank", "blank"));
     }
     if end.is_none() {
-        errors.push("End date can't be blank");
+        errors.push(("end_date", "can't be blank", "blank"));
     }
     let len = title.map_or(0, |t| t.chars().count());
-    if title.is_none_or(|t| t.trim().is_empty()) {
-        errors.push("Event title can't be blank");
+    if title.is_none_or(|t| t.chars().all(char::is_whitespace)) {
+        errors.push(("event_title", "can't be blank", "blank"));
     }
     if len < 1 {
-        errors.push("Event title is too short (minimum is 1 character)");
+        errors.push(("event_title", "is too short (minimum is 1 character)", "too_short"));
     } else if len > 255 {
-        errors.push("Event title is too long (maximum is 255 characters)");
+        errors.push(("event_title", "is too long (maximum is 255 characters)", "too_long"));
     }
     match (start, end) {
-        // `end_date&.< start_date` raises on a nil start_date: Rails answers 500.
-        (None, Some(_)) => return Err(Fallback("blackout date compared with a nil start_date")),
-        (Some(s), Some(e)) if e < s => errors.push("End date can't be before start date"),
+        // `end_date&.< start_date`
+        (None, Some(_)) => return Err(Fallback::raised("ArgumentError", "comparison of Date with nil failed".to_string())),
+        (Some(s), Some(e)) if e < s => {
+            errors.push(("end_date", "can't be before start date", "can't be before start date"));
+        }
         _ => {}
     }
     Ok(errors)
+}
+
+/// `errors.full_messages`.
+fn full_messages(errors: &[RecordError]) -> Vec<String> {
+    errors
+        .iter()
+        .map(|(attr, message, _)| {
+            let human = match *attr {
+                "start_date" => "Start date",
+                "end_date" => "End date",
+                _ => "Event title",
+            };
+            format!("{human} {message}")
+        })
+        .collect()
 }
 
 /// `as_json` after `update`: the attributes the update touched come first

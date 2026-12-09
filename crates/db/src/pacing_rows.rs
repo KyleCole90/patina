@@ -238,8 +238,9 @@ pub struct PaceWriteInput {
     pub user_id: Option<i64>,
     pub workflow_state: String,
     pub end_date: Option<NaiveDate>,
-    pub exclude_weekends: bool,
-    pub hard_end_dates: bool,
+    /// `None` is nil: the NOT NULL column refuses it, as on Rails' save.
+    pub exclude_weekends: Option<bool>,
+    pub hard_end_dates: Option<bool>,
     pub root_account_id: i64,
     pub selected_days_to_skip: Vec<String>,
     pub assignments_weighting: Option<String>,
@@ -674,6 +675,38 @@ pub async fn find_course_pace(pool: &PgPool, course_id: i64, id: i64) -> Result<
     .await
 }
 
+/// `section.course_paces.find(id)`
+pub async fn find_section_pace(pool: &PgPool, section_id: i64, id: i64) -> Result<Option<CoursePaceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                time_to_complete_calendar_days
+         FROM public.course_paces
+         WHERE course_section_id = $1 AND id = $2",
+    )
+    .bind(section_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `StudentEnrollment#course_paces` (through the student).
+pub async fn find_user_pace(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<CoursePaceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                time_to_complete_calendar_days
+         FROM public.course_paces
+         WHERE user_id = $1 AND id = $2",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn pace_duration_sums(pool: &PgPool, pace_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
     if pace_ids.is_empty() {
         return Ok(vec![]);
@@ -1003,12 +1036,13 @@ pub async fn bulk_update_blackout_dates(
         .execute(&mut *tx)
         .await?;
     }
+    // `@blackout_dates.reload` has no ORDER BY: rows come back in heap
+    // order, so an updated row moves after the untouched ones.
     let rows: Vec<BlackoutDateRow> = sqlx::query_as(
         "SELECT id, context_type, context_id, start_date, end_date, event_title,
                 created_at, updated_at, root_account_id
          FROM public.blackout_dates
-         WHERE context_type = 'Course' AND context_id = $1
-         ORDER BY id ASC",
+         WHERE context_type = 'Course' AND context_id = $1",
     )
     .bind(course_id)
     .fetch_all(&mut *tx)
@@ -1429,4 +1463,107 @@ pub async fn delete_pace_module_item(pool: &PgPool, id: i64) -> Result<(), sqlx:
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// `BulkStudentEnrollmentPacesApiController#fetch_filtered_enrolled_students`
+/// and the narrowing `student_bulk_pace_edit_view` adds, as one relation.
+#[derive(Clone, Debug, Default)]
+pub struct BulkStudentsQuery {
+    pub course_id: i64,
+    /// `where(course_section_id:)`: the ids the cast kept (an empty list
+    /// matches nothing).
+    pub sections: Option<Vec<i64>>,
+    /// `joins(:user).where("users.name ILIKE ?", "%term%")`
+    pub search: Option<String>,
+    /// `where.not(user_id: individual_paced_user_ids)`
+    pub not_users: Vec<i64>,
+    /// `where(user_id: filtered_student_ids)`
+    pub users: Option<Vec<i64>>,
+    /// one more `where(user_id:)`, per student
+    pub user: Option<i64>,
+    /// `joins(:user).order("users.name ASC|DESC")`
+    pub sort_desc: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct BulkStudentRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_section_id: i64,
+    pub created_at: NaiveDateTime,
+}
+
+impl BulkStudentsQuery {
+    fn build<'a>(&'a self, select: &str) -> QueryBuilder<'a, Postgres> {
+        let mut qb = QueryBuilder::new(format!("SELECT {select} FROM public.enrollments"));
+        if self.search.is_some() || self.sort_desc.is_some() {
+            qb.push(" INNER JOIN public.users ON users.id = enrollments.user_id");
+        }
+        qb.push(" WHERE enrollments.type = 'StudentEnrollment' AND (enrollments.workflow_state<>'deleted') AND enrollments.course_id = ");
+        qb.push_bind(self.course_id);
+        if let Some(ids) = &self.sections {
+            qb.push(" AND enrollments.course_section_id = ANY(").push_bind(ids.clone()).push(")");
+        }
+        if let Some(term) = &self.search {
+            qb.push(" AND (users.name ILIKE ").push_bind(format!("%{term}%")).push(")");
+        }
+        if !self.not_users.is_empty() {
+            qb.push(" AND enrollments.user_id <> ALL(").push_bind(self.not_users.clone()).push(")");
+        }
+        if let Some(ids) = &self.users {
+            qb.push(" AND enrollments.user_id = ANY(").push_bind(ids.clone()).push(")");
+        }
+        if let Some(id) = self.user {
+            qb.push(" AND enrollments.user_id = ").push_bind(id);
+        }
+        qb
+    }
+
+    fn order(&self, qb: &mut QueryBuilder<'_, Postgres>) {
+        if let Some(desc) = self.sort_desc {
+            qb.push(if desc { " ORDER BY users.name DESC" } else { " ORDER BY users.name ASC" });
+        }
+    }
+
+    /// The rows, in the relation's order; `limit`/`offset` when paginated.
+    pub async fn rows(&self, pool: &PgPool, page: Option<(i64, i64)>) -> Result<Vec<BulkStudentRow>, sqlx::Error> {
+        let mut qb = self.build(
+            "enrollments.id, enrollments.user_id, enrollments.course_section_id, enrollments.created_at",
+        );
+        self.order(&mut qb);
+        if let Some((limit, offset)) = page {
+            qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+        }
+        qb.build_query_as().fetch_all(pool).await
+    }
+
+    /// `relation.count`
+    pub async fn count(&self, pool: &PgPool) -> Result<i64, sqlx::Error> {
+        self.build("COUNT(*)").build_query_scalar().fetch_one(pool).await
+    }
+}
+
+/// `CoursePace.where(course_id:, workflow_state: "active").where.not(user_id: nil).pluck(:user_id)`
+pub async fn active_individual_pace_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT course_paces.user_id FROM public.course_paces
+         WHERE course_paces.course_id = $1 AND course_paces.workflow_state = 'active'
+           AND course_paces.user_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `CourseSection.where(course_id:, workflow_state: "active")`
+pub async fn active_sections_unordered(pool: &PgPool, course_id: i64) -> Result<Vec<SectionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, name, workflow_state, start_at, end_at,
+                restrict_enrollments_to_section_dates, created_at
+         FROM public.course_sections
+         WHERE course_sections.course_id = $1 AND course_sections.workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
 }

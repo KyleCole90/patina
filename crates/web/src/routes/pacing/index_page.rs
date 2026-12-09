@@ -16,7 +16,7 @@ use canvas_serializers::{Need, Rows, View};
 use serde_json::{Map, Value, json};
 
 use super::presenter::{
-    CourseDateRange, PaceModel, TagBundle, applied_pace_json, blackout_date_json, calendar_event_json,
+    CourseDateRange, PaceModel, PaceZones, TagBundle, applied_pace_json, blackout_date_json, calendar_event_json,
     course_pace_json, fmt_opt_time, pace_context_json,
 };
 use super::{GRANULAR_MANAGE_COURSE_CONTENT, resolve_load_and_run_progress};
@@ -288,6 +288,7 @@ pub async fn course_pacing_page(
         sections_map.insert(s.id.to_string(), Value::Object(obj));
     }
 
+    let zones = PaceZones::load(&req.ctx, &course).await?;
     let pace_json = course_pace_json(
         pool,
         &pace_model,
@@ -296,6 +297,7 @@ pub async fn course_pacing_page(
         &all_paces,
         skip_selected_days,
         mastery_paths,
+        &zones,
         now,
     )
     .await?;
@@ -345,8 +347,9 @@ pub async fn course_pacing_page(
     page::render(&req, &shell, page).await
 }
 
-/// `CoursePacesController#paces_publishing`.
-async fn load_paces_publishing(
+/// `CoursePacesController#paces_publishing`: it destroys the pending
+/// progress of an active pace whose context is gone.
+pub(super) async fn load_paces_publishing(
     pool: &canvas_db::PgPool,
     course: &db::CourseRow,
     all_paces: &[CoursePaceRow],

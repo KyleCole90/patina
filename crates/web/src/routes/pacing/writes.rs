@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use canvas_db::pacing_rows::{
     self as db, BlackoutDateInput, CoursePaceRow, CourseRow, PaceModuleItemWriteInput, PaceWriteInput,
 };
@@ -16,10 +17,11 @@ use serde_json::{Map, Value, json};
 
 use super::compress::{self, CompressItem, DateConfig};
 use super::presenter::{
-    PaceItemModel, PaceModel, TagBundle, blackout_date_json, course_pace_json, fmt_date_midnight_utc,
+    PaceItemModel, PaceModel, PaceZones, TagBundle, blackout_date_json, course_pace_json,
     pace_start_and_end_dates,
 };
-use super::{Outcome, authorize_course, course_flags, ensure_pacing_enabled, ensure_utc_course, find_course};
+use super::{Outcome, authorize_course, course_flags, ensure_pacing_enabled, find_course};
+use crate::api::error::{RecordError, record_invalid};
 use crate::api::{ApiError, Call, Fallback, Param};
 
 /// Parse a date string as Ruby `Date.parse` handles ISO dates (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS...`).
@@ -40,16 +42,13 @@ fn parse_i64_param(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
     }
 }
 
-fn parse_bool_param(p: Option<&Param>, default: bool) -> Result<bool, Fallback> {
+/// A boolean column in `permit`: `None` when absent or dropped (a list or
+/// hash isn't a permitted scalar), else `ActiveModel::Type::Boolean#cast`,
+/// whose nil (`""`, null) the NOT NULL column refuses on save.
+fn parse_bool_param(p: Option<&Param>) -> Option<Option<bool>> {
     match p {
-        None | Some(Param::Null) => Ok(default),
-        Some(Param::Bool(b)) => Ok(*b),
-        Some(other) => match other.text().map(str::to_ascii_lowercase).as_deref() {
-            Some("true" | "1" | "t" | "yes" | "y" | "on") => Ok(true),
-            Some("false" | "0" | "f" | "no" | "n" | "off") => Ok(false),
-            Some("") => Ok(default),
-            _ => Err(Fallback("non-boolean param")),
-        },
+        None | Some(Param::List(_) | Param::Hash(_)) => None,
+        Some(v) => Some(v.ar_bool()),
     }
 }
 
@@ -72,61 +71,124 @@ pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outco
         Some(Param::Hash(_)) => return Err(Fallback("hash blackout_dates param")),
     };
 
-    let mut parsed = Vec::with_capacity(incoming_raw.len());
+    let mut incoming = Vec::with_capacity(incoming_raw.len());
     for item in incoming_raw {
-        let Param::Hash(_) = item else {
+        if !matches!(item, Param::Hash(_)) {
             return Err(Fallback("non-object blackout_date item"));
-        };
-        let id = parse_i64_param(item.get("id"))?;
-        let start_str = item.get("start_date").and_then(Param::text).ok_or(Fallback("blackout_date validation"))?;
-        let end_str = item.get("end_date").and_then(Param::text).ok_or(Fallback("blackout_date validation"))?;
-        let title = item.get("event_title").and_then(Param::text).ok_or(Fallback("blackout_date validation"))?;
-        if title.is_empty() || title.chars().count() > 255 {
-            return Err(Fallback("blackout_date validation"));
         }
-        // a date that casts to nil fails `create!`/`update!`'s presence validation
-        let start_date = parse_date(start_str)?.ok_or(Fallback("blackout_date validation"))?;
-        let end_date = parse_date(end_str)?.ok_or(Fallback("blackout_date validation"))?;
-        if end_date < start_date {
-            return Err(Fallback("blackout_date validation"));
-        }
-        parsed.push(BlackoutDateInput {
-            id,
-            start_date,
-            end_date,
-            event_title: title.to_string(),
-        });
+        incoming.push(IncomingBlackout::read(item)?);
     }
 
     let pool = call.ctx.app.db.default_pool();
     let existing = db::course_blackout_dates(pool, course.id).await?;
-    let incoming_ids: HashSet<i64> = parsed.iter().filter_map(|d| d.id).collect();
-    let delete_ids: Vec<i64> = existing
-        .iter()
-        .map(|d| d.id)
-        .filter(|id| !incoming_ids.contains(id))
-        .collect();
-    let updates: Vec<BlackoutDateInput> = parsed.iter().filter(|d| d.id.is_some()).cloned().collect();
-    let creates: Vec<BlackoutDateInput> = parsed.into_iter().filter(|d| d.id.is_none()).collect();
+    // `pluck(:id) - incoming.pluck(:id).map(&:to_i)`
+    let kept: HashSet<i64> = incoming.iter().map(|d| d.id_to_i).collect();
+    let delete_ids: Vec<i64> = existing.iter().map(|d| d.id).filter(|id| !kept.contains(id)).collect();
+
+    // One transaction: the first `find` or `update!`/`create!` that raises
+    // rolls every write back, so the port checks them all before it writes.
+    let mut updates = Vec::new();
+    for d in incoming.iter().filter(|d| matches!(d.id, BlackoutId::Present(_))) {
+        let BlackoutId::Present(raw) = &d.id else { unreachable!() };
+        let row = match crate::api::find::find_id(raw)? {
+            Some(id) => existing.iter().find(|r| r.id == id),
+            None => None,
+        };
+        let Some(row) = row else { return Ok(call.error(ApiError::NotFound)) };
+        let start = d.start.clone().unwrap_or(Some(row.start_date));
+        let end = d.end.clone().unwrap_or(Some(row.end_date));
+        let title = d.title.clone().unwrap_or_else(|| Some(row.event_title.clone()));
+        let (start, end, title) = match blackout_valid(start, end, title)? {
+            Ok(v) => v,
+            Err(errors) => return Ok(record_invalid(&call, &errors)),
+        };
+        if (start, end, title.as_str()) != (row.start_date, row.end_date, row.event_title.as_str()) {
+            updates.push(BlackoutDateInput { id: Some(row.id), start_date: start, end_date: end, event_title: title });
+        }
+    }
+    let mut creates = Vec::new();
+    for d in incoming.iter().filter(|d| matches!(d.id, BlackoutId::Nil)) {
+        let (start, end, title) =
+            match blackout_valid(d.start.clone().flatten(), d.end.clone().flatten(), d.title.clone().flatten())? {
+                Ok(v) => v,
+                Err(errors) => return Ok(record_invalid(&call, &errors)),
+            };
+        creates.push(BlackoutDateInput { id: None, start_date: start, end_date: end, event_title: title });
+    }
 
     let now = call.ctx.clock.now_naive();
     let Some(final_rows) =
         db::bulk_update_blackout_dates(pool, course.id, course.root_account_id, &delete_ids, &updates, &creates, now)
             .await?
     else {
-        return Ok(call.error(ApiError::NotFound));
+        return Err(Fallback::AFTER_WRITE);
     };
 
     let json_rows: Vec<Value> = final_rows.iter().map(blackout_date_json).collect();
     Ok(call.json(Value::Array(json_rows)))
 }
 
+/// A permitted blackout date's `id`: `nil` creates, a present one updates,
+/// a blank one does neither.
+enum BlackoutId {
+    Nil,
+    Blank,
+    Present(String),
+}
+
+/// One `params.permit(blackout_dates: %i[id start_date end_date event_title])`
+/// entry, each attribute cast (`None`: not given).
+struct IncomingBlackout {
+    id: BlackoutId,
+    /// `d[:id].to_i`
+    id_to_i: i64,
+    start: Option<Option<NaiveDate>>,
+    end: Option<Option<NaiveDate>>,
+    title: Option<Option<String>>,
+}
+
+impl IncomingBlackout {
+    fn read(item: &Param) -> Result<Self, Fallback> {
+        // a list or hash isn't a permitted scalar: dropped
+        let given = |k: &str| item.get(k).filter(|v| !matches!(v, Param::List(_) | Param::Hash(_)));
+        let (id, id_to_i) = match given("id") {
+            None | Some(Param::Null) => (BlackoutId::Nil, 0),
+            Some(Param::Bool(false)) => (BlackoutId::Blank, 0),
+            Some(v) if v.blank() => (BlackoutId::Blank, 0),
+            Some(v @ (Param::Str(_) | Param::Num(_))) => {
+                let raw = v.text().unwrap_or_default().to_string();
+                let to_i = crate::api::raised::param_to_i(v).map_err(crate::api::raised::before_write)?;
+                (BlackoutId::Present(raw), i64::try_from(to_i).unwrap_or(0))
+            }
+            Some(_) => return Err(Fallback("blackout date id that isn't a string")),
+        };
+        let attrs = super::blackout_dates::cast_attrs(item)?;
+        Ok(Self { id, id_to_i, start: attrs.start_date, end: attrs.end_date, title: attrs.event_title })
+    }
+}
+
+/// `create!`/`update!` on a blackout date: `RecordInvalid`, which the API
+/// answers with a 422 (`Err`). Nothing stays written: the action's
+/// transaction rolls back.
+fn blackout_valid(
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    title: Option<String>,
+) -> Result<Result<(NaiveDate, NaiveDate, String), Vec<RecordError<'static>>>, Fallback> {
+    let errors = super::blackout_dates::validate(start, end, title.as_deref())?;
+    Ok(match (start, end, title) {
+        (Some(s), Some(e), Some(t)) if errors.is_empty() => Ok((s, e, t)),
+        _ => Err(errors),
+    })
+}
+
 pub(super) struct ParsedPaceParams {
     pub(super) course_section_id: Option<i64>,
     pub(super) user_id: Option<i64>,
     pub(super) end_date: Option<NaiveDate>,
-    pub(super) exclude_weekends: bool,
-    pub(super) hard_end_dates: bool,
+    /// `None`: not given; `Some(None)`: given as nil.
+    pub(super) exclude_weekends: Option<Option<bool>>,
+    pub(super) hard_end_dates: Option<Option<bool>>,
     pub(super) workflow_state: Option<String>,
     pub(super) time_to_complete_calendar_days: Option<i32>,
     pub(super) selected_days_to_skip: Option<Vec<String>>,
@@ -188,8 +250,8 @@ pub(super) fn parse_pace_params(call: &Call, key: &str, allow_item_id: bool) -> 
         }
     };
 
-    let exclude_weekends = parse_bool_param(cp.get("exclude_weekends"), true)?;
-    let hard_end_dates = parse_bool_param(cp.get("hard_end_dates"), false)?;
+    let exclude_weekends = parse_bool_param(cp.get("exclude_weekends"));
+    let hard_end_dates = parse_bool_param(cp.get("hard_end_dates"));
 
     let workflow_state = cp
         .get("workflow_state")
@@ -202,17 +264,19 @@ pub(super) fn parse_pace_params(call: &Call, key: &str, allow_item_id: bool) -> 
         None => None,
     };
 
+    // `selected_days_to_skip: []` permits only a list of scalars (deep_munge
+    // already dropped its nils); anything else is dropped. The string
+    // column casts `true`/`false` to "t"/"f".
     let selected_days_to_skip = match cp.get("selected_days_to_skip") {
-        None | Some(Param::Null) => None,
-        Some(Param::List(list)) => {
-            let mut days = Vec::with_capacity(list.len());
-            for v in list {
-                let s = v.text().ok_or(Fallback("non-string selected_days_to_skip"))?;
-                days.push(s.to_string());
-            }
-            Some(days)
-        }
-        _ => return Err(Fallback("non-list selected_days_to_skip")),
+        Some(Param::List(list)) if list.iter().all(|v| !matches!(v, Param::List(_) | Param::Hash(_))) => Some(
+            list.iter()
+                .filter_map(|v| match v {
+                    Param::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+                    v => v.text().map(str::to_string),
+                })
+                .collect(),
+        ),
+        _ => None,
     };
 
     let assignments_weighting = match cp.get("assignments_weighting") {
@@ -264,10 +328,7 @@ pub(super) fn parse_pace_params(call: &Call, key: &str, allow_item_id: bool) -> 
 
 /// `POST /api/v1/courses/:course_id/course_pacing/compress_dates` (`course_paces#compress_dates`).
 pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
-    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
-        return Err(Fallback("compress_dates with non-course context param"));
-    }
-    let course = match find_course(&call, &raw_course).await? {
+    let (course, _) = match super::load_context(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -279,7 +340,7 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     }
     let pool = call.ctx.app.db.default_pool();
     let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain).await?;
+    let zones = PaceZones::load(&call.ctx, &course).await?;
 
     let parsed = match parse_pace_params(&call, "course_pace", false)? {
         Ok(p) => p,
@@ -329,9 +390,9 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
         user_id: parsed.user_id,
         workflow_state: parsed.workflow_state.unwrap_or_else(|| "unpublished".into()),
         end_date: parsed.end_date,
-        exclude_weekends: parsed.exclude_weekends,
+        exclude_weekends: parsed.exclude_weekends.unwrap_or(Some(true)).unwrap_or(false),
         selected_days_to_skip: selected_days.clone(),
-        hard_end_dates: parsed.hard_end_dates,
+        hard_end_dates: parsed.hard_end_dates.flatten().unwrap_or(false),
         created_at: None,
         updated_at: None,
         published_at: None,
@@ -351,10 +412,18 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     };
 
     let (pace_start_dt, _, _, _) =
-        pace_start_and_end_dates(pool, &pace_model, &course, &term, &all_paces, now).await?;
-    let start_date = parsed.start_date_override.unwrap_or_else(|| pace_start_dt.date());
+        pace_start_and_end_dates(pool, &pace_model, &course, &term, &all_paces, &zones, now).await?;
+    // `Time.use_zone(@course.time_zone)` from here on
+    let local_date = |t: chrono::NaiveDateTime| zones.course.utc_to_local(t).date();
+    let start_date = parsed.start_date_override.unwrap_or_else(|| local_date(pace_start_dt));
     if let Some(end_d) = parsed.end_date {
-        if end_d < start_date {
+        // `@course_pace.end_date` is the course's midnight; a parsed `Date`
+        // compares as midnight UTC, `start_date` as its instant
+        let start_instant = match parsed.start_date_override {
+            Some(d) => d.and_time(chrono::NaiveTime::MIN),
+            None => pace_start_dt,
+        };
+        if zones.course_midnight(end_d) < start_instant {
             return Ok(call.error(ApiError::Json(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({ "success": false, "errors": "End date cannot be before start date" }),
@@ -381,14 +450,14 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
     context_codes.push(format!("course_{}", course.id));
     for ce in db::calendar_event_blackout_dates(pool, &context_codes).await? {
         if let (Some(s), Some(e)) = (ce.start_at, ce.end_at) {
-            blackout_ranges.push((s.date(), e.date()));
+            blackout_ranges.push((local_date(s), local_date(e)));
         }
     }
 
     let cfg = DateConfig::build(
         flags.skip_selected_days,
         &selected_days,
-        parsed.exclude_weekends,
+        pace_model.exclude_weekends,
         &blackout_ranges,
     )?;
 
@@ -411,25 +480,23 @@ pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
 
     let effective_end = parsed
         .end_date
-        .or_else(|| course.conclude_at.map(|d| d.date()))
-        .or_else(|| term.end_at.map(|d| d.date()));
+        .or_else(|| course.conclude_at.map(local_date))
+        .or_else(|| term.end_at.map(local_date));
 
     let compressed = compress::compress(&cfg, compress_items, false, start_date, effective_end)?;
     let due_dates = compress::get_due_dates(&cfg, &compressed, false, start_date)?;
 
     let mut out = Map::new();
     for (k, d) in due_dates {
-        out.insert(k.to_string(), Value::String(fmt_date_midnight_utc(d)));
+        // `due_date.in_time_zone(course.time_zone).midnight`
+        out.insert(k.to_string(), json!(crate::time_parse::oj_time(&zones.course, zones.course_midnight(d))));
     }
     Ok(call.json(Value::Object(out)))
 }
 
 /// `POST /api/v1/courses/:course_id/course_pacing` (`course_paces#create`).
 pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
-    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
-        return Err(Fallback("create course_pace with non-course context param"));
-    }
-    let course = match find_course(&call, &raw_course).await? {
+    let (course, pctx) = match super::load_context(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -439,9 +506,13 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     if let Some(res) = authorize_course(&call, &course, &["manage_course_content_add"]).await? {
         return Ok(res);
     }
+    pctx.course_paces()?;
+    if matches!(pctx, super::PaceContext::Section(_)) {
+        // `section.course_paces.new` takes no course_id from the section
+        return Err(Fallback("create course_pace in a section context"));
+    }
     let pool = call.ctx.app.db.default_pool();
-    let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain).await?;
+    let zones = PaceZones::load(&call.ctx, &course).await?;
 
     let flags = course_flags(&call, &course).await?;
     let parsed = match parse_pace_params(&call, "course_pace", false)? {
@@ -487,8 +558,8 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
         user_id: parsed.user_id,
         workflow_state: parsed.workflow_state.unwrap_or_else(|| "unpublished".into()),
         end_date: parsed.end_date,
-        exclude_weekends: parsed.exclude_weekends,
-        hard_end_dates: parsed.hard_end_dates,
+        exclude_weekends: parsed.exclude_weekends.unwrap_or(Some(true)),
+        hard_end_dates: parsed.hard_end_dates.unwrap_or(Some(false)),
         root_account_id: course.root_account_id,
         selected_days_to_skip: parsed
             .selected_days_to_skip
@@ -527,6 +598,7 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
         &all_paces,
         flags.skip_selected_days,
         flags.mastery_paths,
+        &zones,
         now,
     )
     .await
@@ -537,28 +609,21 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
 
 /// `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`).
 pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) -> Outcome {
-    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
-        return Err(Fallback("update course_pace with non-course context param"));
-    }
-    let course = match find_course(&call, &raw_course).await? {
+    let (course, pctx) = match super::load_context(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
     if let Some(res) = ensure_pacing_enabled(&call, &course) {
         return Ok(res);
     }
-    let Some(pace_id) = super::local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
     let pool = call.ctx.app.db.default_pool();
-    let Some(existing) = db::find_course_pace(pool, course.id, pace_id).await? else {
+    let Some(existing) = pctx.find_pace(&call, &course, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
         return Ok(res);
     }
-    let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain).await?;
+    let zones = PaceZones::load(&call.ctx, &course).await?;
 
     let flags = course_flags(&call, &course).await?;
     let parsed = match parse_pace_params(&call, "course_pace", true)? {
@@ -630,16 +695,8 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
         user_id: next_user,
         workflow_state: next_state,
         end_date: if has_field("end_date") { parsed.end_date } else { existing.end_date },
-        exclude_weekends: if has_field("exclude_weekends") {
-            parsed.exclude_weekends
-        } else {
-            existing.exclude_weekends
-        },
-        hard_end_dates: if has_field("hard_end_dates") {
-            parsed.hard_end_dates
-        } else {
-            existing.hard_end_dates
-        },
+        exclude_weekends: parsed.exclude_weekends.unwrap_or(Some(existing.exclude_weekends)),
+        hard_end_dates: parsed.hard_end_dates.unwrap_or(Some(existing.hard_end_dates)),
         root_account_id: existing.root_account_id,
         selected_days_to_skip: parsed
             .selected_days_to_skip
@@ -660,13 +717,13 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     if write_input.workflow_state != existing.workflow_state {
         mc_changed.push("workflow_state");
     }
-    if write_input.exclude_weekends != existing.exclude_weekends {
+    if write_input.exclude_weekends != Some(existing.exclude_weekends) {
         mc_changed.push("exclude_weekends");
     }
     if write_input.selected_days_to_skip != existing.selected_days_to_skip {
         mc_changed.push("selected_days_to_skip");
     }
-    if write_input.hard_end_dates != existing.hard_end_dates {
+    if write_input.hard_end_dates != Some(existing.hard_end_dates) {
         mc_changed.push("hard_end_dates");
     }
     if let Some(msg) = crate::master_courses::check_child_write_restrictions(
@@ -737,6 +794,7 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
         &all_paces,
         flags.skip_selected_days,
         flags.mastery_paths,
+        &zones,
         now,
     )
     .await
@@ -745,30 +803,213 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     Ok(call.json(json!({ "course_pace": pace_json, "progress": progress_val })))
 }
 
-/// `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`).
-pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String) -> Outcome {
-    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
-        return Err(Fallback("destroy course_pace with non-course context param"));
-    }
-    let course = match find_course(&call, &raw_course).await? {
+/// `POST /api/v1/courses/:course_id/course_pacing/:id/publish` (`course_paces#publish`).
+pub async fn publish_course_pace(call: Call, raw_course: String, raw_id: String) -> Outcome {
+    let (course, pctx) = match super::load_context(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
     if let Some(res) = ensure_pacing_enabled(&call, &course) {
         return Ok(res);
     }
-    let Some(pace_id) = super::local_id(&raw_id)? else {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(pace) = pctx.find_pace(&call, &course, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
+        return Ok(res);
+    }
+    let now = call.ctx.clock.now_naive();
+    let progress = enqueue_course_pace_publish(pool, pace.id, None, now, now).await?;
+    // `log_course_paces_publishing` only counts `paces_publishing`, whose
+    // side effect (destroying orphaned progresses) still happens
+    let all_paces = db::course_paces_not_deleted(pool, course.id).await.map_err(Fallback::after_write)?;
+    super::index_page::load_paces_publishing(pool, &course, &all_paces).await.map_err(Fallback::after_write)?;
+    Ok(call.json(progress.json(None, &call.origin)))
+}
+
+/// `POST /api/v1/courses/:course_id/course_pacing/bulk_create_enrollment_paces`
+/// (`course_paces#bulk_create_enrollment_paces`): queues
+/// `Course#bulk_assign_enrollment_paces` behind a `bulk_assign_paces`
+/// progress. The action renders nothing: a 204 for a non-browser request.
+pub async fn bulk_create_enrollment_paces(call: Call, raw_course: String) -> Outcome {
+    let (course, _) = match super::load_context(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
+        return Ok(res);
+    }
+    let cp = match call.params.require("course_pace") {
+        Ok(cp @ Param::Hash(_)) => cp,
+        // `require` hands a scalar back, and `permit` on it raises
+        Ok(other) => {
+            return Err(Fallback::raised("NoMethodError", format!("undefined method 'permit' for {}", crate::api::raised::receiver(other))));
+        }
+        Err(e) => return Ok(call.error(e)),
+    };
+    let enrollment_ids = match call.params.value("enrollment_ids") {
+        Some(Param::Hash(_)) => return Err(Fallback("bulk enrollment_ids as a hash")),
+        Some(v) => param_ruby(v),
+        None => canvas_jobs::ruby::RubyValue::Nil,
+    };
+    let create_params = bulk_create_params(cp);
     let pool = call.ctx.app.db.default_pool();
-    let Some(existing) = db::find_course_pace(pool, course.id, pace_id).await? else {
+    let now = call.ctx.clock.now_naive();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let mut tx = pool.begin().await?;
+    let progress = canvas_jobs::progress::create(&mut tx, "bulk_assign_paces", "Course", course.id, None, now).await?;
+    let mut opts = canvas_jobs::ruby::progress_job_options(canvas_jobs::ruby::shard_id_from_default(shard));
+    opts.priority = canvas_jobs::queue::priority::HIGH;
+    canvas_jobs::ruby::progress_process_job(
+        &mut tx,
+        &progress,
+        canvas_jobs::ruby::Target::ActiveRecord { class: "Course".into(), id: course.id },
+        "bulk_assign_enrollment_paces",
+        vec![enrollment_ids, create_params],
+        vec![],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    tx.commit().await.map_err(Fallback::after_write)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A raw param as the job's YAML holds it: JSON numbers stay numbers.
+fn param_ruby(p: &Param) -> canvas_jobs::ruby::RubyValue {
+    use canvas_jobs::ruby::RubyValue as R;
+    match p {
+        Param::Null => R::Nil,
+        Param::Bool(b) => R::Bool(*b),
+        Param::Str(s) => R::Str(s.clone()),
+        Param::Num(n) => match n.parse::<i64>() {
+            Ok(i) => R::Int(i),
+            Err(_) => n.parse::<f64>().map_or_else(|_| R::Str(n.clone()), R::Float),
+        },
+        Param::List(l) => R::Array(l.iter().map(param_ruby).collect()),
+        Param::Hash(h) => R::HashWithIndifferentAccess(
+            h.iter().map(|(k, v)| (R::Str(k.to_string()), param_ruby(v))).collect(),
+        ),
+    }
+}
+
+fn h_entries(p: &Param) -> impl Iterator<Item = (&String, &Param)> {
+    let entries = match p {
+        Param::Hash(h) => Some(h.iter()),
+        _ => None,
+    };
+    entries.into_iter().flatten()
+}
+
+fn is_scalar(p: &Param) -> bool {
+    !matches!(p, Param::List(_) | Param::Hash(_))
+}
+
+/// `params.require(:course_pace).permit(...)`'s `to_h` (`bulk_create_params`):
+/// the scalar filters in order, then the hash filters, each kept only in the
+/// shape its filter permits.
+fn bulk_create_params(cp: &Param) -> canvas_jobs::ruby::RubyValue {
+    use canvas_jobs::ruby::RubyValue as R;
+    const SCALARS: [&str; 8] = [
+        "course_id",
+        "course_section_id",
+        "user_id",
+        "end_date",
+        "exclude_weekends",
+        "hard_end_dates",
+        "workflow_state",
+        "time_to_complete_calendar_days",
+    ];
+    const ITEM_KEYS: [&str; 3] = ["duration", "module_item_id", "root_account_id"];
+    let permit_item = |item: &Param| {
+        R::HashWithIndifferentAccess(
+            ITEM_KEYS
+                .iter()
+                .filter_map(|k| item.get(k).filter(|v| is_scalar(v)).map(|v| (R::Str((*k).into()), param_ruby(v))))
+                .collect(),
+        )
+    };
+    let mut out = Vec::new();
+    for k in SCALARS {
+        if let Some(v) = cp.get(k).filter(|v| is_scalar(v)) {
+            out.push((R::Str(k.into()), param_ruby(v)));
+        }
+    }
+    // `hash_filter` skips a nil or false value
+    let truthy = |k: &str| cp.get(k).filter(|v| !matches!(v, Param::Null | Param::Bool(false)));
+    match truthy("course_pace_module_items_attributes") {
+        Some(Param::List(l)) => {
+            let items = l.iter().filter(|i| matches!(i, Param::Hash(_))).map(permit_item).collect();
+            out.push((R::Str("course_pace_module_items_attributes".into()), R::Array(items)));
+        }
+        // `fields_for` style (every key an integer) is a hash of items
+        Some(h @ Param::Hash(_)) if h_entries(h).next().is_some() && h_entries(h).all(|(k, _)| is_nested_key(k)) => {
+            let items = h_entries(h)
+                .filter(|(_, v)| matches!(v, Param::Hash(_)))
+                .map(|(k, v)| (R::Str(k.clone()), permit_item(v)))
+                .collect();
+            out.push((R::Str("course_pace_module_items_attributes".into()), R::HashWithIndifferentAccess(items)));
+        }
+        Some(h @ Param::Hash(_)) => {
+            out.push((R::Str("course_pace_module_items_attributes".into()), permit_item(h)));
+        }
+        _ => {}
+    }
+    if let Some(Param::List(l)) = truthy("selected_days_to_skip") {
+        if l.iter().all(is_scalar) {
+            out.push((R::Str("selected_days_to_skip".into()), param_ruby(&Param::List(l.clone()))));
+        }
+    }
+    if let Some(v) = truthy("assignments_weighting") {
+        if let Some(f) = arbitrary_filter(v) {
+            out.push((R::Str("assignments_weighting".into()), f));
+        }
+    }
+    R::HashWithIndifferentAccess(out)
+}
+
+/// `Parameters#nested_attribute?`: `/\A-?\d+\z/`.
+fn is_nested_key(k: &str) -> bool {
+    let d = k.strip_prefix('-').unwrap_or(k);
+    !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `ArbitraryStrongishParams#recursive_arbitrary_filter`: nested hashes and
+/// lists keep their permitted scalars (`to_h` makes each hash indifferent).
+fn arbitrary_filter(v: &Param) -> Option<canvas_jobs::ruby::RubyValue> {
+    use canvas_jobs::ruby::RubyValue as R;
+    match v {
+        Param::Hash(_) => Some(R::HashWithIndifferentAccess(
+            h_entries(v).filter_map(|(k, v)| arbitrary_filter(v).map(|f| (R::Str(k.clone()), f))).collect(),
+        )),
+        Param::List(l) => Some(R::Array(l.iter().filter_map(arbitrary_filter).collect())),
+        scalar => Some(param_ruby(scalar)),
+    }
+}
+
+/// `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`).
+pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String) -> Outcome {
+    let (course, pctx) = match super::load_context(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let Some(existing) = pctx.find_pace(&call, &course, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     if let Some(res) = authorize_course(&call, &course, &["manage_course_content_delete"]).await? {
         return Ok(res);
     }
-    let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain).await?;
+    let zones = PaceZones::load(&call.ctx, &course).await?;
 
     let is_primary = existing.workflow_state != "deleted"
         && existing.course_section_id.is_none()
@@ -840,6 +1081,7 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
         &remaining_paces,
         flags.skip_selected_days,
         flags.mastery_paths,
+        &zones,
         now,
     )
     .await
@@ -855,13 +1097,7 @@ pub(crate) async fn enqueue_course_pace_publish(
     run_at: chrono::NaiveDateTime,
     now: chrono::NaiveDateTime,
 ) -> Result<canvas_jobs::progress::Progress, Fallback> {
-    use canvas_jobs::queue::OnConflict;
-    use canvas_jobs::ruby::{
-        RubyValue, Target, progress_job_options, progress_process_job, shard_id_from_default,
-    };
-
     let shard = canvas_db::default_shard_id(pool).await?;
-    let global_id = shard * 10_000_000_000_000 + pace_id;
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
     let progress = canvas_jobs::progress::create(
         &mut tx,
@@ -872,6 +1108,28 @@ pub(crate) async fn enqueue_course_pace_publish(
         now,
     )
     .await?;
+    run_publish_progress(&mut tx, shard, &progress, pace_id, enrollment_ids, run_at, now).await?;
+    tx.commit().await?;
+    Ok(progress)
+}
+
+/// `CoursePace#run_publish_progress`: `progress.process_job(pace, :publish)`
+/// as the pace's publish singleton.
+pub(crate) async fn run_publish_progress(
+    conn: &mut canvas_db::PgConnection,
+    shard: i64,
+    progress: &canvas_jobs::progress::Progress,
+    pace_id: i64,
+    enrollment_ids: Option<Vec<i64>>,
+    run_at: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::queue::OnConflict;
+    use canvas_jobs::ruby::{
+        RubyValue, Target, progress_job_options, progress_process_job, shard_id_from_default,
+    };
+
+    let global_id = shard * 10_000_000_000_000 + pace_id;
     let mut opts = progress_job_options(shard_id_from_default(shard));
     opts.run_at = Some(run_at);
     opts.singleton = Some(format!("course_pace_publish:{global_id}"));
@@ -881,8 +1139,8 @@ pub(crate) async fn enqueue_course_pace_publish(
         None => RubyValue::Nil,
     };
     progress_process_job(
-        &mut tx,
-        &progress,
+        conn,
+        progress,
         Target::ActiveRecord {
             class: "CoursePace".into(),
             id: pace_id,
@@ -896,8 +1154,7 @@ pub(crate) async fn enqueue_course_pace_publish(
     )
     .await
     .map_err(Fallback::after_write)?;
-    tx.commit().await?;
-    Ok(progress)
+    Ok(())
 }
 
 /// `CoursePace#republish_paces_for_affected_enrollments` (`app/models/course_pace.rb:244`).

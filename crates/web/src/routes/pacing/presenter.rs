@@ -8,11 +8,12 @@ use canvas_db::pacing_rows::{
     self as db, BlackoutDateRow, CalendarEventRow, ContentTagRow, ContextModuleRow, CoursePaceRow,
     CourseRow, EnrollmentRow, ProgressRow, SectionRow, TermRow,
 };
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
 use crate::api::Fallback;
+use crate::routes::calendar::tz::CalTz;
 
 /// UTC whole-second ISO8601 format matching ActiveSupport `time_precision = 0`.
 pub fn fmt_time(t: NaiveDateTime) -> String {
@@ -353,14 +354,46 @@ impl TagBundle {
     }
 }
 
-/// Compute `CoursePace#start_date(with_context: true)` and `effective_end_date(with_context: true)`
-/// in UTC (caller already ensured course time zone is UTC).
+/// The zones a pace's dates pass through: `Time.zone` (the request's), in
+/// which `to_date` reads a stored time, and `course.time_zone`, in which
+/// `start_date` and `effective_end_date` put their dates.
+#[derive(Clone)]
+pub struct PaceZones {
+    pub request: CalTz,
+    pub course: CalTz,
+}
+
+impl PaceZones {
+    pub async fn load(ctx: &crate::ctx::Ctx, course: &CourseRow) -> Result<Self, Fallback> {
+        let pool = ctx.app.db.default_pool();
+        Ok(Self {
+            request: crate::time_parse::request_zone(ctx).await?,
+            course: crate::time_parse::course_zone(pool, course.time_zone.as_deref(), course.root_account_id).await?,
+        })
+    }
+
+    /// `time.to_date` under `Time.zone`.
+    pub fn request_date(&self, t: NaiveDateTime) -> NaiveDate {
+        self.request.utc_to_local(t).date()
+    }
+
+    /// `date.in_time_zone(course.time_zone)`: the course's midnight, in UTC.
+    pub fn course_midnight(&self, d: NaiveDate) -> NaiveDateTime {
+        self.course.beginning_of_day_utc(d)
+    }
+}
+
+/// `CoursePace#start_date(with_context: true)` and
+/// `effective_end_date(with_context: true)`: the start as a UTC instant, the
+/// end as the date whose course midnight it is.
+#[allow(clippy::too_many_arguments)]
 pub async fn pace_start_and_end_dates(
     pool: &canvas_db::PgPool,
     pace: &PaceModel,
     course: &CourseRow,
     term: &TermRow,
     all_paces: &[CoursePaceRow],
+    zones: &PaceZones,
     now: NaiveDateTime,
 ) -> Result<(NaiveDateTime, &'static str, Option<NaiveDate>, &'static str), Fallback> {
     let range = CourseDateRange::compute(course, term);
@@ -411,7 +444,8 @@ pub async fn pace_start_and_end_dates(
     let raw_start = enrollment_start_date
         .or_else(|| pace_section.as_ref().and_then(|s| s.start_at))
         .or(range.start_date);
-    let today_midnight = now.date().and_time(NaiveTime::MIN);
+    // `course.time_zone.today`, put in the course's zone
+    let today_midnight = zones.course_midnight(zones.course.today(now));
     let (start_dt, start_ctx) = if let Some(dt) = raw_start {
         let ctx = if student_enrollment.is_some() {
             "user"
@@ -428,7 +462,8 @@ pub async fn pace_start_and_end_dates(
     // effective_end_date(with_context: true)
     let mut range_end = range.end_date;
     if let Some(re) = range_end {
-        if re.hour() == 0 && re.minute() == 0 {
+        let local = zones.request.utc_to_local(re);
+        if local.hour() == 0 && local.minute() == 0 {
             // CanvasTime.fancy_midnight(range_end - 1.minute) -> previous day 23:59:59
             let prev = re - chrono::Duration::minutes(1);
             range_end = Some(prev);
@@ -455,12 +490,13 @@ pub async fn pace_start_and_end_dates(
         None
     };
 
+    let to_date = |d: NaiveDateTime| zones.request_date(d);
     let end_date_opt: Option<NaiveDate> = if pace.hard_end_dates {
-        pace.end_date.or_else(|| range_end.map(|d| d.date()))
+        pace.end_date.or_else(|| range_end.map(to_date))
     } else if is_student_plan {
-        individual_end.or(range_end).map(|d| d.date())
+        individual_end.or(range_end).map(to_date)
     } else {
-        pace_section.as_ref().and_then(|s| s.end_at).or(range_end).map(|d| d.date())
+        pace_section.as_ref().and_then(|s| s.end_at).or(range_end).map(to_date)
     };
 
     let end_ctx = if is_student_plan && end_date_opt.is_some() {
@@ -524,6 +560,7 @@ pub async fn course_pace_json(
     all_paces: &[CoursePaceRow],
     skip_selected_days: bool,
     mastery_paths_enabled: bool,
+    zones: &PaceZones,
     now: NaiveDateTime,
 ) -> Result<Value, Fallback> {
     if mastery_paths_enabled && pace.user_id.is_some() {
@@ -612,7 +649,7 @@ pub async fn course_pace_json(
     }
 
     let (start_dt, start_ctx, end_date, end_ctx) =
-        pace_start_and_end_dates(pool, pace, course, term, all_paces, now).await?;
+        pace_start_and_end_dates(pool, pace, course, term, all_paces, zones, now).await?;
     let context_id = pace.user_id.or(pace.course_section_id).unwrap_or(pace.course_id);
     let context_type = if pace.user_id.is_some() {
         "Enrollment"
@@ -643,10 +680,7 @@ pub async fn course_pace_json(
     obj.insert("context_type".into(), json!(context_type));
     obj.insert("start_date".into(), Value::String(fmt_time(start_dt)));
     obj.insert("start_date_context".into(), json!(start_ctx));
-    obj.insert(
-        "end_date".into(),
-        end_date.map_or(Value::Null, |d| Value::String(fmt_date_midnight_utc(d))),
-    );
+    obj.insert("end_date".into(), json!(end_date.map(|d| fmt_time(zones.course_midnight(d)))));
     obj.insert("end_date_context".into(), json!(end_ctx));
     Ok(Value::Object(obj))
 }

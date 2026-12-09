@@ -7,10 +7,14 @@
 //! - `POST /api/v1/courses/:course_id/course_pacing` (`course_paces#create`)
 //! - `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`)
 //! - `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`)
+//! - `POST /api/v1/courses/:course_id/course_pacing/:id/publish` (`course_paces#publish`)
+//! - `POST /api/v1/courses/:course_id/course_pacing/bulk_create_enrollment_paces`
+//! - `GET /api/v1/courses/:course_id/bulk_student_enrollments/student_bulk_pace_edit_view`
 //! - section and student enrollment paces (`course_pacing/section_paces_api`,
 //!   `course_pacing/student_enrollment_paces_api`; see `context_paces`)
 
 mod blackout_dates;
+mod bulk_students;
 mod compress;
 mod context_paces;
 mod index_page;
@@ -38,11 +42,12 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use self::presenter::{
-    PaceModel, TagBundle, applied_pace_json, course_pace_json, pace_context_json, progress_json,
+    PaceModel, PaceZones, TagBundle, applied_pace_json, course_pace_json, pace_context_json, progress_json,
 };
 use super::courses::{accept_language, english};
 use super::ported;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::api::params::Param;
 use crate::page;
 use crate::policy_flags::PolicyFlags;
 use crate::AppState;
@@ -65,6 +70,15 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/course_pacing/{id}",
             ported(get(course_pacing_show).put(course_pacing_update).delete(course_pacing_destroy)),
+        )
+        .route("/api/v1/courses/{course_id}/course_pacing/{id}/publish", ported(post(course_pacing_publish)))
+        .route(
+            "/api/v1/courses/{course_id}/bulk_student_enrollments/student_bulk_pace_edit_view",
+            ported(get(student_bulk_pace_edit_view)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/course_pacing/bulk_create_enrollment_paces",
+            ported(post(course_pacing_bulk_create)),
         )
         .route(
             "/api/v1/courses/{course_id}/blackout_dates",
@@ -242,6 +256,37 @@ async fn course_pacing_update(
     .await
 }
 
+async fn course_pacing_publish(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        english(&call, lang.as_deref()).await?;
+        writes::publish_course_pace(call, course, id).await
+    })
+    .await
+}
+
+async fn student_bulk_pace_edit_view(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        english(&call, lang.as_deref()).await?;
+        bulk_students::student_bulk_pace_edit_view(call, course).await
+    })
+    .await
+}
+
+async fn course_pacing_bulk_create(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        english(&call, lang.as_deref()).await?;
+        writes::bulk_create_enrollment_paces(call, course).await
+    })
+    .await
+}
+
 async fn course_pacing_destroy(
     State(app): State<AppState>,
     Path((course, id)): Path<(String, String)>,
@@ -286,6 +331,93 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseR
     Ok(Ok(course))
 }
 
+/// What `load_context` loaded: the route's course, or the section or
+/// enrollment an `enrollment_id` or `course_section_id` param names, whose
+/// course `load_course` takes in place of the route's.
+pub(crate) enum PaceContext {
+    Course,
+    Section(i64),
+    /// the enrollment's class and user: a `StudentEnrollment` has
+    /// `course_paces` through its student, other classes have none
+    Enrollment { kind: String, user_id: i64 },
+}
+
+fn student_kind(kind: &str) -> bool {
+    matches!(kind, "StudentEnrollment" | "StudentViewEnrollment")
+}
+
+impl PaceContext {
+    /// `load_course_pace`: `@context.course_paces.find(params[:id])`.
+    pub(crate) async fn find_pace(&self, call: &Call, course: &CourseRow, raw_id: &str) -> Result<Option<CoursePaceRow>, Fallback> {
+        if let Self::Enrollment { kind, .. } = self {
+            if !student_kind(kind) {
+                return Err(self.no_course_paces(kind));
+            }
+        }
+        let Some(id) = local_id(raw_id)? else { return Ok(None) };
+        let pool = call.ctx.app.db.default_pool();
+        Ok(match self {
+            Self::Section(sid) => db::find_section_pace(pool, *sid, id).await?,
+            Self::Enrollment { user_id, .. } => db::find_user_pace(pool, *user_id, id).await?,
+            Self::Course => db::find_course_pace(pool, course.id, id).await?,
+        })
+    }
+
+    fn no_course_paces(&self, kind: &str) -> Fallback {
+        Fallback::raised("NoMethodError", format!("undefined method 'course_paces' for an instance of {kind}"))
+    }
+
+    /// `@context.course_paces.new`: an enrollment raises, or for a student
+    /// builds through the user without a course.
+    pub(crate) fn course_paces(&self) -> Result<(), Fallback> {
+        match self {
+            Self::Enrollment { kind, .. } if student_kind(kind) => {
+                Err(Fallback("create course_pace through a student enrollment"))
+            }
+            Self::Enrollment { kind, .. } => Err(self.no_course_paces(kind)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `load_context` and `load_course`.
+pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result<(CourseRow, PaceContext), Response>, Fallback> {
+    let given = |k: &str| call.params.value(k).filter(|v| !matches!(v, Param::Null | Param::Bool(false)));
+    let find = |v: &Param| -> Result<Option<i64>, Fallback> {
+        match v {
+            Param::Str(s) | Param::Num(s) => crate::api::find::find_id(s),
+            _ => Err(Fallback("pace context id that isn't a scalar")),
+        }
+    };
+    let pool = call.ctx.app.db.default_pool();
+    if given("enrollment_id").is_some() || given("course_section_id").is_some() {
+        // `load_context` skips `require_context`
+        call.ctx.skip_context_enrollment();
+    }
+    let (course_id, ctx) = if let Some(v) = given("enrollment_id") {
+        let e = match find(v)? {
+            Some(id) => db::find_enrollment(pool, id).await?,
+            None => None,
+        };
+        let Some(e) = e else { return Ok(Err(call.error(ApiError::NotFound))) };
+        crate::after_write::note_context(&e.kind, e.id);
+        (e.course_id, PaceContext::Enrollment { kind: e.kind, user_id: e.user_id })
+    } else if let Some(v) = given("course_section_id") {
+        let sec = match find(v)? {
+            Some(id) => db::find_section(pool, id).await?,
+            None => None,
+        };
+        let Some(sec) = sec else { return Ok(Err(call.error(ApiError::NotFound))) };
+        crate::after_write::note_context("CourseSection", sec.id);
+        (sec.course_id, PaceContext::Section(sec.id))
+    } else {
+        return Ok(find_course(call, raw_course).await?.map(|c| (c, PaceContext::Course)));
+    };
+    let course = db::find_course(pool, course_id).await?.ok_or_else(|| Fallback::nil_method("enable_course_paces"))?;
+    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
+    Ok(Ok((course, ctx)))
+}
+
 /// `require_feature_flag` / `ensure_pacing_enabled`: `not_found unless @course.enable_course_paces`.
 pub(crate) fn ensure_pacing_enabled(call: &Call, course: &CourseRow) -> Option<Response> {
     let settings = Settings::parse(course.settings.as_deref());
@@ -297,22 +429,6 @@ pub(crate) fn ensure_pacing_enabled(call: &Call, course: &CourseRow) -> Option<R
             json!({ "errors": [{ "message": "An error occurred.", "error_code": "not_found" }] }),
         )))
     }
-}
-
-/// Checks that the course's effective time zone is UTC (and account chain has no locale override).
-pub(crate) async fn ensure_utc_course(call: &Call, course: &CourseRow, chain: &[AccountRow]) -> Result<(), Fallback> {
-    crate::api::locale::english(&call.ctx, crate::api::locale::Context::Course(course.locale.as_deref(), course.account_id)).await?;
-    let root_tz = chain.last().and_then(|a| a.default_time_zone.as_deref());
-    let effective = course.time_zone.as_deref().or(root_tz);
-    let is_utc = match effective {
-        Some("UTC" | "Etc/UTC") => true,
-        None if call.ctx.app.test_mode => true,
-        _ => false,
-    };
-    if !is_utc {
-        return Err(Fallback("non-UTC course time zone"));
-    }
-    Ok(())
 }
 
 /// `authorized_action(@course, @current_user, rights)`.
@@ -379,6 +495,24 @@ pub(crate) async fn course_flags(call: &Call, course: &CourseRow) -> Result<Paci
     })
 }
 
+/// A loaded progress row as the jobs crate's `Progress`.
+fn pacing_progress(p: &db::ProgressRow) -> canvas_jobs::progress::Progress {
+    canvas_jobs::progress::Progress {
+        id: p.id,
+        context_id: p.context_id,
+        context_type: p.context_type.clone(),
+        user_id: p.user_id,
+        tag: p.tag.clone(),
+        completion: p.completion,
+        delayed_job_id: p.delayed_job_id.clone(),
+        workflow_state: p.workflow_state.clone(),
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+        message: p.message.clone(),
+        results: p.results.clone(),
+    }
+}
+
 /// `CoursePacesController#load_and_run_progress`.
 pub(crate) async fn resolve_load_and_run_progress(
     pool: &canvas_db::PgPool,
@@ -393,17 +527,38 @@ pub(crate) async fn resolve_load_and_run_progress(
         return Ok(None);
     }
     if prog.workflow_state == "queued" {
-        match prog.delayed_job_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
-            None => return Err(Fallback("queued progress without delayed_job_id")),
-            Some(job_id) => {
-                if db::delayed_job_exists(pool, job_id).await? {
-                    // write-safety: run_at touch; Rails' rerun sets the same
-                    db::touch_delayed_job_run_at(pool, job_id, now).await?;
-                } else {
-                    // write-safety: the write is in the other branch
-                    return Err(Fallback("queued progress with missing delayed_job"));
-                }
+        let job_id = prog.delayed_job_id.as_deref().filter(|s| !s.trim().is_empty());
+        let job = match job_id {
+            Some(raw) => match crate::api::find::where_id(raw) {
+                Some(id) if db::delayed_job_exists(pool, id).await? => Some(id),
+                _ => None,
+            },
+            None => None,
+        };
+        let shard = canvas_db::default_shard_id(pool).await?;
+        match (job_id, job) {
+            // `run_publish_progress(@progress)`, which sets its job
+            (None, _) => {
+                let mut tx = pool.begin().await?;
+                let p = pacing_progress(&prog);
+                writes::run_publish_progress(&mut tx, shard, &p, pace_id, None, now, now).await?;
+                tx.commit().await.map_err(Fallback::after_write)?;
+                let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
+                let p = canvas_jobs::progress::find(&mut conn, prog.id)
+                    .await
+                    .map_err(Fallback::after_write)?
+                    .ok_or(Fallback::AFTER_WRITE)?;
+                return Ok(Some(p.json(None, origin)));
             }
+            // `@progress.fail!`, then `publish_course_pace`'s new progress
+            (Some(_), None) => {
+                let mut conn = pool.acquire().await?;
+                canvas_jobs::progress::fire(&mut conn, prog.id, canvas_jobs::progress::Event::Fail, now).await?;
+                drop(conn);
+                let p = enqueue_course_pace_publish(pool, pace_id, None, now, now).await.map_err(Fallback::after_write)?;
+                return Ok(Some(p.json(None, origin)));
+            }
+            (Some(_), Some(id)) => db::touch_delayed_job_run_at(pool, id, now).await?,
         }
     }
     Ok(Some(progress_json(&prog, origin)?))
@@ -603,31 +758,23 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
 /// `course_paces#api_show`: before_actions load the course, check the
 /// flag and find the pace (404s), then the action authorizes.
 async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome {
-    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
-        return Err(Fallback("api_show with non-course context param"));
-    }
-    let course = match find_course(&call, &raw_course).await? {
+    let (course, pctx) = match load_context(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
     if let Some(res) = ensure_pacing_enabled(&call, &course) {
         return Ok(res);
     }
-    let Some(pace_id) = local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
     let pool = call.ctx.app.db.default_pool();
-    let Some(pace) = db::find_course_pace(pool, course.id, pace_id).await? else {
+    let Some(pace) = pctx.find_pace(&call, &course, &raw_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
     if let Some(res) = authorize_course(&call, &course, GRANULAR_MANAGE_COURSE_CONTENT).await? {
         return Ok(res);
     }
-    let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, &course, &chain).await?;
+    let zones = PaceZones::load(&call.ctx, &course).await?;
     let flags = course_flags(&call, &course).await?;
     let now = call.ctx.clock.now_naive();
-    let progress = resolve_load_and_run_progress(pool, pace.id, &call.origin, now).await?;
     let model = PaceModel::from_row(&pace, db::pace_module_items(pool, pace.id).await?);
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
@@ -641,9 +788,13 @@ async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome 
         &all_paces,
         flags.skip_selected_days,
         flags.mastery_paths,
+        &zones,
         now,
     )
     .await?;
+    // `load_and_run_progress` runs first in Rails, but the presenter only
+    // reads, so rendering it first keeps every fallback before the write
+    let progress = resolve_load_and_run_progress(pool, pace.id, &call.origin, now).await?;
     let mut body = Map::new();
     body.insert("course_pace".into(), pace_json);
     body.insert("progress".into(), progress.unwrap_or(Value::Null));
@@ -700,8 +851,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
     if let Some(res) = authorize_course(&call, course, GRANULAR_MANAGE_COURSE_CONTENT).await? {
         return Ok(res);
     }
-    let chain = db::account_chain(pool, course.account_id).await?;
-    ensure_utc_course(&call, course, &chain).await?;
+    let zones = PaceZones::load(&call.ctx, course).await?;
 
     let flags = course_flags(&call, course).await?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
@@ -789,6 +939,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         &all_paces,
         flags.skip_selected_days,
         flags.mastery_paths,
+        &zones,
         now,
     )
     .await?;
