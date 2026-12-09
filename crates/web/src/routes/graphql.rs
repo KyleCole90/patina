@@ -228,10 +228,57 @@ async fn execute_action(
     let user_id = login.user.id;
 
     // 2. Extract query text, operationName, and variables.
-    let query = match call.params.get("query") {
-        Some(q) if !q.trim().is_empty() => q.to_string(),
-        _ => return Err(Fallback("graphql: missing query")),
+    let subject_op = matches!(call.params.get("operationName"), Some("CreateSubmission" | "CreateDiscussionEntry"));
+    let vars_param = call.params.value("variables");
+    if subject_op && !matches!(vars_param, Some(Param::Hash(_))) {
+        // write-safety: nothing has been written; Rails' 500 from
+        // `get_context`'s `params[:variables][:id]`
+        let p = vars_param.unwrap_or(&Param::Null);
+        return Err(Fallback::after_write(match ruby_class(p) {
+            "String" | "Array" | "Integer" => crate::after_write::RubyError {
+                class: "TypeError",
+                message: "no implicit conversion of Symbol into Integer".into(),
+            },
+            "Float" => crate::after_write::RubyError { class: "NoMethodError", message: "undefined method '[]' for an instance of Float".into() },
+            _ => crate::after_write::RubyError {
+                class: "NoMethodError",
+                message: format!("undefined method '[]' for {}", match p {
+                    Param::Bool(b) => if *b { "true" } else { "false" },
+                    _ => "nil",
+                }),
+            },
+        }));
+    }
+    if let Some(Param::Str(_)) = vars_param {
+        // write-safety: nothing has been written; `GraphQL::Query#initialize`
+        // raises before it reads the query (Rails' 500)
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "ArgumentError",
+            message: "Query variables should be a Hash, not a String. Try JSON.parse to prepare variables.".into(),
+        }));
+    }
+    // graphql-ruby reads a list, number or boolean as no variables until
+    // the document declares one
+    let non_hash_vars = matches!(vars_param, Some(Param::List(_) | Param::Num(_) | Param::Bool(_)));
+    let variables = extract_variables(&call);
+    subject_context(&call, &variables, activity).await?;
+    let query = match call.params.value("query") {
+        Some(Param::Str(q)) if !q.trim().is_empty() => q.to_string(),
+        // `prep_page_view_for_*` still runs after the error
+        None | Some(Param::Null | Param::Str(_)) if subject_op => return Err(Fallback("graphql: missing query")),
+        Some(Param::Str(_)) => return Ok(call.json(serde_json::json!({ "errors": [{ "message": "Unexpected end of document", "locations": [] }] }))),
+        None | Some(Param::Null) => return Ok(call.json(serde_json::json!({ "errors": [{ "message": "No query string was present" }] }))),
+        Some(other) => {
+            // write-safety: nothing has been written; Rails' 500
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "ArgumentError",
+                message: format!("Query string argument should be a String, got {} instead.", ruby_class(other)),
+            }));
+        }
     };
+    if non_hash_vars && query.contains('$') {
+        return Err(Fallback("graphql: non-object variables"));
+    }
     let op_name = call
         .params
         .get("operationName")
@@ -241,8 +288,6 @@ async fn execute_action(
         .or_else(|| doc::declared_operation_name(&query))
         .unwrap_or_default();
 
-    let variables = extract_variables(&call)?;
-    subject_context(&call, &variables, activity).await?;
     let hash = doc::request_hash(&query);
     warm();
     if doc::is_known(&hash)
@@ -335,10 +380,6 @@ async fn variable_errors(call: &Call, doc: &str, vars: &Map<String, Value>) -> R
         variables::Coerced::Unknown => return Err(Fallback("graphql: variables Rust can't coerce")),
     };
     let unanswered = Err(Fallback("graphql: invalid variables Rails answers otherwise"));
-    // a JSON string of variables isn't the hash graphql-ruby coerces
-    if matches!(call.params.value("variables"), Some(Param::Str(_))) {
-        return unanswered;
-    }
     // these find their row by a variable after executing (a 404 when missing)
     if matches!(call.params.get("operationName"), Some("CreateSubmission" | "CreateDiscussionEntry")) {
         return unanswered;
@@ -428,26 +469,30 @@ async fn dispatch(gql: &GqlRequest) -> Outcome {
     Err(Fallback("graphql: unported operation"))
 }
 
-fn extract_variables(call: &Call) -> Result<Map<String, Value>, Fallback> {
-    let Some(param) = call.params.value("variables") else {
-        return Ok(Map::new());
-    };
-    match param {
-        Param::Null => Ok(Map::new()),
-        Param::Str(s) if s.trim().is_empty() => Ok(Map::new()),
-        Param::Str(s) => match serde_json::from_str::<Value>(s) {
-            Ok(Value::Object(map)) => Ok(map),
-            Ok(Value::Null) => Ok(Map::new()),
-            _ => Err(Fallback("graphql: non-object variables string")),
-        },
-        Param::Hash(entries) => {
+fn extract_variables(call: &Call) -> Map<String, Value> {
+    match call.params.value("variables") {
+        Some(Param::Hash(entries)) => {
             let mut map = Map::new();
             for (k, v) in entries {
                 map.insert(k.clone(), param_to_json(v));
             }
-            Ok(map)
+            map
         }
-        _ => Err(Fallback("graphql: non-object variables")),
+        _ => Map::new(),
+    }
+}
+
+/// `value.class.name` for a non-String `params` value.
+fn ruby_class(p: &Param) -> &'static str {
+    match p {
+        Param::Num(n) if n.contains(['.', 'e', 'E']) => "Float",
+        Param::Num(_) => "Integer",
+        Param::Bool(true) => "TrueClass",
+        Param::Bool(false) => "FalseClass",
+        Param::List(_) => "Array",
+        Param::Hash(_) => "ActionController::Parameters",
+        Param::Null => "NilClass",
+        Param::Str(_) => "String",
     }
 }
 
