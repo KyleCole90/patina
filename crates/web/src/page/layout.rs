@@ -752,6 +752,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         "layout.html"
     };
+    let dashboard_url = shell.dashboard_url()?;
     let html = templates()
         .get_template(template_name)
         .and_then(|t| {
@@ -854,7 +855,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     shell.base_url, a.forwarding_rev, parent_domain_jwt(&shell.host, &a.jwt_key)
                 ),
                 high_contrast => hc,
-                dashboard_url => format!("{}/", shell.base_url),
+                dashboard_url => &dashboard_url,
                 avatar_url => shell.avatar_url,
                 avatars_enabled => shell.avatars_enabled,
                 user_short_name => shell.user.short_name(),
@@ -873,7 +874,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 active => context! {
                     profile => active_path("/profile"),
                     accounts => active_path("/accounts"),
-                    dashboard => req.path == "/",
+                    // `current_page?(dashboard_url)`
+                    dashboard => if dashboard_url.contains('?') {
+                        format!("{}{}", shell.base_url, req.fullpath) == dashboard_url
+                    } else {
+                        format!("{}{}", shell.base_url, req.path) == dashboard_url
+                    },
                     courses => active_path("/courses"),
                     groups => active_path("/groups"),
                     calendar => active_path("/calendar"),

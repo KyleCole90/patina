@@ -226,12 +226,14 @@ pub const HELP_ICONS: &[&str] = &["help", "information", "folder", "cog", "lifep
 
 /// The root account settings every layout reads: `help_link_name` and
 /// `help_link_icon` (a setting or the default; the nav header renders a
-/// partial for these icons, `svg_icon` otherwise). `custom_dashboard_url`
-/// rewrites every dashboard link and `horizon_account_ids` the career
-/// redirects, neither modeled here.
-fn layout_root_settings(root_settings: &Settings, locale: &str) -> Result<(String, &'static str), Fallback> {
+/// partial for these icons, `svg_icon` otherwise). `horizon_account_ids`
+/// (the career redirects) isn't modeled here.
+fn layout_root_settings(
+    root_settings: &Settings,
+    locale: &str,
+) -> Result<(String, &'static str), Fallback> {
     const UNMODELED: Fallback = Fallback("root account setting");
-    if root_settings.truthy("dashboard_url") || root_settings.truthy("horizon_account_ids") {
+    if root_settings.truthy("horizon_account_ids") {
         return Err(UNMODELED);
     }
     let name = match root_settings.get("help_link_name") {
@@ -246,6 +248,26 @@ fn layout_root_settings(root_settings: &Settings, locale: &str) -> Result<(Strin
 }
 
 impl Shell {
+    /// `ApplicationHelper#dashboard_url`: the root account's `dashboard_url`
+    /// setting when present (`custom_dashboard_url`, with the current user's
+    /// id), else the root path.
+    pub fn dashboard_url(&self) -> Result<String, Fallback> {
+        let custom = match self.root_settings.get("dashboard_url") {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some(s) if s.trim().is_empty() => None,
+                Some(s) => Some(s),
+                // `url += "..."` on a non-string raises
+                None => return Err(Fallback("dashboard_url setting not a string")),
+            },
+        };
+        Ok(match custom {
+            None => format!("{}/", self.base_url),
+            Some(url) if self.anonymous => url.to_string(),
+            Some(url) => format!("{url}?current_user_id={}", self.user.id),
+        })
+    }
+
     /// `Time.zone` for this request.
     pub fn zone(&self) -> Result<crate::routes::calendar::tz::CalTz, Fallback> {
         crate::routes::calendar::tz::CalTz::resolve(Some(&self.time_zone))
