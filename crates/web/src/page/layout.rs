@@ -397,6 +397,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     super::rce::apply_rcs_test_host(req, shell, page.context.as_ref(), &mut page.env).await?;
     let user_context = page.context.is_none()
         && (page.user_current_context.is_some() || page.env.contains_key("current_context"));
+    // the global nav's `@context` is the viewer for a `user_<me>` asset too
+    let viewer_nav = user_context || viewer_context(shell, &page);
     let user_top_nav_tools = if user_context && shell.lists_top_navigation_tools() {
         // write-safety: `preflight` listed them
         Some(user_top_navigation_tools(req, shell).await?)
@@ -901,7 +903,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 }),
                 collapse_global_nav,
                 page_views_enabled,
-                global_nav_tools => page_global_nav_tools(shell, page.context.as_ref(), user_context),
+                global_nav_tools => page_global_nav_tools(shell, page.context.as_ref(), viewer_nav),
                 page_view_id => pv_record.as_ref().map(|(id, _)| id.as_str()),
                 active => context! {
                     profile => active_path("/profile"),

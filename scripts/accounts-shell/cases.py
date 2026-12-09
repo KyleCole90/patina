@@ -38,6 +38,13 @@ def shell(s):
         Case("profile settings linked", "/profile/settings", who="linked", accept=HTML),
         Case("profile settings student", "/profile/settings", who="student", accept=HTML),
         Case("calendar observer", "/calendar", who="observer", accept=HTML),
+    ]
+    # pages whose only context is the viewer's `user_<id>` asset
+    for who in ("admin", "teacher"):
+        out.append(Case(f"eportfolios index {who}", "/dashboard/eportfolios", who=who, accept=HTML))
+        out.append(Case(f"notification settings {who}", "/profile/communication", who=who, accept=HTML))
+    out += [
+
         Case("courses observer with picker cookie", "/courses", who="observer", accept=HTML,
              headers={"Cookie": "k5_observed_user_for_5=4"}),
         Case("sub_accounts edit admin", f"/accounts/{root}/sub_accounts/{sub}/edit", who="admin", accept=HTML),
