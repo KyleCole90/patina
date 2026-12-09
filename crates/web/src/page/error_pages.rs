@@ -677,6 +677,9 @@ pub struct ErrorAt {
     /// The controller's `add_crumb` under the context's crumb, which an
     /// explicit `404_message` render keeps ([`Fallback::not_found_message_at`]).
     pub crumb: Option<ErrorCrumb>,
+    /// `@context` came from `api_find`, not `get_context`, so no
+    /// `@set_badge_counts`: the 401 page has no badge counts.
+    pub no_badge: bool,
 }
 
 /// A controller's `add_crumb { named_context_url(@context, ...) }`: its
@@ -713,7 +716,7 @@ pub(crate) async fn render_unauthorized(
     use crate::routes::auth::login_redirect;
     use crate::routes::groups_collab::pages as gp;
     use axum::http::HeaderValue;
-    let ErrorAt { ctx, tab, js_env_from_view, login_no_store, page_no_cache, no_context, .. } = at;
+    let ErrorAt { ctx, tab, js_env_from_view, login_no_store, page_no_cache, no_context, no_badge, .. } = at;
     if req.ctx.login.is_none() {
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
         let res = login_redirect::unauthorized_to_login(&req, cookie);
@@ -730,7 +733,8 @@ pub(crate) async fn render_unauthorized(
             gp::render_unauthorized_user_context(req, &shell, headers, me).await
         }
         Some(("Course", id)) => {
-            let course = CourseShell::load(req, &shell, id, &[]).await?;
+            let load = crate::page::context::LoadOpts { defer_badge: no_badge, ..Default::default() };
+            let course = CourseShell::load_opts(req, &shell, id, &[], load).await?;
             let opts = crate::routes::discussions::pages::CourseUnauthOpts { active_tab: tab, js_env_from_view, ..Default::default() };
             crate::routes::discussions::pages::render_course_unauthorized(req, &shell, course, headers, opts).await
         }
