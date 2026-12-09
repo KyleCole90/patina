@@ -76,8 +76,17 @@ async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::htt
         .tabs()
         .iter()
         .any(|t| t.id == TabId::Builtin(nav::TAB_PEOPLE));
+    // `tab_enabled?(TAB_PEOPLE)`: with `read_roster`, `tabs_available` drops
+    // People only when the course hid it from a non-staff viewer. The nav
+    // list also drops it for a template course (`AvailableSectionTabs`),
+    // which `tabs_available` keeps.
     if !people_enabled {
-        return Err(Fallback("groups HTML people tab disabled"));
+        use crate::page::nav::rights::{GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_USER};
+        let staff = ctx.can("read_as_admin")
+            || GRANULAR_MANAGE_COURSE_CONTENT.iter().chain(GRANULAR_MANAGE_USER).any(|r| ctx.can(r));
+        if ctx.tab_hidden(nav::TAB_PEOPLE) && !staff {
+            return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, course_id);
+        }
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -639,6 +648,7 @@ pub async fn context_group_show_html(
 ) -> Response {
     let headers = req.headers().clone();
     let context_type = if req.uri().path().starts_with("/courses/") { "Course" } else { "Account" };
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
     let routed = crate::api::format::segment(&context_id)
         .and_then(|_| crate::api::format::html_id(&id, "groups#show non-html format suffix"))
         .map(str::to_string);
@@ -688,6 +698,11 @@ pub async fn context_group_show_html(
             }
         };
         let course_path = context_type == "Course";
+        // `format.html` sets `@context = @group`, so the after_action records
+        // no course enrollment activity
+        if let Some(a) = &activity {
+            a.clear();
+        }
         group_show_page(req, id, headers, feed, course_path).await
     })
     .await
@@ -706,13 +721,22 @@ async fn group_show_page(
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if req.params.has("join") || req.params.has("leave") {
-        return Err(Fallback("groups#show join/leave"));
-    }
+    // `if params[:join]` / `if params[:leave]`: nil and false are falsy
+    let truthy = |k: &str| {
+        req.params.value(k).is_some_and(|v| !matches!(v, crate::api::Param::Null | crate::api::Param::Bool(false)))
+    };
+    let (join, leave) = (truthy("join"), truthy("leave"));
 
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let extra = &["update", "create_forum", "read_announcements", "moderate_forum"];
+    let extra = &[
+        "update",
+        "create_forum",
+        "read_announcements",
+        "moderate_forum",
+        "create_conferences",
+        "manage_course_content_delete",
+    ];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
     let zone = shell.zone()?;
 
@@ -759,6 +783,13 @@ async fn group_show_page(
         }
     }
 
+    if join || leave {
+        // write-safety: join_or_leave answers every request it wrote for
+        if let Some(res) = join_or_leave(&req, &shell, &headers, gid, join, leave, ctx.can("read")).await? {
+            return Ok(res);
+        }
+    }
+
     if !ctx.can("read") {
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
         // `groups#show` reaches `authorized_action` without calling `js_env`
@@ -769,9 +800,18 @@ async fn group_show_page(
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
 
-    if gdb::group_has_active_or_scheduled_conferences(pool, gid, me).await? {
-        return Err(Fallback("groups#show active/scheduled conferences"));
-    }
+    let conference_html = if gdb::group_has_active_or_scheduled_conferences(pool, gid, me).await? {
+        let at = NoticeContext {
+            context_type: "Group",
+            id: gid,
+            can_read: true,
+            create: ctx.can("create_conferences"),
+            delete: ctx.can("manage_course_content_delete"),
+        };
+        conference_notices_html(&req, &shell, &at).await?
+    } else {
+        String::new()
+    };
     let has_stream_items = gdb::group_has_stream_items(pool, gid, me).await?;
     // `@current_user.upcoming_events(contexts: @context)`: a group has no assignments
     let upcoming = gdb::group_upcoming_calendar_events(pool, gid, now).await?;
@@ -863,6 +903,7 @@ async fn group_show_page(
     let new_ann = esc(&crate::i18n::t(l, "groups.show.new_announcement", "Announcement", &[]));
     let mut content = String::with_capacity(2048);
     content.push_str("<div id=\"group_messages\">\n<div id='announcementWrapper'>\n</div>\n");
+    content.push_str(&conference_html);
     if show_welcome {
         // `users/_welcome` renders the message through ERB: escaped
         let msg = esc(if has_future {
@@ -1590,4 +1631,178 @@ fn upcoming_events_html(
         ));
     }
     out
+}
+
+/// `groups#show` with `params[:join]` or `params[:leave]`, before
+/// `authorized_action(:read)`. `None` when neither applies (no right, or no
+/// membership to leave) and the page renders as usual.
+async fn join_or_leave(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    gid: i64,
+    join: bool,
+    leave: bool,
+    can_read: bool,
+) -> Result<Option<Response>, Fallback> {
+    use canvas_policy::enrollment_facts::GroupScope;
+    use canvas_policy::ids::UserId;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let group = gdb::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
+    let call = crate::api::Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        enc: crate::api::json::Encoding { string_ids: false },
+        origin: req.base_url(),
+    };
+    let scope = GroupScope { users: vec![UserId(me)], groups: vec![gid], ..Default::default() };
+    let mut perm = crate::routes::courses::Perm::load(&call, &scope).await?;
+    let grants = |right: &'static str| {
+        move |p: &Policy| p.facts.group_facts.groups.get(&gid).is_some_and(|g| p.grants(g, Some(UserId(me)), right))
+    };
+    let l = shell.locale.as_str();
+    let name = group.name.clone().unwrap_or_default();
+    let groups_url = |ctx_type: &str| {
+        let seg = if ctx_type == "Account" { "accounts" } else { "courses" };
+        format!("{}/{seg}/{}/groups", shell.base_url, group.context_id)
+    };
+    if join && perm.ask(grants("join")).await? {
+        let cat = match group.group_category_id {
+            Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+            None => None,
+        };
+        let role = cat.as_ref().and_then(|c| c.role.as_deref());
+        // `full?`
+        if role != Some("student_organized") {
+            let limit = group.max_membership.or_else(|| cat.as_ref().and_then(|c| c.group_limit));
+            if let Some(lim) = limit {
+                let count = gdb::group_members_counts(pool, &[gid]).await?.first().map_or(0, |(_, c)| *c);
+                if count >= i64::from(lim) {
+                    // `course_groups_url(@group.context)`
+                    let to = format!("{}/courses/{}/groups", shell.base_url, group.context_id);
+                    let msg = crate::i18n::t(l, "groups.errors.group_full", "The group is full.", &[]);
+                    return redirect_with_flash(req, headers, &to, "error", &msg).map(Some);
+                }
+            }
+        }
+        // `request_user` adds a "requested" membership; `auto_join` accepts
+        // it outside communities, and a member can read. A pending request
+        // renders `membership_pending`, decided before any write.
+        let existing = gdb::find_group_membership_by_user(pool, gid, me).await?;
+        let accepted = role != Some("communities") || existing.as_ref().is_some_and(|m| m.workflow_state == "accepted");
+        if !accepted && !can_read {
+            return Err(Fallback("groups#show membership_pending page"));
+        }
+        match super::memberships::add_user(&call, &group, &mut perm, me, Some("requested")).await? {
+            Ok(_) => {}
+            Err(res) => return Ok(Some(res)),
+        }
+        let msg = crate::i18n::t(l, "groups.notices.welcome", "Welcome to the group %{group_name}!", &[("group_name", &name)]);
+        return redirect_with_flash(req, headers, &groups_url(&group.context_type), "notice", &msg)
+            .map(Some)
+            .map_err(|_| Fallback::AFTER_WRITE);
+    }
+    if leave
+        && perm.ask(grants("leave")).await?
+        && let Some(mem) = gdb::find_group_membership_by_user(pool, gid, me).await?
+    {
+        super::memberships::remove_membership(pool, &group, &mem, req.ctx.clock.now_naive()).await?;
+        let msg = crate::i18n::t(
+            l,
+            "groups.notices.goodbye",
+            "You have removed yourself from the group %{group_name}.",
+            &[("group_name", &name)],
+        );
+        return redirect_with_flash(req, headers, &groups_url(&group.context_type), "notice", &msg)
+            .map(Some)
+            .map_err(|_| Fallback::AFTER_WRITE);
+    }
+    Ok(None)
+}
+
+/// The context `shared/_dashboard_messages` lists conference notices for,
+/// with the context rights `WebConference`'s policy reads.
+pub(crate) struct NoticeContext {
+    pub context_type: &'static str,
+    pub id: i64,
+    pub can_read: bool,
+    pub create: bool,
+    pub delete: bool,
+}
+
+/// `shared/_dashboard_messages`' `users/_current_conference` notices: the
+/// context's conferences that list the viewer and are `active?`. A course
+/// (`courses#show`) asks `active?(allow_check: false)`; a group
+/// (`groups#show`) asks `active?` of every one of its conferences, which
+/// calls the plugin's API for any whose dates don't settle it (left to
+/// Rails). `users/_scheduled_conference` (BigBlueButton `scheduled_date`)
+/// stays on Rails too.
+pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &NoticeContext) -> Result<String, Fallback> {
+    use chrono::Timelike;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    // `WebConference.active`: every registered web conferencing plugin
+    let types: Vec<String> = ["Wimba", "BigBlueButton", "AdobeConnect", "Dimdim"].map(String::from).to_vec();
+    // `active?` from the dates alone: `None` when only the API could say
+    let settled = |c: &gdb::WebConferenceRow| {
+        if c.ended_at.is_some_and(|e| now > e) {
+            return Some(false);
+        }
+        let by_dates = c.start_at.is_some_and(|st| c.end_at.is_none() || c.end_at.is_some_and(|en| now > st && now < en))
+            || c.ended_at.is_some_and(|e| now < e);
+        by_dates.then_some(true)
+    };
+    let group = at.context_type == "Group";
+    if group {
+        let all = gdb::list_context_conferences(pool, "Group", at.id, &types, None).await?;
+        if all.iter().any(|c| settled(c).is_none()) {
+            return Err(Fallback("groups#show conference status API check"));
+        }
+    }
+    // a course lists its conferences newest first; a group's have no order
+    let mut mine = gdb::list_context_conferences(pool, at.context_type, at.id, &types, Some(me)).await?;
+    if group {
+        mine.sort_by_key(|c| c.id);
+    }
+    if mine.iter().any(|c| c.started_at.is_none() && c.settings.as_deref().is_some_and(|s| s.contains("scheduled_date"))) {
+        return Err(Fallback("scheduled conference notice"));
+    }
+    let current: Vec<_> = mine.iter().filter(|c| settled(c) == Some(true)).collect();
+    // `can :join`: a listed user who can read the context
+    if current.is_empty() || !at.can_read {
+        return Ok(String::new());
+    }
+    if shell.locale != "en" || !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
+        return Err(Fallback("conference notices in a locale or time zone"));
+    }
+    let ids: Vec<i64> = current.iter().map(|c| c.id).collect();
+    let parts = gdb::list_conference_participants(pool, &ids).await?;
+    let prefix = if group { format!("/groups/{}", at.id) } else { format!("/courses/{}", at.id) };
+    let mut out = String::new();
+    for c in current {
+        let title = crate::i18n::mt_value(c.title.as_deref().unwrap_or(""))
+            .ok_or(Fallback("conference notice markdown title"))?;
+        let Some(started) = c.started_at else {
+            return Err(Fallback("active conference notice without started_at"));
+        };
+        let attendees = parts.iter().filter(|p| p.web_conference_id == c.id && p.participation_type.as_deref() == Some("attendee")).count();
+        let count = if attendees == 1 { "1 participant".to_string() } else { format!("{attendees} participants") };
+        let time = if started.minute() == 0 { started.format("%-l%P") } else { started.format("%-l:%M%P") }.to_string();
+        let url = format!("{prefix}/conferences/{}", c.id);
+        // `can :close`: the initiator, or anyone who may delete, with `create_conferences`
+        let close = if at.create && (c.user_id == me || at.delete) {
+            format!(
+                "        <a href=\"{url}/close\" class=\"btn btn-small close_conference_link\">\n          End it now\n        </a>\n"
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "<div class=\"ic-notification conference\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-invitation\"></i>\n    <span class=\"screenreader-only\">\n      invitation\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message notification_message\">\n      You have been invited to join <strong><a href=\"{url}\">{title}</a></strong>. It started at {} and has {count}.\n    </div>\n    <div class=\"ic-notification__actions\">\n{close}      <a target=\"_blank\" href=\"{url}/join\" class=\"Button Button--small Button--primary join_conference_link\">\n        Join it now\n      </a>\n    </div>\n  </div>\n</div>\n",
+            time.trim()
+        ));
+    }
+    Ok(out)
 }

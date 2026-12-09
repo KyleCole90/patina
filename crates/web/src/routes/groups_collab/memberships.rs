@@ -466,10 +466,7 @@ async fn update_action(
     gdb::touch_groups(&mut tx, &[group.id], now).await?;
     tx.commit().await?;
     if state_changes {
-        canvas_db::gradebook_rows::membership_recompute_due_dates(
-            pool, group.context_id, group.root_account_id, &due_date_assignments, mem.user_id, now,
-        )
-        .await?;
+        update_cached_due_dates(pool, &group, &due_date_assignments, mem.user_id, now).await?;
     }
 
     let mut rendered = render_memberships_json(&call, &group, &[updated], &[], false).await?;
@@ -600,37 +597,7 @@ async fn destroy_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if group.context_type == "Course" {
-        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-            return Err(Fallback("membership destroy triggers diff tag override recompute"));
-        }
-    }
-    let due_date_assignments = due_date_assignments(pool, &group).await?;
-
-    let cat = match group.group_category_id {
-        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
-        None => None,
-    };
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let _ = gdb::update_group_membership(&mut tx, mem.id, "deleted", mem.moderator, now).await?;
-    gdb::touch_groups(&mut tx, &[group.id], now).await?;
-    gdb::sync_group_leadership(
-        &mut tx,
-        group.id,
-        cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
-        random_u64(),
-        now,
-    )
-    .await?;
-    tx.commit().await?;
-    if mem.workflow_state != "deleted" {
-        canvas_db::gradebook_rows::membership_recompute_due_dates(
-            pool, group.context_id, group.root_account_id, &due_date_assignments, mem.user_id, now,
-        )
-        .await?;
-    }
-
+    remove_membership(pool, &group, &mem, call.ctx.clock.now_naive()).await?;
     Ok(call.json(json!({"ok": true})))
 }
 
@@ -719,10 +686,7 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         .await?;
         tx.commit().await?;
         for uid in &deleted_user_ids {
-            canvas_db::gradebook_rows::membership_recompute_due_dates(
-                pool, group.context_id, group.root_account_id, &due_date_assignments, *uid, now,
-            )
-            .await?;
+            update_cached_due_dates(pool, &group, &due_date_assignments, *uid, now).await?;
         }
     }
 
@@ -731,6 +695,60 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         "deleted_user_ids": deleted_user_ids,
         "unauthorized_user_ids": unauthorized_user_ids
     })))
+}
+
+/// `GroupMembership#destroy` (soft delete) and its callbacks: group touch,
+/// leadership sync and due dates. What it doesn't port refuses before any write.
+pub(crate) async fn remove_membership(
+    pool: &canvas_db::PgPool,
+    group: &GroupRow,
+    mem: &GroupMembershipRow,
+    now: chrono::NaiveDateTime,
+) -> Result<GroupMembershipRow, Fallback> {
+    if group.context_type == "Course" && group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
+        return Err(Fallback("membership destroy triggers diff tag override recompute"));
+    }
+    let due_date_assignments = due_date_assignments(pool, group).await?;
+    let cat = match group.group_category_id {
+        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+        None => None,
+    };
+    let mut tx = pool.begin().await?;
+    let deleted = gdb::update_group_membership(&mut tx, mem.id, "deleted", mem.moderator, now).await?;
+    gdb::touch_groups(&mut tx, &[group.id], now).await?;
+    gdb::sync_group_leadership(
+        &mut tx,
+        group.id,
+        cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
+        random_u64(),
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    if mem.workflow_state != "deleted" {
+        update_cached_due_dates(pool, group, &due_date_assignments, mem.user_id, now).await?;
+    }
+    Ok(deleted)
+}
+
+/// `GroupMembership#update_cached_due_dates` after its `workflow_state`
+/// changed: the recompute, then `User.touch_and_clear_cache_keys([user])`.
+async fn update_cached_due_dates(
+    pool: &canvas_db::PgPool,
+    group: &GroupRow,
+    assignments: &[i64],
+    user_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if group.group_category_id.is_none() || group.context_type != "Course" {
+        return Ok(());
+    }
+    canvas_db::gradebook_rows::membership_recompute_due_dates(
+        pool, group.context_id, group.root_account_id, assignments, user_id, now,
+    )
+    .await?;
+    canvas_db::users_rows::touch_user(pool, user_id, now).await?;
+    Ok(())
 }
 
 /// `GroupMembership#update_cached_due_dates` for a collaborative course group:
@@ -897,10 +915,7 @@ pub(crate) async fn add_user(
     };
 
     if state_changes {
-        canvas_db::gradebook_rows::membership_recompute_due_dates(
-            pool, group.context_id, group.root_account_id, &due_date_assignments, target_uid, now,
-        )
-        .await?;
+        update_cached_due_dates(pool, &group, &due_date_assignments, target_uid, now).await?;
     }
 
     Ok(Ok((membership, just_created)))

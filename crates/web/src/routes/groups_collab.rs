@@ -347,7 +347,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/collaborations/",
-            ported(get(collab_conf_html::course_collaborations_html)),
+            ported(get(collab_conf_html::course_collaborations_html).post(collab_writes::create)),
         )
         .route(
             "/courses/{course_id}/collaborations/{id}",

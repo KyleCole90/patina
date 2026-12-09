@@ -15,7 +15,7 @@ use canvas_policy::ids::UserId;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
-use super::{ContextObj, Outcome, api_prologue, find_course, find_group, proxy_with_reason, viewer_id};
+use super::{ContextObj, Outcome, api_prologue, find_course, find_group, viewer_id};
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Param};
 use crate::routes::courses::{Perm, accept_language, unauthorized};
@@ -142,13 +142,25 @@ pub async fn group_create(State(app): State<AppState>, Path(ctx): Path<String>, 
 }
 
 async fn serve_create(app: AppState, req: Request, kind: Kind, ctx: String) -> Response {
-    if !wants_json(&req) {
-        return proxy_with_reason(app, req, "conferences web write / BBB plugin").await;
-    }
+    let html = !wants_json(&req);
     let lang = accept_language(&req);
     let headers = req.headers().clone();
     let path = req.uri().path().to_string();
-    api::serve_json(app, req, move |call| create_action(call, kind, ctx, lang, headers, path)).await
+    let xhr = headers.get("x-requested-with").is_some_and(|v| v == "XMLHttpRequest");
+    api::serve_json(app, req, move |call| async move {
+        let web = !call.ctx.api;
+        let res = create_action(call, kind, ctx, lang, headers, path, html).await?;
+        // `after_action :cache_buster` outside `/api`
+        let res = if web { crate::routes::auth::login_redirect::cache_buster(xhr, res) } else { res };
+        // `format.html` answers only the success redirect here; Rails' HTML
+        // refusals and pages differ from the JSON ones the action returns
+        if html && res.status() != axum::http::StatusCode::FOUND {
+            // write-safety: as HTML, create_action answers every write with a 302
+            return Err(Fallback("conferences web create refusal HTML"));
+        }
+        Ok(res)
+    })
+    .await
 }
 
 /// The conference's context, with what the policy and serializers need.
@@ -304,6 +316,7 @@ async fn create_action(
     lang: Option<String>,
     headers: axum::http::HeaderMap,
     path: String,
+    html: bool,
 ) -> Outcome {
     if let Some(res) = crate::routes::users::become_user_redirect(&call, &headers, &path).await? {
         return Ok(res);
@@ -462,10 +475,25 @@ async fn create_action(
     if invitees.len() as i64 > 100 {
         return Err(Fallback("web_conference invite_users_from_context delayed"));
     }
-    let new_invitees = invitees.iter().any(|u| *u != me);
-    if new_invitees && gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        return Err(Fallback("web_conference invitation notification"));
-    }
+    // `web_conference_invitation` on `invite_users_from_context`'s save: the
+    // initiator, then the new invitees, each with an active membership, when
+    // the context is available
+    let new_participants: Vec<i64> =
+        std::iter::once(me).chain(invitees.iter().copied().filter(|u| *u != me)).collect();
+    let invitation = match ctx.kind {
+        Kind::Course if canvas_db::notify_store::course_available(pool, ctx.id).await? => {
+            let active = gdb::course_active_member_ids(pool, ctx.id, &new_participants).await?;
+            let users: Vec<i64> = new_participants.iter().copied().filter(|u| active.contains(u)).collect();
+            crate::notifications::plan(pool, "Web Conference Invitation", &users, ctx.root_account_id).await?
+        }
+        Kind::Course => None,
+        Kind::Group => {
+            if gdb::notification_exists(pool, "Web Conference Invitation").await? {
+                return Err(Fallback("group web_conference invitation notification"));
+            }
+            None
+        }
+    };
     // `infer_conference_details`: `end_at ||= start_at + duration.minutes`
     let start_at = param_start_at;
     let end_at = param_end_at.or_else(|| start_at.zip(duration).map(|(s, d)| s + chrono::Duration::nanoseconds((d * 60e9) as i64)));
@@ -542,6 +570,18 @@ async fn create_action(
     gdb::update_conference_settings(&mut tx, conf_id, &second_settings, ctx.type_name(), ctx.id, now).await?;
     tx.commit().await?;
 
+    if let Some((n, plan)) = invitation {
+        let course_name = canvas_db::notify_store::names(pool, "courses", &[ctx.id]).await?.pop().unwrap_or_default();
+        let base = crate::notifications::base_url(&call.ctx);
+        let r = crate::notifications::web_conference_invitation(&base, ctx.id, &course_name, &title);
+        let rendered = vec![r; plan.deliveries.len()];
+        canvas_db::notify_store::write(pool, &n, &plan, "WebConference", conf_id, Some(ctx.root_account_id), &rendered, now)
+            .await?;
+    }
+    if html {
+        // `redirect_to named_context_url(@context, :context_conference_url, @conference.id)`
+        return Ok(crate::redirect::found(&format!("{}{}/conferences/{conf_id}", call.origin, ctx.path())));
+    }
     let conf = gdb::find_context_conference(pool, ctx.type_name(), ctx.id, conf_id)
         .await?
         .ok_or(crate::api::Fallback::AFTER_WRITE)?;

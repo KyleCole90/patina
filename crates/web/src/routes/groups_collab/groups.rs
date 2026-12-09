@@ -1828,41 +1828,7 @@ async fn web_remove_user_action(
         // Rails calls `nil.destroy` -> 500
         return Err(Fallback("web group remove_user membership not found"));
     };
-    if group.context_type == "Course"
-        && group.non_collaborative
-        && gdb::active_group_overrides_exist(pool, group.id).await?
-    {
-        return Err(Fallback("web group remove_user triggers diff tag override recompute"));
-    }
-    let due_date_assignments = super::memberships::due_date_assignments(pool, &group).await?;
-    let cat = match group.group_category_id {
-        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
-        None => None,
-    };
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let deleted = gdb::update_group_membership(&mut tx, mem.id, "deleted", mem.moderator, now).await?;
-    gdb::touch_groups(&mut tx, &[group.id], now).await?;
-    gdb::sync_group_leadership(
-        &mut tx,
-        group.id,
-        cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
-        super::random_u64(),
-        now,
-    )
-    .await?;
-    tx.commit().await?;
-    if mem.workflow_state != "deleted" {
-        canvas_db::gradebook_rows::membership_recompute_due_dates(
-            pool,
-            group.context_id,
-            group.root_account_id,
-            &due_date_assignments,
-            mem.user_id,
-            now,
-        )
-        .await?;
-    }
+    let deleted = super::memberships::remove_membership(pool, &group, &mem, call.ctx.clock.now_naive()).await?;
     Ok(finish_web_resp(call.json(group_membership_as_json(&deleted)), xhr))
 }
 

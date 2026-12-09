@@ -848,13 +848,26 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     }
     // `BookmarkedCollection.merge(["courses", ...], ["groups", ...])` with
     // `Plannable::Bookmarker.new(WebConference, true, :created_at, :id)`
-    let after: Option<(NaiveDateTime, i64)> = match call.params.value("page") {
-        None => None,
-        Some(p) => match p.text() {
-            Some("first") => None,
-            Some(t) if t.starts_with("bookmark:") => Some(decode_conference_bookmark(t)?),
-            _ => return Err(Fallback("conferences#for_user bookmarked page param")),
+    // `page_to_bookmark`: a digits page past 1 raises `InvalidPage` (once the
+    // pager runs, after the config check); a bookmark that won't decode, or
+    // any other page, is the first page
+    // `current_bookmark`: the decoded bookmark's page, else "first"
+    let mut invalid_page = false;
+    let mut current = "first".to_string();
+    let after: Option<(NaiveDateTime, i64)> = match call.params.value("page").and_then(|p| p.text()) {
+        Some(t) if t.contains('\n') => return Err(Fallback("conferences#for_user multi-line page param")),
+        Some(t) if t.starts_with("bookmark:") => match api::paginate::json_token_decode(&t["bookmark:".len()..]) {
+            None => None,
+            Some(v) => {
+                current = t.to_string();
+                Some(conference_bookmark(&v)?)
+            }
         },
+        Some(t) => {
+            invalid_page = api::paginate::bookmark_page_invalid(t);
+            None
+        }
+        None => None,
     };
 
     let plugins = gdb::enabled_conference_plugins(pool).await?;
@@ -864,6 +877,9 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
         .collect();
     if enabled_types.is_empty() {
         return Ok(call.json(json!({ "conferences": [] })));
+    }
+    if invalid_page {
+        return Ok(call.error(api::paginate::invalid_page()));
     }
     let site_admin = crate::site_admin::id(&call.ctx).await?;
     let lti_placement = feature_enabled(
@@ -914,7 +930,6 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     });
     let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
     let base = format!("{}/api/v1/conferences", call.origin);
-    let current = call.params.get("page").unwrap_or("first").to_string();
     let link = bookmarked_link(&base, &call.params, &current, next.as_deref(), per_page);
     Ok(api::with_link(
         call.json(json!({ "conferences": rendered })),
@@ -1051,13 +1066,8 @@ pub async fn recording_ready(
     .await
 }
 
-/// Decodes a merged `Plannable::Bookmarker` page token: `["courses"|"groups", [created_at, id]]`.
-fn decode_conference_bookmark(page: &str) -> Result<(NaiveDateTime, i64), Fallback> {
-    let tok = page.trim_start_matches("bookmark:").trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(tok)
-        .map_err(|_| Fallback("conferences#for_user bookmarked page param"))?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| Fallback("conferences#for_user bookmarked page param"))?;
+/// A decoded merged `Plannable::Bookmarker` page token: `["courses"|"groups", [created_at, id]]`.
+fn conference_bookmark(v: &Value) -> Result<(NaiveDateTime, i64), Fallback> {
     let leaf = v
         .as_array()
         .filter(|a| a.len() == 2 && matches!(a[0].as_str(), Some("courses" | "groups")))
