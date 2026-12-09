@@ -110,6 +110,9 @@ pub async fn login_new_with_id(
     if id == "otp" && req.method() == axum::http::Method::GET {
         return crate::routes::auth::otp::new(State(app), req).await;
     }
+    if id == "session_token" && req.method() == axum::http::Method::GET {
+        return super::session_token::session_token(State(app), req).await;
+    }
     if id == "cas" {
         return run_web(app, req, crate::routes::auth::cas::new_action).await;
     }
@@ -306,6 +309,56 @@ where
     }
 }
 
+/// `login/new.html.erb`: an SSO's error from the flash (`@headers = false`).
+/// The flash is discarded as the response commits the session.
+async fn delegated_message_page(
+    ctx: Ctx,
+    parts: &axum::http::request::Parts,
+    mut sess: SessionHash,
+    origin: &str,
+) -> Outcome {
+    use crate::page::{Page, Shell};
+    let message = sess
+        .get("flash")
+        .and_then(|flash| hash_get(flash, "flashes"))
+        .and_then(|flashes| hash_get_str(flashes, "delegated_message"))
+        .unwrap_or_default();
+    sess.delete("flash");
+    let now_ts = ctx.clock.now().timestamp();
+    let req = crate::page::Req::from_parts(ctx, parts);
+    let shell = match req.ctx.login {
+        Some(_) => Shell::load(&req).await?,
+        None => Shell::load_anonymous(&req).await?,
+    };
+    let content = format!(
+        r#"<div id="unauthorized_holder">
+  <div id="unauthorized_message">
+    <h2 class="ui-state-error">
+      Failed to Log In
+    </h2>
+    <p>
+      {}
+    </p>
+    <p>
+      You can try to <a href="{origin}/login">log in again</a>.
+    </p>
+  </div>
+</div>
+"#,
+        crate::page::nav::esc(&message)
+    );
+    let page = Page {
+        title: Some("Failed to Log In".into()),
+        css_bundles: vec!["unauthorized_message"],
+        no_headers: true,
+        content,
+        ..Default::default()
+    };
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(&req.ctx.app.cookie_key, now_ts));
+    Ok(res)
+}
+
 fn is_json_request(parts: &axum::http::request::Parts) -> bool {
     if parts.uri.path().ends_with(".json") {
         return true;
@@ -438,7 +491,7 @@ async fn login_new_action(
 
     // `flash[:delegated_message]`: the SSO error page
     if delegated_message {
-        return Err(Fallback("login flash delegated_message"));
+        return delegated_message_page(ctx, &parts, sess, &origin).await;
     }
 
     let mut redirect_id: Option<String> = None;

@@ -29,6 +29,7 @@ pub(crate) use pseudonyms::validate_password_policy;
 pub mod redis_client;
 mod saml;
 pub mod session_cookie;
+mod session_token;
 mod tokens;
 
 use axum::Router;
