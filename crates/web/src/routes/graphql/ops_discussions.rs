@@ -2311,11 +2311,6 @@ pub(super) async fn discussion_node(
     with_typename: bool,
     include_pinned_entries: bool,
 ) -> Result<Option<Map<String, Value>>, Fallback> {
-    // `(entries.count.to_f / per_page).ceil` raises FloatDomainError
-    if per_page == 0 {
-        return Err(Fallback("graphql: zero perPage"));
-    }
-
     let page_cursor = var_str(vars, "page");
     let search_term = var_str(vars, "searchTerm").filter(|s| !s.is_empty());
     let root_entries_only = var_bool(vars, "rootEntries").unwrap_or(false);
@@ -2640,8 +2635,20 @@ pub(super) async fn discussion_node(
     let total_pages_entries = filter_entries(root_entries_only, true, false);
     let search_count_entries = filter_entries(false, false, false);
 
-    let entries_total_pages =
-        ((total_pages_entries.len() as f64) / (per_page as f64)).ceil() as i64;
+    // `(entries.count.to_f / per_page).ceil`: a page size of 0 raises
+    // FloatDomainError (NaN, or Infinity past 0 entries) where selected.
+    let entries_total_pages = if per_page == 0 {
+        if super::helpers::selects_field(req, "entriesTotalPages")? {
+            let message = if total_pages_entries.is_empty() { "NaN" } else { "Infinity" };
+            return Err(Fallback::after_write(crate::after_write::RubyError {
+                class: "FloatDomainError",
+                message: message.into(),
+            }));
+        }
+        0
+    } else {
+        ((total_pages_entries.len() as f64) / (per_page as f64)).ceil() as i64
+    };
     let search_entry_count = search_count_entries.len() as i64;
 
     let page = paginate_connection(
