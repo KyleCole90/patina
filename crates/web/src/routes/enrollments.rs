@@ -90,6 +90,8 @@ pub fn routes() -> Router<AppState> {
             ported(put(enrollments_reactivate).post(enrollments_reactivate_override)),
         )
         .route("/api/v1/courses/{course_id}/enrollments/{id}/reactivate.json", ported(put(enrollments_reactivate)))
+        .route("/api/v1/courses/{course_id}/users/{user_id}/last_attended", ported(put(enrollments_last_attended)))
+        .route("/api/v1/courses/{course_id}/users/{user_id}/last_attended.json", ported(put(enrollments_last_attended)))
         .route("/api/v1/accounts/{account_id}/bulk_enrollment", ported(post(enrollments_bulk)))
         .route("/api/v1/accounts/{account_id}/bulk_enrollment.json", ported(post(enrollments_bulk)))
         .route("/api/v1/temporary_enrollment_status", ported(get(enrollments_bulk_temp_status)))
@@ -132,6 +134,21 @@ fn wants_json(req: &Request) -> bool {
     accept.contains("application/json") || (xhr && !accept.contains("text/html"))
 }
 
+fn is_xhr(req: &Request) -> bool {
+    req.headers().get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"))
+}
+
+/// The `cache_buster` after_action on whatever a web section action
+/// rendered; a 404 is `require_context`'s, which halts before it.
+fn web_buster(xhr: bool, out: Result<Response, Fallback>) -> Result<Response, Fallback> {
+    match out {
+        Ok(res) if res.status() != axum::http::StatusCode::NOT_FOUND => {
+            Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+        }
+        out => out,
+    }
+}
+
 async fn sections_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     web_api::serve(app, req, move |call| async move {
@@ -150,7 +167,8 @@ async fn sections_api_create(State(app): State<AppState>, Path(course): Path<Str
 async fn sections_web_create(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
-    web_api::serve_json(app, req, move |call| sections::create(call, course, false, lang, json)).await
+    let xhr = is_xhr(&req);
+    web_api::serve_json(app, req, move |call| async move { web_buster(xhr, sections::create(call, course, false, lang, json).await) }).await
 }
 
 async fn sections_api_course_show(
@@ -203,13 +221,14 @@ async fn sections_web_method_override(
     let lang = accept_language(&req);
     let json = wants_json(&req);
     let headers = req.headers().clone();
+    let xhr = is_xhr(&req);
     web_api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
-        match method.as_deref() {
+        web_buster(xhr, match method.as_deref() {
             Some("put") | Some("patch") => sections::update(call, Some(course), id, false, lang, json, headers).await,
             Some("delete") => sections::destroy(call, Some(course), id, false, lang, json).await,
             _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
-        }
+        })
     })
     .await
 }
@@ -228,7 +247,11 @@ async fn sections_web_update(
     let lang = accept_language(&req);
     let json = wants_json(&req);
     let headers = req.headers().clone();
-    web_api::serve_json(app, req, move |call| sections::update(call, Some(course), id, false, lang, json, headers)).await
+    let xhr = is_xhr(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        web_buster(xhr, sections::update(call, Some(course), id, false, lang, json, headers).await)
+    })
+    .await
 }
 
 async fn sections_api_destroy(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
@@ -243,7 +266,11 @@ async fn sections_web_destroy(
 ) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
-    web_api::serve_json(app, req, move |call| sections::destroy(call, Some(course), id, false, lang, json)).await
+    let xhr = is_xhr(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        web_buster(xhr, sections::destroy(call, Some(course), id, false, lang, json).await)
+    })
+    .await
 }
 
 async fn sections_user_count(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -279,8 +306,9 @@ async fn sections_web_crosslist(
 ) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
-    web_api::serve_json(app, req, move |call| {
-        sections::crosslist(call, Some(course), section, None, false, lang, json)
+    let xhr = is_xhr(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        web_buster(xhr, sections::crosslist(call, Some(course), section, None, false, lang, json).await)
     })
     .await
 }
@@ -297,8 +325,9 @@ async fn sections_web_uncrosslist(
 ) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
-    web_api::serve_json(app, req, move |call| {
-        sections::uncrosslist(call, Some(course), section, false, lang, json)
+    let xhr = is_xhr(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        web_buster(xhr, sections::uncrosslist(call, Some(course), section, false, lang, json).await)
     })
     .await
 }
@@ -488,6 +517,14 @@ async fn enrollments_reactivate(
 ) -> Response {
     let lang = accept_language(&req);
     web_api::serve_json(app, req, move |call| api::reactivate(call, course, id, lang)).await
+}
+
+async fn enrollments_last_attended(
+    State(app): State<AppState>,
+    Path((course, user)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    web_api::serve_json(app, req, move |call| api::last_attended(call, course, user)).await
 }
 
 async fn enrollments_reactivate_override(
@@ -733,8 +770,11 @@ pub(self) async fn api_find_user(call: &Call, raw: &str) -> Result<Result<UserRo
     let pool = call.ctx.app.db.default_pool();
     let root = call.ctx.domain_root_account.id;
     let row = if raw == "self" {
-        let me = call.ctx.login.as_ref().ok_or(Fallback("self user unauthenticated"))?.user.id;
-        store::user_by_id(pool, me).await?
+        // `api_find_all` maps `self` only `if @current_user`; nobody's is no row
+        let Some(login) = call.ctx.login.as_ref() else {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        };
+        store::user_by_id(pool, login.user.id).await?
     } else if let Some(sis) = raw.strip_prefix("sis_user_id:") {
         store::user_by_sis(pool, root, sis).await?
     } else if let Some(login) = raw.strip_prefix("sis_login_id:") {

@@ -2910,3 +2910,51 @@ pub(crate) async fn self_enroll_student(
     tx.commit().await?;
     Ok(enrollment_id)
 }
+
+/// `PUT /api/v1/courses/:course_id/users/:user_id/last_attended`
+/// (`enrollments_api#last_attended`): `require_context`, then
+/// `authorized_action(@context, @current_user, [:view_all_grades, :manage_grades])`.
+pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match api_find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let scope = GroupScope {
+        users: me.into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id)],
+        ..Default::default()
+    };
+    let allowed = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            p.grants(c, me, "view_all_grades") || p.grants(c, me, "manage_grades")
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    // `Time.zone.parse(params[:date])`
+    let date = match call.params.value("date") {
+        None | Some(Param::Null) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into()));
+        }
+        Some(p) => p.text().ok_or(Fallback("last_attended non-string date"))?,
+    };
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let Some(at) = crate::time_parse::zone_parse(&zone, date, call.ctx.clock.now_naive())? else {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"message": "Invalid date time input"}))));
+    };
+    // `where(course_id: params[:course_id], user_id: params[:user_id])`: the raw params
+    let (Ok(course_id), Ok(user_id)) = (raw_course.parse::<i64>(), raw_user.parse::<i64>()) else {
+        return Err(Fallback("last_attended non-numeric course or user param"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    store::set_last_attended(pool, course_id, user_id, at).await?;
+    Ok(call.json(json!({ "date": crate::time_parse::oj_time(&zone, at) })))
+}

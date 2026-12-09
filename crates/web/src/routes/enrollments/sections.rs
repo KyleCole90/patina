@@ -250,13 +250,8 @@ pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, la
 
 /// `GET /courses/:course_id/sections/user_count` (`SectionsController#user_count`).
 pub async fn user_count(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
-    if call.ctx.login.is_none() {
-        return Err(Fallback("non-API unauthenticated request"));
-    }
     check_english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
+    require_login(&call, false)?;
     let course = match api_find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -335,15 +330,14 @@ fn parse_opt_bool(params: &crate::api::Params, key: &str) -> Option<Option<bool>
 
 /// `POST /api/v1/courses/:course_id/sections(.json)` and `POST /courses/:course_id/sections`.
 pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<String>, accept_json: bool) -> Outcome {
-    if !is_api && !accept_json {
-        return Err(Fallback("non-API HTML form submit on sections#create"));
-    }
+    let html = !is_api && !accept_json;
     check_english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
+    if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
     let course = match api_find_course(&call, &raw_course).await? {
         Ok(c) => c,
+        Err(res) if html => return html_not_found(&call, None, res).await,
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
@@ -367,8 +361,27 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
         })
         .await?;
     if !can_create {
+        if html {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
+        }
         return Ok(unauthorized(&call));
     }
+    // `respond_to`: a failed save's `flash[:error]`, and HTML's redirect to the settings
+    let failed = |errors: Value| -> Outcome {
+        let msg = crate::i18n::t("en", "sections.section_creation_failed", "Section creation failed", &[]);
+        if html {
+            let url = format!("{}/courses/{}/settings", call.origin, course.id);
+            let res = crate::routes::modules::redirect_302(&url, true)?;
+            return Ok(crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg));
+        }
+        let mut res = call.error(ApiError::Json(StatusCode::BAD_REQUEST, errors));
+        if !is_api {
+            res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg);
+            // the action rendered: `discard_flash_if_xhr` runs
+            res.extensions_mut().insert(crate::session_sync::Filters::Ran);
+        }
+        Ok(res)
+    };
 
     let pool = call.ctx.app.db.default_pool();
     let params = &call.params;
@@ -406,10 +419,7 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
             if let Some(ref int_id) = integration_id {
                 if store::section_integration_taken(pool, course.root_account_id, int_id, Some(deleted.id)).await? {
                     let msg = format!("INTEGRATION ID \"{int_id}\" is already in use");
-                    return Ok(call.error(ApiError::Json(
-                        StatusCode::BAD_REQUEST,
-                        json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}),
-                    )));
+                    return failed(json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}));
                 }
             }
             let mut tx = pool.begin().await?;
@@ -435,15 +445,12 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
     };
     let name = match raw_name {
         Some(n) if n.is_empty() => {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "is too short (minimum is 1 character)"}]}}),
-            )));
+            return failed(json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "is too short (minimum is 1 character)"}]}}));
         }
         Some(n) => {
+            // `validates :name, length: { maximum: maximum_string_length }`
             if n.chars().count() > 255 {
-                // write-safety: the write is in the other branch
-                return Err(Fallback("section name exceeds 255 chars"));
+                return failed(json!({"errors": {"name": [{"attribute": "name", "message": "is too long (maximum is 255 characters)", "type": "too_long"}]}}));
             }
             n
         }
@@ -456,10 +463,7 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
     if let (Some(s), Some(e)) = (start_at, end_at) {
         if e < s {
             let msg = "End date cannot be before start date";
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({"errors": {"end_at": [{"attribute": "end_at", "message": msg, "type": msg}]}}),
-            )));
+            return failed(json!({"errors": {"end_at": [{"attribute": "end_at", "message": msg, "type": msg}]}}));
         }
     }
 
@@ -469,22 +473,19 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
     if let Some(ref sis) = final_sis {
         if store::section_sis_taken(pool, course.root_account_id, sis, None).await? {
             let msg = format!("SIS ID \"{sis}\" is already in use");
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({"errors": {"sis_source_id": [{"attribute": "sis_source_id", "message": msg, "type": msg}]}}),
-            )));
+            return failed(json!({"errors": {"sis_source_id": [{"attribute": "sis_source_id", "message": msg, "type": msg}]}}));
         }
     }
     if let Some(ref int_id) = final_int {
         if store::section_integration_taken(pool, course.root_account_id, int_id, None).await? {
             let msg = format!("INTEGRATION ID \"{int_id}\" is already in use");
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}),
-            )));
+            return failed(json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}));
         }
     }
 
+    // `update_account_associations_if_changed`: the new section joins the course's account chain
+    let chain = store::account_chain_ids(pool, course.account_id).await?;
+    let depths: Vec<(i64, i32)> = chain.iter().enumerate().map(|(i, &a)| (a, i as i32)).collect();
     let mut tx = pool.begin().await?;
     let section = store::insert_section(
         &mut *tx,
@@ -502,10 +503,23 @@ pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<S
         now,
     )
     .await?;
+    store::sync_section_account_associations(&mut *tx, section.id, course.id, course.root_account_id, &depths, now).await?;
     store::touch_course(&mut *tx, course.id, now).await?;
     tx.commit().await?;
 
-    render_written_section(&call, &course, &section, is_api).await.map_err(Fallback::after_write)
+    let mut res = if html {
+        // an action's redirect: `cache_buster` runs
+        crate::routes::modules::redirect_302(&format!("{}/courses/{}/settings", call.origin, course.id), true)
+            .map_err(Fallback::after_write)?
+    } else {
+        render_written_section(&call, &course, &section, is_api).await.map_err(Fallback::after_write)?
+    };
+    if !is_api {
+        // `flash[:notice] = t("section_created", ...)`, whatever the format
+        let msg = crate::i18n::t("en", "sections.section_created", "Section successfully created!", &[]);
+        res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", &msg);
+    }
+    Ok(res)
 }
 
 /// `PUT /api/v1/sections/:id(.json)` and `PUT|PATCH /courses/:course_id/sections/:id`.
@@ -559,12 +573,14 @@ async fn update_in(
     if !settled {
         check_english(&call, lang.as_deref()).await?;
     }
-    if let Some(res) = require_user(&call)? {
+    let html = !is_api && !accept_json;
+    if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
     let clean_id = strip_json_suffix(&raw_id)?;
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
         Ok(pair) => pair,
+        Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),
     };
     if !settled {
@@ -591,8 +607,8 @@ async fn update_in(
         })
         .await?;
     if !can_update {
-        if !is_api && !accept_json {
-            return Err(Fallback("sections#update unauthorized HTML"));
+        if html {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
         }
         return Ok(unauthorized(&call));
     }
@@ -637,8 +653,12 @@ async fn update_in(
                 json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "too_short"}]}}),
             )));
         }
+        // `validates :name, length: { maximum: maximum_string_length }`
         if n.chars().count() > 255 {
-            return Err(Fallback("section name exceeds 255 chars"));
+            if !is_api && !accept_json {
+                return failed_save_redirect(&call, &course, &section, locale.as_deref());
+            }
+            return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"errors": {"name": [{"attribute": "name", "message": "is too long (maximum is 255 characters)", "type": "too_long"}]}}))));
         }
         n
     } else {
@@ -817,16 +837,15 @@ pub async fn destroy(
     lang: Option<String>,
     accept_json: bool,
 ) -> Outcome {
-    if !is_api && !accept_json {
-        return Err(Fallback("non-API HTML form submit on sections#destroy"));
-    }
+    let html = !is_api && !accept_json;
     check_english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
+    if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
     let clean_id = strip_json_suffix(&raw_id)?;
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
         Ok(pair) => pair,
+        Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
@@ -843,17 +862,32 @@ pub async fn destroy(
         .ask(|p| p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "delete"))
         .await?;
     if !can_delete {
+        if html {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
+        }
         return Ok(unauthorized(&call));
     }
 
     let pool = call.ctx.app.db.default_pool();
     if !store::section_is_deletable(pool, section.id).await? {
+        let msg = crate::i18n::t("en", "sections.section_delete_not_allowed", "You can't delete a section that has enrollments", &[]);
+        if html {
+            let url = format!("{}/courses/{}/sections/{}", call.origin, course.id, section.id);
+            let res = crate::routes::modules::redirect_302(&url, true)?;
+            return Ok(crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg));
+        }
         let body = if is_api {
             json!({"message": "You can't delete a section that has enrollments"})
         } else {
             section_web_json(&section)
         };
-        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, body)));
+        let mut res = call.error(ApiError::Json(StatusCode::BAD_REQUEST, body));
+        if !is_api {
+            res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "error", &msg);
+            // the action rendered: `discard_flash_if_xhr` runs
+            res.extensions_mut().insert(crate::session_sync::Filters::Ran);
+        }
+        return Ok(res);
     }
     if store::section_has_delete_side_effects(pool, section.id).await? {
         return Err(Fallback("section destroy with enrollments/overrides/filters"));
@@ -865,7 +899,19 @@ pub async fn destroy(
     store::touch_course(&mut *tx, course.id, now).await?;
     tx.commit().await?;
 
-    render_written_section(&call, &course, &deleted, is_api).await.map_err(Fallback::after_write)
+    let mut res = if html {
+        // an action's redirect: `cache_buster` runs
+        crate::routes::modules::redirect_302(&format!("{}/courses/{}/settings", call.origin, course.id), true)
+            .map_err(Fallback::after_write)?
+    } else {
+        render_written_section(&call, &course, &deleted, is_api).await.map_err(Fallback::after_write)?
+    };
+    if !is_api {
+        // `flash[:notice] = t("section_deleted", ...)`, whatever the format
+        let msg = crate::i18n::t("en", "sections.section_deleted", "Course section successfully deleted!", &[]);
+        res = crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", &msg);
+    }
+    Ok(res)
 }
 
 /// `GET /courses/:course_id/sections/:id/crosslist/confirm/:new_course_id`.
@@ -876,13 +922,8 @@ pub async fn crosslist_check(
     raw_new_course: String,
     lang: Option<String>,
 ) -> Outcome {
-    if call.ctx.login.is_none() {
-        return Err(Fallback("non-API unauthenticated request"));
-    }
     check_english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
+    require_login(&call, false)?;
     let (course, section) = match load_course_and_section(&call, Some(&raw_course), strip_json_suffix(&raw_section)?).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
@@ -1055,15 +1096,14 @@ pub async fn crosslist(
     lang: Option<String>,
     accept_json: bool,
 ) -> Outcome {
-    if !is_api && !accept_json {
-        return Err(Fallback("non-API HTML form submit on sections#crosslist"));
-    }
+    let html = !is_api && !accept_json;
     check_english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
+    if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), strip_json_suffix(&raw_section)?).await? {
         Ok(pair) => pair,
+        Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
@@ -1078,6 +1118,9 @@ pub async fn crosslist(
     };
     let new_course = match api_find_course_in_root(&call, section.root_account_id, &nc_raw).await? {
         Ok(c) => c,
+        Err(res) if html && res.status() == StatusCode::NOT_FOUND => {
+            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
+        }
         Err(res) => return Ok(res),
     };
 
@@ -1110,11 +1153,20 @@ pub async fn crosslist(
         })
         .await?;
     if !can_update || !can_manage_new {
+        if html {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
+        }
         return Ok(unauthorized(&call));
     }
+    // `flash[:notice] = t("section_crosslisted", ...)`, whatever the format
+    let notice = crate::i18n::t("en", "sections.section_crosslisted", "Section successfully cross-listed!", &[]);
 
     if section.course_id == new_course.id {
-        return render_written_section(&call, &course, &section, is_api).await;
+        if html {
+            return section_redirect(&call, new_course.id, section.id, &notice);
+        }
+        let res = render_written_section(&call, &course, &section, is_api).await?;
+        return Ok(if is_api { res } else { crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", &notice) });
     }
 
     let nonxlist = section.nonxlist_course_id.or(Some(section.course_id));
@@ -1131,7 +1183,11 @@ pub async fn crosslist(
     )
     .await?;
 
-    render_written_section(&call, &new_course, &updated, is_api).await.map_err(Fallback::after_write)
+    if html {
+        return section_redirect(&call, new_course.id, updated.id, &notice).map_err(Fallback::after_write);
+    }
+    let res = render_written_section(&call, &new_course, &updated, is_api).await.map_err(Fallback::after_write)?;
+    Ok(if is_api { res } else { crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", &notice) })
 }
 
 /// `DELETE /api/v1/sections/:id/crosslist(.json)` and
@@ -1144,15 +1200,14 @@ pub async fn uncrosslist(
     lang: Option<String>,
     accept_json: bool,
 ) -> Outcome {
-    if !is_api && !accept_json {
-        return Err(Fallback("non-API HTML form submit on sections#uncrosslist"));
-    }
+    let html = !is_api && !accept_json;
     check_english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
+    if let Some(res) = require_login(&call, is_api)? {
         return Ok(res);
     }
     let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), strip_json_suffix(&raw_section)?).await? {
         Ok(pair) => pair,
+        Err(res) if html => return html_not_found(&call, raw_course.as_deref(), res).await,
         Err(res) => return Ok(res),
     };
     check_english_course(&call, &course).await?;
@@ -1188,10 +1243,17 @@ pub async fn uncrosslist(
         })
         .await?;
     if !can_update || !can_manage_orig {
+        if html {
+            return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
+        }
         return Ok(unauthorized(&call));
     }
+    let notice = || crate::i18n::t_inferred("en", "Section successfully de-cross-listed!", &[]);
 
     if call.params.has("override_sis_stickiness") && !call.params.boolean("override_sis_stickiness") {
+        if html {
+            return section_redirect(&call, orig_course.id, section.id, &notice());
+        }
         return render_written_section(&call, &course, &section, is_api).await;
     }
 
@@ -1209,6 +1271,9 @@ pub async fn uncrosslist(
     )
     .await?;
 
+    if html {
+        return section_redirect(&call, orig_course.id, updated.id, &notice()).map_err(Fallback::after_write);
+    }
     render_written_section(&call, &orig_course, &updated, is_api).await.map_err(Fallback::after_write)
 }
 
@@ -1309,10 +1374,8 @@ async fn move_section_full(
     let term = store::term_by_id(pool, target_course.root_account_id, target_course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[target_course.enrollment_term_id]).await?;
     let target_chain_full = store::account_chain_ids(pool, target_course.account_id).await?;
-    let mut assoc_depths: std::collections::BTreeMap<i64, i32> = std::collections::BTreeMap::new();
-    for (idx, &aid) in target_chain_full.iter().enumerate() {
-        assoc_depths.insert(aid, idx as i32);
-    }
+    // in Rails' insert order: the target chain, then the original course's extras
+    let mut account_depths: Vec<(i64, i32)> = target_chain_full.iter().enumerate().map(|(i, &a)| (a, i as i32)).collect();
     if let Some(nx_cid) = new_nonxlist {
         let nx_acct_id = if nx_cid == old_course.id {
             Some(old_course.account_id)
@@ -1322,14 +1385,13 @@ async fn move_section_full(
         if let Some(nx_aid) = nx_acct_id {
             for (idx, &aid) in store::account_chain_ids(pool, nx_aid).await?.iter().enumerate() {
                 let d = idx as i32;
-                assoc_depths
-                    .entry(aid)
-                    .and_modify(|cur| *cur = (*cur).min(d))
-                    .or_insert(d);
+                match account_depths.iter_mut().find(|(a, _)| *a == aid) {
+                    Some((_, cur)) => *cur = (*cur).min(d),
+                    None => account_depths.push((aid, d)),
+                }
             }
         }
     }
-    let account_depths: Vec<(i64, i32)> = assoc_depths.into_iter().collect();
     let target_chain = if old_course.account_id != target_course.account_id {
         target_chain_full
     } else {
@@ -1449,6 +1511,39 @@ async fn render_written_section(
     }
 }
 
+/// The HTML form's `RecordNotFound` from `require_context`/`require_section`
+/// (or a later `api_find`): the 404 page, in the course when it was found.
+async fn html_not_found(call: &Call, raw_course: Option<&str>, res: Response) -> Outcome {
+    if res.status() != StatusCode::NOT_FOUND {
+        return Ok(res);
+    }
+    let course = match raw_course {
+        Some(rc) => api_find_course(call, rc).await?.ok(),
+        None => None,
+    };
+    Err(match course {
+        Some(c) => Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", c.id, None)),
+        None => Fallback::NOT_FOUND,
+    })
+}
+
+/// The `require_user` ApplicationController hoists: a web request goes to
+/// the login page, an API one gets its 401.
+fn require_login(call: &Call, is_api: bool) -> Result<Option<Response>, Fallback> {
+    if !is_api && call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
+    require_user(call)
+}
+
+/// `flash[:notice]` and the HTML form's redirect to the section in `course_id`.
+fn section_redirect(call: &Call, course_id: i64, section_id: i64, notice: &str) -> Outcome {
+    let url = format!("{}/courses/{course_id}/sections/{section_id}", call.origin);
+    // an action's redirect: `cache_buster` runs
+    let res = crate::routes::modules::redirect_302(&url, true)?;
+    Ok(crate::routes::auth::session_cookie::with_flash(&call.ctx, res, "notice", notice))
+}
+
 /// Loads `(course, section)` matching `SectionsController#require_context` + `#require_section`.
 async fn load_course_and_section(
     call: &Call,
@@ -1560,14 +1655,12 @@ pub async fn web_show_html(
     let now = req.ctx.clock.now_naive();
     let me = shell.user.id;
 
-    let Some(section) = store::course_section_by_id(pool, course_id, section_id).await? else {
-        return Err(Fallback("sections#show section not found HTML"));
+    // `api_find(@context.active_course_sections, id)` raises `RecordNotFound`
+    let Some(section) = store::course_section_by_id(pool, course_id, section_id).await?.filter(|s| s.workflow_state != "deleted") else {
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     };
-    if section.workflow_state == "deleted" {
-        return Err(Fallback("sections#show deleted section HTML"));
-    }
     let Some(course) = store::course_by_id(pool, course_id).await? else {
-        return Err(Fallback("sections#show course missing"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     };
     let nonxlist_course = match section.nonxlist_course_id {
         Some(ncid) => store::course_by_id(pool, ncid).await?,
@@ -1620,7 +1713,7 @@ pub async fn web_show_html(
         .map_err(crate::api::raised::db_err)?;
 
     if !can_read {
-        return Err(Fallback("sections#show unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     }
 
     let (active_cnt, completed_cnt, pending_cnt, student_cnt) =
@@ -1658,7 +1751,7 @@ pub async fn web_show_html(
                 });
                 let props_esc = html_escape(&props.to_string());
                 right_side.push_str(&format!(
-                    "<div id=\"uncrosslist_link_button_container\" data-props=\"{props_esc}\"></div>\n"
+                    "<div id=\"uncrosslist_link_button_container\" data-props=\"{props_esc}\"\n></div>\n"
                 ));
             }
         }
@@ -1674,7 +1767,7 @@ pub async fn web_show_html(
         });
         let cl_esc = html_escape(&crosslist_props.to_string());
         right_side.push_str(&format!(
-            "<div id=\"crosslist_link_button_container\" data-props=\"{cl_esc}\"></div>\n"
+            "<div id=\"crosslist_link_button_container\" data-props=\"{cl_esc}\"\n></div>\n"
         ));
     }
     right_side.push_str(&format!(
@@ -1746,12 +1839,19 @@ pub async fn web_show_html(
     content.push_str(&format!(
         "  <tr>\n\
              <td></td>\n\
-             <td><div style=\"font-size: 0.8em;\">{changing}</div></td>\n\
+             <td>\n\
+             <div style=\"font-size: 0.8em;\">\n\
+             {changing}\n\
+             </div>\n\
+             </td>\n\
            </tr>\n\
            <tr>\n\
              <td>\n\
                <label for=\"course_section_start_at\">{starts}</label>\n\
-               <label class=\"screenreader-only\" id=\"section_starts_at_label\">{starts_at} {prompt}</label>\n\
+               <label class=\"screenreader-only\" id=\"section_starts_at_label\">\n\
+               {starts_at}\n\
+               {prompt}\n\
+               </label>\n\
              </td>\n\
              <td>\n\
                <input type=\"hidden\" name=\"start_datetime_value\" id=\"start_datetime_value\" value=\"{start_iso}\" autocomplete=\"off\" />\n\
@@ -1761,7 +1861,10 @@ pub async fn web_show_html(
            <tr>\n\
              <td>\n\
                <label for=\"course_section_end_at\">{ends}</label>\n\
-               <label class=\"screenreader-only\" id=\"section_ends_at_label\">{ends_at} {prompt}</label>\n\
+               <label class=\"screenreader-only\" id=\"section_ends_at_label\">\n\
+               {ends_at}\n\
+               {prompt}\n\
+               </label>\n\
              </td>\n\
              <td>\n\
                <input type=\"hidden\" name=\"end_datetime_value\" id=\"end_datetime_value\" value=\"{end_iso}\" autocomplete=\"off\" />\n\
@@ -1774,7 +1877,9 @@ pub async fn web_show_html(
                <input name=\"course_section[restrict_enrollments_to_section_dates]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" />\
                <input aria-describedby=\"restrict-enrollments-description\" type=\"checkbox\" value=\"1\"{checked_attr} name=\"course_section[restrict_enrollments_to_section_dates]\" id=\"course_section_restrict_enrollments_to_section_dates\" />\n\
                <label for=\"course_section_restrict_enrollments_to_section_dates\">{restrict}</label>\n\
-               <div style=\"font-size: 0.8em;\" id=\"restrict-enrollments-description\">{read_only}</div>\n\
+               <div style=\"font-size: 0.8em;\" id=\"restrict-enrollments-description\">\n\
+               {read_only}\n\
+               </div>\n\
              </td>\n\
            </tr>\n\
            <tr>\n\
@@ -1786,8 +1891,7 @@ pub async fn web_show_html(
              </td>\n\
            </tr>\n\
          </table>\n\
-         </form>\n\
-         <h2 id=\"section_name\">{sec_name_esc}</h2>\n\
+         </form><h2 id=\"section_name\">{sec_name_esc}</h2>\n\
          <div style=\"margin-bottom: 20px;\">\n\
            <div id=\"enrollments_div\">\n\
              <table id=\"enrollment_table\">\n",
@@ -1804,19 +1908,19 @@ pub async fn web_show_html(
     ));
     if pending_cnt > 0 {
         content.push_str(&format!(
-            "<tr><td class=\"pending_enrollments\">{}</td></tr>\n",
+            "<tr>\n<td class=\"pending_enrollments\">{}</td>\n</tr>\n",
             html_escape(&pluralize_enrollment(l, pending_cnt, "Pending"))
         ));
     }
     if active_cnt > 0 {
         content.push_str(&format!(
-            "<tr><td class=\"active_enrollments\">{}</td></tr>\n",
+            "<tr>\n<td class=\"active_enrollments\">{}</td>\n</tr>\n",
             html_escape(&pluralize_enrollment(l, active_cnt, "Active"))
         ));
     }
     if completed_cnt > 0 {
         content.push_str(&format!(
-            "<tr><td class=\"completed_enrollments\">{}</td></tr>\n",
+            "<tr>\n<td class=\"completed_enrollments\">{}</td>\n</tr>\n",
             html_escape(&pluralize_enrollment(l, completed_cnt, "Completed"))
         ));
     }
