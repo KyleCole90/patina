@@ -1886,18 +1886,40 @@ async fn lti13_resource_selection(
 // ============================================================================
 
 pub async fn mock_lti_login(State(app): State<AppState>, req: Request) -> Response {
-    page::serve_csrf_exempt(app, req, mock_lti_login_action).await
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let head = parts.clone();
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    page::serve_csrf_exempt(app, req, move |req| mock_lti_login_action(req, facts, head)).await
 }
 
 /// `Test::MockLtiController#login` (`test/mock_lti/login.html.erb`, no layout).
-async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
+async fn mock_lti_login_action(
+    mut req: page::Req,
+    facts: crate::rescue::RequestFacts,
+    parts: axum::http::request::Parts,
+) -> Result<Response, Fallback> {
     if !req.ctx.app.test_mode {
         return Err(Fallback("mock_lti outside the test environment"));
     }
     let pool = req.ctx.app.db.default_pool();
     let Some(dk) = db::last_developer_key_id(pool).await? else {
-        // `DeveloperKey.last.global_id` on nil
-        return Err(Fallback::nil_method("global_id"));
+        // `DeveloperKey.last.global_id` raises; the controller skips
+        // `load_user`, so the 500 page is the logged-out one
+        req.ctx.login = None;
+        let shell = Shell::load_anonymous(&req).await?;
+        let act = crate::rescue::Action {
+            controller: "test/mock_lti",
+            action: "login",
+            path_params: &[],
+            format_json: false,
+            context: None,
+        };
+        let raised = crate::rescue::Raised { class: "NoMethodError", message: "undefined method 'global_id' for nil" };
+        return crate::rescue::server_error(&req, &shell, &facts, &act, &raised, Page::default()).await;
     };
     let shard = canvas_db::default_shard_id(pool).await?;
     let client_id = shard * IDS_PER_SHARD + dk;
@@ -1945,7 +1967,17 @@ async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
     let mut res = (StatusCode::OK, body).into_response();
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    Ok(res)
+    page::vary_accept(&parts, &mut res);
+    // the controller skips `load_user`: no session is read, so none is
+    // logged, stored or reported
+    if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
+        rc.forget_session_id();
+    }
+    if let Some(slot) = &req.ctx.session_writes {
+        slot.clear();
+    }
+    let xhr = parts.headers.get("x-requested-with").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"xmlhttprequest"));
+    Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
 }
 
 pub async fn authorize_redirect(State(app): State<AppState>, req: Request) -> Response {
