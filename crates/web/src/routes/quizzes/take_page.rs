@@ -507,7 +507,7 @@ async fn quizzes_take_post_action(
     }
     english(&call, lang.as_deref()).await?;
 
-    if call.params.get("force_user").is_some() || call.params.get("refresh_ldb").is_some() {
+    if call.params.get("force_user").is_some() {
         return Err(Fallback("quizzes#take POST preview or special param"));
     }
     let preview_param = call.params.get("preview").map(str::to_string);
@@ -528,9 +528,6 @@ async fn quizzes_take_post_action(
     };
     if quiz.workflow_state != "available" {
         return Err(Fallback("quizzes#take POST quiz not available"));
-    }
-    if quiz.require_lockdown_browser {
-        return Err(Fallback("quizzes#take POST restricted quiz"));
     }
     if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
         if preview_param.is_none() && access_code.as_deref() != Some(code) {
@@ -765,7 +762,6 @@ async fn quizzes_take_get_inner(
     };
     let preview_param = req.params.get("preview").is_some();
     if req.params.get("force_user").is_some()
-        || req.params.get("refresh_ldb").is_some()
         || req.params.get("persist_headless").is_some()
         || req.params.get("fixup_quiz_math_questions") == Some("1")
         || req.params.get("headless").is_some()
@@ -799,9 +795,7 @@ async fn quizzes_take_get_inner(
         return super::show_page::redirect_with_flash_error(&req, &headers, &loc, "That quiz has been deleted");
     }
     let unpublished = quiz.workflow_state != "available";
-    if quiz.require_lockdown_browser
-        || quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
-    {
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         return Err(Fallback("quizzes#take restricted quiz"));
     }
     let sess = Some(SessionHash::from_headers(&req.ctx.app.cookie_key, &headers, req.ctx.clock.now().timestamp()));

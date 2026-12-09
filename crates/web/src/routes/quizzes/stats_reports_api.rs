@@ -928,14 +928,11 @@ async fn outstanding_grade_action(
     if quiz.disable_timer_autosubmission {
         return Err(Fallback("outstanding_quiz_submissions grade_by_ids timer autosubmission"));
     }
-    ids.sort_unstable();
-    ids.dedup();
     let mut pending = Vec::new();
-    for id in ids {
-        let Some(qs) = qdb::find_quiz_submission(pool, Some(quiz.id), id, false).await? else {
-            continue;
-        };
-        if !super::show_page::submission_needs_grading(&qs, &quiz, now, false, false) {
+    for qs in qdb::quiz_submissions_by_ids(pool, quiz.id, &ids).await? {
+        // `overdue_and_needs_submission?` needs an `end_at`
+        let untimed = qs.is_untaken() && qs.end_at.is_none();
+        if untimed || !super::show_page::submission_needs_grading(&qs, &quiz, now, false, false) {
             continue;
         }
         if qs.is_completed() {
@@ -943,11 +940,9 @@ async fn outstanding_grade_action(
         }
         pending.push(qs);
     }
-    if pending.len() > 1 {
-        return Err(Fallback("outstanding_quiz_submissions grade_by_ids several"));
-    }
+    // each in the order Postgres returned them, as `select(&:needs_grading?).each`
     for qs in pending {
-        super::submit::grade_outstanding(&call, &course, &quiz, qs, now).await?;
+        super::submit::grade_outstanding(&call.ctx, &course, &quiz, qs, now).await?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

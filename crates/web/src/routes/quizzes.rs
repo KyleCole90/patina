@@ -17,6 +17,7 @@ mod not_found;
 mod overrides_api;
 pub(crate) use overrides_api::new_quiz_json_by_id;
 mod question_banks;
+mod question_banks_api;
 mod questions_crud;
 mod score_updates;
 pub mod quizzes_api;
@@ -32,6 +33,7 @@ mod web_mutations;
 use axum::Router;
 use axum::routing::{get, post, put};
 
+use super::chrome::routing_not_found_route as nf;
 use super::ported;
 use crate::AppState;
 
@@ -275,6 +277,12 @@ pub fn routes() -> Router<AppState> {
                     .post(submissions_api::submission_questions_answer),
             ),
         )
+        // Question banks API (`assessment_question_banks`)
+        .route("/api/v1/question_banks", ported(get(question_banks_api::index)))
+        .route("/api/v1/question_banks.json", ported(get(question_banks_api::index)))
+        .route("/api/v1/question_banks/{id}/questions.json", ported(get(question_banks_api::questions)))
+        .route("/api/v1/question_banks/{id}", ported(get(question_banks_api::show)))
+        .route("/api/v1/question_banks/{id}/questions", ported(get(question_banks_api::questions)))
         .route(
             "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}/formatted_answer",
             ported(get(submissions_api::submission_questions_formatted_answer)),
@@ -439,6 +447,11 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/quizzes/{quiz_id}/submissions",
             ported(post(submit::create_web).get(tail_pages::quiz_submissions_index)),
         )
+        // Rails routes a trailing slash the same (quiz_submissions_spec posts to one)
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/",
+            ported(post(submit::create_web).get(tail_pages::quiz_submissions_index)),
+        )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/backup",
             ported(put(web_mutations::backup).post(web_mutations::backup)),
@@ -449,13 +462,22 @@ pub fn routes() -> Router<AppState> {
                 get(submissions_api::web_submission_show)
                     .put(score_updates::update_web)
                     .patch(web_quiz_submission_patch)
-                    .post(score_updates::update_web),
+                    .post(score_updates::update_web)
+                    .delete(nf),
             ),
         )
+        // `resources :events, path: "log(/*full_path)"` defines only `index`; the
+        // other verbs raise `ActionNotFound` (the router's 404 page)
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/log",
-            ported(get(show_page::submission_events_log)),
+            ported(get(show_page::submission_events_log).post(nf)),
         )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/log/{*full_path}",
+            ported(get(submission_events_log_glob).post(nf).put(nf).patch(nf).delete(nf)),
+        )
+        // quiz_submissions#edit and #destroy have no action
+        .route("/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/edit", ported(get(nf)))
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/record_answer",
             ported(
@@ -613,4 +635,14 @@ async fn web_questions_update(state: axum::extract::State<AppState>, ids: Ids3, 
 /// `PATCH /courses/:course_id/quizzes/:quiz_id/submissions/:id`: `quiz_submissions#update`, as PUT.
 async fn web_quiz_submission_patch(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
     super::grading_content::web_alias(state.0, req, |a, r| score_updates::update_web(axum::extract::State(a), ids, r)).await
+}
+
+/// `GET .../log/*full_path`: the glob is the client-side router's; Rails
+/// routes it to `index` and ignores it.
+async fn submission_events_log_glob(
+    state: axum::extract::State<AppState>,
+    axum::extract::Path((course, quiz, sub, _full_path)): axum::extract::Path<(String, String, String, String)>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    show_page::submission_events_log(state, axum::extract::Path((course, quiz, sub)), req).await
 }

@@ -68,6 +68,8 @@ pub async fn backup(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
         return api::serve_json(app, Request::from_parts(parts, Body::empty()), |_| async {
@@ -83,8 +85,9 @@ pub async fn backup(
     let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
     let headers = parts.headers.clone();
     let req = Request::from_parts(parts, Body::from(bytes));
-    api::serve_json_no_csrf(app, req, move |call| {
-        backup_or_record_action(call, headers, course_id, quiz_id, None, lang, false, raw_map)
+    api::serve_json_no_csrf(app, req, move |call| async move {
+        let res = backup_or_record_action(call, headers, course_id, quiz_id, None, lang, false, raw_map, remote_ip).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -95,6 +98,8 @@ pub async fn record_answer_post(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
         return api::serve_json(app, Request::from_parts(parts, Body::empty()), |_| async {
@@ -110,8 +115,9 @@ pub async fn record_answer_post(
     let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
     let headers = parts.headers.clone();
     let req = Request::from_parts(parts, Body::from(bytes));
-    api::serve_json_no_csrf(app, req, move |call| {
-        backup_or_record_action(call, headers, course_id, quiz_id, Some(sub_id), lang, true, raw_map)
+    api::serve_json_no_csrf(app, req, move |call| async move {
+        let res = backup_or_record_action(call, headers, course_id, quiz_id, Some(sub_id), lang, true, raw_map, remote_ip).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -257,6 +263,7 @@ async fn backup_or_record_action(
     lang: Option<String>,
     is_record_answer: bool,
     raw_map: Option<Map<String, Value>>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
 
@@ -285,9 +292,6 @@ async fn backup_or_record_action(
     let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quiz_submissions backup ip_filter"));
-    }
 
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
@@ -348,6 +352,13 @@ async fn backup_or_record_action(
             "timer_without_autosubmission",
         )
         .await?;
+    // `if !@submission || (@quiz.ip_filter && !@quiz.valid_ip?(quiz_client_ip))`: do nothing
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let ip = super::common::quiz_client_ip(&call, &headers, remote_ip).await?;
+        if super::common::ip_denied(quiz.ip_filter.as_deref(), ip)? {
+            return Ok(backup_json_response(&call, false, Some(&qs), hard_end_at, timer_autosubmit_disabled, now));
+        }
+    }
     let can_update = quiz_submission_grants_right(
         pool,
         &course,

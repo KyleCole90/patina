@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::ACCEPT;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::outcomes_rubrics_rows::{
@@ -188,24 +188,7 @@ async fn resolve_bank_ctx(
             } else {
                 account.id
             };
-            let scope = canvas_policy::enrollment_facts::GroupScope {
-                users: me.into_iter().map(UserId).collect(),
-                accounts: vec![AccountId(account.id), AccountId(root_id)],
-                ..Default::default()
-            };
-            let mut perm = AccountPerm::load(call, &scope).await?;
-            let (read_qb, add, edit, del) = perm
-                .ask(|p| {
-                    let a = &p.facts.accounts[&AccountId(account.id)];
-                    let u = me.map(UserId);
-                    (
-                        p.grants(a, u, "read_question_banks"),
-                        p.grants(a, u, "manage_assignments_add"),
-                        p.grants(a, u, "manage_assignments_edit"),
-                        p.grants(a, u, "manage_assignments_delete"),
-                    )
-                })
-                .await?;
+            let (read_qb, add, edit, del) = account_bank_rights(call, account.id, root_id).await?;
             Ok(Ok(BankCtxPerms {
                 ctx_type: "Account",
                 ctx_id: account.id,
@@ -244,6 +227,33 @@ async fn resolve_bank_ctx(
             }))
         }
     }
+}
+
+/// The account's `read_question_banks` and `manage_assignments_{add,edit,delete}`
+/// for the current user.
+pub(super) async fn account_bank_rights(
+    call: &Call,
+    account_id: i64,
+    root_id: i64,
+) -> Result<(bool, bool, bool, bool), Fallback> {
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = canvas_policy::enrollment_facts::GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        accounts: vec![AccountId(account_id), AccountId(root_id)],
+        ..Default::default()
+    };
+    let mut perm = AccountPerm::load(call, &scope).await?;
+    perm.ask(|p| {
+        let a = &p.facts.accounts[&AccountId(account_id)];
+        let u = me.map(UserId);
+        (
+            p.grants(a, u, "read_question_banks"),
+            p.grants(a, u, "manage_assignments_add"),
+            p.grants(a, u, "manage_assignments_edit"),
+            p.grants(a, u, "manage_assignments_delete"),
+        )
+    })
+    .await
 }
 
 fn add_web_no_store(mut resp: Response) -> Response {
@@ -1287,15 +1297,20 @@ async fn bank_show_html_inner(
         Some(id) => qdb::find_assessment_question_bank(pool, id).await?,
         None => None,
     };
-    let Some(bank) = bank else {
-        return Err(Fallback("question_banks#show bank not found"));
+    // `RecordNotFound`: the 404 page in the context's layout
+    // in `question_banks`, `use_new_math_equation_handling?` is false
+    let not_found = || {
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            legacy_math: true,
+            ..crate::page::error_pages::ErrorAt::new(kind.db_type(), ctx_id, None)
+        })
+    };
+    let Some(bank) = bank.filter(|b| b.context_type.as_deref() == Some(kind.db_type()) && b.context_id == Some(ctx_id)) else {
+        return Err(not_found());
     };
     let bank_id = bank.id;
-    if bank.workflow_state == "deleted"
-        || bank.context_type.as_deref() != Some(kind.db_type())
-        || bank.context_id != Some(ctx_id)
-    {
-        return Err(Fallback("question_banks#show bank not in context"));
+    if bank.workflow_state == "deleted" {
+        return Err(Fallback("question_banks#show deleted bank"));
     }
 
     // the `js_env` calls (and `rce_js_env`) run before `authorized_action`
@@ -1714,8 +1729,9 @@ pub async fn course_bank_questions(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve(app, req, move |call| {
-        bank_questions_action(call, BankCtxKind::Course, course_id, bank_id, lang)
+        bank_questions_action(call, xhr, BankCtxKind::Course, course_id, bank_id, lang)
     })
     .await
 }
@@ -1726,14 +1742,16 @@ pub async fn account_bank_questions(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
     api::serve(app, req, move |call| {
-        bank_questions_action(call, BankCtxKind::Account, account_id, bank_id, lang)
+        bank_questions_action(call, xhr, BankCtxKind::Account, account_id, bank_id, lang)
     })
     .await
 }
 
 async fn bank_questions_action(
     call: Call,
+    xhr: bool,
     kind: BankCtxKind,
     raw_ctx_id: String,
     raw_bank_id: String,
@@ -1751,21 +1769,25 @@ async fn bank_questions_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(bank) = qdb::find_assessment_question_bank(pool, bank_id).await? else {
-        return Err(Fallback("question_banks#questions bank not found"));
-    };
-    if bank.workflow_state == "deleted" {
-        return Err(Fallback("question_banks#questions deleted bank"));
-    }
+    // `find_bank`: the context's or the user's active bank, `:read` on it; else,
+    // with `inherited=1`, `:read_question_banks` and any bank of the account
+    // chain. No bank means no render: Rails' implicit `head :no_content`.
+    let found = qdb::find_assessment_question_bank(pool, bank_id).await?;
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap_or(0);
-    let bookmarked = qdb::user_has_bookmarked_bank(pool, bank.id, me).await?;
-
-    let same_ctx = bank.context_type.as_deref() == Some(ctx.ctx_type)
-        && bank.context_id == Some(ctx.ctx_id);
-    if same_ctx || bookmarked {
+    let mut own = None;
+    if let Some(b) = found.as_ref().filter(|b| b.workflow_state != "deleted") {
+        let same_ctx = b.context_type.as_deref() == Some(ctx.ctx_type) && b.context_id == Some(ctx.ctx_id);
+        // the bank policy's `:read` takes a bookmark from any context
+        let bookmarked = qdb::user_has_bookmarked_bank(pool, b.id, me).await?;
+        if same_ctx || bookmarked {
+            own = Some((b.clone(), bookmarked));
+        }
+    }
+    let bank = if let Some((b, bookmarked)) = own {
         if !ctx.can_read_bank(bookmarked) {
             return Ok(unauthorized(&call));
         }
+        b
     } else if call.params.get("inherited") == Some("1") {
         if !ctx.read_question_banks {
             return Ok(unauthorized(&call));
@@ -1776,15 +1798,25 @@ async fn bank_questions_action(
             let crows = canvas_db::serializer_rows::courses(pool, &[ctx.ctx_id]).await?;
             crows.first().map(|c| c.account_id).unwrap_or(ctx.root_account_id)
         };
-        let chain = qdb::account_chain_for_ip_filters(pool, acct_id).await?;
-        let inherited = bank.context_type.as_deref() == Some("Account")
-            && bank.context_id.is_some_and(|cid| chain.iter().any(|a| a.id == cid));
-        if !inherited {
-            return Err(Fallback("question_banks#questions not inherited"));
+        // an account leaves itself out of its own chain
+        let chain: Vec<i64> = qdb::account_chain_for_ip_filters(pool, acct_id)
+            .await?
+            .iter()
+            .map(|a| a.id)
+            .filter(|id| !(kind == BankCtxKind::Account && *id == ctx.ctx_id))
+            .collect();
+        // a root account's chain is empty: `where("")` matches any bank
+        let inherited = found.filter(|b| {
+            chain.is_empty()
+                || (b.context_type.as_deref() == Some("Account") && b.context_id.is_some_and(|cid| chain.contains(&cid)))
+        });
+        match inherited {
+            Some(b) => b,
+            None => return Ok(StatusCode::NO_CONTENT.into_response()),
         }
     } else {
-        return Err(Fallback("question_banks#questions bank not in context"));
-    }
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
 
     let all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
     let per_page = call
@@ -1836,7 +1868,9 @@ async fn bank_questions_action(
         "questions": q_json,
     }));
     let link = api_page.link_header(&base_url, &call.params);
-    Ok(add_web_no_store(api::with_link(res, &link)))
+    let res = api::with_link(res, &link);
+    // `cache_buster` skips an XHR
+    Ok(if xhr { res } else { add_web_no_store(res) })
 }
 
 // ============================================================================

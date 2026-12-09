@@ -138,16 +138,12 @@ async fn quizzes_index_inner(
         return quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
     if !ctx.tab_enabled(page::nav::TAB_QUIZZES) {
-        return Err(Fallback("quizzes#index tab disabled"));
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, course_id);
     }
 
-    // Master courses / grading periods / outstanding overdue quiz submissions -> fallback
     let blueprint_course = qdb::course_has_master_course(pool, course_id).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
     let now = req.ctx.clock.now_naive();
-    if qdb::course_has_outstanding_quiz_submissions(pool, course_id, now).await? {
-        return Err(Fallback("quizzes#index outstanding overdue submissions"));
-    }
 
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();

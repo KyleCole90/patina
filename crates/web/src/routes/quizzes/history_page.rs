@@ -377,7 +377,6 @@ pub(super) fn render_quiz_submission_results_html(
     show_correct_answers: bool,
     can_grade: bool,
     can_update: bool,
-    can_review_grades: bool,
     editable: bool,
     headers: bool,
     sub_user_name: &str,
@@ -398,12 +397,6 @@ pub(super) fn render_quiz_submission_results_html(
             .to_string());
     }
 
-    if quiz.require_lockdown_browser
-        && quiz.require_lockdown_browser_for_results
-        && !can_review_grades
-    {
-        return Err(Fallback("quiz results lockdown browser"));
-    }
 
     let mut out = String::new();
     let headless_cls = if !headers { "headless" } else { "" };
@@ -1214,9 +1207,6 @@ async fn quizzes_history_page_inner(
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
     let quiz_id = crate::api::find::find_id(&raw_quiz)?;
-    if req.params.get("viewing").is_some() {
-        return Err(Fallback("quizzes#history ldb viewing param"));
-    }
 
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, HISTORY_RIGHTS).await?;
@@ -1315,8 +1305,24 @@ async fn quizzes_history_page_inner(
         .await?;
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission && timer_autosubmit_flag;
 
-    if submission_needs_grading(&current_sub, &quiz, now, timer_autosubmit_disabled, false) {
-        return Err(Fallback("quizzes#history needs grading"));
+    // `SubmissionGrader#grade_submission(finished_at: finished_at_fallback)`, then
+    // `reload`; this runs before the submission's own `:read` check, as in Rails
+    let mut current_sub = current_sub;
+    let overdue = current_sub.is_untaken() && current_sub.end_at.is_some_and(|e| e < now);
+    if overdue && quiz.disable_timer_autosubmission && timer_autosubmit_flag {
+        // `end_at_without_time_limit < now` decides it
+        return Err(Fallback("quizzes#history overdue without timer autosubmission"));
+    }
+    if current_sub.is_completed() && submission_needs_grading(&current_sub, &quiz, now, false, false) {
+        return Err(Fallback("quizzes#history completed ungraded submission"));
+    }
+    if overdue {
+        let qsid = current_sub.id;
+        // write-safety: grades; Rails' rerun finds it graded
+        super::submit::grade_outstanding(&req.ctx, &course_row, &quiz, current_sub, now).await?;
+        current_sub = qdb::find_quiz_submission(pool, Some(quiz.id), qsid, false)
+            .await?
+            .ok_or(Fallback("quizzes#history graded submission vanished"))?;
     }
     if quiz.is_deleted() {
         return redirect_with_flash(&req, &headers, &quizzes_url, "error", "That quiz has been deleted");
@@ -1537,7 +1543,6 @@ async fn quizzes_history_page_inner(
             show_correct,
             rights.grade,
             rights.update,
-            rights.review_grades,
             rights.grade,
             headers,
             &raw_sub_user_name,
@@ -1549,14 +1554,13 @@ async fn quizzes_history_page_inner(
         let hide_sn_val = req.params.get("hide_student_name").unwrap_or("0");
         let _ = write!(
             content,
-            r#"<form id="update_history_form" action="{origin}/courses/{course_id}/quizzes/{}/submissions/{}" accept-charset="UTF-8" method="post">
-  <input type="hidden" name="_method" value="put" autocomplete="off" />
-  <input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />
+            r#"<form id="update_history_form" action="/courses/{course_id}/quizzes/{}/submissions/{}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />
+  <input type="hidden" name="_method" value="put" autocomplete="off" />{}
   <input type="hidden" name="override_scores" value="true"/>
   <input type="hidden" name="hide_student_name" value="{}"/>"#,
             quiz.id,
             active_sub.id,
-            html_escape(&csrf),
+            csrf_input(&req, &csrf),
             html_escape(hide_sn_val),
         );
         if !headers {
@@ -1649,20 +1653,19 @@ async fn quizzes_history_page_inner(
                     let next_extra = current_sub.extra_attempts.unwrap_or(0) + 1;
                     let _ = write!(
                         rs,
-                        r#"<form action="{origin}/courses/{course_id}/quizzes/{}/extensions/{uid}" accept-charset="UTF-8" method="post">
-  <input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />
+                        r#"<form action="/courses/{course_id}/quizzes/{}/extensions/{uid}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{}
   <input type="hidden" name="extra_attempts" value="{next_extra}"/>
   <button type="submit" class="btn">Allow this student an extra attempt</button>
 </form>"#,
                         quiz.id,
-                        html_escape(&csrf)
+                        csrf_input(&req, &csrf)
                     );
                 }
             }
         }
         let _ = write!(
             rs,
-            r#"</div><a href="{origin}/courses/{course_id}/quizzes/{}" class="no-hover icon-arrow-left"> {}</a></div>"#,
+            r#"</div><a href="/courses/{course_id}/quizzes/{}" class="no-hover icon-arrow-left"> {}</a></div>"#,
             quiz.id,
             if quiz.is_survey() {
                 "Back to Survey"
@@ -2021,4 +2024,13 @@ fn fill_in_blanks_text(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// `form_tag`'s token input, emitted while forgery protection is on.
+fn csrf_input(req: &Req, masked: &str) -> String {
+    if req.ctx.csrf.protect {
+        format!("\n  <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", html_escape(masked))
+    } else {
+        String::new()
+    }
 }

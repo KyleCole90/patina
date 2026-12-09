@@ -549,10 +549,8 @@ pub(super) async fn quizzes_show_inner(
     let quiz_id = crate::api::find::find_id(&raw_quiz)?;
 
     // Query params that mutate session or render special views -> fallback.
-    if req.params.get("persist_headless").is_some()
-        || req.params.get("viewing").is_some()
-        || req.params.get("refresh_ldb").is_some()
-    {
+    // `viewing` and `refresh_ldb` act only when a lockdown browser is required
+    if req.params.get("persist_headless").is_some() {
         return Err(Fallback("quizzes#show special query param"));
     }
 
@@ -653,9 +651,6 @@ pub(super) async fn quizzes_show_inner(
         .await?
     {
         return Err(Fallback("quizzes#show enhanced_rubrics"));
-    }
-    if quiz.require_lockdown_browser {
-        return Err(Fallback("quizzes#show lockdown browser"));
     }
 
     let now = req.ctx.clock.now_naive();
@@ -1109,7 +1104,7 @@ pub(super) async fn quizzes_show_inner(
     env.insert("ATTACHMENTS".into(), Value::Object(attachments_map));
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("quizzes"));
     env.insert("COURSE_ID".into(), json!(course_id));
-    env.insert("LOCKDOWN_BROWSER".into(), json!(quiz.require_lockdown_browser));
+    env.insert("LOCKDOWN_BROWSER".into(), json!(super::common::requires_lockdown_browser(quiz.require_lockdown_browser)));
     env.insert(
         "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
         json!(assign_to_tags),
@@ -1275,7 +1270,6 @@ pub(super) async fn quizzes_show_inner(
                 show_correct,
                 rights.grade,
                 rights.update,
-                rights.review_grades,
                 false,
                 headers,
                 "",
@@ -1490,9 +1484,10 @@ pub(super) async fn quizzes_show_inner(
         }
     }
 
-    let quiz_url = format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url);
+    // `named_context_url` crumbs render as paths
+    let quiz_url = format!("/courses/{course_id}/quizzes/{quiz_id}");
     let mut crumbs = vec![
-        Crumb::link("Quizzes", format!("{}/courses/{course_id}/quizzes", shell.base_url)),
+        Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
         Crumb::link(quiz.title.as_deref().unwrap_or(&display_title).to_string(), quiz_url.clone()),
     ];
     if mode != ShowMode::Show {
@@ -2242,13 +2237,13 @@ fn render_teacher_details(out: &mut String, a: &ShowContentArgs<'_>) {
         push_row(
             out,
             "Require Respondus LockDown Browser",
-            if q.require_lockdown_browser { "Yes" } else { "No" },
+            if super::common::requires_lockdown_browser(q.require_lockdown_browser) { "Yes" } else { "No" },
             None,
         );
         push_row(
             out,
             "Required to View Quiz Results",
-            if q.require_lockdown_browser_for_results {
+            if super::common::requires_lockdown_browser(q.require_lockdown_browser_for_results) {
                 "Yes"
             } else {
                 "No"
@@ -2459,7 +2454,7 @@ fn render_student_details(out: &mut String, a: &ShowContentArgs<'_>) {
         }
     }
 
-    if q.require_lockdown_browser {
+    if super::common::requires_lockdown_browser(q.require_lockdown_browser) {
         out.push_str("<li>\n<span class=\"value\">Requires Respondus LockDown Browser</span>\n</li>\n");
     }
     out.push_str("</ul>\n");
@@ -2807,13 +2802,19 @@ async fn submission_events_log_inner(
         if let Some(uid) = qs.user_id {
             loc.push_str(&format!("?user_id={uid}"));
         }
-        return redirect_with_flash(
+        let xhr = headers
+            .get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+        let res = redirect_with_flash(
             &req,
             &headers,
             &loc,
             "error",
             "The quiz log auditing feature needs to be enabled for this course.",
-        );
+        )?;
+        // the action's redirect: `cache_buster` runs after it
+        return Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res));
     }
 
     let me = shell.user.id;

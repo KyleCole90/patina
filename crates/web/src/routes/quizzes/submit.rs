@@ -37,6 +37,8 @@ pub async fn create_web(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
+    let xhr = crate::routes::inbox::is_xhr(&req);
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
         return api::serve(app, Request::from_parts(parts, Body::empty()), |_| async {
@@ -53,8 +55,9 @@ pub async fn create_web(
     let query_map = parse_raw_incoming_map(parts.uri.query(), None, &[]);
     let headers = parts.headers.clone();
     let req = Request::from_parts(parts, Body::from(bytes));
-    api::serve(app, req, move |call| {
-        create_action(call, headers, course_id, quiz_id, lang, raw_map, query_map)
+    api::serve(app, req, move |call| async move {
+        let res = create_action(call, headers, course_id, quiz_id, lang, raw_map, query_map, remote_ip).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
 }
@@ -134,6 +137,7 @@ fn redirect_with_flash(
 }
 
 const SUBMITTED: &str = "Quiz submitted";
+const PROTECTED: &str = "This quiz is protected and is only available from certain locations.  The computer you are currently using does not appear to be at a valid location for taking this quiz.";
 
 #[allow(clippy::too_many_arguments)]
 async fn create_action(
@@ -144,6 +148,7 @@ async fn create_action(
     lang: Option<String>,
     body_map: Option<Map<String, Value>>,
     query_map: Option<Map<String, Value>>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {
@@ -168,9 +173,6 @@ async fn create_action(
         // write-safety: the session, not the database
         super::common::delete_session_access_code(&mut sess, quiz.id);
     }
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("quiz submit ip_filter"));
-    }
     let mut quiz_url = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
 
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
@@ -190,12 +192,19 @@ async fn create_action(
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
 
-    if !rights.submit {
-        return redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]);
-    }
+    // `is_previewing?` decides `previewing_params` on every redirect below
     let previewing = call.params.get("preview").is_some() && rights.preview;
     if previewing {
         quiz_url.push_str("?preview=1");
+    }
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let ip = super::common::quiz_client_ip(&call, &headers, remote_ip).await?;
+        if super::common::ip_denied(quiz.ip_filter.as_deref(), ip)? {
+            return redirect_with_flash(&call, sess, &quiz_url, &[("error", PROTECTED), ("notice", SUBMITTED)]);
+        }
+    }
+    if !rights.submit {
+        return redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]);
     }
 
     let Some(mut body) = body_map else {
@@ -285,7 +294,7 @@ async fn create_action(
     };
 
     if let Some(tags) = module_tags {
-        complete(&call, &course, &quiz, qs, stored_map, sanitized, &tags, Completion::Web, now).await?;
+        complete(&call.ctx, &course, &quiz, qs, stored_map, sanitized, &tags, Completion::Web, now).await?;
     } else {
         let snap = yaml::encode(&params_yaml(&sanitized));
         qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
@@ -345,19 +354,19 @@ pub(super) async fn complete_api(
         Some(Value::Array(_)) => return Err(Fallback("quiz complete already graded")),
         _ => Map::new(),
     };
-    complete(call, course, quiz, qs, stored, params, &tags, Completion::Api, now).await
+    complete(&call.ctx, course, quiz, qs, stored, params, &tags, Completion::Api, now).await
 }
 
 /// `Quizzes::SubmissionGrader.new(qs).grade_submission(finished_at: qs.finished_at_fallback)`
 /// for an outstanding (overdue, unsubmitted) quiz submission.
 pub(super) async fn grade_outstanding(
-    call: &Call,
+    ctx: &crate::ctx::Ctx,
     course: &canvas_db::serializer_rows::Course,
     quiz: &QuizRow,
     qs: QuizSubmissionRow,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let tags = super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
     if qdb::quiz_has_regrades(pool, quiz.id).await? {
         return Err(Fallback("outstanding grade regrade"));
@@ -370,7 +379,7 @@ pub(super) async fn grade_outstanding(
         Some(Value::Array(_)) => return Err(Fallback("outstanding grade already graded")),
         _ => Map::new(),
     };
-    complete(call, course, quiz, qs, stored, Map::new(), &tags, Completion::Outstanding, now).await
+    complete(ctx, course, quiz, qs, stored, Map::new(), &tags, Completion::Outstanding, now).await
 }
 
 /// Which `SubmissionGrader#grade_submission` caller runs: the web form's
@@ -386,7 +395,7 @@ pub(super) enum Completion {
 
 #[allow(clippy::too_many_arguments)]
 async fn complete(
-    call: &Call,
+    ctx: &crate::ctx::Ctx,
     course: &canvas_db::serializer_rows::Course,
     quiz: &QuizRow,
     qs: QuizSubmissionRow,
@@ -396,7 +405,7 @@ async fn complete(
     mode: Completion,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let attempt = qs.attempt.unwrap_or(0);
     let quiz_data_yaml = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(s) => crate::api::raised::yaml(s)?,
@@ -448,6 +457,9 @@ async fn complete(
         Completion::Outstanding => qs.finished_at.unwrap_or_else(|| qs.end_at.map_or(now, |e| e.min(now))),
         _ => qs.finished_at.unwrap_or(now),
     };
+    // `[end_at, now].min` keeps `end_at` on a tie
+    let finished_is_end_at =
+        mode == Completion::Outstanding && qs.finished_at.is_none() && qs.end_at.is_some_and(|e| e <= now);
 
     if for_assignment {
         // under a collector: the save below runs the module actions it owes
@@ -456,6 +468,18 @@ async fn complete(
             .0
             .map_err(grade_fallback)?;
     }
+
+    // `update_attachment_associations`: the save changes `submission_data`
+    let associations = crate::user_content::association_creation_enabled(ctx).await?;
+    let answer_links = |a: &grader::GradedAnswer| {
+        a.details.get("text").and_then(Value::as_str).is_some_and(|t| {
+            canvas_a11y::user_content::associable_links(t).map_or(true, |links| !links.is_empty())
+        })
+    };
+    if associations && grade.answers.iter().any(answer_links) {
+        return Err(Fallback("quiz submission answer links files"));
+    }
+    let quiz_data_ids: Vec<i64> = questions.iter().filter_map(|q| q.get("id").and_then(Value::as_i64)).collect();
 
     // Writes start here.
     if let Some(snap) = &snap {
@@ -487,7 +511,7 @@ async fn complete(
         let aid = quiz.assignment_id.unwrap_or(0);
         let post_manually =
             canvas_db::speedgrader_rows::assignment_post_manually(pool, course.id, aid).await?;
-        let request_id = call.ctx.request_id();
+        let request_id = ctx.request_id();
         let fields = QuizGradeFields {
             quiz_id: quiz.id,
             quiz_submission_id: qs.id,
@@ -505,7 +529,7 @@ async fn complete(
         let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
         // `update_final_score`'s `multiple_module_actions`, inline outside production
         let sub = crate::routes::modules::module_action::with_module_actions(
-            &call.ctx,
+            ctx,
             sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now),
         )
         .await?
@@ -529,16 +553,20 @@ async fn complete(
         }
         qdb::delete_quiz_submitting_ignores(pool, quiz.id, user_id).await?;
     }
+    if associations {
+        qdb::rebuild_quiz_submission_attachment_associations(pool, qs.id, quiz.id, &quiz_data_ids, row.root_account_id)
+            .await?;
+    }
     let version = version_yaml(&qs, &row, sub_yaml, quiz_data_yaml, now);
-    let version = loaded_version_yaml(version, for_assignment);
+    let version = loaded_version_yaml(version, mode, for_assignment, finished_is_end_at);
     qdb::insert_quiz_submission_version(pool, qs.id, &version, now).await?;
     // `QuizSubmission#context_module_action` (after save, then again from
     // `SubmissionGrader#grade_submission`)
     if let Some(uid) = qs.user_id {
         use super::module_action::{Action, run};
         for _ in 0..2 {
-            run(&call.ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Scored, Some(kept), now).await?;
-            run(&call.ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Submitted, Some(kept), now)
+            run(ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Scored, Some(kept), now).await?;
+            run(ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Submitted, Some(kept), now)
                 .await?;
         }
     }
@@ -705,14 +733,10 @@ fn version_yaml(
 }
 
 /// `grade_submission`'s assignments, then the save's callbacks: the order
-/// Rails' in-memory attributes list them (captured from its version YAML).
-/// `submission_id` is assigned only for an assignment's quiz with a user.
-const GRADED_LEADING: &[&str] = &[
-    "quiz_id",
-    "id",
-    "manually_scored",
-    "score",
-    "submission_data",
+/// Rails' in-memory attributes list them (first read or assigned; captured
+/// from its version YAML). `submission_id` is assigned only for an
+/// assignment's quiz with a user.
+const GRADED_TAIL: &[&str] = &[
     "workflow_state",
     "score_before_regrade",
     "manually_unlocked",
@@ -723,12 +747,24 @@ const GRADED_LEADING: &[&str] = &[
     "root_account_id",
 ];
 
-/// The version YAML of the graded in-memory submission: [`GRADED_LEADING`]
-/// first, then column order, its times `ActiveSupport::TimeWithZone`s.
-fn loaded_version_yaml(version: Yaml, for_assignment: bool) -> String {
+/// The attributes read before [`GRADED_TAIL`]: the web `create` reads
+/// `submission_data` first (`sanitize_params`' `graded?`); `grade_by_ids`
+/// loads by ids and never reads `id` before the save.
+fn graded_leading(mode: Completion) -> &'static [&'static str] {
+    match mode {
+        Completion::Web => &["quiz_id", "id", "submission_data", "manually_scored", "score"],
+        Completion::Api => &["quiz_id", "id", "manually_scored", "score", "submission_data"],
+        Completion::Outstanding => &["quiz_id", "manually_scored", "score", "submission_data"],
+    }
+}
+
+/// The version YAML of the graded in-memory submission: [`graded_leading`]
+/// and [`GRADED_TAIL`] first, then column order, its times
+/// `ActiveSupport::TimeWithZone`s.
+fn loaded_version_yaml(version: Yaml, mode: Completion, for_assignment: bool, finished_is_end_at: bool) -> String {
     let Yaml::Hash(mut entries) = version else { unreachable!("version_yaml builds a Hash") };
     let mut ordered = Vec::with_capacity(entries.len());
-    for name in GRADED_LEADING {
+    for name in graded_leading(mode).iter().chain(GRADED_TAIL) {
         if *name == "submission_id" && !for_assignment {
             continue;
         }
@@ -758,18 +794,35 @@ fn loaded_version_yaml(version: Yaml, for_assignment: bool) -> String {
             v => (k, v),
         })
         .collect();
-    encode_version(ordered)
+    // `finished_at_fallback` (`[end_at, now].min`) can be `end_at` itself:
+    // finished_at, dumped first, anchors their shared `Time`
+    encode_version_sharing(ordered, finished_is_end_at.then_some(("finished_at", "end_at")))
 }
 
 /// A quiz submission version's YAML as Psych dumps the loaded record: its
 /// top-level `TimeWithZone`s share one zone object (`&1`, then `*1`);
 /// `quiz_data`'s own times keep theirs.
 pub(super) fn encode_version(entries: Vec<(Yaml, Yaml)>) -> String {
+    encode_version_sharing(entries, None)
+}
+
+/// [`encode_version`] where the attributes `shared` name hold one `Time`:
+/// the first one's `utc` is anchored (`&2`), the second's an alias.
+fn encode_version_sharing(entries: Vec<(Yaml, Yaml)>, shared: Option<(&str, &str)>) -> String {
     use canvas_core::yaml::RubyValue as R;
     let mut zone_written = false;
     let out = entries
         .into_iter()
         .map(|(k, v)| {
+            let name = match &k {
+                Yaml::Str(n) => n.as_str(),
+                _ => "",
+            };
+            let utc_ref = match shared {
+                Some((first, _)) if first == name => Some(true),
+                Some((_, second)) if second == name => Some(false),
+                _ => None,
+            };
             let v = match v {
                 Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => R::Object {
                     class,
@@ -780,6 +833,12 @@ pub(super) fn encode_version(entries: Vec<(Yaml, Yaml)>) -> String {
                                 let z = if zone_written { R::Alias(1) } else { R::Anchor(1, Box::new(iv.into())) };
                                 zone_written = true;
                                 z
+                            } else if matches!(&ik, Yaml::Str(s) if s == "utc") {
+                                match utc_ref {
+                                    Some(true) => R::Anchor(2, Box::new(iv.into())),
+                                    Some(false) => R::Alias(2),
+                                    None => iv.into(),
+                                }
                             } else {
                                 iv.into()
                             };

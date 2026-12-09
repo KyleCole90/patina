@@ -1527,15 +1527,15 @@ pub async fn serialize_quiz_json_parts(
     m.insert("can_update".into(), Value::Bool(rights.update));
     m.insert(
         "require_lockdown_browser".into(),
-        Value::Bool(quiz.require_lockdown_browser),
+        Value::Bool(requires_lockdown_browser(quiz.require_lockdown_browser)),
     );
     m.insert(
         "require_lockdown_browser_for_results".into(),
-        Value::Bool(quiz.require_lockdown_browser_for_results),
+        Value::Bool(requires_lockdown_browser(quiz.require_lockdown_browser_for_results)),
     );
     m.insert(
         "require_lockdown_browser_monitor".into(),
-        Value::Bool(quiz.require_lockdown_browser_monitor),
+        Value::Bool(requires_lockdown_browser(quiz.require_lockdown_browser_monitor)),
     );
     m.insert(
         "lockdown_browser_monitor_data".into(),
@@ -1772,7 +1772,7 @@ pub fn serialize_quiz_group_json(g: &QuizGroupRow) -> Value {
     Value::Object(m)
 }
 
-const QUESTION_DATA_OUTPUT_FIELDS: &[&str] = &[
+pub(super) const QUESTION_DATA_OUTPUT_FIELDS: &[&str] = &[
     "question_name",
     "question_type",
     "question_text",
@@ -1839,10 +1839,22 @@ pub async fn rewrite_question_html(
     course_id: i64,
     location: &str,
 ) -> Result<(), Fallback> {
+    rewrite_question_html_in(call, v, "Course", course_id, location).await
+}
+
+/// [`rewrite_question_html`] in a course or account context (a question
+/// bank's); media comment links are supported in a course only.
+pub async fn rewrite_question_html_in(
+    call: &crate::api::Call,
+    v: &mut Value,
+    ctx_type: &str,
+    ctx_id: i64,
+    location: &str,
+) -> Result<(), Fallback> {
     let c = crate::user_content::Content {
-        ctx_type: "Course",
-        ctx_id: course_id,
-        media_ctx: Some(("courses", course_id)),
+        ctx_type,
+        ctx_id,
+        media_ctx: (ctx_type == "Course").then_some(("courses", ctx_id)),
         location: Some(location),
         viewer: call.ctx.login.as_ref().map(|l| l.user.id),
         is_public: false,
@@ -1870,43 +1882,78 @@ pub async fn rewrite_question_html(
     Ok(())
 }
 
+/// `quiz.ip_filter && !quiz.valid_ip?(ip)`: a filter covering the address
+/// (`IPAddr.new(filter).include?`) lets it through, one Ruby can't parse is
+/// skipped (`rescue IPAddr::InvalidAddressError`), and a `nil` address
+/// (`None`) never passes. A filter whose parse Rust can't vouch for falls back.
+pub(super) fn ip_denied(ip_filter: Option<&str>, ip: Option<std::net::IpAddr>) -> Result<bool, Fallback> {
+    let Some(filter) = ip_filter.filter(|s| !s.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let Some(ip) = ip else {
+        return Ok(true);
+    };
+    let mut unsure = false;
+    for f in filter.split(',') {
+        match crate::remote_ip::ip_filter_includes(f, ip) {
+            Some(true) if f == f.trim() => return Ok(false),
+            Some(false) if f == f.trim() => {}
+            _ => unsure = true,
+        }
+    }
+    if unsure {
+        return Err(Fallback("quiz ip_filter Rust can't parse"));
+    }
+    Ok(true)
+}
+
+/// `quiz_client_ip` (the web quiz controllers): `request.remote_ip`, or with
+/// the site admin `classic_quizzes_client_ip` flag the first `X-Forwarded-For`
+/// entry (`None`, which no filter passes, when it is missing or not an address).
+pub(super) async fn quiz_client_ip(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    remote_ip: Option<std::net::IpAddr>,
+) -> Result<Option<std::net::IpAddr>, Fallback> {
+    if !site_admin_feature_enabled(call, "classic_quizzes_client_ip").await? {
+        return Ok(Some(remote_ip.ok_or(Fallback("quiz client ip without a peer address"))?));
+    }
+    let first = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match first {
+        None => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(|_| Fallback("quiz client ip Rust can't parse")),
+    }
+}
+
+/// `Quizzes::Quiz#require_lockdown_browser` (and `_for_results`, `_monitor`):
+/// the column, and `lockdown_browser_plugin_enabled?`, true only for a plugin
+/// registered with the `:lockdown_browser` tag and `settings[:enabled]`. No
+/// plugin in this tree registers that tag (`Canvas::Plugin.all_for_tag` finds
+/// none; specs stub it in their own process), so every lockdown check Rails
+/// makes is false whatever the columns hold.
+pub(super) fn requires_lockdown_browser(column: bool) -> bool {
+    const LOCKDOWN_BROWSER_PLUGINS_REGISTERED: bool = false;
+    column && LOCKDOWN_BROWSER_PLUGINS_REGISTERED
+}
+
 /// Port of `Api::V1::QuizQuestion#question_json` including strict student censoring.
+/// HTML fields come back raw; callers run [`rewrite_question_html`] unless `plain_html`.
 pub fn serialize_question_json(
     q: &QuizQuestionRow,
     override_qdata: Option<&Value>,
     censored: bool,
     include_bank_id: bool,
     bank_id: Option<i64>,
-    plain_html: bool,
 ) -> Result<Value, Fallback> {
     let qdata = match override_qdata {
         Some(v) => v.clone(),
         None => decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({})),
     };
-
-    if !plain_html {
-        // Check if any HTML field contains Canvas file links that need `api_user_content` rewriting.
-        if let Some(obj) = qdata.as_object() {
-            for &field in QUESTION_HTML_FIELDS {
-                if let Some(s) = obj.get(field).and_then(Value::as_str) {
-                    if s.contains("/files/") || s.contains("$CANVAS_") || s.contains("instructure_file_link") {
-                        return Err(Fallback("quiz question html user_content rewrite"));
-                    }
-                }
-            }
-            if let Some(arr) = obj.get("answers").and_then(Value::as_array) {
-                for a in arr {
-                    for &af in &["html", "comments_html"] {
-                        if let Some(s) = a.get(af).and_then(Value::as_str) {
-                            if s.contains("/files/") || s.contains("$CANVAS_") || s.contains("instructure_file_link") {
-                                return Err(Fallback("quiz answer html user_content rewrite"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     let mut m = Map::new();
     m.insert("id".into(), Value::Number(q.id.into()));

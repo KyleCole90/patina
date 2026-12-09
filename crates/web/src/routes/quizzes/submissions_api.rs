@@ -35,7 +35,7 @@ use super::common::{
     QuizJsonOpts, decode_yaml_json, eval_course_perms, eval_quiz_rights, feature_enabled,
     fmt_time, json_to_yaml, load_course_perm, load_observer_context,
     load_quiz_submission_for_attempt, load_submitted_attempts, parse_id, parse_iso8601_utc,
-    quiz_submission_grants_right, quiz_visible_to_user, serialize_question_json,
+    quiz_submission_grants_right, quiz_visible_to_user, rewrite_question_html, serialize_question_json,
     serialize_quiz_json, serialize_quiz_submission_json,
 };
 use crate::AppState;
@@ -418,6 +418,7 @@ pub async fn submissions_complete(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     let (parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024).await else {
         return api::serve_json(app, Request::from_parts(parts, axum::body::Body::empty()), |_| async {
@@ -433,7 +434,7 @@ pub async fn submissions_complete(
     let raw = super::web_mutations::parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     api::serve_json(app, req, move |call| {
-        submissions_complete_action(call, course_id, quiz_id, submission_id, lang, raw)
+        submissions_complete_action(call, course_id, quiz_id, submission_id, lang, raw, remote_ip)
     })
     .await
 }
@@ -444,9 +445,10 @@ pub async fn submissions_create(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        submissions_create_action(call, headers, course_id, quiz_id, lang)
+        submissions_create_action(call, headers, course_id, quiz_id, lang, remote_ip)
     })
     .await
 }
@@ -1002,6 +1004,7 @@ async fn submissions_complete_action(
     raw_sub_id: String,
     lang: Option<String>,
     raw: Option<Map<String, Value>>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -1022,9 +1025,6 @@ async fn submissions_complete_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if requires_lockdown_browser(quiz.require_lockdown_browser) {
-        return Err(Fallback("quiz complete lockdown browser check"));
-    }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let Some(qs) = resolve_quiz_submission(pool, Some(quiz.id), &raw_sub_id, me, false).await?
@@ -1073,8 +1073,10 @@ async fn submissions_complete_action(
             ));
         }
     }
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quiz complete ip_filter validation"));
+    // `participant.ip_address = request.remote_ip`
+    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+        return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
     // Validate ownership token
     let provided_tok = call.params.get("validation_token");
@@ -1338,8 +1340,9 @@ pub async fn submission_questions_answer(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     api::serve_json(app, req, move |call| {
-        submission_questions_answer_action(call, qs_id, lang)
+        submission_questions_answer_action(call, qs_id, lang, remote_ip)
     })
     .await
 }
@@ -1362,8 +1365,9 @@ pub async fn submission_questions_flag(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     api::serve_json(app, req, move |call| {
-        flag_action(call, qs_id, question_id, true, lang)
+        flag_action(call, qs_id, question_id, true, lang, remote_ip)
     })
     .await
 }
@@ -1374,8 +1378,9 @@ pub async fn submission_questions_unflag(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     api::serve_json(app, req, move |call| {
-        flag_action(call, qs_id, question_id, false, lang)
+        flag_action(call, qs_id, question_id, false, lang, remote_ip)
     })
     .await
 }
@@ -1499,7 +1504,11 @@ async fn submission_questions_index_action(
 
     for q in &questions {
         let qd = qdata_by_id.get(&q.id);
-        let base_json = serialize_question_json(q, qd, censored, false, None, false)?;
+        // `question_json(..., location: "quiz_submission_#{qs.id}")`, censored
+        // (`meta[:censored] ||= true` turns `false` into `true`); HTML through
+        // `api_user_content`: the controller's includes are strings, never `:plain_html`
+        let mut base_json = serialize_question_json(q, qd, true, false, None)?;
+        rewrite_question_html(&call, &mut base_json, course.id, &format!("quiz_submission_{}", qs.id)).await?;
         if inc_qq {
             qq_out.push(base_json.clone());
         }
@@ -1746,6 +1755,7 @@ async fn flag_action(
     raw_q_id: String,
     flagged: bool,
     lang: Option<String>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -1773,9 +1783,6 @@ async fn flag_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if requires_lockdown_browser(quiz.require_lockdown_browser) {
-        return Err(Fallback("quiz flag lockdown browser check"));
-    }
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
@@ -1828,8 +1835,10 @@ async fn flag_action(
             ));
         }
     }
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quiz flag ip_filter validation"));
+    // `participant.ip_address = request.remote_ip`
+    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+        return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
     let provided_tok = call.params.get("validation_token");
     if qs.validation_token.as_deref() != provided_tok || provided_tok.is_none() {
@@ -1862,11 +1871,8 @@ async fn flag_action(
     );
     sub_map.insert("cnt".into(), Value::Number(2.into()));
 
-    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
-    qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
-
-    let parsed_qdata =
-        decode_yaml_json(qs.quiz_data.as_deref()).map_err(crate::api::Fallback::after_write)?;
+    // the question as rendered, before the write: a rewrite can fall back
+    let parsed_qdata = decode_yaml_json(qs.quiz_data.as_deref())?;
     let qd = parsed_qdata
         .as_ref()
         .and_then(Value::as_array)
@@ -1875,8 +1881,8 @@ async fn flag_action(
                 .find(|item| item.get("id").and_then(Value::as_i64) == Some(question.id))
         });
 
-    let base_json = serialize_question_json(&question, qd, true, false, None, false)
-        .map_err(crate::api::Fallback::after_write)?;
+    let mut base_json = serialize_question_json(&question, qd, true, false, None)?;
+    rewrite_question_html(&call, &mut base_json, course.id, &format!("quiz_submission_{}", qs.id)).await?;
     let mut obj = match base_json {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -1890,6 +1896,9 @@ async fn flag_action(
     obj.insert("flagged".into(), Value::Bool(flagged));
     obj.insert("answer".into(), ans);
 
+    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
+    qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
+
     Ok(call.json(json!({ "quiz_submission_questions": [Value::Object(obj)] })))
 }
 
@@ -1900,6 +1909,7 @@ async fn submissions_create_action(
     raw_course_id: String,
     raw_quiz_id: String,
     lang: Option<String>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -1923,9 +1933,6 @@ async fn submissions_create_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if requires_lockdown_browser(quiz.require_lockdown_browser) {
-        return Err(Fallback("quiz_submissions create lockdown browser"));
-    }
 
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
         return Ok(unauthorized(&call));
@@ -2021,8 +2028,10 @@ async fn submissions_create_action(
             ));
         }
     }
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quiz_submissions create ip_filter"));
+    // `participant.ip_address = request.remote_ip`
+    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+        return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
 
     let now = call.ctx.clock.now_naive();
@@ -2185,6 +2194,7 @@ async fn submission_questions_answer_action(
     call: Call,
     raw_qs_id: String,
     lang: Option<String>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -2205,9 +2215,6 @@ async fn submission_questions_answer_action(
     };
     english_context(&call, &course).await?;
 
-    if requires_lockdown_browser(quiz.require_lockdown_browser) {
-        return Err(Fallback("quiz answer lockdown browser check"));
-    }
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
@@ -2260,8 +2267,10 @@ async fn submission_questions_answer_action(
             ));
         }
     }
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quiz answer ip_filter validation"));
+    // `participant.ip_address = request.remote_ip`
+    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+        return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
     let provided_tok = call.params.get("validation_token");
     if qs.validation_token.as_deref() != provided_tok || provided_tok.is_none() {
@@ -2367,17 +2376,13 @@ async fn submission_questions_answer_action(
     );
     sub_map.insert("cnt".into(), Value::Number(1.into()));
 
-    let snap_yaml = yaml::encode(&json_to_yaml(&Value::Object(record)));
-    let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, req_att, &snap_yaml, now).await;
-
-    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
-    qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
-
+    // the answer as rendered, before any write: a rewrite can fall back
     let mut qsq_out = Vec::with_capacity(quiz_questions.len());
     for q in &quiz_questions {
         let qd = qdata_by_id.get(&q.id);
-        let base_json = serialize_question_json(q, qd, true, false, None, false)
-            .map_err(crate::api::Fallback::after_write)?;
+        let mut base_json = serialize_question_json(q, qd, true, false, None)?;
+        rewrite_question_html(&call, &mut base_json, course.id, &format!("quiz_submission_{}", qs.id))
+            .await?;
         let mut obj = match base_json {
             Value::Object(m) => m,
             _ => Map::new(),
@@ -2388,11 +2393,17 @@ async fn submission_questions_answer_action(
             .unwrap_or("")
             .to_string();
         let flagged = value_to_bool(sub_map.get(&format!("question_{}_marked", q.id)));
-        let ans = deserialize_submission_answer(&qtype, q.id, qd.unwrap_or(&Value::Null), &sub_map).map_err(Fallback::after_write)?;
+        let ans = deserialize_submission_answer(&qtype, q.id, qd.unwrap_or(&Value::Null), &sub_map)?;
         obj.insert("flagged".into(), Value::Bool(flagged));
         obj.insert("answer".into(), ans);
         qsq_out.push(Value::Object(obj));
     }
+
+    let snap_yaml = yaml::encode(&json_to_yaml(&Value::Object(record)));
+    let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, req_att, &snap_yaml, now).await;
+
+    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
+    qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
 
     Ok(call.json(json!({ "quiz_submission_questions": qsq_out })))
 }
@@ -2467,12 +2478,3 @@ async fn web_submission_show_action(
     super::super::modules::redirect_302(&url, true)
 }
 
-/// `Quizzes::Quiz#require_lockdown_browser`: the column, and
-/// `lockdown_browser_plugin_enabled?`, true only for a plugin registered with
-/// the `:lockdown_browser` tag and `settings[:enabled]`. No plugin in this
-/// tree registers that tag (`Canvas::Plugin.all_for_tag` finds none; specs
-/// stub it in their own process), so the column alone never requires it.
-fn requires_lockdown_browser(column: bool) -> bool {
-    const LOCKDOWN_BROWSER_PLUGINS_REGISTERED: bool = false;
-    column && LOCKDOWN_BROWSER_PLUGINS_REGISTERED
-}

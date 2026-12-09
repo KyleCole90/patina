@@ -408,7 +408,6 @@ async fn submission_html_inner(
         show_correct,
         rights.grade,
         rights.update,
-        rights.review_grades,
         false,
         false,
         shell.user.name.as_deref().unwrap_or(""),

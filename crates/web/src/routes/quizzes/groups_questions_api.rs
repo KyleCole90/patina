@@ -901,7 +901,7 @@ async fn questions_index_action(
                 .and_then(|aid| bank_map.get(&aid).copied());
             // `questions_json`: each question's HTML through `api_user_content`
             // at `quiz_question_#{id}` unless `plain_html`
-            let mut v = serialize_question_json(q, qdata_by_id.get(&q.id), censored, include_bank_id, bank_id, true)?;
+            let mut v = serialize_question_json(q, qdata_by_id.get(&q.id), censored, include_bank_id, bank_id)?;
             if !plain_html {
                 rewrite_question_html(&call, &mut v, course.id, &format!("quiz_question_{}", q.id)).await?;
             }
@@ -941,7 +941,7 @@ async fn questions_index_action(
         let bank_id = q
             .assessment_question_id
             .and_then(|aid| bank_map.get(&aid).copied());
-        let mut v = serialize_question_json(q, None, false, include_bank_id, bank_id, true)?;
+        let mut v = serialize_question_json(q, None, false, include_bank_id, bank_id)?;
         if !plain_html {
             rewrite_question_html(&call, &mut v, course.id, &format!("quiz_question_{}", q.id)).await?;
         }
@@ -1020,7 +1020,7 @@ async fn questions_show_action(
     };
 
     // `plain_html` only skips the file-link check; the HTML is rewritten here instead.
-    let mut v = serialize_question_json(&question, None, false, include_bank_id, bank_id, true)?;
+    let mut v = serialize_question_json(&question, None, false, include_bank_id, bank_id)?;
     if !plain_html {
         let location = format!("quiz_question_{}", question.id);
         rewrite_question_html(&call, &mut v, course.id, &location).await?;

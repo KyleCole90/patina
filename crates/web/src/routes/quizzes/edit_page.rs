@@ -582,6 +582,8 @@ async fn quizzes_edit_inner(
     )
     .await?;
     // (`set_download_submission_dialog_title` runs only for show and statistics)
+    // `set_section_list_js_env` runs before the action's `js_env(hash)`
+    env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
     env.insert("ASSIGNMENT_ID".into(), json!(quiz.assignment_id));
     env.insert("ASSIGNMENT_OVERRIDES".into(), Value::Array(ovs_json));
     env.insert(
@@ -631,7 +633,6 @@ async fn quizzes_edit_inner(
         "context_rubric_associations_url".into(),
         json!(format!("/courses/{course_id}/rubric_associations")),
     );
-    env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
     if let Some(mc) = master_course_data {
         env.insert("MASTER_COURSE_DATA".into(), mc);
     }
@@ -743,15 +744,10 @@ async fn quizzes_edit_inner(
             "side_tabs_table",
         ],
         env,
+        // `named_context_url` crumbs render as paths
         crumbs: vec![
-            Crumb::link(
-                "Quizzes",
-                format!("{}/courses/{course_id}/quizzes", shell.base_url),
-            ),
-            Crumb::link(
-                display_title,
-                format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url),
-            ),
+            Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
+            Crumb::link(display_title, format!("/courses/{course_id}/quizzes/{quiz_id}")),
         ],
         active_tab: Some("quizzes".into()),
         context_in_env: true,
@@ -1435,7 +1431,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
             out,
             "quiz[require_lockdown_browser]",
             "quiz_require_lockdown_browser",
-            q.require_lockdown_browser,
+            super::common::requires_lockdown_browser(q.require_lockdown_browser),
         );
         out.push_str(
             " Require Respondus LockDown Browser\n\
@@ -1447,7 +1443,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
             out,
             "quiz[require_lockdown_browser_for_results]",
             "quiz_require_lockdown_browser_for_results",
-            q.require_lockdown_browser_for_results,
+            super::common::requires_lockdown_browser(q.require_lockdown_browser_for_results),
         );
         out.push_str(
             " Required to view quiz results\n\

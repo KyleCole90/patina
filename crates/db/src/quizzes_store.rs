@@ -658,6 +658,16 @@ pub async fn find_quiz_submission(
     q.fetch_optional(pool).await
 }
 
+/// `quiz.quiz_submissions.where(id: ids)`: no ORDER BY, as Rails reads them.
+pub async fn quiz_submissions_by_ids(
+    pool: &PgPool,
+    quiz_id: i64,
+    ids: &[i64],
+) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
+    let sql = format!("SELECT {QS_COLS} FROM public.quiz_submissions WHERE quiz_id = $1 AND id = ANY($2)");
+    sqlx::query_as(&sql).bind(quiz_id).bind(ids).fetch_all(pool).await
+}
+
 pub async fn find_quiz_submission_for_user(
     pool: &PgPool,
     quiz_id: i64,
@@ -1591,26 +1601,6 @@ pub async fn count_quiz_submissions(pool: &PgPool, quiz_id: i64) -> Result<i64, 
         .bind(quiz_id)
         .fetch_one(pool)
         .await
-}
-
-pub async fn course_has_outstanding_quiz_submissions(
-    pool: &PgPool,
-    course_id: i64,
-    now: NaiveDateTime,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS( \
-           SELECT 1 FROM public.quiz_submissions qs \
-           JOIN public.quizzes q ON q.id = qs.quiz_id \
-           WHERE q.context_id = $1 AND q.context_type = 'Course' \
-             AND qs.workflow_state = 'untaken' \
-             AND qs.end_at IS NOT NULL AND qs.end_at < $2 \
-         )",
-    )
-    .bind(course_id)
-    .bind(now)
-    .fetch_one(pool)
-    .await
 }
 
 pub async fn quiz_lti_tool_url(
@@ -3638,6 +3628,35 @@ pub async fn list_active_assessment_questions(
     sqlx::query_as(&sql).bind(bank_id).fetch_all(pool).await
 }
 
+/// `bank.assessment_questions.active.count`
+pub async fn count_active_assessment_questions(pool: &PgPool, bank_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1 AND (assessment_questions.workflow_state<>'deleted')",
+    )
+    .bind(bank_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// One page of `bank.assessment_questions.active.order(:position)`: the
+/// association's own order, then `position`, with Rails' LIMIT and OFFSET
+/// (ties sort as Postgres sorts that query).
+pub async fn page_active_assessment_questions(
+    pool: &PgPool,
+    bank_id: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<AssessmentQuestionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {AQ_COLS} FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1 AND (assessment_questions.workflow_state<>'deleted') \
+         ORDER BY assessment_questions.name, assessment_questions.position, assessment_questions.created_at, \
+           assessment_questions.position ASC LIMIT $2 OFFSET $3"
+    );
+    sqlx::query_as(&sql).bind(bank_id).bind(limit).bind(offset).fetch_all(pool).await
+}
+
 pub async fn insert_assessment_question_bank(
     pool: &PgPool,
     context_type: &str,
@@ -5291,5 +5310,46 @@ pub async fn update_assessment_question_data(
         .bind(now)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// `QuizSubmission#update_attachment_associations` for answers that link no
+/// files: drop the submission's associations, then
+/// `clone_quiz_attachment_associations` (the active questions of `quiz_data`
+/// and the quiz itself, by id; none when no question is active).
+pub async fn rebuild_quiz_submission_attachment_associations(
+    pool: &PgPool,
+    quiz_submission_id: i64,
+    quiz_id: i64,
+    quiz_data_ids: &[i64],
+    root_account_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM attachment_associations WHERE context_type = 'Quizzes::QuizSubmission' AND context_id = $1")
+        .bind(quiz_submission_id)
+        .execute(pool)
+        .await?;
+    let question_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM quiz_questions WHERE quiz_id = $1 AND id = ANY($2) AND workflow_state = 'active'",
+    )
+    .bind(quiz_id)
+    .bind(quiz_data_ids)
+    .fetch_all(pool)
+    .await?;
+    if question_ids.is_empty() {
+        return Ok(());
+    }
+    // `insert_all` stamps the database clock
+    sqlx::query(
+        "INSERT INTO attachment_associations (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at) \
+         SELECT 'Quizzes::QuizSubmission', $1, attachment_id, user_id, NULL, $4, now(), now() FROM attachment_associations \
+         WHERE (context_type = 'Quizzes::QuizQuestion' AND context_id = ANY($2)) OR (context_type = 'Quizzes::Quiz' AND context_id = $3) \
+         ORDER BY id",
+    )
+    .bind(quiz_submission_id)
+    .bind(&question_ids)
+    .bind(quiz_id)
+    .bind(root_account_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }

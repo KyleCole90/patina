@@ -1142,7 +1142,7 @@ async fn render_created_or_updated_question(
     let include_bank_id =
         site_admin_feature_enabled(call, "ams_add_question_bank_to_quiz_question").await?;
     let bank_id = aq.and_then(|a| a.assessment_question_bank_id);
-    let mut val = serialize_question_json(qq, None, false, include_bank_id, bank_id, true)?;
+    let mut val = serialize_question_json(qq, None, false, include_bank_id, bank_id)?;
     if let Value::Object(ref mut m) = val {
         let aq_json = match (aq, aq_qdata) {
             (Some(a), Some(qd)) => serialize_assessment_question_json(a, qd, ctx_type, ctx_id),
@@ -1272,19 +1272,26 @@ async fn add_existing_questions_action(
             false,
             include_bank_id,
             aq.assessment_question_bank_id,
-            false,
         )
         .map_err(crate::api::Fallback::after_write)?;
+        // `questions_json(..., includes: [:assessment_question])`: both HTML sets
+        // through `api_user_content` in the course
+        super::common::rewrite_question_html(&call, &mut val, course.id, &format!("quiz_question_{}", qq.id))
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+        let mut aq_json = serialize_assessment_question_json(
+            aq,
+            &qdata,
+            bank.context_type.as_deref().unwrap_or("Course"),
+            bank.context_id.unwrap_or(course.id),
+        );
+        if let Some(qd) = aq_json.get_mut("question_data") {
+            super::common::rewrite_question_html(&call, qd, course.id, &format!("assessment_question_{}", aq.id))
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+        }
         if let Value::Object(ref mut m) = val {
-            m.insert(
-                "assessment_question".into(),
-                serialize_assessment_question_json(
-                    aq,
-                    &qdata,
-                    bank.context_type.as_deref().unwrap_or("Course"),
-                    bank.context_id.unwrap_or(course.id),
-                ),
-            );
+            m.insert("assessment_question".into(), aq_json);
         }
         out.push(val);
     }
@@ -1477,7 +1484,7 @@ async fn questions_create_action(
         };
         let include_bank_id =
             site_admin_feature_enabled(&call, "ams_add_question_bank_to_quiz_question").await?;
-        let mut val = serialize_question_json(&unsaved, None, false, include_bank_id, None, true)
+        let mut val = serialize_question_json(&unsaved, None, false, include_bank_id, None)
             .map_err(crate::api::Fallback::after_write)?;
         if let Value::Object(ref mut m) = val {
             m.insert("id".into(), Value::Null);
