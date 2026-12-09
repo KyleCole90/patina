@@ -1182,9 +1182,6 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
         return root_field_error(req, "updateDiscussionTopicParticipant", "not found");
     };
-    if topic.workflow_state == "deleted" {
-        return Err(Fallback("graphql: topic participant deleted topic"));
-    }
     let ctx = resolve_topic_context(pool, &topic).await?;
     let mut topic_ids = vec![topic.id];
     topic_ids.extend(topic.root_topic_id);
@@ -1376,7 +1373,7 @@ async fn apply_topic_offset(
     .map_err(db_err)
 }
 
-/// Loads one entry and its live topic; `None` when no entry has the id.
+/// Loads one entry and its topic (Rails serves deleted topics here too); `None` when no entry has the id.
 async fn load_entry_and_topic(
     req: &GqlRequest,
     entry_id: i64,
@@ -1391,9 +1388,6 @@ async fn load_entry_and_topic(
     let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
         return Err(Fallback("graphql: entry participant topic not found"));
     };
-    if topic.workflow_state == "deleted" {
-        return Err(Fallback("graphql: entry participant deleted topic"));
-    }
     Ok(Some((entry, topic)))
 }
 

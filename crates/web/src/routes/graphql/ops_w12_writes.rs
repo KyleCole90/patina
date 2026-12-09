@@ -1151,7 +1151,10 @@ pub(super) async fn graded_topic_assignment_json(
         "canUnpublish": api_bool("unpublishable").ok_or(Fallback("graphql: UpdateDiscussionTopic unpublishable"))?,
         "courseId": a.context_id.to_string(),
         "description": description,
-        "dueAt": api.get("due_at").cloned().unwrap_or(Value::Null),
+        // the API's overridden due_at, printed in `Time.zone` as GraphQL does
+        "dueAt": iso(api.get("due_at").and_then(Value::as_str).and_then(|t| {
+            chrono::DateTime::parse_from_rfc3339(t).ok().map(|t| t.naive_utc())
+        })),
         "groupCategoryId": a.group_category_id,
         "id": encode_relay_id("Assignment", asg_id),
         "published": a.workflow_state == "published",

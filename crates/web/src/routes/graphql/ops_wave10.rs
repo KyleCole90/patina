@@ -1038,10 +1038,6 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     if create_checkpoints.is_some() && !zone.is_utc() {
         return Err(Fallback("graphql: CreateDiscussionTopic checkpoints in a non-UTC Time.zone"));
     }
-    if (graded_input.is_some() || file_id.is_some()) && !zone.is_utc() {
-        // their payloads format times in UTC
-        return Err(Fallback("graphql: CreateDiscussionTopic assignment or file in a non-UTC Time.zone"));
-    }
 
     // Load policy facts.
     let scope = GroupScope {

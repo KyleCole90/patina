@@ -14,7 +14,7 @@ use canvas_db::graphql_discussions as ddb;
 use serde_json::{Map, Value, json};
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, encode_cursor, encode_relay_id, parse_relay_or_legacy_id, var_id, var_str};
+use super::helpers::{data_response, encode_cursor, encode_relay_id, var_id, var_str};
 use super::ops_discussions::discussion_node;
 use super::variables::required_variable;
 use super::{GqlRequest, Outcome};
@@ -53,14 +53,14 @@ async fn mentionable(req: &GqlRequest) -> Outcome {
     if !matches!(req.variables.get("after"), None | Some(Value::Null)) {
         return Err(Fallback("graphql: GetMentionableUsers after"));
     }
-    let topic_id = parse_relay_or_legacy_id(&raw, "Discussion").map_err(|_| Fallback("graphql: GetMentionableUsers id"))?;
     // `GraphQLNodeLoader` for a Discussion: the readable topic, as
     // `GetDiscussionQuery` loads it
-    let Some(_) = discussion_node(req, &Map::new(), &topic_id.to_string(), 1, true, false).await? else {
+    let Some(_) = discussion_node(req, &Map::new(), &raw, 1, true, false).await? else {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
+    let topic_id = super::helpers::node_row_id(&raw, super::helpers::missing_discussion)?;
     let topic = ddb::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
     let connection = if topic.anonymous_state.is_some() {
         // `return nil if object.anonymous?`
