@@ -147,7 +147,8 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
     e.session_ep_ids = Some(ids);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Err(Fallback("eportfolio unauthorized HTML"));
+        // `render_unauthorized_action` with no `@context`
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, login_no_store: true, ..Default::default() }));
     }
     if ep.spam_status.is_some() {
         return Err(Fallback("eportfolio spam status HTML"));

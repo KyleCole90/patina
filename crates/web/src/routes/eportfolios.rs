@@ -1393,7 +1393,7 @@ async fn web_destroy_html(e: &Env<'_>, params: Vec<(String, String)>, headers: &
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "delete").await? {
-        return Err(Fallback("eportfolio unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
     }
     let me = e.me().ok_or(Fallback("eportfolio HTML form"))?;
     let key = &e.call.ctx.app.cookie_key;

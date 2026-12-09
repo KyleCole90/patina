@@ -74,7 +74,8 @@ async fn load(
     e.session_ep_ids = Some(super::session_eportfolio_ids(call)?.1);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Err(Fallback("eportfolio unauthorized HTML"));
+        // `render_unauthorized_action` with no `@context`
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, login_no_store: true, ..Default::default() }));
     }
     let entry_id = e.local_id(raw_entry)?;
     if store::find_entry(e.pool, ep.id, entry_id).await?.is_none() {

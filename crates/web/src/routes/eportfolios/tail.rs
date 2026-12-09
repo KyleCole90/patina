@@ -149,8 +149,8 @@ async fn public_feed_action(call: Call, raw: String, xhr: bool) -> Outcome {
     let verifier_ok = call.params.get("verifier").is_some()
         && call.params.get("verifier") == ep.uuid.as_deref();
     if !ep.public.unwrap_or(false) && !verifier_ok {
-        // Rails calls `authorized_action(nil, nil, :bad_permission)` -> NoMethodError/500 + ErrorReport
-        return Err(Fallback("eportfolios#public_feed private unauthorized"));
+        // `authorized_action(nil, nil, :bad_permission)` calls `nil.grants_any_right?`
+        return Err(Fallback::nil_method("grants_any_right?"));
     }
     // `respond_to { format.atom }`
     if !atom {
@@ -261,6 +261,10 @@ async fn entry_attachment_action(
     att_uuid: String,
     xhr: bool,
 ) -> Outcome {
+    // `before_action :require_user`
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
     let mut e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(&raw_ep)?;
     let entry_id = e.local_id(&raw_entry)?;
@@ -270,7 +274,12 @@ async fn entry_attachment_action(
     e.session_ep_ids = Some(super::session_eportfolio_ids(&call)?.1);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        return Err(Fallback("eportfolio_entries#attachment unauthorized"));
+        // the HTML 401 page carries `rce_js_env`'s keys and the legacy math flag
+        if !xhr {
+            return Err(Fallback("eportfolio_entries#attachment unauthorized page"));
+        }
+        let at = crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() };
+        return Err(Fallback::unauthorized_at(at));
     }
     if store::find_entry(e.pool, ep.id, entry_id).await?.is_none() {
         return Err(Fallback("eportfolio_entries#attachment entry not found"));
