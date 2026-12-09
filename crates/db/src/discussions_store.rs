@@ -3922,11 +3922,12 @@ pub async fn insert_discussion_topic(
         .await?;
     }
 
-    // after_create :create_materialized_view
+    // after_create :create_materialized_view; the empty arrays read back as
+    // the nil columns' `[]`, so the update leaves them NULL
     sqlx::query(
         "INSERT INTO public.discussion_topic_materialized_views \
-         (discussion_topic_id, json_structure, participants_array, entry_ids_array, created_at, updated_at) \
-         VALUES ($1, '[]', '--- []\n', '--- []\n', $2, $2)",
+         (discussion_topic_id, json_structure, generation_started_at, created_at, updated_at) \
+         VALUES ($1, '[]', $2, $2, $2)",
     )
     .bind(id)
     .bind(inp.now)
@@ -4664,8 +4665,8 @@ pub async fn duplicate_discussion_topic(
 
     sqlx::query(
         "INSERT INTO public.discussion_topic_materialized_views \
-         (discussion_topic_id, json_structure, participants_array, entry_ids_array, created_at, updated_at) \
-         VALUES ($1, '[]', '--- []\n', '--- []\n', $2, $2)",
+         (discussion_topic_id, json_structure, generation_started_at, created_at, updated_at) \
+         VALUES ($1, '[]', $2, $2, $2)",
     )
     .bind(id)
     .bind(now)
@@ -5176,8 +5177,8 @@ pub async fn refresh_subtopics(
                 .await?;
                 sqlx::query(
                     "INSERT INTO public.discussion_topic_materialized_views \
-                     (discussion_topic_id, json_structure, participants_array, entry_ids_array, created_at, updated_at) \
-                     VALUES ($1, '[]', '--- []\n', '--- []\n', $2, $2)",
+                     (discussion_topic_id, json_structure, generation_started_at, created_at, updated_at) \
+                     VALUES ($1, '[]', $2, $2, $2)",
                 )
                 .bind(cid)
                 .bind(now)

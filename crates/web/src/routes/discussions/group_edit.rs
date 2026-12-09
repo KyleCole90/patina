@@ -80,9 +80,6 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     };
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if !matches!(shell.time_zone.as_str(), "UTC" | "Etc/UTC") {
-        return Err(Fallback("non-UTC user time zone"));
-    }
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
     if !ctx.can("read") {
         return super::pages::render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true)
@@ -283,18 +280,21 @@ pub(crate) async fn group_topic_edit_or_new_inner(
             batch_mode: true,
             ..TopicArgs::default()
         };
+        let zone = shell.zone()?;
         let mut obj = PolicyFlags::new(&req.ctx.app.flags)
             .settle(&fenv, |fl| -> Result<Map<String, Value>, Fallback> {
-                let p = Policy::new(&facts, fl, now);
-                let v = View {
-                    p: &p,
-                    rows: &drows.base,
-                    viewer: Some(me),
-                    domain_root: shell.root.id,
-                    origin: &shell.base_url,
-                };
-                let dv = DiscussionView { view: &v, rows: &drows, encryption_key: enc_key, jwt_key };
-                dv.discussion_topic_api_json(topic.id, &targs).map_err(|e| Fallback(e.0))
+                canvas_serializers::locked_for::in_zone(crate::time_parse::to_local(&zone), || {
+                    let p = Policy::new(&facts, fl, now);
+                    let v = View {
+                        p: &p,
+                        rows: &drows.base,
+                        viewer: Some(me),
+                        domain_root: shell.root.id,
+                        origin: &shell.base_url,
+                    };
+                    let dv = DiscussionView { view: &v, rows: &drows, encryption_key: enc_key, jwt_key };
+                    dv.discussion_topic_api_json(topic.id, &targs).map_err(|e| Fallback(e.0))
+                })
             })
             .await??;
         obj.insert(

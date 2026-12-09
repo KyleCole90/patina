@@ -109,9 +109,6 @@ pub(crate) async fn group_topic_show_inner(
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
     req.ctx.localized = true;
     let shell = if is_mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load(&req).await? };
-    if !matches!(shell.time_zone.as_str(), "UTC" | "Etc/UTC") {
-        return Err(Fallback("non-UTC user time zone"));
-    }
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
     if non_html {
         if !ctx.can("read") {
@@ -177,9 +174,9 @@ pub(crate) async fn group_topic_show_inner(
     if topic.group_category_id.is_some() && topic.root_topic_id.is_none() {
         return Err(Fallback("discussion_topics#show group root topic"));
     }
-    let root = match topic.root_topic_id {
-        Some(rt) => {
-            let cid = course_id.ok_or(Fallback("discussion_topics#show account group"))?;
+    // an account group's topics have no course root topic or assignment
+    let root = match (topic.root_topic_id, course_id) {
+        (Some(rt), Some(cid)) => {
             let r = ddb::find_topic(pool, "Course", cid, rt, false)
                 .await?
                 .ok_or(Fallback("discussion_topics#show root topic row"))?;
@@ -188,7 +185,7 @@ pub(crate) async fn group_topic_show_inner(
             }
             Some(r)
         }
-        None => None,
+        _ => None,
     };
     if topic.could_be_locked || root.as_ref().is_some_and(|r| r.could_be_locked) {
         return Err(Fallback("discussion_topics#show module lock"));
@@ -438,8 +435,7 @@ pub(crate) async fn group_topic_show_inner(
         env.insert("discussions_deep_link".into(), dl);
     }
     // `allows_speed_grader?` and `can_view_speed_grader_link?` (course not concluded)
-    if let Some((aid, a)) = &asg {
-        let cid = course_id.ok_or(Fallback("discussion_topics#show account group"))?;
+    if let (Some((aid, a)), Some(cid)) = (&asg, course_id) {
         if a.workflow_state == "published" && course_grader && ddb::course_allows_speed_grader(pool, cid).await? {
             env.insert(
                 "SPEEDGRADER_URL_TEMPLATE".into(),

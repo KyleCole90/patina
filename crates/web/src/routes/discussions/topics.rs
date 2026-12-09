@@ -399,6 +399,31 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
             canvas_db::page_env_store::BlueprintStatus::None => {}
         }
 
+        // `reject_context_module_locked_topics` locks with `deep_check_if_needed`: where the
+        // facts can't decide, the user's progressions are evaluated first
+        let mut deep_locked: HashMap<i64, bool> = HashMap::new();
+        if exclude_cm_locked {
+            use canvas_policy::module_lock::ModuleLockOutcome;
+            let needs: Vec<i64> = dperm
+                .ask(|p| {
+                    topic_ids
+                        .iter()
+                        .copied()
+                        .filter(|tid| {
+                            drows.topics.get(tid).is_some_and(|t| t.context_type == "Course")
+                                && drows.topics_with_module_tags.contains(tid)
+                                && p.item_locked_by_module(&p.facts.wiki.module_locks, "DiscussionTopic", *tid, Some(UserId(me)), true)
+                                    == ModuleLockOutcome::NeedsEvaluation
+                        })
+                        .collect()
+                })
+                .await?;
+            for tid in needs {
+                let lf = &dperm.facts.wiki.module_locks;
+                let locked = crate::routes::modules::progression::item_locked_deep(&call.ctx, lf, "DiscussionTopic", tid, me).await?;
+                deep_locked.insert(tid, locked.is_some());
+            }
+        }
         out = dperm
             .ask(|p| -> Result<Vec<Value>, Fallback> {
                 let v = view(&call, p, &drows.base);
@@ -427,9 +452,9 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
                                         continue;
                                     }
                                     canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
-                                        return Err(Fallback(
-                                            "exclude_context_module_locked_topics needs eval",
-                                        ));
+                                        if deep_locked.get(&tid) == Some(&true) {
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -574,7 +599,7 @@ pub(crate) async fn create(
     ctx_param: ContextParam,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs_with(&call, lang.as_deref(), false).await? {
+    if let Some(res) = check_prereqs_with(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -1161,10 +1186,12 @@ pub(crate) async fn create(
     }
 
     if let Some(run_at) = delayed_post_at {
-        enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
+        enqueue_delayed_post_job(pool, new_id, is_announcement, run_at, now).await?;
     }
     if let Some(recips) = &stream_recips {
-        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now)
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
+        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, false)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
@@ -1200,9 +1227,7 @@ pub(crate) async fn update(
     lang: Option<String>,
     raw: Option<crate::routes::raw_request::RawRequest>,
 ) -> Outcome {
-    // a user time zone only enters through dates without a zone of their own
-    let zone_ok = super::zoned_dates_absolute(&call, &["delayed_post_at", "todo_date", "unlock_at"]);
-    if let Some(res) = super::check_prereqs_with(&call, lang.as_deref(), zone_ok).await? {
+    if let Some(res) = super::check_prereqs_with(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -1939,16 +1964,15 @@ pub(crate) async fn update(
                 .ask(|p| {
                     users
                         .iter()
-                        .map(|&u| match p.item_locked_by_module(&p.facts.wiki.module_locks, "DiscussionTopic", topic.id, Some(UserId(u)), false) {
-                            canvas_policy::module_lock::ModuleLockOutcome::Locked(_) => Ok(true),
-                            canvas_policy::module_lock::ModuleLockOutcome::Unlocked => Ok(false),
-                            canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
-                                Err(Fallback("discussion_topic#update module lock stream clear needs eval"))
-                            }
+                        // without `deep_check_if_needed` a missing or stale progression is a lock,
+                        // so the outcome is never `NeedsEvaluation`
+                        .map(|&u| {
+                            p.item_locked_by_module(&p.facts.wiki.module_locks, "DiscussionTopic", topic.id, Some(UserId(u)), false)
+                                != canvas_policy::module_lock::ModuleLockOutcome::Unlocked
                         })
-                        .collect::<Result<Vec<_>, Fallback>>()
+                        .collect::<Vec<bool>>()
                 })
-                .await??;
+                .await?;
             let keep: Vec<i64> = users.iter().zip(&locked).filter(|(_, l)| !**l).map(|(u, _)| *u).collect();
             partial_clear_keep = Some(keep);
         }
@@ -2174,7 +2198,9 @@ pub(crate) async fn update(
         clear_topic_stream_items(&call, pool, topic.id, now).await?;
     }
     if let Some(recips) = &stream_recips {
-        super::topic_stream::upsert_topic_stream_item(pool, &ctx, topic.id, recips, now)
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
+        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, topic.id, recips, now, times, true)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
@@ -2202,7 +2228,7 @@ pub(crate) async fn update(
 
     if delayed_changed {
         if let Some(run_at) = new_delayed_post_at {
-            enqueue_delayed_post_job(pool, topic.id, run_at, now).await?;
+            enqueue_delayed_post_job(pool, topic.id, topic.is_announcement(), run_at, now).await?;
         }
     }
     if sort_by_rating_changed && ddb::find_materialized_view(pool, topic.id).await?.is_some() {
@@ -2329,20 +2355,24 @@ async fn render_saved_topic(
 async fn enqueue_delayed_post_job(
     pool: &canvas_db::PgPool,
     topic_id: i64,
+    is_announcement: bool,
     run_at: chrono::NaiveDateTime,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await?;
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        // the record's own class (`Announcement` is an STI subclass)
         canvas_jobs::ruby::PerformableMethod::on_record(
-            "DiscussionTopic",
+            if is_announcement { "Announcement" } else { "DiscussionTopic" },
             topic_id,
             "update_based_on_date",
         )
         .kwargs(vec![(
             "for_blueprint".into(),
             canvas_jobs::ruby::RubyValue::Nil,
-        )]),
+        )])
+        // `delay(...)` from the topic's own after_save callback
+        .sender(canvas_jobs::ruby::Sender::SelfObject),
     );
     let opts = canvas_jobs::ruby::RubyOptions {
         run_at: Some(run_at),
@@ -2579,7 +2609,7 @@ pub(crate) async fn duplicate(
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs_with(&call, lang.as_deref(), false).await? {
+    if let Some(res) = check_prereqs_with(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
@@ -2717,7 +2747,9 @@ pub(crate) async fn duplicate(
     }
     schedule_copy_delayed_post(pool, &topic, new_id, now).await?;
     if let Some(recips) = &stream_recips {
-        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now)
+        let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
+        let times = crate::routes::graphql::StreamTimes::Fresh(&zone);
+        super::topic_stream::upsert_topic_stream_item_as(pool, &ctx, new_id, recips, now, times, false)
             .await
             .map_err(crate::api::Fallback::after_write)?;
     }
@@ -2789,9 +2821,13 @@ pub(crate) async fn duplicate(
     if let (Some(new_aid), Some((_, _, position))) = (new_assignment, &graded_course) {
         let target = position.ok_or(DUP)? + 1;
         if canvas_db::discussions_dup_rows::assignment_insert_at(pool, new_aid, target, now).await? {
-            let attrs = canvas_db::assignment_versions::load_attrs(pool, new_aid)
+            let mut attrs = canvas_db::assignment_versions::load_attrs(pool, new_aid)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
+            let zone = crate::time_parse::request_zone(&call.ctx).await.map_err(Fallback::after_write)?;
+            if !zone.is_utc() {
+                attrs.in_zone(&zone.iana, |t| zone.utc_to_local(t));
+            }
             let mut tx = pool.begin().await?;
             canvas_db::assignment_versions::insert_version(&mut tx, new_aid, &attrs.version_yaml(&[]), now).await?;
             tx.commit().await?;
@@ -2813,7 +2849,7 @@ pub(crate) async fn schedule_copy_delayed_post(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     match topic.delayed_post_at {
-        Some(run_at) => enqueue_delayed_post_job(pool, new_id, run_at, now).await,
+        Some(run_at) => enqueue_delayed_post_job(pool, new_id, topic.is_announcement(), run_at, now).await,
         None => Ok(()),
     }
 }

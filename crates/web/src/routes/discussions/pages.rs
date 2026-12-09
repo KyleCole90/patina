@@ -924,10 +924,6 @@ const GROUP_TOPIC_RIGHTS: &[&'static str] = &[
     "manage_tags_delete",
 ];
 
-fn is_utc_zone(tz: &str) -> bool {
-    matches!(tz, "UTC" | "Etc/UTC")
-}
-
 /// `topic.locked? || topic.locked_for?(user)` folded through `[:can_view]`, as
 /// `DiscussionTopicsController#index` partitions a group's topics.
 fn group_topic_in_locked_list(
@@ -996,9 +992,6 @@ async fn group_topics_index_inner(
     let group_id = parse_local_id(&raw_group, "group_id")?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    if !is_utc_zone(&shell.time_zone) {
-        return Err(Fallback("non-UTC user time zone"));
-    }
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_TOPIC_RIGHTS).await?;
     // for the access log, which runs after `ctx.page` takes `ctx`
     let (log_root_account_id, log_has_membership) = (ctx.group.root_account_id, ctx.has_membership_row);
@@ -1276,7 +1269,13 @@ async fn group_topics_index_inner(
         content: String::new(),
         ..Page::default()
     });
-    let resp = page::render(&req, &shell, page).await?;
+    let mut resp = page::render(&req, &shell, page).await?;
+    // a group's index runs `Api.paginate` even for HTML, which sets `Link`
+    let paged = crate::api::paginate::Page { current: 1, per_page, total };
+    let link = paged.link_header(&format!("{}/api/v1/groups/{group_id}/discussion_topics", shell.base_url), &req.params);
+    if let Ok(v) = axum::http::HeaderValue::from_str(&link) {
+        resp.headers_mut().insert(axum::http::header::LINK, v);
+    }
     // logged once no Fallback can follow, so Rails doesn't log it twice
     ddb::log_asset_access(
         pool,
@@ -1955,8 +1954,21 @@ async fn course_topic_show_inner(
     let locked_by_module = match module_lock_outcome {
         canvas_policy::module_lock::ModuleLockOutcome::Unlocked => false,
         canvas_policy::module_lock::ModuleLockOutcome::Locked(_) => true,
+        // `deep_check_if_needed`: evaluate the progressions, then the topic and its root again
         canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
-            return Err(Fallback("discussion_topics#show module lock needs eval"));
+            let mut locked = false;
+            let ids = topic.could_be_locked.then_some(topic.id).into_iter().chain(topic.root_topic_id);
+            for id in ids {
+                let lf = &facts.wiki.module_locks;
+                if crate::routes::modules::progression::item_locked_deep(&req.ctx, lf, "DiscussionTopic", id, me)
+                    .await?
+                    .is_some()
+                {
+                    locked = true;
+                    break;
+                }
+            }
+            locked
         }
     };
     let preferred_mod_item_id = req

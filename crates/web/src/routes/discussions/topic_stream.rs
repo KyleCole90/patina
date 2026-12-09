@@ -7,7 +7,6 @@ use canvas_db::graphql_wave10 as gw10;
 
 use super::ResolvedContext;
 use crate::api::Fallback;
-use crate::routes::graphql::build_topic_stream_item_yaml_ext;
 
 /// Notifications whose `BroadcastPolicy` a new or published topic would dispatch.
 const TOPIC_NOTIFICATIONS: &[&str] = &["New Discussion Topic", "New Announcement", "Announcement Created By You"];
@@ -87,6 +86,21 @@ pub(crate) async fn upsert_topic_stream_item(
     recips: &[i64],
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
+    upsert_topic_stream_item_as(pool, ctx, topic_id, recips, now, crate::routes::graphql::StreamTimes::Plain, false).await
+}
+
+/// How a REST save leaves the topic it streams: just saved in `Time.zone`
+/// (`StreamTimes::Fresh`), and for an update with the attributes it read
+/// before the save listed first (`updated`).
+pub(crate) async fn upsert_topic_stream_item_as(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    recips: &[i64],
+    now: chrono::NaiveDateTime,
+    times: crate::routes::graphql::StreamTimes<'_>,
+    updated: bool,
+) -> Result<(), Fallback> {
     if recips.is_empty() {
         return Ok(());
     }
@@ -110,7 +124,7 @@ pub(crate) async fn upsert_topic_stream_item(
         Some(a) => gw7::topic_attachment_summary(pool, a).await?,
         None => None,
     };
-    let yaml = build_topic_stream_item_yaml_ext(
+    let yaml = crate::routes::graphql::build_topic_stream_item_yaml_keyed(
         &topic,
         &extra,
         total,
@@ -118,7 +132,8 @@ pub(crate) async fn upsert_topic_stream_item(
         short_name.as_deref().unwrap_or(""),
         can_see.as_deref(),
         att.as_ref().map(|(id, name)| (*id, name.as_deref())),
-        crate::routes::graphql::StreamTimes::Plain,
+        times,
+        updated,
     );
     let read_states = gw7::topic_participant_read_states(pool, topic_id, recips).await?;
     gw7::upsert_discussion_topic_stream_item(
