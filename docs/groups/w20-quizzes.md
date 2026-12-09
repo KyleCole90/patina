@@ -2,9 +2,22 @@
 
 Area: `crates/web/src/routes/quizzes`, plus `question_banks_api.rs`.
 
+## Commits
+
+- 747af52ae97 user_content: share association_creation_enabled
+- e339060ef6b scripts: w20-quizzes gate 1 harness
+- 55ab59ee516 error pages: a 404 can keep the legacy math flag
+- d8f196b087a quizzes: IP filters, banks API, overdue grading
+
+The power cut stopped the last two before they landed. The landing worker
+merged them onto rust-port on Dec 9. `ErrorAt` now has both `no_badge`
+(4aadc3d9bc5) and `legacy_math`. The files.rs edit was dropped, because
+rust-port's `ErrorAt` literals already end in `..Default::default()`.
+
 ## Counts
 
-- `Fallback(` sites in the area: 354 before, 350 after.
+- `Fallback(` sites in `routes/quizzes*` and `quizzes_store.rs` on
+  rust-port: 352 before d8f196b087a, 348 after.
 - cp19 proxied reasons in quizzes: 2 of 3 ported.
   - Unregistered `POST .../submissions/` (web create): ported.
   - History page for a submission that needs grading: ported.
@@ -34,14 +47,16 @@ Area: `crates/web/src/routes/quizzes`, plus `question_banks_api.rs`.
 - Show, edit and history pages: crumbs and form actions are paths. The
   history forms carry `utf8` and the CSRF token. `SECTION_LIST` moved
   before `ASSIGNMENT_ID` in the edit page env.
-- `ErrorAt` gains `legacy_math` (files.rs literals set it false).
+- `ErrorAt` gains `legacy_math`.
 
 ## Gates
 
 - Gate 1 (`scripts/w20-quizzes`): 102 of 114 identical. Writes: 10 of 17.
   Every remaining diff is listed below and was there before this wave.
 - Gate 2: 17 check-suite specs pass in external and Rust modes.
-- Gate 4: a mutant title in the banks API must show DIFF.
+- Gate 4: run by the landing worker after d8f196b087a, on slot 15, with
+  `gate4.sh` and a mutant title in the banks API. `run.sh banks`: the real
+  binary 61 of 61 identical, the mutant 51 of 61 (10 DIFF).
 - `write-safety/check.py`: 0 fallbacks after a write.
 
 ## Left, with owners

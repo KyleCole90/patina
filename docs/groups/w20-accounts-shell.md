@@ -11,9 +11,16 @@ plugin), so the count drops less than the work done.
 
 ## What changed
 
-Commits, in queue order. `fe9928de369` landed; the rest were queued at
-about 18:45 EST and their SHAs are in `git log rust-port` once the queue
-drains.
+Commits: `fe9928de369` (ctx), `f856306c19b` (accounts), `a815c0fa6f6`
+(progress), `df1452f9078` (sub_accounts#edit), `3d20994eeb0` (harness),
+`f3a21d01550` (error_pages 401) and `4d1b2122a68` (page). The power cut
+stopped the page commit before it landed; the landing worker merged it onto
+rust-port on Dec 9, keeping HEAD's `large_roster` and `dashboard_url` beside
+it. Its `let user_context = viewer_context(..)` in `layout::render` was
+shadowed by an older binding, so it was dead code and was removed. The global
+nav tools pick the viewer's tools only when `@context` is empty and the page
+has `user_current_context` or `current_context` in its env; a page whose
+only context is `context_asset: user_<id>` still gets the root's tools.
 
 - `fe9928de369` web: `Ctx.observed_user_cookie` (a `k5_observed_user_for_*`
   cookie), the shared piece the page shell needs.
@@ -25,15 +32,16 @@ drains.
   removes the "global_navigation tool required_permissions in a context"
   proxy (8 check-suite hits) and lets `/calendar` and `/profile/settings`
   render with such tools. The active tool gets
-  `ic-app-header__menu-list-item--active` (`current_page?`), nav tabs use
-  `active_path?` (false on account `external_tools` pages), the profile gets
-  the Observing tab (`insert_observer_tabs`), and the observer guard only
-  falls back when Rails would show the picker outside a course.
+  `ic-app-header__menu-list-item--active` (`current_page?`), the profile
+  gets the Observing tab (`insert_observer_tabs`), and the observer guard
+  only falls back when Rails would show the picker outside a course. (My
+  `active_path?` port was dropped for 3eb615d249e, which landed the same.)
 - page: the 401 page for a browser-like `Accept` outside an XHR (jQuery's
   `application/json, ..., */*`), which Rails renders as HTML; a non-XHR
   `.json` path still falls back.
-- registration: `terms_of_use` and `privacy_policy` (legal_information),
-  with `cache_buster`'s `no-store` and `Pragma`.
+- registration: my `terms_of_use` / `privacy_policy` port duplicated
+  2e4e25e648f (`routes/misc.rs`, same behavior) and was dropped; its
+  request fails the guard (two routes for one path panic at startup).
 - accounts:
   - course_reports `show`, `last` and `create`, with a new
     `db::course_reports_rows`. `last` with no report writes Rails'
