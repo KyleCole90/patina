@@ -27,7 +27,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
 use canvas_serializers::{Need, Rows, View};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use minijinja::{Environment as JinjaEnv, context as jinja_ctx};
 use serde_json::{Map, Value, json};
 
@@ -534,10 +534,15 @@ async fn course_show_page(
     }
     // `@current_conferences` (`shared/_dashboard_messages`), feed homes only
     let conference_html = if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
-        if l != "en" {
-            return Err(Fallback("courses#show conferences in a locale"));
-        }
-        current_conferences_html(&req, &shell, &ctx, cid).await?
+        let can = |r: &str| ctx.try_can(r).expect("in SHOW_RIGHTS");
+        let at = crate::routes::groups_collab::pages::NoticeContext {
+            context_type: "Course",
+            id: cid,
+            can_read: can("read"),
+            create: can("create_conferences"),
+            delete: can("manage_course_content_delete"),
+        };
+        crate::routes::groups_collab::pages::conference_notices_html(&req, &shell, &at).await?
     } else {
         String::new()
     };
@@ -2105,7 +2110,7 @@ async fn course_show_page(
                 &[],
             ));
             right.push_str(&format!(
-                "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\" class=\"btn button-sidebar-wide accessibility_link\">\n          <i class=\"icon-a11y\"></i> {a11y_lbl}\n        </a>\n"
+                "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\"\n           class=\"btn button-sidebar-wide accessibility_link\"\n        >\n          <i class=\"icon-a11y\"></i> {a11y_lbl}\n        </a>\n"
             ));
         }
         if can_create_ann {
@@ -3872,68 +3877,6 @@ fn course_home_sub_nav_links(tools: &[Value]) -> Result<String, Fallback> {
             "<a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"course_home_sub_navigation\" data-tool-launch-method=\"{launch_method}\" id=\"import_from_commons_btn\" class=\"btn button-sidebar-wide course-home-sub-navigation-lti\">{icon}{}</a>",
             esc(s("base_url").unwrap_or_default()),
             esc(s("title").unwrap_or_default()),
-        ));
-    }
-    Ok(out)
-}
-
-/// `users/_current_conference` for each of the course's conferences that is
-/// active without an API check and lists the viewer; `users/_scheduled_conference`
-/// (BigBlueButton `scheduled_date`) stays on Rails.
-async fn current_conferences_html(req: &Req, shell: &Shell, ctx: &CourseShell, cid: i64) -> Result<String, Fallback> {
-    let pool = req.ctx.app.db.default_pool();
-    let me = shell.user.id;
-    let now = req.ctx.clock.now_naive();
-    // `WebConference.active`: every registered web conferencing plugin
-    let types: Vec<String> = ["Wimba", "BigBlueButton", "AdobeConnect", "Dimdim"].map(String::from).to_vec();
-    let mine = canvas_db::groups_collab_store::list_context_conferences(pool, "Course", cid, &types, Some(me)).await?;
-    if mine.iter().any(|c| c.started_at.is_none() && c.settings.as_deref().is_some_and(|s| s.contains("scheduled_date"))) {
-        return Err(Fallback("courses#show scheduled conference"));
-    }
-    // `active?(allow_check: false)`
-    let active = |c: &canvas_db::groups_collab_store::WebConferenceRow| {
-        if c.ended_at.is_some_and(|e| now > e) {
-            return false;
-        }
-        c.start_at.is_some_and(|st| c.end_at.is_none() || c.end_at.is_some_and(|en| now > st && now < en))
-            || c.ended_at.is_some_and(|e| now < e)
-    };
-    let current: Vec<_> = mine.iter().filter(|c| active(c)).collect();
-    if current.is_empty() {
-        return Ok(String::new());
-    }
-    if !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
-        return Err(Fallback("courses#show web conferences time zone"));
-    }
-    let ids: Vec<i64> = current.iter().map(|c| c.id).collect();
-    let parts = canvas_db::groups_collab_store::list_conference_participants(pool, &ids).await?;
-    let can = |r: &str| ctx.try_can(r).expect("in SHOW_RIGHTS");
-    let (read, create, delete) = (can("read"), can("create_conferences"), can("manage_course_content_delete"));
-    let mut out = String::new();
-    for c in current {
-        let title = crate::i18n::mt_value(c.title.as_deref().unwrap_or(""))
-            .ok_or(Fallback("courses#show conference markdown title"))?;
-        // `can :join`: a listed user who can read the course
-        if !read {
-            continue;
-        }
-        let Some(started) = c.started_at else {
-            return Err(Fallback("courses#show active conference without started_at"));
-        };
-        let attendees = parts.iter().filter(|p| p.web_conference_id == c.id && p.participation_type.as_deref() == Some("attendee")).count();
-        let count = if attendees == 1 { "1 participant".to_string() } else { format!("{attendees} participants") };
-        let time = if started.minute() == 0 { started.format("%-l%P") } else { started.format("%-l:%M%P") }.to_string();
-        let url = format!("/courses/{cid}/conferences/{}", c.id);
-        let close = if (c.user_id == me && create) || (delete && create) {
-            format!(
-                "        <a href=\"{url}/close\" class=\"btn btn-small close_conference_link\">\n          End it now\n        </a>\n"
-            )
-        } else {
-            String::new()
-        };
-        out.push_str(&format!(
-            "<div class=\"ic-notification conference\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-invitation\"></i>\n    <span class=\"screenreader-only\">\n      invitation\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message notification_message\">\n      You have been invited to join <strong><a href=\"{url}\">{title}</a></strong>. It started at {} and has {count}.\n    </div>\n    <div class=\"ic-notification__actions\">\n{close}      <a target=\"_blank\" href=\"{url}/join\" class=\"Button Button--small Button--primary join_conference_link\">\n        Join it now\n      </a>\n    </div>\n  </div>\n</div>\n",
-            time.trim()
         ));
     }
     Ok(out)
