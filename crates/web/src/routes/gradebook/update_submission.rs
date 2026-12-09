@@ -96,48 +96,34 @@ fn extract_submission_maps(call: &Call) -> Result<Option<Vec<HashMap<String, Par
     if param_is_blank(subs_p) && param_is_blank(sub_p) {
         return Ok(None);
     }
-    if let Some(p) = subs_p.filter(|p| !param_is_blank(Some(*p))) {
-        match p {
-            Param::Hash(h) => {
-                let mut pairs: Vec<(&String, &Param)> = h.iter().collect();
-                let all_numeric = pairs.iter().all(|(k, _)| k.parse::<usize>().is_ok());
-                if all_numeric {
-                    pairs.sort_by_key(|(k, _)| k.parse::<usize>().unwrap_or(usize::MAX));
-                } else {
-                    pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
-                }
-                let mut out = Vec::with_capacity(pairs.len());
-                for (_, v) in pairs {
-                    match v {
-                        Param::Hash(m) => {
-                            out.push(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-                        }
-                        _ => return Err(Fallback("gradebooks#update_submission non-hash item")),
-                    }
-                }
-                Ok(Some(out))
+    // `params[:submissions] ? params[:submissions].values : [params[:submission]]`
+    let items: Vec<&Param> = match subs_p {
+        None | Some(Param::Null | Param::Bool(false)) => vec![sub_p.unwrap_or(&Param::Null)],
+        Some(Param::Hash(h)) => {
+            let mut pairs: Vec<(&String, &Param)> = h.iter().collect();
+            let all_numeric = pairs.iter().all(|(k, _)| k.parse::<usize>().is_ok());
+            if all_numeric {
+                pairs.sort_by_key(|(k, _)| k.parse::<usize>().unwrap_or(usize::MAX));
+            } else {
+                pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
             }
-            Param::List(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for v in arr {
-                    match v {
-                        Param::Hash(m) => {
-                            out.push(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-                        }
-                        _ => return Err(Fallback("gradebooks#update_submission non-hash item")),
-                    }
-                }
-                Ok(Some(out))
-            }
-            _ => Err(Fallback("gradebooks#update_submission non-hash submissions")),
+            pairs.into_iter().map(|(_, v)| v).collect()
         }
-    } else if let Some(Param::Hash(m)) = sub_p {
-        Ok(Some(vec![
-            m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        ]))
-    } else {
-        Err(Fallback("gradebooks#update_submission non-hash submission"))
+        Some(other) => return Err(Fallback::no_method_on("values", other)),
+    };
+    // `submissions.select { |s| s[:user_id].blank? }`
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        match v {
+            Param::Hash(m) => out.push(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            Param::Str(_) | Param::List(_) => {
+                return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".to_string()));
+            }
+            Param::Null => return Err(Fallback::nil_method("[]")),
+            _ => return Err(Fallback("gradebooks#update_submission non-hash item")),
+        }
     }
+    Ok(Some(out))
 }
 
 struct ParsedEntry {

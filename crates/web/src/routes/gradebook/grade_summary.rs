@@ -28,7 +28,7 @@ use super::pages::{
     resolve_course_grading_standard_row, resolve_outcome_proficiency_json,
     restrict_quantitative_data,
 };
-use super::{PrefSubKey, get_user_preference, parse_id};
+use super::{PrefSubKey, get_user_preference};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
@@ -202,7 +202,12 @@ fn submission_hide_grade_from_student(
     let Some(s) = sub else {
         return true;
     };
-    if submission_post_manually(a, course_post_manually) {
+    hide_grade(s, submission_post_manually(a, course_post_manually))
+}
+
+/// `Submission#hide_grade_from_student?` under the assignment's `post_manually?`.
+fn hide_grade(s: &GradeSummarySubmissionRow, post_manually: bool) -> bool {
+    if post_manually {
         s.posted_at.is_none()
     } else {
         let graded_or_resub = s.workflow_state == "graded"
@@ -603,8 +608,12 @@ async fn handle_grade_summary(
         }
     }
     let student: GradeSummaryStudentRow = if let Some(ref uid_str) = raw_user_id {
-        let Some(target_uid) = parse_id(uid_str) else {
-            return Err(Fallback("gradebooks#grade_summary invalid user_id"));
+        let raw = crate::routes::gradebook::strip_json_ext(uid_str);
+        let id_regex = (1..=19).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit());
+        // past i64 no user can match
+        let Some(target_uid) = id_regex.then(|| raw.parse::<i64>().unwrap_or(0)) else {
+            // `validate_id`: an id that isn't `Api::ID_REGEX` raises `RecordNotFound`
+            return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
         };
         let Some(st) =
             db::find_grade_summary_student(pool, course_id, target_uid, elevated).await?
@@ -1184,7 +1193,8 @@ async fn handle_grade_summary(
             Some(ea) => !submission_hide_grade_from_student(Some(sub), ea.row, course_post_manually),
             None => match checkpoints.subs.iter().find(|sa| sa.row.id == sub.assignment_id) {
                 Some(sa) => !submission_hide_grade_from_student(Some(sub), &sa.row, course_post_manually),
-                None => sub.posted_at.is_some(),
+                // an assignment the student can't see: `hide_grade_from_student?` on its own policy
+                None => !hide_grade(sub, sub.assignment_post_manually.unwrap_or(course_post_manually)),
             },
         };
         if can_read_grade {

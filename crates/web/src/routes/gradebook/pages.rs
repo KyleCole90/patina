@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use super::custom_columns::custom_column_json;
 use super::{
     PrefSubKey, course_is_completed, get_gradebook_settings_map, get_user_preference, global_id,
-    json_to_yaml, parse_id, progress_json, set_user_preference, yaml_to_json,
+    json_to_yaml, progress_json, set_user_preference, yaml_to_json,
 };
 use crate::AppState;
 use crate::api::Fallback;
@@ -353,7 +353,7 @@ async fn handle_gradebook_show(
     let pool = req.ctx.app.db.default_pool();
     let course = db::find_course_by_id(pool, course_id)
         .await?
-        .ok_or(Fallback("course missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let now = req.ctx.clock.now_naive();
     let shard = canvas_db::default_shard_id(pool).await?;
     let course_gid = global_id(shard, course.id);
@@ -1792,13 +1792,13 @@ async fn handle_gradebook_history_page(mut req: Req, raw_course_id: String, head
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades", "view_all_grades"]).await?;
     if !(ctx.can("manage_grades") || ctx.can("view_all_grades")) {
-        return Err(Fallback("gradebooks#history unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
     }
 
     let pool = req.ctx.app.db.default_pool();
     let course = db::find_course_by_id(pool, course_id)
         .await?
-        .ok_or(Fallback("course missing"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let now = req.ctx.clock.now_naive();
     let fenv = FlagEnv {
         pool,
@@ -1876,7 +1876,7 @@ async fn handle_gradebook_uploads_new(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
-        return Err(Fallback("gradebook_uploads#new unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, None)));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -2167,13 +2167,14 @@ async fn handle_show_submissions_upload(
         Ok(id) => id,
         Err(not_found) => return Ok(not_found),
     };
-    let assignment_id = parse_id(&raw_assignment_id).ok_or(Fallback("invalid assignment_id"))?;
     req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
-        return Err(Fallback("show_submissions_upload unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
     }
+    // `.find(params[:assignment_id])` casts the param like `String#to_i`
+    let assignment_id = crate::api::paginate::ruby_to_i(&raw_assignment_id);
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = canvas_db::speedgrader_rows::assignment_by_id(pool, assignment_id).await? else {
         return Err(crate::api::Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course_id, Some("grades"))));
@@ -2192,7 +2193,9 @@ async fn handle_show_submissions_upload(
         None => Settings::parse(root_raw.as_deref()).truthy("large_course_rosters"),
     };
     if large_roster {
-        return Err(Fallback("show_submissions_upload large roster redirect"));
+        let loc = format!("{}/courses/{course_id}/assignments/{}", shell.base_url, asg.id);
+        let msg = "This course does not allow score uploads.";
+        return crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &loc, "error", msg, true);
     }
     if crate::routes::speedgrader::common::anonymize_students(pool, &asg).await? {
         return Err(Fallback("show_submissions_upload anonymous presenter"));

@@ -185,7 +185,8 @@ async fn handle_update_settings(call: Call, raw_course_id: String) -> Outcome {
     // `params.expect(gradebook_settings: [...])`
     let raw_settings = match call.params.require("gradebook_settings") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash gradebook_settings param")),
+        // `expect` drops a non-hash value, then requires it
+        Ok(_) => return Ok(call.error(crate::api::ApiError::param_missing("gradebook_settings"))),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -381,7 +382,7 @@ async fn handle_filters_create(call: Call, raw_course_id: String) -> Outcome {
     };
     let gf_params = match call.params.require("gradebook_filter") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash gradebook_filter param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -457,7 +458,7 @@ async fn handle_filters_update(call: Call, raw_course_id: String, raw_id: String
     };
     let gf_params = match call.params.require("gradebook_filter") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash gradebook_filter param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -720,7 +721,7 @@ async fn handle_late_policy_create(call: Call, raw_course_id: String) -> Outcome
 
     let lp = match call.params.require("late_policy") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash late_policy param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -802,7 +803,7 @@ async fn handle_late_policy_update(call: Call, raw_course_id: String) -> Outcome
     };
     let lp = match call.params.require("late_policy") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash late_policy param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 

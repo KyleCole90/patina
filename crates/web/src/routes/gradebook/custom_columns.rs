@@ -118,7 +118,7 @@ async fn handle_create(call: Call, raw_course_id: String) -> Outcome {
     // `column_params` runs before `update_column`'s authorization
     let col_params = match call.params.require("column") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash column param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -228,7 +228,7 @@ async fn handle_update(call: Call, raw_course_id: String, raw_id: String) -> Out
     // `column_params` runs before `update_column`'s authorization
     let col_params = match call.params.require("column") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash column param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -510,7 +510,7 @@ async fn handle_data_update(
 
     let cd_params = match call.params.require("column_data") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash column_data param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 
