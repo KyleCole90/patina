@@ -82,6 +82,17 @@ pub type RecordError<'a> = (&'a str, &'a str, &'a str);
 /// for any `ActiveModel::Errors` (`recursively_transform_errors`): errors
 /// grouped by attribute in the order they were added, `base` as a null
 /// attribute.
+/// A `RecordInvalid` rescued in the API (`api_error_json`): 422 with
+/// `Api::Errors::Reporter.to_hash`, a flat list of `field`, `message` and
+/// `error_code`, and no ErrorReport.
+pub fn record_invalid(call: &super::Call, errors: &[RecordError]) -> Response {
+    let list: Vec<Value> = errors
+        .iter()
+        .map(|&(field, message, code)| json!({ "field": field, "message": message, "error_code": code }))
+        .collect();
+    call.error(super::ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "errors": list })))
+}
+
 pub fn record_errors(errors: &[RecordError]) -> Value {
     let mut by = serde_json::Map::new();
     for &(attr, message, ty) in errors {

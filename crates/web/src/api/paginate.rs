@@ -185,7 +185,8 @@ pub fn ruby_to_i(s: &str) -> i64 {
     ruby_to_i128(s).clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
-fn ruby_to_i128(s: &str) -> i128 {
+/// [`ruby_to_i`] past i64, saturating at i128 (a Bignum to Ruby).
+pub fn ruby_to_i128(s: &str) -> i128 {
     let s = s.trim_start();
     let (sign, rest) = match s.as_bytes().first() {
         Some(b'-') => (-1, &s[1..]),

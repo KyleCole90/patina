@@ -31,6 +31,8 @@ pub struct Ctx {
     /// `@context_enrollment` from `ApplicationController#get_context` for
     /// course-context requests (used by `activity::layer` after response).
     pub context_enrollment: Option<ContextEnrollment>,
+    /// The request's pending `update_enrollment_last_activity_at`.
+    activity: Option<ActivitySlot>,
     /// `X-Canvas-Test-Rcs-Host` (`stub_rcs_config`), only set in test mode.
     pub rcs_host: Option<String>,
     /// `X-Canvas-Test-Host` (`HostUrl.default_host`), only set in test mode.
@@ -254,6 +256,14 @@ impl Ctx {
     /// session's: Rails reads an access token only for `api_request?` (or a
     /// controller's `token_auth_allowed?`, behind a site admin flag), and
     /// [`Ctx::build`] does the same, so a bearer token there is ignored.
+    /// The action loads its context without `get_context`, so it never sets
+    /// `@context_enrollment` and records no enrollment activity.
+    pub(crate) fn skip_context_enrollment(&self) {
+        if let Some(slot) = &self.activity {
+            slot.clear();
+        }
+    }
+
     pub fn user_id(&self) -> Option<i64> {
         self.login.as_ref().map(|l| l.user.id)
     }
@@ -491,7 +501,9 @@ impl Ctx {
             slot.default_context("Course", course_id);
         }
 
+        let activity = parts.extensions.get::<ActivitySlot>().cloned();
         Ok(Ctx {
+            activity,
             app: app.clone(),
             clock,
             api,

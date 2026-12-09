@@ -41,6 +41,65 @@ fn raised_in_rails_too(e: &canvas_db::Error) -> bool {
     )
 }
 
+/// `ActiveModel::Type::Integer#ensure_in_range` on a 4-byte column: the
+/// `ActiveModel::RangeError` Rails raises when it builds the INSERT or
+/// UPDATE. Map it with [`Fallback::after_write`] after a write, or
+/// [`before_write`] before one.
+pub(crate) fn int4(v: i128) -> Result<i32, crate::after_write::RubyError> {
+    i32::try_from(v).map_err(|_| crate::after_write::RubyError {
+        class: "ActiveModel::RangeError",
+        message: format!("{v} is out of range for ActiveModel::Type::Integer with limit 4 bytes"),
+    })
+}
+
+/// A Ruby error raised before any write: [`Fallback::raised`].
+pub(crate) fn before_write(e: crate::after_write::RubyError) -> Fallback {
+    Fallback::raised(e.class, e.message)
+}
+
+/// `value.to_i` on a param: a string's leading integer, a JSON number's
+/// integer part; Ruby's `NoMethodError` for anything else.
+pub(crate) fn param_to_i(p: &crate::api::Param) -> Result<i128, crate::after_write::RubyError> {
+    use crate::api::Param;
+    match p {
+        Param::Null => Ok(0),
+        Param::Str(s) => Ok(crate::api::paginate::ruby_to_i128(s)),
+        Param::Num(n) => Ok(n.parse::<i128>().unwrap_or_else(|_| n.parse::<f64>().map_or(0, |f| f.trunc() as i128))),
+        other => Err(crate::after_write::RubyError {
+            class: "NoMethodError",
+            message: format!("undefined method 'to_i' for {}", receiver(other)),
+        }),
+    }
+}
+
+/// `ActiveModel::Type::Integer#cast` of a param: nil for nil, blank or a
+/// list/hash `to_i` can't take, 1/0 for true/false, else `to_i`.
+pub(crate) fn ar_integer(p: &crate::api::Param) -> Option<i128> {
+    use crate::api::Param;
+    match p {
+        Param::Null => None,
+        Param::Bool(b) => Some(i128::from(*b)),
+        Param::Str(s) if s.trim().is_empty() => None,
+        Param::List(_) | Param::Hash(_) => None,
+        other => param_to_i(other).ok(),
+    }
+}
+
+/// How Ruby 3.4's `NoMethodError` names a param's receiver.
+pub(crate) fn receiver(p: &crate::api::Param) -> &'static str {
+    use crate::api::Param;
+    match p {
+        Param::Null => "nil",
+        Param::Bool(true) => "true",
+        Param::Bool(false) => "false",
+        Param::Str(_) => "an instance of String",
+        Param::Num(n) if n.contains(['.', 'e', 'E']) => "an instance of Float",
+        Param::Num(_) => "an instance of Integer",
+        Param::List(_) => "an instance of Array",
+        Param::Hash(_) => "an instance of ActionController::Parameters",
+    }
+}
+
 /// `YAML.load` of a stored column, as Canvas's `SafeYAML` loads it.
 ///
 /// `canvas-core`'s `psych_diff` corpus shows every row Rails wrote in the

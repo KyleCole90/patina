@@ -27,8 +27,9 @@ struct State {
     raised: Option<(String, String)>,
     /// Where a [`crate::api::Fallback::NOT_FOUND`] or `UNAUTHORIZED` was raised.
     error_at: Option<crate::page::error_pages::ErrorAt>,
-    /// The controller never runs `get_context`: no `t=`/`i=` meta.
-    no_context: bool,
+    /// `@context` when the action doesn't take it from the route: `""`
+    /// when the controller never runs `get_context`, else its `t=…;i=…;`.
+    context: Option<String>,
 }
 
 tokio::task_local! {
@@ -59,7 +60,12 @@ pub(crate) fn take_error_at() -> Option<crate::page::error_pages::ErrorAt> {
 
 /// For a controller without `get_context`: its report has no `@context`.
 pub(crate) fn note_no_context() {
-    let _ = STATE.try_with(|s| s.borrow_mut().no_context = true);
+    let _ = STATE.try_with(|s| s.borrow_mut().context = Some(String::new()));
+}
+
+/// The action loads `@context` itself (a section or enrollment param).
+pub(crate) fn note_context(class: &str, id: i64) {
+    let _ = STATE.try_with(|s| s.borrow_mut().context = Some(format!("t={class};i={id};")));
 }
 
 /// The first error behind a request's `AFTER_WRITE`.
@@ -172,12 +178,17 @@ fn glob(pat: &str, path: &str) -> bool {
     if let Some(rest) = pat.strip_prefix("**/") {
         return glob(rest, path) || path.split_once('/').is_some_and(|(_, p)| glob(pat, p));
     }
-    match pat.split_once('*') {
+    match pat.find('*') {
         None => pat == path,
-        Some((pre, post)) => {
+        Some(i) => {
+            let (pre, tail) = pat.split_at(i);
             let Some(rest) = path.strip_prefix(pre) else {
                 return false;
             };
+            if tail.starts_with("**/") {
+                return glob(tail, rest);
+            }
+            let post = &tail[1..];
             (0..=rest.len())
                 .take_while(|&i| !rest[..i].contains('/'))
                 .any(|i| rest.is_char_boundary(i) && glob(post, &rest[i..]))
@@ -186,13 +197,14 @@ fn glob(pat: &str, path: &str) -> bool {
 }
 
 /// The report's `meta_headers` at the raise and the owning team.
-fn meta_and_team(parts: &Parts, path_params: &[(String, String)], no_context: bool) -> (String, String) {
+fn meta_and_team(parts: &Parts, path_params: &[(String, String)], context: Option<&str>) -> (String, String) {
     let rc = parts
         .extensions
         .get::<crate::request_context::RequestContext>();
     let mut meta = rc.map(|rc| rc.meta()).unwrap_or_default();
-    if !no_context {
-        meta.push_str(&context_meta(path_params));
+    match context {
+        Some(c) => meta.push_str(c),
+        None => meta.push_str(&context_meta(path_params)),
     }
     let controller = path_params
         .iter()
@@ -213,15 +225,15 @@ pub(crate) struct PageRaise {
 }
 
 pub(crate) fn page_raise(parts: &Parts) -> Option<PageRaise> {
-    let (raised, no_context) = STATE
+    let (raised, context) = STATE
         .try_with(|s| {
             let s = s.borrow();
-            (s.raised.clone(), s.no_context)
+            (s.raised.clone(), s.context.clone())
         })
         .ok()?;
     let (class, message) = raised?;
     let path_params = error_report::route_path_parameters(parts);
-    let (meta_headers, team) = meta_and_team(parts, &path_params, no_context);
+    let (meta_headers, team) = meta_and_team(parts, &path_params, context.as_deref());
     let in_context = !context_meta(&path_params).is_empty();
     Some(PageRaise { class, message, meta_headers, team, in_context })
 }
@@ -280,9 +292,9 @@ async fn report(
     parts: &Parts,
     body: Body,
 ) -> Result<Option<i64>, canvas_db::Error> {
-    let Ok((who, raised, no_context)) = STATE.try_with(|s| {
+    let Ok((who, raised, context)) = STATE.try_with(|s| {
         let s = s.borrow();
-        (s.who.clone(), s.raised.clone(), s.no_context)
+        (s.who.clone(), s.raised.clone(), s.context.clone())
     }) else {
         return Ok(None);
     };
@@ -293,7 +305,7 @@ async fn report(
         .extensions
         .get::<crate::request_context::RequestContext>();
     let path_params = error_report::route_path_parameters(parts);
-    let (meta, team) = meta_and_team(parts, &path_params, no_context);
+    let (meta, team) = meta_and_team(parts, &path_params, context.as_deref());
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
     let request_parameters = error_report::inspect_body(content_type, &bytes).unwrap_or_else(|| "{}".into());
@@ -347,6 +359,10 @@ mod tests {
             "app/controllers/x/discussion_controller.rb"
         ));
         assert!(glob("**/foo.rb", "a/b/foo.rb"));
+        assert!(glob("app/c/pacing/**/*", "app/c/pacing/x_controller.rb"));
+        assert!(glob("app/c/pacing/**/*", "app/c/pacing/a/x.rb"));
+        assert!(!glob("app/c/pacing/**/*", "app/c/x.rb"));
+        assert_eq!(team("course_pacing/section_paces_api"), "learning-experience");
         assert_eq!(team("discussion_topics_api"), "vice");
         assert_eq!(team("no_such"), "unknown");
     }
