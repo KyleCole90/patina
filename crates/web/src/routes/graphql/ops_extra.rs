@@ -1340,16 +1340,6 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         return null_field(req, "legacyNode");
     };
 
-    let is_utc = |tz: Option<&str>| matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"));
-    if !is_utc(course.time_zone.as_deref()) {
-        return Err(Fallback("graphql: GetModuleItemsQuery non-UTC course tz"));
-    }
-    let user_tz = gdb::user_time_zone(pool, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?;
-    if !is_utc(user_tz.as_deref()) {
-        return Err(Fallback("graphql: GetModuleItemsQuery non-UTC user tz"));
-    }
 
     let bp_status = canvas_db::master_courses::course_blueprint_status(pool, course.id)
         .await

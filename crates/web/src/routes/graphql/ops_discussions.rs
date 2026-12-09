@@ -315,9 +315,6 @@ fn null_legacy_node(req: &GqlRequest) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-fn is_utc(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC"))
-}
 
 fn add_typename(m: &mut Map<String, Value>, with_typename: bool, name: &str) {
     if with_typename {
@@ -762,31 +759,6 @@ pub(super) async fn resolve_topic_context(
     }
 }
 
-async fn check_utc_timezones(
-    pool: &canvas_db::PgPool,
-    user_id: i64,
-    ctx: &ResolvedContext,
-) -> Result<(), Fallback> {
-    if let Some(c) = &ctx.course {
-        if !is_utc(c.time_zone.as_deref()) {
-            return Err(Fallback("graphql: non-UTC course time zone"));
-        }
-    }
-    let user_tz = canvas_db::graphql_rows::user_time_zone(pool, user_id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc(user_tz.as_deref()) {
-        return Err(Fallback("graphql: non-UTC user time zone"));
-    }
-    let acct_tz = ddb::root_account_default_time_zone(pool, ctx.root_account_id)
-        .await
-        .map_err(db_err)?;
-    if !is_utc(acct_tz.as_deref()) {
-        return Err(Fallback("graphql: non-UTC account time zone"));
-    }
-    Ok(())
-}
-
 fn module_has_no_prereqs(prereqs: Option<&str>) -> bool {
     match prereqs.map(str::trim) {
         None | Some("") | Some("[]") | Some("--- []") => true,
@@ -928,6 +900,16 @@ fn html_escape_lock(s: &str) -> String {
 
 /// `Canvas::LockExplanation#lock_explanation(locked_info, "topic", object.context, { only_path: true, include_js: false })`
 fn format_topic_lock_explanation(
+    info: &LockInfo,
+    course_id: Option<i64>,
+    now: NaiveDateTime,
+) -> String {
+    super::helpers::in_request_zone(|| topic_lock_explanation_utc(info, course_id, now))
+}
+
+/// [`format_topic_lock_explanation`]'s text; `datetime_string_event` prints
+/// in the `in_zone` zone.
+fn topic_lock_explanation_utc(
     info: &LockInfo,
     course_id: Option<i64>,
     now: NaiveDateTime,
@@ -2338,7 +2320,6 @@ pub(super) async fn discussion_node(
     }
 
     let ctx = resolve_topic_context(pool, &topic).await?;
-    check_utc_timezones(pool, req.user_id, &ctx).await?;
 
     // Load root topic if this is a group child topic
     let root_topic = if let Some(rt_id) = topic.root_topic_id {
@@ -2550,7 +2531,9 @@ pub(super) async fn discussion_node(
         match unread_before {
             Some(s) => {
                 let dt = DateTime::parse_from_rfc3339(s)
-                    .map(|d| d.naive_utc())
+                    // the string is bound into SQL, where a cast to `timestamp`
+                    // ignores its offset
+                    .map(|d| d.naive_local())
                     .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
                     .map_err(|_| Fallback("graphql: unparseable unreadBefore"))?;
                 Some(dt)
@@ -3776,7 +3759,6 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     }
 
     let ctx = resolve_topic_context(pool, &topic).await?;
-    check_utc_timezones(pool, req.user_id, &ctx).await?;
 
     let root_topic = if let Some(rt_id) = topic.root_topic_id {
         ddb::find_topic(pool, rt_id)
@@ -4617,7 +4599,6 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     }
 
     let ctx = resolve_topic_context(pool, &topic).await?;
-    check_utc_timezones(pool, req.user_id, &ctx).await?;
 
     // Fetch subentries (`DiscussionEntryLoader`: `root_discussion_replies` if root entry, else `discussion_subentries`, ordered ASC)
     let mut subentries = if entry.root_entry_id.is_none() {
@@ -4878,7 +4859,6 @@ pub(super) async fn view_entries(
 ) -> Result<Option<Vec<Value>>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let ctx = resolve_topic_context(pool, topic).await?;
-    check_utc_timezones(pool, req.user_id, &ctx).await?;
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -5053,7 +5033,6 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     }
 
     let ctx = resolve_topic_context(pool, &topic).await?;
-    check_utc_timezones(pool, req.user_id, &ctx).await?;
 
     let flattened = if entry.root_entry_id.is_none() {
         ddb::flattened_subentries_for_root(pool, entry.id)

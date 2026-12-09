@@ -1431,9 +1431,6 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
     let active_ids = gw7::active_entry_ids(pool, &entry_ids)
         .await
         .map_err(db_err)?;
-    if active_ids.is_empty() {
-        return Err(Fallback("graphql: entries read state no active entry"));
-    }
     let mut entries_map = gdisc::entries_by_ids(pool, &active_ids)
         .await
         .map_err(db_err)?;
@@ -1442,7 +1439,9 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
         .filter_map(|id| entries_map.remove(id))
         .collect();
     if entries.is_empty() {
-        return Err(Fallback("graphql: entries read state no active entry"));
+        // `entries.first` is nil, so `upsert_for_entries` returns nil: no
+        // write, and the payload is the empty relation
+        return Ok(req.call.json(entries_read_state_payload(Vec::new(), apollo)));
     }
     let Some(topic_id) = entries[0].discussion_topic_id else {
         return Err(Fallback("graphql: entry participant entry without topic"));
@@ -1496,12 +1495,16 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
     else {
         return Err(crate::api::Fallback::AFTER_WRITE);
     };
+    Ok(req.call.json(entries_read_state_payload(nodes, apollo)))
+}
+
+fn entries_read_state_payload(nodes: Vec<Value>, apollo: bool) -> Value {
     let mut payload = Map::new();
     payload.insert("discussionEntries".into(), Value::Array(nodes));
     typename(&mut payload, apollo, "UpdateDiscussionEntriesReadStatePayload");
     let mut data = Map::new();
     data.insert("updateDiscussionEntriesReadState".into(), Value::Object(payload));
-    Ok(req.call.json(data_response(data)))
+    data_response(data)
 }
 
 /// `Mutations::UpdateDiscussionEntryParticipant`: `read` / `forcedReadState`.
