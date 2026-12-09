@@ -680,6 +680,9 @@ pub struct ErrorAt {
     /// `@context` came from `api_find`, not `get_context`, so no
     /// `@set_badge_counts`: the 401 page has no badge counts.
     pub no_badge: bool,
+    /// The controller's `use_new_math_equation_handling?` is false
+    /// (`question_banks`, `eportfolio_entries`, `quizzes/quizzes#edit`).
+    pub legacy_math: bool,
 }
 
 /// A controller's `add_crumb { named_context_url(@context, ...) }`: its
@@ -774,6 +777,14 @@ pub(crate) async fn render_unauthorized(
 async fn render_not_found_at(req: &crate::page::Req, headers: &axum::http::HeaderMap, at: ErrorAt) -> Result<Response, Fallback> {
     let shell = load_shell(req).await?;
     let layout = context_layout(req, &shell, headers, at).await?;
+    let legacy_math = at.legacy_math;
+    let layout = layout.map(|l| -> Box<dyn FnOnce(crate::page::Page) -> crate::page::Page + Send> {
+        Box::new(move |p| {
+            let mut p = l(p);
+            p.legacy_math |= legacy_math;
+            p
+        })
+    });
     render_not_found(req, Some(&shell), headers, NotFound { layout, active_tab: at.tab, ..NotFound::default() }).await
 }
 
