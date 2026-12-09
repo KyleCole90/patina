@@ -46,6 +46,9 @@ struct Seen {
     browser: Option<(i64, bool)>,
     /// (`@current_user`, `@real_current_user`) global ids.
     header: Option<(i64, Option<i64>)>,
+    /// The unmasked token `masked_authenticity_token` re-sets the
+    /// `_csrf_token` cookie with.
+    csrf: Option<canvas_core::csrf::Raw>,
 }
 
 impl UserIdSlot {
@@ -54,6 +57,13 @@ impl UserIdSlot {
             g.store = store;
             g.header = Some((user, real));
         }
+    }
+
+    /// The request's CSRF token: the first [`Ctx::build`](crate::ctx::Ctx::build)
+    /// records `token`, and a later one in the same request reuses it, so a
+    /// fresh token stays the one the cookie gets.
+    pub(crate) fn csrf_token(&self, token: canvas_core::csrf::Raw) -> canvas_core::csrf::Raw {
+        self.0.lock().map(|mut g| *g.csrf.get_or_insert(token)).unwrap_or(token)
     }
 
     /// `browser_supported?` saw a user agent the session hasn't checked.
@@ -86,9 +96,13 @@ impl UserIdSlot {
         changed
     }
 
-    /// `destroy_session`: nothing `load_user` saw reaches the response.
+    /// `destroy_session`: nothing `load_user` saw reaches the response
+    /// except the `_csrf_token` cookie, which the session doesn't hold.
     pub(crate) fn clear(&self) {
-        self.take();
+        let csrf = self.take().csrf;
+        if let Ok(mut g) = self.0.lock() {
+            g.csrf = csrf;
+        }
     }
 
     fn take(&self) -> Seen {
@@ -194,6 +208,16 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     if failed {
         seen.header = None;
     }
+    // `load_user`'s `masked_authenticity_token`, unless the handler set the
+    // cookie itself (a page's form token, or a login's reset token)
+    if let Some(token) = seen.csrf
+        && !res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.as_bytes().starts_with(b"_csrf_token="))
+    {
+        let masked = session::masked_csrf_token(&token);
+        if let Ok(v) = HeaderValue::from_str(&session::csrf_set_cookie(&masked)) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
     let discard_flash = discard_flash && after_actions;
     if let Some((user, real)) = seen.header {
         let h = res.headers_mut();
@@ -207,7 +231,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
     }
     let key = &app.cookie_key;
-    let pending = UserIdSlot(Arc::new(Mutex::new(Seen { store: seen.store, browser: seen.browser, header: None })));
+    let pending = UserIdSlot(Arc::new(Mutex::new(Seen { store: seen.store, browser: seen.browser, ..Seen::default() })));
     let now = clock.now().timestamp();
     let edit = |entries: &mut Vec<(Value, Value)>| {
         let mut changed = false;
