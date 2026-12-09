@@ -2702,6 +2702,8 @@ pub struct GradeSummarySubmissionRow {
     pub attachment_ids: Option<String>,
     pub grader_id: Option<i64>,
     pub turnitin_data: Option<String>,
+    /// The assignment's own `post_policies.post_manually`, if it has one.
+    pub assignment_post_manually: Option<bool>,
 }
 
 pub async fn grade_summary_submissions(
@@ -2721,9 +2723,11 @@ pub async fn grade_summary_submissions(
                 s.custom_grade_status_id,
                 COALESCE(s.cached_quiz_lti, FALSE) AS cached_quiz_lti,
                 s.student_entered_score::float8 AS student_entered_score,
-                s.attachment_ids, s.grader_id, s.turnitin_data
+                s.attachment_ids, s.grader_id, s.turnitin_data,
+                pp.post_manually AS assignment_post_manually
          FROM public.submissions s
          INNER JOIN public.assignments a ON a.id = s.assignment_id
+         LEFT JOIN public.post_policies pp ON pp.assignment_id = a.id
          WHERE s.course_id = $1 AND s.workflow_state <> 'deleted'
            AND a.workflow_state != 'deleted'
            AND s.user_id = $2

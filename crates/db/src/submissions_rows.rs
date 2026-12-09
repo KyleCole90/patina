@@ -4099,3 +4099,88 @@ pub async fn originality_reports_with_lti_link(
     .fetch_all(pool)
     .await
 }
+
+/// `Assignment.find_by(id:)&.then { |a| a.deleted? && a.discussion_topic? }`
+/// (`render_user_not_found`): a deleted assignment of type discussion_topic
+/// with a root topic (`has_one :discussion_topic`, `root_topic_id: nil`).
+pub async fn assignment_is_deleted_discussion(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.assignments a
+             WHERE a.id = $1
+               AND a.workflow_state = 'deleted'
+               AND a.submission_types = 'discussion_topic'
+               AND EXISTS (SELECT 1 FROM public.discussion_topics d
+                           WHERE d.assignment_id = a.id AND d.root_topic_id IS NULL)
+         )",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// What a `SupportHelpers::Tii` fixer would find to fix, checked without its
+/// `updated_at` window (a superset): `Error2305Fixer`/`MD5Fixer` assignments
+/// by `turnitin_settings`, `ShardFixer` assignments with an errored
+/// submission, `StuckInPendingFixer`/`ExpiredAccountFixer` pending submissions.
+pub async fn support_tii_candidates_exist(pool: &PgPool, fixer: &str) -> Result<bool, sqlx::Error> {
+    let sql = match fixer {
+        "Error2305Fixer" => "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE turnitin_settings LIKE '%2305%')",
+        "MD5Fixer" => "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE turnitin_settings LIKE '%MD5 not authenticated%')",
+        "ShardFixer" => "SELECT EXISTS(SELECT 1 FROM public.submissions WHERE turnitin_data LIKE '%error%')",
+        _ => "SELECT EXISTS(SELECT 1 FROM public.submissions WHERE turnitin_data LIKE '%pending%')",
+    };
+    sqlx::query_scalar(sql).fetch_one(pool).await
+}
+
+/// `Assignment.find(id)` for a support fixer: its course's account (`None`
+/// inside when the course row is gone); `None` when no `Assignment` has the id.
+pub async fn support_assignment_account(pool: &PgPool, id: i64) -> Result<Option<Option<i64>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT c.account_id FROM public.assignments a
+         LEFT JOIN public.courses c ON a.context_type = 'Course' AND c.id = a.context_id
+         WHERE a.id = $1 AND a.type = 'Assignment'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `SupportHelpers::SubmissionLifecycleManage::CourseFixer` before recomputing:
+/// the course's root account, its active assignments, and whether any is
+/// auditable (anonymous or moderated, which records due date events), a
+/// checkpoints parent, or under a late policy. `None` when no course has the id.
+pub async fn support_course_recompute(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<(i64, Vec<i64>, bool)>, sqlx::Error> {
+    let Some(root): Option<i64> =
+        sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1").bind(course_id).fetch_optional(pool).await?
+    else {
+        return Ok(None);
+    };
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT id, (COALESCE(anonymous_grading, false) OR COALESCE(moderated_grading, false)
+                     OR COALESCE(has_sub_assignments, false))
+         FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    // `LatePolicyApplicator` only acts on a course with a late policy
+    let late_policy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.late_policies WHERE course_id = $1)")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await?;
+    let unported = late_policy || rows.iter().any(|(_, u)| *u);
+    Ok(Some((root, rows.into_iter().map(|(id, _)| id).collect(), unported)))
+}
+
+/// Any active `Lti::ToolProxy` a `PlagiarismPlatform::ServiceAppender` could save.
+pub async fn support_active_tool_proxies_exist(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.lti_tool_proxies WHERE workflow_state = 'active')")
+        .fetch_one(pool)
+        .await
+}

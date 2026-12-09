@@ -174,6 +174,13 @@ pub fn course_inherited_bool(
     }
 }
 
+/// `Course#large_roster?`: the course setting, defaulting to the root
+/// account's `large_course_rosters`.
+pub(crate) fn course_large_roster(course_settings: Option<&str>, account_chain: &[AccountSettingRow]) -> bool {
+    let default = account_inherited_bool(account_chain, "large_course_rosters", false);
+    course_inherited_bool(course_settings, account_chain, "large_roster", default)
+}
+
 fn yaml_truthy(v: &Yaml) -> bool {
     match v {
         Yaml::Boolean(b) => *b,

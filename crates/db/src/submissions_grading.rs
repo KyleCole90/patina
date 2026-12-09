@@ -1237,6 +1237,17 @@ async fn check_write_guards(
     if crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
         return Err(GradeError::Fallback("grade_student notifications exist"));
     }
+    check_guards_besides_notifications(pool, assignment_id, user_ids, now).await
+}
+
+/// `check_write_guards` without its notification check, for a caller that
+/// knows which `Submission` broadcasts its save can send.
+async fn check_guards_besides_notifications(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
     let audit_part = auditors::partition("auditor_grade_change_records", now);
     let mut conn = pool.acquire().await?;
     if !auditors::partition_exists(&mut conn, &audit_part).await? {
@@ -2438,20 +2449,11 @@ async fn save_submission_with_callbacks(
     )
     .await?;
 
-    // 7. simply_versioned
-    let current = max_submission_version_number(pool, sub.id).await?;
-    let yaml_body = || match opts.loaded_version_leading {
+    // 7. the version's YAML; `simply_versioned`'s after_save (declared after
+    // the callbacks below) writes it before `grade_change_audit`
+    let version_yaml = match opts.loaded_version_leading {
         Some(leading) => sub.to_loaded_version_yaml(leading),
         None => sub.to_version_yaml(),
-    };
-    let version_number = match opts.versioning {
-        Versioning::Explicit => insert_submission_version_and_index(pool, sub, yaml_body(), now).await?,
-        Versioning::Save if !versionable_changed => current,
-        _ if current == 0 => insert_submission_version_and_index(pool, sub, yaml_body(), now).await?,
-        _ => {
-            update_current_submission_version(pool, sub, yaml_body(), current).await?;
-            current
-        }
     };
 
     // 8. after_save :aggregate_checkpoint_submissions
@@ -2515,17 +2517,21 @@ async fn save_submission_with_callbacks(
 
     // 10. after_save :update_participation
     if score_changed || grade_changed || excused_changed {
-        // Only if user is a student in course (`participate_as_student`)
+        // `participate_as_student`: an active-by-date student in an available
+        // course, or the student view student with a current enrollment
         let is_student: bool = sqlx::query_scalar(
             "SELECT EXISTS(
-                SELECT 1 FROM public.enrollments
-                WHERE course_id = $1 AND user_id = $2
-                  AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
-                  AND workflow_state NOT IN ('rejected', 'deleted')
+                SELECT 1 FROM public.enrollments e
+                LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                WHERE e.course_id = $1 AND e.user_id = $2
+                  AND ((e.type = 'StudentEnrollment' AND $3 AND es.state = 'active')
+                    OR (e.type = 'StudentViewEnrollment'
+                        AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')))
              )",
         )
         .bind(course.id)
         .bind(sub.user_id)
+        .bind(course.workflow_state == "available")
         .fetch_one(pool)
         .await?;
         if is_student {
@@ -2601,6 +2607,18 @@ async fn save_submission_with_callbacks(
             .execute(pool)
             .await?;
     }
+
+    // simply_versioned
+    let current = max_submission_version_number(pool, sub.id).await?;
+    let version_number = match opts.versioning {
+        Versioning::Explicit => insert_submission_version_and_index(pool, sub, version_yaml, now).await?,
+        Versioning::Save if !versionable_changed => current,
+        _ if current == 0 => insert_submission_version_and_index(pool, sub, version_yaml, now).await?,
+        _ => {
+            update_current_submission_version(pool, sub, version_yaml, current).await?;
+            current
+        }
+    };
 
     // 15. after_save :grade_change_audit
     let audit_grade_changed =
@@ -2938,7 +2956,7 @@ async fn grade_student_full(
     };
 
     // Pre-write guards before mutating any row
-    check_write_guards(pool, asg.id, &students, now).await?;
+    check_guards_besides_notifications(pool, asg.id, &students, now).await?;
 
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
@@ -2977,6 +2995,12 @@ async fn grade_student_full(
         &gs,
         opts.prefer_points_over_scheme,
     );
+
+    if may_broadcast(&course, &asg, opts, computed_score.is_some() || excused_flag, &existing_subs)
+        && crate::speedgrader_rows::any_submission_notifications_exist(pool).await?
+    {
+        return Err(GradeError::Fallback("grade_student notifications exist"));
+    }
 
     let mut result_sub_ids = Vec::with_capacity(students.len());
     for (uid, maybe_sub) in existing_subs {
@@ -3093,6 +3117,36 @@ async fn grade_student_full(
     }
 
     Ok(result_sub_ids)
+}
+
+/// Whether `grade_student`'s saves could send a `Submission` broadcast
+/// (`BroadcastPolicies::SubmissionPolicy`). Every one needs `course.available?`.
+/// A grade or excusal leaves the submission `graded`, so only Submission Graded
+/// and Grade Changed remain, and both need a posted grade on a published
+/// assignment (`broadcasting_grades?`). Nothing posts a manually posted grade
+/// here. Checkpoints and submission attributes keep the blanket check.
+fn may_broadcast(
+    course: &GradingCourseRow,
+    asg: &GradingAssignmentRow,
+    opts: &GradeStudentOpts<'_>,
+    did_grade: bool,
+    existing: &[(i64, Option<SubmissionFullRow>)],
+) -> bool {
+    if course.workflow_state != "available" {
+        return false;
+    }
+    let plain_grade = did_grade
+        && opts.submission_type.is_none()
+        && opts.url.is_none()
+        && opts.body.is_none()
+        && asg.parent_assignment_id.is_none()
+        && !asg.has_sub_assignments;
+    if !plain_grade {
+        return true;
+    }
+    let stays_unposted =
+        opts.post_manually && existing.iter().all(|(_, s)| s.as_ref().is_none_or(|s| s.posted_at.is_none()));
+    asg.workflow_state == "published" && !stays_unposted
 }
 
 /// What `Quizzes::QuizSubmission#update_assignment_submission` copies onto the

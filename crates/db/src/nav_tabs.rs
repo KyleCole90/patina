@@ -22,13 +22,15 @@ pub struct NavCourse {
     pub workflow_state: String,
     /// The term's name: `Default Term` hides the left side's subtitle.
     pub term_name: Option<String>,
+    /// The course's settings YAML (`large_roster`).
+    pub settings: Option<String>,
 }
 
 pub async fn course(pool: &PgPool, id: i64) -> Result<Option<NavCourse>, sqlx::Error> {
     sqlx::query_as(
         "SELECT c.id, c.name, c.course_code, c.account_id, c.root_account_id, c.tab_configuration,
                 c.time_zone, c.horizon_course, c.homeroom_course, c.template, c.workflow_state,
-                t.name AS term_name
+                t.name AS term_name, c.settings
          FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
          WHERE c.id = $1",
     )

@@ -563,18 +563,7 @@ pub(crate) fn course_allows_speed_grader(
     course: &SgCourse,
     account_chain: &[canvas_db::page_env_store::AccountSettingRow],
 ) -> bool {
-    let default = crate::page::env_helpers::account_inherited_bool(
-        account_chain,
-        "large_course_rosters",
-        false,
-    );
-    let large_roster = crate::page::env_helpers::course_inherited_bool(
-        course.settings.as_deref(),
-        account_chain,
-        "large_roster",
-        default,
-    );
-    !large_roster
+    !crate::page::env_helpers::course_large_roster(course.settings.as_deref(), account_chain)
 }
 
 /// `Course#filter_speed_grader_by_student_group?`
@@ -1392,4 +1381,26 @@ pub(crate) fn api_provisional_grades_json(
         }
     }
     out
+}
+
+/// `@assignment.create_moderation_grader(@current_user, occupy_slot: false)`
+/// unless the viewer already is one: the assignment's moderation graders after.
+pub(crate) async fn ensure_moderation_grader(
+    pool: &canvas_db::PgPool,
+    assignment: &db::SgAssignment,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<db::ModerationGraderRow>, Fallback> {
+    if !assignment.moderated_grading {
+        return Ok(vec![]);
+    }
+    let mut mod_graders = db::moderation_graders_for_assignment(pool, assignment.id).await?;
+    if !mod_graders.iter().any(|mg| mg.user_id == me) {
+        let existing_anon: Vec<String> = mod_graders.iter().map(|mg| mg.anonymous_id.clone()).collect();
+        let new_anon = generate_anonymous_id(&existing_anon);
+        // write-safety: Rails' rerun finds the grader
+        let created = db::create_moderation_grader(pool, assignment.id, me, &new_anon, false, now).await?;
+        mod_graders.push(created);
+    }
+    Ok(mod_graders)
 }

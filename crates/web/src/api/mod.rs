@@ -184,6 +184,23 @@ impl Fallback {
         Fallback::raised("NoMethodError", format!("undefined method '{method}' for nil"))
     }
 
+    /// Ruby calling `method` on a param that isn't a hash (`params.require(:x).permit`
+    /// on `x=1` or `x[]=1`), before any write.
+    pub fn no_method_on(method: &str, receiver: &crate::api::params::Param) -> Fallback {
+        use crate::api::params::Param;
+        let on = match receiver {
+            Param::Str(_) => "an instance of String",
+            Param::Num(n) if n.contains(['.', 'e', 'E']) => "an instance of Float",
+            Param::Num(_) => "an instance of Integer",
+            Param::Bool(true) => "true",
+            Param::Bool(false) => "false",
+            Param::Null => "nil",
+            Param::List(_) => "an instance of Array",
+            Param::Hash(_) => "an instance of ActionController::Parameters",
+        };
+        Fallback::raised("NoMethodError", format!("undefined method '{method}' for {on}"))
+    }
+
     /// Logs `e` and gives [`Fallback::AFTER_WRITE`]: `.map_err(Fallback::after_write)`.
     pub fn after_write(e: impl std::fmt::Debug + 'static) -> Fallback {
         tracing::error!(error = ?e, "error after a write");

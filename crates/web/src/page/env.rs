@@ -55,6 +55,8 @@ pub struct CourseEnv {
     /// `current_user_is_admin`.
     pub is_admin: bool,
     pub ping_url: String,
+    /// `IS_LARGE_ROSTER` (`large_roster?`).
+    pub large_roster: bool,
     /// The course's `FEATURES`, after `new_math_equation_handling`.
     pub features: Vec<(&'static str, Value)>,
     /// `badge_counts.submissions`; nobody logged in has none.
@@ -247,6 +249,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     }
     if let Some(url) = i.page_view_update_url {
         put("page_view_update_url", json!(url));
+    }
+    if course.is_some_and(|c| c.large_roster) {
+        put("IS_LARGE_ROSTER", json!(true));
     }
     put("context_asset_string", cx.map_or(Value::Null, |c| json!(c.asset_string)));
     if let Some(c) = course {

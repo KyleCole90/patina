@@ -578,6 +578,7 @@ pub async fn touch_context(pool: &PgPool, context_type: &str, context_id: i64, n
         "User" => "users",
         "Group" => "groups",
         "Account" => "accounts",
+        "Assignment" => "assignments",
         _ => return Ok(()),
     };
     sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))

@@ -477,6 +477,8 @@ impl CourseShell {
             None
         };
         let name = course.name.clone().unwrap_or_default();
+        let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+        let large_roster = super::env_helpers::course_large_roster(course.settings.as_deref(), &chain_rows);
         let env = ContextEnv {
             asset_string: format!("course_{id}"),
             is_student,
@@ -491,6 +493,7 @@ impl CourseShell {
                 paced: cf.course_paces,
                 is_admin,
                 ping_url: format!("{}/api/v1/courses/{id}/ping", shell.base_url),
+                large_roster,
                 features,
                 badge,
                 badge_write,
