@@ -42,6 +42,8 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/files", post(nf))
         // folders#edit
         .route("/accounts/{account_id}/folders/{id}/edit", ported(get(nf)))
+        // sub_accounts#edit
+        .route("/accounts/{account_id}/sub_accounts/{id}/edit", ported(get(nf)))
         // assessment_questions#index
         .route("/accounts/{account_id}/question_banks/{question_bank_id}/assessment_questions", get(nf))
         // assessment_questions#new
