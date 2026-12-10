@@ -257,9 +257,7 @@ pub async fn api_index(call: Call, raw_account: String, lang: Option<String>) ->
         let Some(valid_sub) = store::subaccount_in_root(pool, account.id, sub_id).await? else {
             return Ok(call.error(ApiError::NotFound));
         };
-        let Some(default_id) = store::default_term_id(pool, account.id).await? else {
-            return Err(Fallback("default_enrollment_term creation"));
-        };
+        let default_id = store::ensure_default_term_id(pool, account.id, call.ctx.clock.now_naive()).await?;
         let mut set: HashSet<i64> = store::term_ids_used_in_subaccount(pool, &shown_ids, account.id, valid_sub)
             .await?
             .into_iter()
@@ -336,11 +334,8 @@ async fn load_account_for_terms_write(
     };
     crate::api::locale::english(&call.ctx, crate::api::locale::Context::Account(account.id)).await?;
     if !is_root_account(&account) {
-        if !is_api {
-            return Err(Fallback("non-root account redirect on terms write"));
-        }
-        // `require_account_management(on_root_account: true)` redirects even on API; fall back so Rails matches status/location.
-        return Err(Fallback("require_root_account_management redirect"));
+        let loc = format!("{}/accounts/{}", call.origin, account.id);
+        return Ok(Err(crate::routes::modules::redirect_302(&loc, false)?));
     }
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -370,8 +365,9 @@ async fn load_account_for_terms_write(
 fn parse_optional_datetime(zone: &CalTz, now: NaiveDateTime, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
+        // StrongParameters drops non-scalar values.
         Some(p) => match p.text() {
-            None => Err(Fallback("non-scalar datetime")),
+            None => Ok(None),
             Some(s) => Ok(crate::time_parse::ar_cast(zone, s, now)),
         },
     }
@@ -391,7 +387,10 @@ fn parse_overrides(call: &Call, zone: &CalTz, now: NaiveDateTime) -> Result<Resu
         return Ok(Ok(vec![]));
     }
     let Param::Hash(map) = ov_param else {
-        return Err(Fallback("non-hash overrides"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'to_unsafe_h' for an instance of String".into(),
+        ));
     };
     let mut out = Vec::with_capacity(map.len());
     for (k, v) in map {
@@ -402,7 +401,10 @@ fn parse_overrides(call: &Call, zone: &CalTz, now: NaiveDateTime) -> Result<Resu
             ))));
         };
         let Param::Hash(inner) = v else {
-            return Err(Fallback("non-hash override entry"));
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
         };
         let start_at = parse_optional_datetime(zone, now, inner.get("start_at"))?;
         let end_at = parse_optional_datetime(zone, now, inner.get("end_at"))?;
@@ -443,9 +445,9 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
         };
     match call.params.require("enrollment_term") {
         Ok(Param::Hash(_)) => {}
-        Ok(_) => return Err(Fallback("non-hash enrollment_term param")),
+        Ok(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
         Err(e) if is_api => return Ok(call.error(e)),
-        Err(_) => return Err(Fallback("web params.require(:enrollment_term)")),
+        Err(_) => return Err(Fallback::parameter_missing_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None))),
     }
     let overrides = match parse_overrides(&call, &zone, now)? {
         Ok(o) => o,
@@ -544,15 +546,19 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
     };
     match call.params.require("enrollment_term") {
         Ok(Param::Hash(_)) => {}
-        Ok(_) => return Err(Fallback("non-hash enrollment_term param")),
+        Ok(_) => return Err(Fallback::raised("TypeError", "no implicit conversion of Symbol into Integer".into())),
         Err(e) if is_api => return Ok(call.error(e)),
-        Err(_) => return Err(Fallback("web params.require(:enrollment_term)")),
+        Err(_) => return Err(Fallback::parameter_missing_at(crate::page::error_pages::ErrorAt::new("Account", account.id, None))),
     }
-    if call.params.has("override_sis_stickiness") && !call.params.boolean("override_sis_stickiness") {
-        if term.stuck_sis_fields.as_deref().is_some_and(|s| !s.is_empty()) {
-            return Err(Fallback("override_sis_stickiness on stuck term"));
-        }
-    }
+    let respect_stickiness = call.params.has("override_sis_stickiness") && !call.params.boolean("override_sis_stickiness");
+    let stuck_fields: Vec<&str> = if respect_stickiness {
+        term.stuck_sis_fields.as_deref().unwrap_or("").split(',').filter(|s| !s.is_empty()).collect()
+    } else {
+        Vec::new()
+    };
+    let allow_name = !stuck_fields.contains(&"name");
+    let allow_start = !stuck_fields.contains(&"start_at");
+    let allow_end = !stuck_fields.contains(&"end_at");
     let overrides = match parse_overrides(&call, &zone, now)? {
         Ok(o) => o,
         Err(res) => return Ok(res),
@@ -562,25 +568,33 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         Err(res) => return Ok(res),
     };
 
-    let new_name = if call.params.has("enrollment_term[name]") {
+    let new_name = if allow_name && call.params.has("enrollment_term[name]") {
         call.params.get("enrollment_term[name]").map(str::to_string)
     } else {
         term.name.clone()
     };
-    let new_start = if call.params.has("enrollment_term[start_at]") {
+    let new_start = if allow_start && call.params.has("enrollment_term[start_at]") {
         parse_optional_datetime(&zone, now, call.params.value("enrollment_term[start_at]"))?
     } else {
         term.start_at
     };
-    let new_end = if call.params.has("enrollment_term[end_at]") {
+    let new_end = if allow_end && call.params.has("enrollment_term[end_at]") {
         parse_optional_datetime(&zone, now, call.params.value("enrollment_term[end_at]"))?
     } else {
         term.end_at
     };
 
-    // `validate_dates`: checks submitted params + submitted overrides.
-    let submitted_start = parse_optional_datetime(&zone, now, call.params.value("enrollment_term[start_at]"))?;
-    let submitted_end = parse_optional_datetime(&zone, now, call.params.value("enrollment_term[end_at]"))?;
+    // `validate_dates`: checks submitted (permitted) params + submitted overrides.
+    let submitted_start = if allow_start {
+        parse_optional_datetime(&zone, now, call.params.value("enrollment_term[start_at]"))?
+    } else {
+        None
+    };
+    let submitted_end = if allow_end {
+        parse_optional_datetime(&zone, now, call.params.value("enrollment_term[end_at]"))?
+    } else {
+        None
+    };
     let invalid_dates = (submitted_start.is_some() && submitted_end.is_some() && submitted_end < submitted_start)
         || overrides
             .iter()
@@ -1213,7 +1227,9 @@ fn render_term_row(
 
 pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_account)?;
-    let account_id: i64 = raw_account.parse().map_err(|_| Fallback("terms_api#index non-numeric account_id"))?;
+    let Some(account_id) = crate::api::find::account_id(&req.ctx, &raw_account).await? else {
+        return Err(Fallback::NOT_FOUND);
+    };
     if let Some(p) = req.params.get("page") {
         if !p.is_empty() && p != "1" {
             return Err(Fallback("terms_api#index paginated HTML"));
@@ -1234,7 +1250,10 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
     // `require_root_account` before_action rejects non-root accounts with 400 JSON.
     let is_root = ctx.account.root_account_id.filter(|&r| r != 0).is_none();
     if !is_root {
-        return Err(Fallback("terms_api#index non-root account HTML"));
+        return Ok(crate::api::Encoding::default().render(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Terms only belong to root_accounts." }),
+        ));
     }
     if !ctx.can("read_terms") || !ctx.can("manage_account_settings") {
         return Err(match req.ctx.login { None => Fallback::LOGIN_REQUIRED, Some(_) => Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { page_no_cache: true, ..crate::page::error_pages::ErrorAt::new("Account", account_id, None) }) });
@@ -1248,17 +1267,20 @@ pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Respons
     }
 
     // Look up default_enrollment_term (Rails' `default_enrollment_term` creates it if missing).
-    let all_active_for_default = if term_name.is_some() {
-        store::list_active_terms_for_html(pool, account_id, None).await?
-    } else {
-        terms.clone()
-    };
-    let Some(default_term_id) = all_active_for_default
+    let mut terms = terms;
+    let default_term_id = match terms
         .iter()
         .find(|t| t.name.as_deref() == Some("Default Term"))
         .map(|t| t.id)
-    else {
-        return Err(Fallback("terms_api#index missing Default Term"));
+    {
+        Some(id) => id,
+        None => {
+            let id = store::ensure_default_term_id(pool, account_id, req.ctx.clock.now_naive()).await?;
+            if term_name.is_none() {
+                terms = store::list_active_terms_for_html(pool, account_id, None).await?;
+            }
+            id
+        }
     };
 
     let term_ids: Vec<i64> = terms.iter().map(|t| t.id).collect();

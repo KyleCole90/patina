@@ -33,6 +33,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/sections.json", ported(get(sections_index).post(sections_api_create)))
         .route("/api/v1/courses/{course_id}/sections/{id}", ported(get(sections_api_course_show)))
         .route("/api/v1/sections/{id}", ported(get(sections_api_show).put(sections_api_update).delete(sections_api_destroy)))
+        .route("/api/v1/sections/{id}/users", ported(get(sections_api_users)))
+        .route("/api/v1/sections/{id}/users.json", ported(get(sections_api_users)))
         .route("/api/v1/sections/{id}/crosslist/{new_course_id}", ported(post(sections_api_crosslist)))
         .route("/api/v1/sections/{id}/crosslist", ported(delete(sections_api_uncrosslist)))
         .route("/api/v1/sections/{id}/crosslist.json", ported(delete(sections_api_uncrosslist)))
@@ -183,6 +185,11 @@ async fn sections_api_course_show(
 async fn sections_api_show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     web_api::serve(app, req, move |call| sections::api_show(call, None, id, lang)).await
+}
+
+async fn sections_api_users(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve(app, req, move |call| sections::api_users(call, id, lang)).await
 }
 
 async fn sections_web_show(
@@ -435,17 +442,25 @@ async fn enrollments_course_index(State(app): State<AppState>, Path(course): Pat
         Ok(x) => x,
         Err(res) => return res,
     };
-    web_api::serve(app, req, move |call| api::course_or_section_index(call, Some(course), None, lang, Some(raw))).await
+    web_api::serve(app, req, move |call| api::course_or_section_index(call, Some(course), None, lang, raw)).await
 }
 
 async fn enrollments_section_index(State(app): State<AppState>, Path(section): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| api::course_or_section_index(call, None, Some(section), lang, None)).await
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
+    web_api::serve(app, req, move |call| api::course_or_section_index(call, None, Some(section), lang, raw)).await
 }
 
 async fn enrollments_user_index(State(app): State<AppState>, Path(user): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| api::user_index(call, user, lang)).await
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
+    web_api::serve(app, req, move |call| api::user_index(call, user, lang, raw)).await
 }
 
 async fn enrollments_show(

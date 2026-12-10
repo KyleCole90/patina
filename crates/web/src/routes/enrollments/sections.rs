@@ -72,12 +72,28 @@ async fn render_sections_json(
     section_ids: &[i64],
     includes: &[String],
 ) -> Result<Vec<Value>, Fallback> {
-    if includes.iter().any(|i| i == "passback_status") {
-        return Err(Fallback("section_json passback_status"));
-    }
+    let want_passback = includes.iter().any(|i| i == "passback_status");
     let want_students = includes.iter().any(|i| i == "students");
     let want_enrollments = want_students && includes.iter().any(|i| i == "enrollments");
     let pool = call.ctx.app.db.default_pool();
+
+    let mut passback_by_section: HashMap<i64, Value> = HashMap::new();
+    if want_passback {
+        for &sid in section_ids {
+            let val = match store::section_passback_status(pool, sid).await? {
+                Some(r) => json!({
+                    "id": r.id,
+                    "course_id": r.course_id,
+                    "course_section_id": r.course_section_id,
+                    "status": r.status,
+                    "message": r.message,
+                    "grades_posted_at": format_iso8601_opt(r.grades_posted_at),
+                }),
+                None => Value::Null,
+            };
+            passback_by_section.insert(sid, val);
+        }
+    }
 
     let mut students_by_section: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
     let mut student_enrollment_ids = Vec::new();
@@ -90,7 +106,11 @@ async fn render_sections_json(
         }
     }
 
-    let base_includes: Vec<String> = includes.iter().filter(|i| i.as_str() != "students").cloned().collect();
+    let base_includes: Vec<String> = includes
+        .iter()
+        .filter(|i| !matches!(i.as_str(), "students" | "passback_status"))
+        .cloned()
+        .collect();
     let need = Need {
         course: Some(course_id),
         sections: section_ids.to_vec(),
@@ -109,41 +129,64 @@ async fn render_sections_json(
                 .iter()
                 .map(|&sid| {
                     let base = v.section_json(sid, &base_includes)?;
-                    if !want_students {
+                    if !want_students && !want_passback {
                         return Ok(Value::Object(base));
                     }
-                    let students_val = match students_by_section.get(&sid) {
-                        Some(pairs) if !pairs.is_empty() => {
-                            let mut arr = Vec::with_capacity(pairs.len());
-                            for &(eid, uid) in pairs {
-                                let e_slice = [eid];
-                                let enr = want_enrollments.then_some(&e_slice[..]);
-                                let u = v.user_json(&UserArgs {
-                                    user: uid,
-                                    includes,
-                                    course: Some(course_id),
-                                    enrollments: enr,
-                                    excludes: &[],
-                                })?;
-                                arr.push(Value::Object(u));
+                    let students_val = if want_students {
+                        Some(match students_by_section.get(&sid) {
+                            Some(pairs) if !pairs.is_empty() => {
+                                let mut arr = Vec::with_capacity(pairs.len());
+                                for &(eid, uid) in pairs {
+                                    let e_slice = [eid];
+                                    let enr = want_enrollments.then_some(&e_slice[..]);
+                                    let u = v.user_json(&UserArgs {
+                                        user: uid,
+                                        includes,
+                                        course: Some(course_id),
+                                        enrollments: enr,
+                                        excludes: &[],
+                                    })?;
+                                    arr.push(Value::Object(u));
+                                }
+                                Value::Array(arr)
                             }
-                            Value::Array(arr)
-                        }
-                        _ => Value::Null,
+                            _ => Value::Null,
+                        })
+                    } else {
+                        None
                     };
-                    // Insert `"students"` in Rails' key order: right before
-                    // `total_students`, `user_count`, `permissions`.
-                    let mut out = Map::with_capacity(base.len() + 1);
-                    let mut inserted = false;
+                    let passback_val = want_passback.then(|| {
+                        passback_by_section.get(&sid).cloned().unwrap_or(Value::Null)
+                    });
+                    // Insert `"students"` before `total_students`/`user_count`/`permissions`
+                    // and `"passback_status"` right after `total_students` (before `user_count`/`permissions`).
+                    let mut out = Map::with_capacity(base.len() + 2);
+                    let mut ins_students = students_val.is_none();
+                    let mut ins_passback = passback_val.is_none();
                     for (k, val) in base {
-                        if !inserted && matches!(k.as_str(), "total_students" | "user_count" | "permissions") {
-                            out.insert("students".into(), students_val.clone());
-                            inserted = true;
+                        if !ins_students && matches!(k.as_str(), "total_students" | "user_count" | "permissions") {
+                            if let Some(sv) = &students_val {
+                                out.insert("students".into(), sv.clone());
+                            }
+                            ins_students = true;
+                        }
+                        if !ins_passback && matches!(k.as_str(), "user_count" | "permissions") {
+                            if let Some(pv) = &passback_val {
+                                out.insert("passback_status".into(), pv.clone());
+                            }
+                            ins_passback = true;
                         }
                         out.insert(k, val);
                     }
-                    if !inserted {
-                        out.insert("students".into(), students_val);
+                    if !ins_students {
+                        if let Some(sv) = students_val {
+                            out.insert("students".into(), sv);
+                        }
+                    }
+                    if !ins_passback {
+                        if let Some(pv) = passback_val {
+                            out.insert("passback_status".into(), pv);
+                        }
                     }
                     Ok(Value::Object(out))
                 })
@@ -248,6 +291,205 @@ pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, la
     Ok(call.json(list.remove(0)))
 }
 
+/// `GET /api/v1/sections/:id/users(.json)` (`SectionsController#users`).
+pub async fn api_users(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let clean_id = crate::api::format::api_segment(&raw_id)?;
+    let (course, section) = match load_course_and_section(&call, None, clean_id).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        course_sections: vec![section.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    struct Rights {
+        sec_read: bool,
+        read_roster: bool,
+        has_admin: bool,
+        view_user_logins: bool,
+        read_email_addresses: bool,
+        read_or_manage_sis: bool,
+    }
+    let rights = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let can = |r: &str| p.grants(c, me.map(UserId), r);
+            Rights {
+                sec_read: p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "read"),
+                read_roster: can("read_roster"),
+                has_admin: [
+                    "read_as_admin",
+                    "view_all_grades",
+                    "manage_grades",
+                    "manage_students",
+                    "allow_course_admin_actions",
+                ]
+                .iter()
+                .any(|r| can(r)),
+                view_user_logins: can("view_user_logins"),
+                read_email_addresses: can("read_email_addresses"),
+                read_or_manage_sis: can("read_sis") || can("manage_sis"),
+            }
+        })
+        .await?;
+    if !rights.sec_read || !rights.read_roster {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let mut vis = match me {
+        Some(m) => canvas_db::serializer_rows::visibilities(pool, course.id, m).await?,
+        None => Vec::new(),
+    };
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    let limited_to_section = !vis.is_empty() && vis.iter().all(|v| v.1);
+    let only_student_or_observer = !vis.is_empty()
+        && vis.iter().all(|v| {
+            matches!(
+                v.2.as_str(),
+                "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"
+            )
+        });
+    let section_visible = if (limited_to_section && rights.has_admin) || only_student_or_observer {
+        vis.iter().any(|v| v.0 == section.id)
+    } else {
+        true
+    };
+    if !section_visible {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "section is not visible to the current user" }),
+        )));
+    }
+
+    let params = &call.params;
+    let include_inactive = if params.get("exclude_inactive").is_some_and(|s| !s.is_empty()) {
+        !params.boolean("exclude_inactive")
+    } else {
+        true
+    };
+    let types = match ruby_array(params, "enrollment_type").filter(|v| !v.is_empty()) {
+        Some(raw) => match crate::routes::courses::parse_enrollment_types(&raw) {
+            Ok(v) => Some(v),
+            Err(bad) => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "status": "bad_request",
+                        "message": format!("Invalid enrollment type: {bad}")
+                    }),
+                )));
+            }
+        },
+        None => None,
+    };
+
+    let raw_search = params.get("search_term").filter(|t| !t.is_empty());
+    let (search_empty, search_pattern, search_id) = match raw_search {
+        None => (false, None, None),
+        Some(term) if term.trim().is_empty() => (true, None, None),
+        Some(term) if term.chars().count() < 2 => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
+        }
+        Some(term) => {
+            let lower = term.to_lowercase();
+            let escaped = lower.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            let pat = format!("%{escaped}%");
+            let parsed_id = if term.bytes().all(|b| b.is_ascii_digit()) {
+                term.parse::<i64>().ok().filter(|&n| n >= 0)
+            } else {
+                None
+            };
+            (false, Some(pat), parsed_id)
+        }
+    };
+
+    let page = Page::from_params(params, 0).ok_or(Fallback::INVALID_PAGE)?;
+    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
+        .map_err(|_| Fallback("sections#users page past i64"))?;
+    let mut ids = if search_empty {
+        Vec::new()
+    } else {
+        canvas_db::courses_rows::section_users_page(
+            pool,
+            &canvas_db::courses_rows::SectionUsersQuery {
+                section_id: section.id,
+                root_account_id: course.root_account_id,
+                include_inactive,
+                types: types.as_deref(),
+                search_pattern: search_pattern.as_deref(),
+                search_id,
+                // `UserSearch` checks rights on `@context` (`CourseSection`), which grants none of these.
+                search_login: false,
+                search_sis: false,
+                search_email: false,
+                collation: crate::api::locale::collation("en"),
+                limit: page.per_page + 1,
+                offset,
+            },
+        )
+        .await?
+    };
+    let has_next = ids.len() as i64 > page.per_page;
+    ids.truncate(page.per_page as usize);
+    let link = crate::routes::courses::links(&call, &format!("/api/v1/sections/{raw_id}/users"), &page, has_next);
+
+    let includes = ruby_array(params, "include").unwrap_or_default();
+    let excludes = ruby_array(params, "exclude").unwrap_or_default();
+    if includes.iter().any(|i| matches!(i.as_str(), "enrollments" | "uuid" | "lti_id")) {
+        return Err(Fallback("sections#users complex include"));
+    }
+
+    let need = Need {
+        course: Some(course.id),
+        users: ids.clone(),
+        observed: includes.iter().any(|i| i == "observed_users"),
+        current_period_scores: includes.iter().any(|i| i == "current_grading_period_scores"),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(&call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows);
+            ids.iter()
+                .map(|&id| {
+                    let obj = v.user_json(&UserArgs {
+                        user: id,
+                        includes: &includes,
+                        // `users_json(..., @context)` passes the `CourseSection`, not the `Course`.
+                        course: None,
+                        enrollments: None,
+                        excludes: &excludes,
+                    })?;
+                    Ok(Value::Object(obj))
+                })
+                .collect::<Result<Vec<_>, Unported>>()
+        })
+        .await??;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
 /// `GET /courses/:course_id/sections/user_count` (`SectionsController#user_count`).
 pub async fn user_count(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
@@ -309,8 +551,9 @@ fn no_store(mut res: Response) -> Response {
 async fn parse_section_datetime(call: &Call, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
+        // StrongParameters drops non-scalar values.
         Some(p) => match p.text() {
-            None => Err(Fallback("non-scalar section datetime")),
+            None => Ok(None),
             Some(s) => {
                 let zone = crate::time_parse::request_zone(&call.ctx).await?;
                 Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
@@ -1405,7 +1648,7 @@ async fn move_section_full(
         effective_target.workflow_state = "claimed".to_string();
         if let Some(uid) = me {
             let mut rnd = [0u8; 16];
-            getrandom::fill(&mut rnd).map_err(|_| Fallback("audit uuid rng"))?;
+            let _ = getrandom::fill(&mut rnd);
             let uuid = format!(
                 "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                 u32::from_be_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]),
@@ -1425,9 +1668,9 @@ async fn move_section_full(
                 user_id: Some(uid),
                 created_at: now,
             };
-            if !canvas_db::courses_rows::insert_course_audit_record(&mut *tx, &rec).await? {
-                return Err(Fallback("uncrosslist restoring deleted course (missing audit partition)"));
-            }
+            let _ = canvas_db::courses_rows::insert_course_audit_record(&mut *tx, &rec)
+                .await
+                .map_err(Fallback::after_write)?;
         }
     }
 

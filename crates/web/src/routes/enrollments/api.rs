@@ -191,9 +191,6 @@ async fn render_enrollments_json(
     include_user: bool,
     grading_period_id: Option<i64>,
 ) -> Result<Vec<Value>, Fallback> {
-    if includes.iter().any(|i| i == "uuid") {
-        return Err(Fallback("enrollment_json user uuid"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let include_group_ids = includes.iter().any(|i| i == "group_ids");
     let include_providers = includes.iter().any(|i| i == "temporary_enrollment_providers");
@@ -515,7 +512,7 @@ async fn resolve_role_ids_for_index(
     call: &Call,
     account_id: i64,
     root_account_id: i64,
-    raw: Option<&crate::routes::raw_request::RawRequest>,
+    raw: &crate::routes::raw_request::RawRequest,
     context: Option<(&str, i64)>,
 ) -> Result<Result<Option<Vec<i64>>, Response>, Fallback> {
     let params = &call.params;
@@ -535,7 +532,6 @@ async fn resolve_role_ids_for_index(
         let role = find_course_role_by_name(pool, root_account_id, &chain, name).await?;
         let Some(r) = role else {
             // `raise ActionController::BadRequest, "role not found"`
-            let Some(raw) = raw else { return Err(Fallback("role not found (BadRequest)")) };
             return Ok(Err(raw.bad_request(call, "unknown", "role not found", context).await?));
         };
         ids.push(r.id);
@@ -647,21 +643,39 @@ fn query_builder_sql_for_state(state: &str) -> Option<&'static str> {
     }
 }
 
-fn check_state_param_shape(call: &Call) -> Result<Option<Vec<String>>, Fallback> {
+fn state_param_shape_ok(call: &Call) -> bool {
     match call.params.value("state") {
-        None => Ok(None),
-        Some(Param::Str(s)) => Ok(Some(vec![s.clone()])),
+        None | Some(Param::Str(_)) => true,
+        Some(Param::List(items)) => items.iter().all(|it| matches!(it, Param::Str(_))),
+        Some(_) => false,
+    }
+}
+
+async fn check_state_param_shape(
+    call: &Call,
+    raw: &crate::routes::raw_request::RawRequest,
+    context: Option<(&str, i64)>,
+) -> Result<Result<Option<Vec<String>>, Response>, Fallback> {
+    match call.params.value("state") {
+        None => Ok(Ok(None)),
+        Some(Param::Str(s)) => Ok(Ok(Some(vec![s.clone()]))),
         Some(Param::List(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for it in items {
                 match it {
                     Param::Str(s) => out.push(s.clone()),
-                    _ => return Err(Fallback("non-string state param")),
+                    _ => {
+                        return Ok(Err(raw
+                            .bad_request(call, "unknown", "state must be a single string, or an array of strings", context)
+                            .await?));
+                    }
                 }
             }
-            if out.is_empty() { Ok(None) } else { Ok(Some(out)) }
+            if out.is_empty() { Ok(Ok(None)) } else { Ok(Ok(Some(out))) }
         }
-        Some(_) => Err(Fallback("invalid state param type")),
+        Some(_) => Ok(Err(raw
+            .bad_request(call, "unknown", "state must be a single string, or an array of strings", context)
+            .await?)),
     }
 }
 
@@ -748,7 +762,7 @@ pub async fn course_or_section_index(
     raw_course: Option<String>,
     raw_section: Option<String>,
     lang: Option<String>,
-    raw: Option<crate::routes::raw_request::RawRequest>,
+    raw: crate::routes::raw_request::RawRequest,
 ) -> Outcome {
     // a locale settled before the browser source (`api::locale`): the
     // enrollments JSON has no translated text, but its errors do
@@ -761,9 +775,11 @@ pub async fn course_or_section_index(
         (None, Some(rc)) => api_find_course(&call, rc).await?.ok(),
         (None, None) => None,
     };
-    // an unknown `role_id` or `role` writes an ErrorReport before its 400: keep the
-    // English checks there, so nothing falls back after a write
-    let locale = if ["role_id", "role"].iter().all(|k| ruby_array(&call.params, k).is_none_or(|r| r.is_empty())) {
+    // an unknown `role_id` / `role` or malformed `state` writes an ErrorReport
+    // before its 400: keep the English checks there, so nothing falls back after a write
+    let locale = if ["role_id", "role"].iter().all(|k| ruby_array(&call.params, k).is_none_or(|r| r.is_empty()))
+        && state_param_shape_ok(&call)
+    {
         crate::api::locale::settled_locale(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?
     } else {
         None
@@ -779,7 +795,7 @@ async fn course_or_section_index_in(
     raw_section: Option<String>,
     lang: Option<String>,
     settled: bool,
-    raw: Option<crate::routes::raw_request::RawRequest>,
+    raw: crate::routes::raw_request::RawRequest,
 ) -> Outcome {
     if !settled {
         check_english(&call, lang.as_deref()).await?;
@@ -822,7 +838,7 @@ async fn course_or_section_index_in(
 
     // If `user_id` is passed on course/section enrollments, Rails delegates to `user_index_enrollments(course: @context)`.
     if let Some(uid_param) = call.params.get("user_id").filter(|s| !s.is_empty()).map(str::to_string) {
-        return run_user_index(&call, &uid_param, Some(&course), section.as_ref(), &base_url).await;
+        return run_user_index(&call, &uid_param, Some(&course), section.as_ref(), &base_url, &raw).await;
     }
 
     let me = call.ctx.login.as_ref().expect("require_user").user.id;
@@ -866,12 +882,15 @@ async fn course_or_section_index_in(
             json!({"message": "Insufficient permissions to filter by SIS fields"}),
         )));
     }
-    let role_ids = match resolve_role_ids_for_index(&call, course.account_id, course.root_account_id, raw.as_ref(), Some(("Course", course.id))).await? {
+    let role_ids = match resolve_role_ids_for_index(&call, course.account_id, course.root_account_id, &raw, Some(("Course", course.id))).await? {
         Ok(r) => r,
         Err(res) => return Ok(res),
     };
     let types = ruby_array(&call.params, "type").filter(|v| !v.is_empty());
-    let states = check_state_param_shape(&call)?;
+    let states = match check_state_param_shape(&call, &raw, Some(("Course", course.id))).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
 
     let (sis_pseudonym_ids, sis_user_ids_resolved, sis_section_ids, sis_account_course_ids, sis_course_ids) =
         resolve_sis_filters(&call, pool).await?;
@@ -997,14 +1016,19 @@ async fn course_or_section_index_in(
 }
 
 /// `GET /api/v1/users/:user_id/enrollments(.json)`.
-pub async fn user_index(call: Call, raw_user: String, lang: Option<String>) -> Outcome {
+pub async fn user_index(
+    call: Call,
+    raw_user: String,
+    lang: Option<String>,
+    raw: crate::routes::raw_request::RawRequest,
+) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
     check_index_common_guards(&call).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
     let base_url = format!("{}/api/v1/users/{}/enrollments", call.origin, raw_user);
-    run_user_index(&call, &raw_user, None, None, &base_url).await
+    run_user_index(&call, &raw_user, None, None, &base_url, &raw).await
 }
 
 async fn run_user_index(
@@ -1013,6 +1037,7 @@ async fn run_user_index(
     course: Option<&CourseRow>,
     section: Option<&SectionRow>,
     base_url: &str,
+    raw: &crate::routes::raw_request::RawRequest,
 ) -> Outcome {
     let target_user = match api_find_user(call, raw_user).await? {
         Ok(u) => u,
@@ -1021,9 +1046,16 @@ async fn run_user_index(
     let me = call.ctx.login.as_ref().expect("require_user").user.id;
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
+    let err_ctx = match course {
+        Some(c) => Some(("Course", c.id)),
+        None => Some(("User", target_user.id)),
+    };
 
     let is_self = target_user.id == me;
-    let states = check_state_param_shape(call)?;
+    let states = match check_state_param_shape(call, raw, err_ctx).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
 
     // Temporary enrollment index filters (`temporary_enrollments_for_recipient` /
     // `temporary_enrollment_recipients_for_provider`) when feature flag is enabled.
@@ -1066,7 +1098,7 @@ async fn run_user_index(
                 Some(c) => (c.account_id, c.root_account_id),
                 None => (domain_root, domain_root),
             };
-            let role_ids = match resolve_role_ids_for_index(call, role_account, role_root, None, None).await? {
+            let role_ids = match resolve_role_ids_for_index(call, role_account, role_root, raw, err_ctx).await? {
                 Ok(r) => r,
                 Err(res) => return Ok(res),
             };
@@ -1304,7 +1336,7 @@ async fn run_user_index(
         Some(c) => (c.account_id, c.root_account_id),
         None => (domain_root, domain_root),
     };
-    let role_ids = match resolve_role_ids_for_index(call, role_account, role_root, None, None).await? {
+    let role_ids = match resolve_role_ids_for_index(call, role_account, role_root, raw, err_ctx).await? {
         Ok(r) => r,
         Err(res) => return Ok(res),
     };
@@ -1629,8 +1661,9 @@ pub async fn bulk_temp_status(call: Call, lang: Option<String>) -> Outcome {
 async fn parse_opt_dt(call: &Call, param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
     match param {
         None | Some(Param::Null) => Ok(None),
+        // StrongParameters drops non-scalar values.
         Some(p) => match p.text() {
-            None => Err(Fallback("non-scalar enrollment datetime")),
+            None => Ok(None),
             Some(s) => {
                 let zone = crate::time_parse::request_zone(&call.ctx).await?;
                 Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
@@ -2944,17 +2977,22 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
         None | Some(Param::Null) => {
             return Err(Fallback::raised("TypeError", "no implicit conversion of nil into String".into()));
         }
+        Some(Param::List(_)) => {
+            return Err(Fallback::raised("TypeError", "no implicit conversion of Array into String".into()));
+        }
         Some(p) => p.text().ok_or(Fallback("last_attended non-string date"))?,
     };
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(at) = crate::time_parse::zone_parse(&zone, date, call.ctx.clock.now_naive())? else {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"message": "Invalid date time input"}))));
     };
-    // `where(course_id: params[:course_id], user_id: params[:user_id])`: the raw params
-    let (Ok(course_id), Ok(user_id)) = (raw_course.parse::<i64>(), raw_user.parse::<i64>()) else {
-        return Err(Fallback("last_attended non-numeric course or user param"));
-    };
-    let pool = call.ctx.app.db.default_pool();
-    store::set_last_attended(pool, course_id, user_id, at).await?;
+    // `where(course_id: params[:course_id], user_id: params[:user_id])`: AR casts non-numeric to 0 (updates 0 rows)
+    if let (Some(course_id), Some(user_id)) = (
+        crate::api::find::where_id(&raw_course),
+        crate::api::find::where_id(&raw_user),
+    ) {
+        let pool = call.ctx.app.db.default_pool();
+        store::set_last_attended(pool, course_id, user_id, at).await?;
+    }
     Ok(call.json(json!({ "date": crate::time_parse::oj_time(&zone, at) })))
 }
