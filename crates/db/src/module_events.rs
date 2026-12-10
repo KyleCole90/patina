@@ -10,8 +10,40 @@
 
 use std::sync::{Arc, Mutex};
 
-/// What a submission write owes the student's module progressions.
-#[derive(Clone, Debug, PartialEq)]
+/// Which `Submission` grade notification `grade_student` planned to dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradeNotificationKind {
+    Graded,
+    GradeChanged,
+}
+
+/// Pre-planned `Submission Graded` / `Submission Grade Changed` notification
+/// for one student's submission, ready to render and write in the web layer.
+#[derive(Clone, Debug)]
+pub struct GradeNotificationEvent {
+    pub kind: GradeNotificationKind,
+    pub notification: crate::notify_store::Notification,
+    pub plan: crate::notify_store::Plan,
+    pub submission_id: i64,
+    pub assignment_id: i64,
+    pub assignment_title: String,
+    pub course_id: i64,
+    pub course_account_id: i64,
+    pub course_name: String,
+    pub course_code: String,
+    pub root_account_id: i64,
+    pub student_id: i64,
+    pub student_name: String,
+    pub score: Option<f64>,
+    pub letter_grade: Option<String>,
+    pub points_possible: Option<f64>,
+    pub excused: bool,
+    pub pending_review: bool,
+    pub graded_at: chrono::NaiveDateTime,
+}
+
+/// What a submission write owes the student's module progressions or notifications.
+#[derive(Clone, Debug)]
 pub enum ModuleEvent {
     /// `assignment.context_module_action(user, action, points)` for one student.
     Action {
@@ -28,6 +60,8 @@ pub enum ModuleEvent {
     /// `maybe_queue_conditional_release_grade_change_handler` for a graded, posted
     /// submission of a trigger assignment (the caller checks `course.conditional_release?`).
     ConditionalRelease { assignment_id: i64, submission_id: i64, user_id: i64, score: Option<f64> },
+    /// Pre-planned `Submission Graded` or `Submission Grade Changed` notification.
+    GradeNotification(Box<GradeNotificationEvent>),
 }
 
 tokio::task_local! {
@@ -226,4 +260,39 @@ pub async fn conditional_release_tuned(pool: &sqlx::PgPool) -> Result<bool, sqlx
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.plugin_settings WHERE name = 'conditional_release_tuning')")
         .fetch_one(pool)
         .await
+}
+
+pub async fn course_settings_yaml(pool: &sqlx::PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT settings FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn user_preferences_yaml(pool: &sqlx::PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT preferences FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn user_pref_value_yaml(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    key: &str,
+    sub_key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT value FROM public.user_preference_values
+         WHERE user_id = $1 AND key = $2 AND sub_key = $3
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(sub_key)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
 }

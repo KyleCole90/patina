@@ -34,12 +34,13 @@ impl<'a> ActionEnv<'a> {
 }
 
 /// Runs `f` (a grading write) with a module event collector, then the module
-/// actions Rails runs inline during that write.
+/// actions and pre-planned grade notifications Rails runs inline during that write.
 pub(crate) async fn with_module_actions<T, E, F>(ctx: &Ctx, f: F) -> Result<Result<T, E>, Fallback>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
-    with_module_actions_env(ActionEnv::from(ctx), f).await
+    let base = crate::notifications::base_url(ctx);
+    with_module_actions_inner(ActionEnv::from(ctx), &base, f).await
 }
 
 /// [`with_module_actions`] without a `Ctx`.
@@ -47,10 +48,17 @@ pub(crate) async fn with_module_actions_env<T, E, F>(env: ActionEnv<'_>, f: F) -
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
+    with_module_actions_inner(env, "http://localhost", f).await
+}
+
+async fn with_module_actions_inner<T, E, F>(env: ActionEnv<'_>, base: &str, f: F) -> Result<Result<T, E>, Fallback>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
     let (out, events) = ev::collect(f).await;
     if out.is_ok() {
         // `f` wrote: Rails must not redo it
-        run_events(env, &events).await.map_err(Fallback::after_write)?;
+        run_events_with_base(env, base, &events).await.map_err(Fallback::after_write)?;
     }
     Ok(out)
 }
@@ -58,6 +66,11 @@ where
 /// `assignment.context_module_action(user, action, points)` for each event, in order.
 // write-safety-answered: run only by `with_module_actions_env`, after its write
 pub(crate) async fn run_events(ctx: ActionEnv<'_>, events: &[ModuleEvent]) -> Result<(), Fallback> {
+    run_events_with_base(ctx, "http://localhost", events).await
+}
+
+// write-safety-answered: run only by `with_module_actions_inner`, after its write
+async fn run_events_with_base(ctx: ActionEnv<'_>, base: &str, events: &[ModuleEvent]) -> Result<(), Fallback> {
     let pool = ctx.app.db.default_pool();
     for e in events {
         match e {
@@ -76,6 +89,16 @@ pub(crate) async fn run_events(ctx: ActionEnv<'_>, events: &[ModuleEvent]) -> Re
             }
             ModuleEvent::ConditionalRelease { assignment_id, submission_id, user_id, score } => {
                 queue_conditional_release_handler(ctx, *assignment_id, *submission_id, *user_id, *score).await?;
+            }
+            ModuleEvent::GradeNotification(ev) => {
+                crate::notifications::send_grade_notification(
+                    ctx.app,
+                    ctx.domain_root_account_id,
+                    base,
+                    ev,
+                    ctx.clock.now_naive(),
+                )
+                .await?;
             }
         }
     }

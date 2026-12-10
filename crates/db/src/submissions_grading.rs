@@ -2337,6 +2337,13 @@ async fn save_submission_with_callbacks(
         None
     };
 
+    if any_changed && sub.posted_at.is_some() && before.posted_at.is_none() {
+        // `after_save :handle_posted_at_changed` calls `post_submissions` inside the
+        // transaction, where `update_score_statistics` reads on the secondary connection
+        // and sees only the committed scores before this update.
+        crate::score_statistics::update(pool, course.id, now).await?;
+    }
+
     if any_changed {
         sub.updated_at = Some(now);
         sqlx::query(
@@ -3000,11 +3007,20 @@ async fn grade_student_full(
         opts.prefer_points_over_scheme,
     );
 
-    if may_broadcast(&course, &asg, opts, computed_score.is_some() || excused_flag, &existing_subs)
-        && crate::speedgrader_rows::any_submission_notifications_exist(pool).await?
-    {
-        return Err(GradeError::Fallback("grade_student notifications exist"));
-    }
+    let planned_notifs = plan_grade_notifications(
+        pool,
+        &course,
+        &asg,
+        opts,
+        grader,
+        original_student_id,
+        computed_score,
+        computed_grade.as_deref(),
+        excused_flag,
+        &existing_subs,
+        now,
+    )
+    .await?;
 
     let mut result_sub_ids = Vec::with_capacity(students.len());
     for (uid, maybe_sub) in existing_subs {
@@ -3117,10 +3133,308 @@ async fn grade_student_full(
         // after_save :update_quiz_submission
         sync_quiz_submission_score(pool, &sub, now).await?;
 
+        if let Some(items) = planned_notifs.get(&uid) {
+            let letter_grade = sub
+                .score
+                .map(|sc| score_to_grade(sc, sub.grade.as_deref(), asg.points_possible, "letter_grade", &gs));
+            for item in items {
+                crate::module_events::push(crate::module_events::ModuleEvent::GradeNotification(Box::new(
+                    crate::module_events::GradeNotificationEvent {
+                        kind: item.kind,
+                        notification: item.notification.clone(),
+                        plan: item.plan.clone(),
+                        submission_id: sub.id,
+                        assignment_id: asg.id,
+                        assignment_title: item.assignment_title.clone(),
+                        course_id: course.id,
+                        course_account_id: course.account_id,
+                        course_name: item.course_name.clone(),
+                        course_code: item.course_code.clone(),
+                        root_account_id: course.root_account_id,
+                        student_id: uid,
+                        student_name: item.student_name.clone(),
+                        score: sub.score,
+                        letter_grade: letter_grade.clone(),
+                        points_possible: asg.points_possible,
+                        excused: sub.excused_bool(),
+                        pending_review: sub.workflow_state == "pending_review",
+                        graded_at: sub.graded_at.unwrap_or(now),
+                    },
+                )));
+            }
+        }
+
         result_sub_ids.push(sub.id);
     }
 
     Ok(result_sub_ids)
+}
+
+struct PlannedGradeNotif {
+    kind: crate::module_events::GradeNotificationKind,
+    notification: crate::notify_store::Notification,
+    plan: crate::notify_store::Plan,
+    assignment_title: String,
+    course_name: String,
+    course_code: String,
+    student_name: String,
+}
+
+fn category_suppressed(settings_yaml: Option<&str>, category: &str) -> bool {
+    use canvas_core::yaml::RubyValue as R;
+    let Some(raw) = settings_yaml.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Ok(doc) = yaml::decode(raw).map(R::from) else {
+        return false;
+    };
+    let entries = match doc {
+        R::Hash(e) | R::HashWithIndifferentAccess(e) => e,
+        _ => return false,
+    };
+    let Some((_, val)) = entries
+        .into_iter()
+        .find(|(k, _)| matches!(k, R::Symbol(s) | R::Str(s) if s == "suppress_notifications"))
+    else {
+        return false;
+    };
+    match val {
+        R::Bool(b) => b,
+        R::Array(items) => {
+            let slug: String = category
+                .replace(' ', "_")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            items.into_iter().any(|x| matches!(x, R::Str(s) | R::Symbol(s) if s == slug))
+        }
+        _ => false,
+    }
+}
+
+/// Pre-plans `Submission Graded` and `Submission Grade Changed` broadcasts for
+/// `grade_student_full` before any write, falling back only if a non-plain grade
+/// path, unsupported delivery channel, or course locale is hit.
+#[allow(clippy::too_many_arguments)]
+async fn plan_grade_notifications(
+    pool: &PgPool,
+    course: &GradingCourseRow,
+    asg: &GradingAssignmentRow,
+    opts: &GradeStudentOpts<'_>,
+    grader: Option<i64>,
+    original_student_id: i64,
+    computed_score: Option<f64>,
+    computed_grade: Option<&str>,
+    excused_flag: bool,
+    existing: &[(i64, Option<SubmissionFullRow>)],
+    now: NaiveDateTime,
+) -> Result<std::collections::HashMap<i64, Vec<PlannedGradeNotif>>, GradeError> {
+    use crate::module_events::GradeNotificationKind;
+    use crate::notify_store as ns;
+
+    let mut out: std::collections::HashMap<i64, Vec<PlannedGradeNotif>> = std::collections::HashMap::new();
+    let did_grade = computed_score.is_some() || excused_flag;
+    if !may_broadcast(course, asg, opts, did_grade, existing) {
+        return Ok(out);
+    }
+    if !crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
+        return Ok(out);
+    }
+
+    let plain_grade = did_grade
+        && opts.submission_type.is_none()
+        && opts.url.is_none()
+        && opts.body.is_none()
+        && asg.parent_assignment_id.is_none()
+        && !asg.has_sub_assignments;
+    if !plain_grade || !crate::module_events::active() {
+        return Err(GradeError::Fallback("grade_student notifications exist"));
+    }
+
+    // `context_sendable?`: course.available? && !course.concluded?
+    if course.workflow_state != "available" || ns::course_concluded(pool, course.id, now).await? {
+        return Ok(out);
+    }
+    if asg.workflow_state != "published" {
+        return Ok(out);
+    }
+
+    let notif_graded = ns::notification_by_name(pool, "Submission Graded").await?;
+    let notif_changed = ns::notification_by_name(pool, "Submission Grade Changed").await?;
+    if notif_graded.is_none() && notif_changed.is_none() {
+        return Ok(out);
+    }
+
+    let root_settings = ns::account_settings(pool, course.root_account_id).await?;
+    let notif_graded = notif_graded.filter(|n| {
+        !category_suppressed(root_settings.as_deref(), n.category.as_deref().unwrap_or(""))
+    });
+    let notif_changed = notif_changed.filter(|n| {
+        !category_suppressed(root_settings.as_deref(), n.category.as_deref().unwrap_or(""))
+    });
+    if notif_graded.is_none() && notif_changed.is_none() {
+        return Ok(out);
+    }
+
+    let (asg_title, only_visible_to_overrides): (Option<String>, bool) = sqlx::query_as(
+        "SELECT title, COALESCE(only_visible_to_overrides, FALSE) FROM public.assignments WHERE id = $1",
+    )
+    .bind(asg.id)
+    .fetch_one(pool)
+    .await?;
+    let assignment_title = asg_title.unwrap_or_default();
+    let (course_name, course_code) = ns::course_names(pool, course.id).await?;
+    let has_unassign: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active' AND unassign_item = TRUE)",
+    )
+    .bind(asg.id)
+    .fetch_one(pool)
+    .await?;
+
+    let autograded = grader.is_some_and(|g| g < 0);
+    let new_excused = excused_flag && computed_score.is_none();
+    let one_hour_ago = now - chrono::TimeDelta::hours(1);
+
+    for (uid, maybe_sub) in existing {
+        if *uid != original_student_id && maybe_sub.as_ref().is_some_and(|s| s.excused_bool()) {
+            continue;
+        }
+        // `submission.posted?` after save
+        let will_be_posted = maybe_sub.as_ref().is_some_and(|s| s.posted_at.is_some()) || !opts.post_manually;
+        if !will_be_posted {
+            continue;
+        }
+        if maybe_sub.as_ref().is_some_and(|s| s.quiz_submission_id.is_some()) {
+            continue;
+        }
+        // `user_active_or_invited?`
+        let active_or_invited: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.enrollments e
+                LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                WHERE e.course_id = $1 AND e.user_id = $2
+                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                  AND e.workflow_state IN ('active', 'invited')
+                  AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited')
+             )",
+        )
+        .bind(course.id)
+        .bind(*uid)
+        .fetch_one(pool)
+        .await?;
+        if !active_or_invited {
+            continue;
+        }
+        // `user_has_visibility?`
+        if only_visible_to_overrides || has_unassign {
+            let visible: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM public.assignment_overrides ao
+                    WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active'
+                      AND COALESCE(ao.unassign_item, FALSE) = FALSE
+                      AND (
+                        ao.set_type = 'Course'
+                        OR (ao.set_type = 'ADHOC' AND EXISTS (
+                              SELECT 1 FROM public.assignment_override_students aos
+                              WHERE aos.assignment_override_id = ao.id AND aos.user_id = $2
+                                AND aos.workflow_state <> 'deleted'))
+                        OR (ao.set_type = 'CourseSection' AND EXISTS (
+                              SELECT 1 FROM public.enrollments e
+                              WHERE e.course_id = $3 AND e.user_id = $2 AND e.course_section_id = ao.set_id
+                                AND e.workflow_state <> 'deleted'))
+                        OR (ao.set_type = 'Group' AND EXISTS (
+                              SELECT 1 FROM public.group_memberships gm
+                              WHERE gm.group_id = ao.set_id AND gm.user_id = $2
+                                AND gm.workflow_state = 'accepted'))
+                      ))",
+            )
+            .bind(asg.id)
+            .bind(*uid)
+            .bind(course.id)
+            .fetch_one(pool)
+            .await?;
+            if !visible {
+                continue;
+            }
+        }
+
+        let before_state = maybe_sub.as_ref().map(|s| s.workflow_state.as_str()).unwrap_or("unsubmitted");
+        let before_score = maybe_sub.as_ref().and_then(|s| s.score);
+        let before_grade = maybe_sub.as_ref().and_then(|s| s.grade.as_deref());
+        let before_graded_at = maybe_sub.as_ref().and_then(|s| s.graded_at);
+        let new_state = if (computed_score.is_some() && computed_grade.is_some()) || new_excused {
+            "graded"
+        } else {
+            before_state
+        };
+
+        let changed_state_to_graded = before_state != "graded" && new_state == "graded";
+        let grade_updated = before_state == "graded"
+            && new_state == "graded"
+            && (before_score != computed_score || before_grade != computed_grade);
+        let graded_recently = before_graded_at.is_some_and(|t| t > one_hour_ago);
+
+        let want_graded = !autograded && (changed_state_to_graded || (grade_updated && graded_recently));
+        let want_changed = !graded_recently && grade_updated;
+        if !want_graded && !want_changed {
+            continue;
+        }
+
+        let mut recipients = vec![*uid];
+        for obs in ns::observing_students_in_course(pool, &[*uid], &[course.id]).await? {
+            if !recipients.contains(&obs) {
+                recipients.push(obs);
+            }
+        }
+        let student_name: String = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT name FROM public.users WHERE id = $1",
+        )
+        .bind(*uid)
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+        .unwrap_or_default();
+
+        let mut planned_for_user = Vec::new();
+        for (kind, maybe_notif) in [
+            (GradeNotificationKind::Graded, want_graded.then(|| notif_graded.as_ref()).flatten()),
+            (GradeNotificationKind::GradeChanged, want_changed.then(|| notif_changed.as_ref()).flatten()),
+        ] {
+            let Some(notif) = maybe_notif else { continue };
+            let plan = match ns::plan_with(
+                pool,
+                notif,
+                &recipients,
+                ns::PlanOpts { summaries: true, dashboard: false },
+            )
+            .await?
+            {
+                Ok(p) => p,
+                Err(why) => return Err(GradeError::Fallback(why)),
+            };
+            let any = !(plan.deliveries.is_empty() && plan.summaries.is_empty());
+            if any && ns::course_locale_set(pool, course.id).await? {
+                return Err(GradeError::Fallback("notification: submission course locale"));
+            }
+            if !plan.policies.is_empty() || any {
+                planned_for_user.push(PlannedGradeNotif {
+                    kind,
+                    notification: notif.clone(),
+                    plan,
+                    assignment_title: assignment_title.clone(),
+                    course_name: course_name.clone(),
+                    course_code: course_code.clone(),
+                    student_name: student_name.clone(),
+                });
+            }
+        }
+        if !planned_for_user.is_empty() {
+            out.insert(*uid, planned_for_user);
+        }
+    }
+
+    Ok(out)
 }
 
 /// Whether `grade_student`'s saves could send a `Submission` broadcast
