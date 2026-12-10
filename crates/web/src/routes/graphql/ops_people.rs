@@ -1,25 +1,26 @@
 //! `getCoursePeopleQuery` GraphQL resolver (`ui/features/course_people_new/graphql/Queries.tsx`).
 
 use super::raised::db_err;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_people as gp;
-use canvas_db::graphql_wave10 as gw10;
+use canvas_db::graphql_rows as grows;
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use serde_json::{Map, Value};
+use canvas_serializers::avatar as ser_avatar;
+use serde_json::{Map, Value, json};
 
 use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, opt_iso8601, parse_relay_or_legacy_id};
-use super::{GqlRequest, Outcome, flag_env};
+use super::helpers::{data_response, field_path_pos, opt_iso8601, parse_relay_or_legacy_id};
 use super::variables::{invalid, required_variable};
+use super::{GqlRequest, Outcome, flag_env};
 
 const DOC_COURSE_PEOPLE_PLAIN: &str = r#"
   query getCoursePeopleQuery(
@@ -180,7 +181,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
 }
 
-
 fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
     if include {
         map.insert("__typename".into(), Value::String(name.into()));
@@ -196,6 +196,86 @@ fn sis_type_for(kind: &str) -> &'static str {
         "ObserverEnrollment" => "observer",
         _ => "student",
     }
+}
+
+/// `AvatarHelper.avatar_url_for_user(user, request, root_account:, use_fallback:)`
+/// shared by GraphQL resolvers (handles `attachment`, `external`, `gravatar`,
+/// `no_pic`, cross-domain thumbnail rewriting, and `file_association_access`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_avatar_url(
+    req: &GqlRequest,
+    user_id: i64,
+    avatar_image_url: Option<&str>,
+    avatar_image_source: Option<&str>,
+    avatar_state: Option<&str>,
+    avatars_allowed: bool,
+    avatar_setting: &str,
+    use_fallback: bool,
+    email: Option<&str>,
+    file_assoc_enabled: bool,
+) -> Result<Option<String>, Fallback> {
+    let origin = &req.call.origin;
+    let default_avatar = use_fallback.then(|| ser_avatar::avatar_fallback_url(None, origin));
+    let mut url = if !avatars_allowed || avatar_setting == "disabled" {
+        default_avatar
+    } else {
+        let approved = avatar_state == Some("approved");
+        let mut res: Option<String> = None;
+        if matches!(avatar_setting, "enabled" | "sis_only")
+            || (avatar_setting == "enabled_pending" && approved)
+        {
+            if let Some(img) = avatar_image_url.filter(|s| !s.is_empty()) {
+                if matches!(avatar_image_source, Some("attachment" | "external"))
+                    && file_assoc_enabled
+                {
+                    res = Some(
+                        ser_avatar::avatar_location(user_id, img)
+                            .unwrap_or_else(|| img.to_string()),
+                    );
+                } else {
+                    res = Some(img.to_string());
+                }
+            }
+        }
+        if res.is_none() && avatar_image_source == Some("no_pic") {
+            res = default_avatar.clone();
+        }
+        if res.is_none() && avatar_setting == "enabled" && avatar_image_source == Some("gravatar") {
+            res = Some(ser_avatar::gravatar_url(email, 50, default_avatar.as_deref(), origin));
+        }
+        res.or(default_avatar)
+    };
+
+    if let Some(ref u) = url {
+        // Cross-domain rewrite (`AvatarHelper.avatar_url_for_user`):
+        // if `https?://<host>(/images/thumbnails/.+)` belongs to the same root account,
+        // rewrite to relative path so current `origin` is prepended below.
+        if let Some(rest) = u.strip_prefix("http://").or_else(|| u.strip_prefix("https://")) {
+            if let Some(slash) = rest.find('/') {
+                let host = &rest[..slash];
+                let path = &rest[slash..];
+                if path.starts_with("/images/thumbnails/") && path.len() > "/images/thumbnails/".len()
+                {
+                    let pool = req.call.ctx.app.db.default_pool();
+                    let root_id = req.call.ctx.domain_root_account.id;
+                    if gp::account_id_by_domain(pool, host)
+                        .await
+                        .map_err(db_err)?
+                        == Some(root_id)
+                    {
+                        url = Some(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(u) = url.as_mut() {
+        if !u.is_empty() && !u.starts_with("http://") && !u.starts_with("https://") {
+            *u = format!("{origin}{u}");
+        }
+    }
+    Ok(url)
 }
 
 async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
@@ -252,15 +332,17 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         _ => return invalid(req),
     };
 
+    // `CourseUsersFilterInputType#prepare_search_term`: raises when `term.presence && term.length < 2`,
+    // only after `course` resolves (so missing/unreadable course still answers `course: null`).
+    let mut short_search_term = false;
     let search_term: Option<&str> = match vars.get("searchTerm") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
+            if s.trim().is_empty() {
                 None
-            } else if trimmed.chars().count() < 2 {
-                // SearchTermHelper.validate_search_term rejects short/special terms -> let Rails validate.
-                return Err(Fallback("graphql: getCoursePeopleQuery short searchTerm"));
+            } else if s.chars().count() < 2 {
+                short_search_term = true;
+                None
             } else {
                 Some(s.as_str())
             }
@@ -268,7 +350,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         _ => return invalid(req),
     };
     let search_id: Option<i64> = search_term.and_then(|s| {
-        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        if !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) {
             s.parse::<i64>().ok().filter(|&id| id > 0)
         } else {
             None
@@ -277,6 +359,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let pool = req.call.ctx.app.db.default_pool();
 
+    // `UserSearch.roles_scope`: `enrollment_role_ids.filter_map { |id| Role.get_role_by_id(id)&.id }`
     let role_ids: Option<Vec<i64>> = match vars.get("enrollmentRoleIds") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) if arr.is_empty() => None,
@@ -288,13 +371,24 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
             };
             let mut ids = Vec::with_capacity(arr.len());
             for item in arr {
-                let id = match item {
-                    Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<i64>().ok(),
-                    Value::String(_) => None,
-                    Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64(),
+                match item {
+                    Value::String(s)
+                        if !s.is_empty()
+                            && s.len() <= 20
+                            && s.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        if let Ok(id) = s.parse::<i64>() {
+                            ids.push(id);
+                        }
+                    }
+                    Value::String(_) => {}
+                    Value::Number(n) if n.is_i64() || n.is_u64() => {
+                        if let Some(id) = n.as_i64() {
+                            ids.push(id);
+                        }
+                    }
                     _ => return invalid(req),
-                };
-                ids.push(id.ok_or(Fallback("graphql: getCoursePeopleQuery bad roleId"))?);
+                }
             }
             let valid = gp::existing_role_ids(pool, &ids).await.map_err(db_err)?;
             Some(valid)
@@ -330,9 +424,7 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         accounts: acct_ids,
         ..Default::default()
     };
-    let facts = load_groups(pool, &scope)
-        .await
-        .map_err(db_err)?;
+    let facts = load_groups(pool, &scope).await.map_err(db_err)?;
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
@@ -340,7 +432,6 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     struct Perms {
         can_read_course: bool,
         can_users_conn: bool,
-        has_read_roster: bool,
         has_roster_admin: bool,
         can_read_any_enr: bool,
         can_read_sis: bool,
@@ -373,7 +464,6 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
             Perms {
                 can_read_course: p.grants(cf, uid, "read"),
                 can_users_conn: has_rr || has_vag || has_mg,
-                has_read_roster: has_rr,
                 has_roster_admin: has_raa || has_vag || has_mg || has_ms || has_caa,
                 can_read_any_enr: has_ms || has_caa || has_rr,
                 can_read_sis: p.grants(dom_af, uid, "read_sis")
@@ -402,6 +492,24 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         data.insert("course".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     }
+    if short_search_term {
+        let doc = req.incoming_query.as_deref().unwrap_or(&req.raw_query);
+        let (line, column) =
+            field_path_pos(doc, &["course", "usersConnection"]).unwrap_or((12, 7));
+        let mut cobj = Map::new();
+        cobj.insert("usersConnection".into(), Value::Null);
+        typename(&mut cobj, apollo, "Course");
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Object(cobj));
+        return Ok(req.call.json(json!({
+            "errors": [{
+                "message": "search term must be at least 2 characters",
+                "locations": [{"line": line, "column": column}],
+                "path": ["course", "usersConnection"]
+            }],
+            "data": data
+        })));
+    }
     if !perms.can_users_conn {
         let mut cobj = Map::new();
         cobj.insert("usersConnection".into(), Value::Null);
@@ -410,24 +518,18 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         data.insert("course".into(), Value::Object(cobj));
         return Ok(req.call.json(data_response(data)));
     }
-    if !perms.can_read_any_enr {
-        // Viewer only has view_all_grades/manage_grades without read_roster: per-enrollment
-        // visibility check uses students_visible_to/observer_enrollments -> fall back.
-        return Err(Fallback("graphql: getCoursePeopleQuery non-roster grader"));
-    }
 
     // Enrollment visibility level (`Course#enrollment_visibility_level_for`).
-    let user_enrs = gw10::user_course_enrollment_sections(pool, course.id, req.user_id)
+    // `section_visibilities` filters temporary enrollments to active-only, as Rails does.
+    // `can_users_conn` (`read_roster || view_all_grades || manage_grades`) implies
+    // `has_read_roster || has_roster_admin`, so `:restricted` is unreachable here.
+    let user_vis = grows::section_visibilities(pool, course.id, req.user_id)
         .await
         .map_err(db_err)?;
-    if user_enrs.iter().any(|(_, _, _, is_temp)| *is_temp) {
-        return Err(Fallback("graphql: getCoursePeopleQuery temp enrollment"));
-    }
-    let vis_limited = !user_enrs.is_empty() && user_enrs.iter().all(|(_, lim, _, _)| *lim);
-    let vis_sids: Vec<i64> = user_enrs.iter().map(|(sid, _, _, _)| *sid).collect();
-    let visibility = if !(perms.has_read_roster || perms.has_roster_admin) {
-        return Err(Fallback("graphql: getCoursePeopleQuery restricted visibility"));
-    } else if vis_limited {
+    let vis_limited =
+        !user_vis.is_empty() && user_vis.iter().all(|v| v.limit_privileges_to_course_section);
+    let vis_sids: Vec<i64> = user_vis.iter().map(|v| v.course_section_id).collect();
+    let visibility = if vis_limited {
         if perms.has_roster_admin {
             gp::VisibilityFilter::Sections(&vis_sids)
         } else {
@@ -439,9 +541,8 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         gp::VisibilityFilter::Limited
     };
 
-    let full_visibility = matches!(visibility, gp::VisibilityFilter::Full);
-    // GraphQLTuning.default_page_size = 20. Fetch 21 to detect ties cleanly if needed.
-    let mut users = gp::query_course_people_users(
+    // GraphQLTuning.default_page_size = 20.
+    let users = gp::query_course_people_users(
         pool,
         &gp::CourseUsersQuery {
             course_id: course.id,
@@ -460,41 +561,6 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await
     .map_err(db_err)?;
-
-    // Rails `UserSearch.order_scope` has NO secondary `id` tie-breaker on ASC sorts for
-    // sis_id / login_id / section_name / role / total_activity_time. Keep fallback if ties exist.
-    if !sort_desc {
-        match sort_field {
-            // With ties, read the page with the SQL `UserSearch.order_scope`
-            // issues: Postgres orders the ties the same way for both servers.
-            "section_name" | "role"
-                if full_visibility && role_ids.is_none() && search_term.is_none() =>
-            {
-                users = gp::course_people_rails_order(pool, course.id, sort_field).await.map_err(db_err)?;
-            }
-            "sis_id" | "login_id" | "section_name" => {
-                if users
-                    .windows(2)
-                    .any(|w| w[0].sort_key_str == w[1].sort_key_str)
-                {
-                    return Err(Fallback(
-                        "graphql: getCoursePeopleQuery non-deterministic asc tie",
-                    ));
-                }
-            }
-            "role" | "total_activity_time" => {
-                if users
-                    .windows(2)
-                    .any(|w| w[0].sort_key_i64 == w[1].sort_key_i64)
-                {
-                    return Err(Fallback(
-                        "graphql: getCoursePeopleQuery non-deterministic asc tie",
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
 
     // Avatar settings on domain root account.
     let root_layout = canvas_db::accounts::layout(pool, domain_aid)
@@ -526,6 +592,59 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         HashMap::new()
     };
 
+    // Preload emails for gravatar users and `file_association_access` for attachment/external avatars.
+    let gravatar_uids: Vec<i64> = users
+        .iter()
+        .filter(|u| u.avatar_image_source.as_deref() == Some("gravatar"))
+        .map(|u| u.id)
+        .collect();
+    let emails = gp::primary_emails_for_users(pool, &gravatar_uids)
+        .await
+        .map_err(db_err)?;
+
+    let custom_uids: Vec<i64> = users
+        .iter()
+        .filter(|u| {
+            matches!(
+                u.avatar_image_source.as_deref(),
+                Some("attachment" | "external")
+            ) && u.avatar_image_url.as_deref().is_some_and(|s| !s.is_empty())
+        })
+        .map(|u| u.id)
+        .collect();
+    let user_file_assoc: HashSet<i64> = if custom_uids.is_empty() {
+        HashSet::new()
+    } else {
+        let assoc_roots = gp::associated_root_accounts_for_users(pool, &custom_uids)
+            .await
+            .map_err(db_err)?;
+        let mut root_flag: HashMap<i64, bool> = HashMap::new();
+        let mut enabled_users = HashSet::new();
+        for (uid, roots) in assoc_roots {
+            for r in roots {
+                let on = match root_flag.get(&r) {
+                    Some(&b) => b,
+                    None => {
+                        let target = canvas_flags::Target::account(&env, r)
+                            .await
+                            .map_err(db_err)?;
+                        let b = env
+                            .feature_enabled(&target, "file_association_access")
+                            .await
+                            .map_err(db_err)?;
+                        root_flag.insert(r, b);
+                        b
+                    }
+                };
+                if on {
+                    enabled_users.insert(uid);
+                    break;
+                }
+            }
+        }
+        enabled_users
+    };
+
     let all_enrs = gp::course_people_enrollments(
         pool,
         course.id,
@@ -536,44 +655,68 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     .await
     .map_err(db_err)?;
 
+    // When the viewer lacks `read_roster`/`manage_students`/`allow_course_admin_actions`
+    // (e.g., grader-only with `view_all_grades`), filter each enrollment via `Enrollment#grants_right?(:read)`.
+    let readable_enrs: Option<HashSet<i64>> = if perms.can_read_any_enr || all_enrs.is_empty() {
+        None
+    } else {
+        let mut enr_users = vec![UserId(req.user_id)];
+        enr_users.extend(user_ids.iter().copied().map(UserId));
+        let enr_ids: Vec<i64> = all_enrs.iter().map(|e| e.id).collect();
+        let enr_scope = GroupScope {
+            users: enr_users,
+            courses: vec![CourseId(course.id)],
+            enrollments: enr_ids.clone(),
+            ..Default::default()
+        };
+        let enr_facts = load_groups(pool, &enr_scope).await.map_err(db_err)?;
+        let allowed: HashSet<i64> = flags
+            .settle(&env, |f| {
+                let p = Policy::new(&enr_facts, f, now);
+                let uid = Some(UserId(req.user_id));
+                enr_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        enr_facts
+                            .group_facts
+                            .enrollments
+                            .get(id)
+                            .is_some_and(|e| e.user == UserId(req.user_id) || p.grants(e, uid, "read"))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(db_err)?;
+        Some(allowed)
+    };
+
     let mut enrs_by_user: HashMap<i64, Vec<&gp::CoursePeopleEnrollmentRow>> = HashMap::new();
     for e in &all_enrs {
+        if readable_enrs
+            .as_ref()
+            .is_some_and(|set| !set.contains(&e.id))
+        {
+            continue;
+        }
         enrs_by_user.entry(e.user_id).or_default().push(e);
     }
 
     let mut nodes = Vec::with_capacity(users.len());
     for u in &users {
-        // Compute avatarUrl (use_fallback: false)
-        let avatar_url: Option<String> = if !avatars_allowed || avatar_setting == "disabled" {
-            None
-        } else {
-            let approved = u.avatar_state.as_deref() == Some("approved");
-            let mut res = None;
-            if matches!(avatar_setting.as_str(), "enabled" | "sis_only")
-                || (avatar_setting == "enabled_pending" && approved)
-            {
-                if let Some(img) = u.avatar_image_url.as_deref().filter(|s| !s.is_empty()) {
-                    if matches!(
-                        u.avatar_image_source.as_deref(),
-                        Some("attachment" | "external")
-                    ) {
-                        return Err(Fallback("graphql: getCoursePeopleQuery custom avatar"));
-                    }
-                    if img.starts_with("http://") || img.starts_with("https://") {
-                        res = Some(img.to_string());
-                    } else {
-                        res = Some(format!("{}{img}", req.call.origin));
-                    }
-                }
-            }
-            if res.is_none()
-                && avatar_setting == "enabled"
-                && u.avatar_image_source.as_deref() == Some("gravatar")
-            {
-                return Err(Fallback("graphql: getCoursePeopleQuery gravatar avatar"));
-            }
-            res
-        };
+        let avatar_url = resolve_avatar_url(
+            req,
+            u.id,
+            u.avatar_image_url.as_deref(),
+            u.avatar_image_source.as_deref(),
+            u.avatar_state.as_deref(),
+            avatars_allowed,
+            &avatar_setting,
+            false,
+            emails.get(&u.id).map(String::as_str),
+            user_file_assoc.contains(&u.id),
+        )
+        .await?;
 
         let ps = pseudonyms.get(&u.id);
         let sis_id = if perms.can_read_sis {

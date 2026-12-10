@@ -13,8 +13,6 @@ pub struct CoursePeopleUserRow {
     pub avatar_image_url: Option<String>,
     pub avatar_image_source: Option<String>,
     pub avatar_state: Option<String>,
-    pub sort_key_str: Option<String>,
-    pub sort_key_i64: Option<i64>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -75,263 +73,261 @@ pub async fn existing_role_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, s
         .await
 }
 
+fn pg_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn like_pat(t: &str) -> String {
+    let esc = t
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{esc}%")
+}
+
+fn in_i64(ids: &[i64]) -> String {
+    match ids {
+        [] => "NULL".to_string(),
+        [one] => one.to_string(),
+        many => many.iter().map(i64::to_string).collect::<Vec<_>>().join(", "),
+    }
+}
+
 /// Queries visible users in a course matching `CourseType#users_connection`
 /// (`UserSearch.scope_for` / `UserSearch.for_user_in_context`).
+///
+/// Issues the same SQL shape and inlined constants Rails issues so Postgres
+/// plans and orders ASC tie-prone sorts (`sis_id`, `login_id`, `section_name`,
+/// `role`, `total_activity_time`) identically to Rails.
 pub async fn query_course_people_users(
     pool: &PgPool,
     q: &CourseUsersQuery<'_>,
 ) -> Result<Vec<CoursePeopleUserRow>, sqlx::Error> {
-    let mut sql = String::with_capacity(2048);
+    use sqlx::Row;
+    let c = q.course_id;
+    let ra = q.root_account_id;
 
-    // Select sort expression for deterministic tie detection on untied ASC sorts.
-    let (sort_expr_str, sort_expr_i64, order_clause) = match q.sort_field {
+    // `Course#users_visible_to(searcher, include_inactive: true)`
+    let enr_where = match q.visibility {
+        VisibilityFilter::Full => format!(
+            "\"enrollments\".\"course_id\" = {c} \
+             AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted'))"
+        ),
+        VisibilityFilter::Sections(sids) => {
+            if sids.is_empty() {
+                return Ok(Vec::new());
+            }
+            format!(
+                "\"enrollments\".\"course_id\" = {c} \
+                 AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted')) \
+                 AND \"enrollments\".\"course_section_id\" IN ({})",
+                in_i64(sids)
+            )
+        }
+        VisibilityFilter::Limited => format!(
+            "\"enrollments\".\"course_id\" = {c} \
+             AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
+             AND \"enrollments\".\"type\" IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')"
+        ),
+        VisibilityFilter::SectionsLimited(sids) => {
+            if sids.is_empty() {
+                return Ok(Vec::new());
+            }
+            format!(
+                "\"enrollments\".\"course_id\" = {c} \
+                 AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
+                 AND \"enrollments\".\"course_section_id\" IN ({}) \
+                 AND \"enrollments\".\"type\" IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')",
+                in_i64(sids)
+            )
+        }
+    };
+
+    let role_clause = match q.role_ids {
+        None => String::new(),
+        Some([]) => return Ok(Vec::new()),
+        Some([one]) => format!(" AND \"enrollments\".\"role_id\" = {one}"),
+        Some(many) => format!(" AND \"enrollments\".\"role_id\" IN ({})", in_i64(many)),
+    };
+
+    let order_tail = if q.sort_desc { " DESC NULLS LAST, id DESC" } else { "" };
+    let (select_extra, order_clause) = match q.sort_field {
         "name" => (
-            "NULL::text".to_string(),
-            "NULL::bigint".to_string(),
+            r#", "users"."name" COLLATE "public"."und-u-kn-true""#.to_string(),
             if q.sort_desc {
-                r#"u.name COLLATE "public"."und-u-kn-true" DESC, u.id DESC"#
+                r#""users"."name" COLLATE "public"."und-u-kn-true" DESC, "users"."id" DESC"#.to_string()
             } else {
-                r#"u.name COLLATE "public"."und-u-kn-true" ASC, u.id ASC"#
+                r#""users"."name" COLLATE "public"."und-u-kn-true" ASC, "users"."id" ASC"#.to_string()
             },
         ),
         "username" => (
-            "NULL::text".to_string(),
-            "NULL::bigint".to_string(),
+            r#", "users"."sortable_name" COLLATE "public"."und-u-kn-true""#.to_string(),
             if q.sort_desc {
-                r#"u.sortable_name COLLATE "public"."und-u-kn-true" DESC, u.id DESC"#
+                r#""users"."sortable_name" COLLATE "public"."und-u-kn-true" DESC, "users"."id" DESC"#.to_string()
             } else {
-                r#"u.sortable_name COLLATE "public"."und-u-kn-true" ASC, u.id ASC"#
+                r#""users"."sortable_name" COLLATE "public"."und-u-kn-true" ASC, "users"."id" ASC"#.to_string()
             },
         ),
         "id" => (
-            "NULL::text".to_string(),
-            "NULL::bigint".to_string(),
-            if q.sort_desc { "u.id DESC" } else { "u.id ASC" },
+            String::new(),
+            if q.sort_desc { "\"users\".\"id\" DESC".to_string() } else { "\"users\".\"id\" ASC".to_string() },
         ),
         "last_activity_at" => {
             let inner_dir = if q.sort_desc { "ASC" } else { "DESC" };
-            let expr = format!(
-                "(SELECT e2.last_activity_at FROM public.enrollments e2 \
-                  WHERE e2.user_id = u.id AND e2.workflow_state <> 'deleted' \
-                    AND e2.type <> 'ObserverEnrollment' AND e2.course_id = $1 \
-                  ORDER BY e2.last_activity_at {inner_dir} NULLS LAST LIMIT 1)"
-            );
-            let ord = if q.sort_desc {
-                "sort_ts ASC NULLS LAST, u.id DESC"
-            } else {
-                "sort_ts DESC NULLS LAST, u.id ASC"
-            };
-            // handled via special CTE below
-            (expr, "NULL::bigint".to_string(), ord)
+            let rev = if q.sort_desc { " ASC NULLS LAST, id DESC" } else { " DESC NULLS LAST, id ASC" };
+            (
+                format!(
+                    ", (SELECT last_activity_at FROM \"public\".\"enrollments\" \
+                     WHERE enrollments.user_id = users.id AND enrollments.workflow_state <> 'deleted' \
+                     AND enrollments.type <> 'ObserverEnrollment' AND enrollments.course_id = {c} \
+                     ORDER BY last_activity_at {inner_dir} NULLS LAST LIMIT 1) AS last_activity_at"
+                ),
+                format!("last_activity_at{rev}"),
+            )
         }
-        "total_activity_time" => {
-            let expr = "(SELECT MAX(e2.total_activity_time)::bigint FROM public.enrollments e2 \
-                         WHERE e2.user_id = u.id AND e2.workflow_state <> 'deleted' \
-                           AND e2.course_id = $1)"
-                .to_string();
-            let ord = if q.sort_desc {
-                "sort_key_i64 DESC NULLS LAST, u.id DESC"
-            } else {
-                "sort_key_i64 ASC NULLS LAST"
-            };
-            ("NULL::text".to_string(), expr, ord)
-        }
+        "total_activity_time" => (
+            format!(
+                ", (SELECT MAX(enrollments.total_activity_time) FROM \"public\".\"enrollments\" \
+                 WHERE enrollments.user_id = users.id AND enrollments.workflow_state <> 'deleted' \
+                 AND enrollments.course_id = {c}) AS total_activity_time"
+            ),
+            format!("total_activity_time{order_tail}"),
+        ),
         "section_name" => {
             let inner_dir = if q.sort_desc { "DESC" } else { "ASC" };
-            let expr = format!(
-                "(SELECT cs2.name FROM public.enrollments e2 \
-                  LEFT JOIN public.course_sections cs2 ON e2.course_section_id = cs2.id \
-                  WHERE e2.user_id = u.id AND e2.workflow_state <> 'deleted' \
-                    AND e2.type <> 'ObserverEnrollment' AND e2.course_id = $1 \
-                  ORDER BY cs2.name {inner_dir} NULLS LAST LIMIT 1)"
-            );
-            let ord = if q.sort_desc {
-                "sort_key_str DESC NULLS LAST, u.id DESC"
-            } else {
-                "sort_key_str ASC NULLS LAST"
-            };
-            (expr, "NULL::bigint".to_string(), ord)
+            (
+                format!(
+                    ", (SELECT course_sections.name FROM \"public\".\"enrollments\" \
+                     LEFT JOIN \"public\".\"course_sections\" ON enrollments.course_section_id = course_sections.id \
+                     WHERE enrollments.user_id = users.id AND enrollments.workflow_state <> 'deleted' \
+                     AND enrollments.type <> 'ObserverEnrollment' AND enrollments.course_id = {c} \
+                     ORDER BY course_sections.name {inner_dir} NULLS LAST LIMIT 1) AS section_name"
+                ),
+                format!("section_name{order_tail}"),
+            )
         }
         "role" => {
             let inner_dir = if q.sort_desc { "DESC" } else { "ASC" };
-            let expr = format!(
-                "(SELECT CASE \
-                    WHEN e2.type = 'TeacherEnrollment' THEN 0::bigint \
-                    WHEN e2.type = 'TaEnrollment' THEN 1::bigint \
-                    WHEN e2.type = 'StudentEnrollment' THEN 2::bigint \
-                    WHEN e2.type = 'ObserverEnrollment' THEN 3::bigint \
-                    WHEN e2.type = 'DesignerEnrollment' THEN 4::bigint \
-                    ELSE NULL END AS r \
-                  FROM public.enrollments e2 \
-                  WHERE e2.user_id = u.id AND e2.workflow_state <> 'deleted' \
-                    AND e2.course_id = $1 \
-                  ORDER BY r {inner_dir} NULLS LAST LIMIT 1)"
-            );
-            let ord = if q.sort_desc {
-                "sort_key_i64 DESC NULLS LAST, u.id DESC"
-            } else {
-                "sort_key_i64 ASC NULLS LAST"
-            };
-            ("NULL::text".to_string(), expr, ord)
+            (
+                format!(
+                    ", (SELECT CASE WHEN type = 'TeacherEnrollment' THEN 0 WHEN type = 'TaEnrollment' THEN 1 \
+                     WHEN type = 'StudentEnrollment' THEN 2 WHEN type = 'ObserverEnrollment' THEN 3 \
+                     WHEN type = 'DesignerEnrollment' THEN 4 ELSE NULL END as role FROM \"public\".\"enrollments\" \
+                     WHERE enrollments.user_id = users.id AND enrollments.workflow_state <> 'deleted' \
+                     AND enrollments.course_id = {c} ORDER BY role {inner_dir} NULLS LAST LIMIT 1) AS role"
+                ),
+                format!("role{order_tail}"),
+            )
         }
         "sis_id" | "login_id" => {
-            let col = if q.sort_field == "sis_id" {
-                "p2.sis_user_id"
+            let (col, alias, del_filter) = if q.sort_field == "sis_id" {
+                ("sis_user_id", "sis_user_id", "")
             } else {
-                "p2.unique_id"
+                ("unique_id", "login_id", "AND pseudonyms.workflow_state <> 'deleted' ")
             };
-            let del_filter = if q.sort_field == "login_id" {
-                "AND p2.workflow_state <> 'deleted' "
-            } else {
-                ""
-            };
-            let expr = format!(
-                r#"(SELECT {col} FROM public.pseudonyms p2
-                    WHERE p2.user_id = u.id {del_filter}AND p2.account_id = $2
-                    ORDER BY p2.workflow_state,
-                             CASE WHEN p2.sis_user_id IS NOT NULL THEN 0 ELSE 1 END,
-                             p2.unique_id COLLATE "public"."und-u-kn-true",
-                             p2.position
-                    LIMIT 1)"#
-            );
-            let ord = if q.sort_desc {
-                "sort_key_str DESC NULLS LAST, u.id DESC"
-            } else {
-                "sort_key_str ASC NULLS LAST"
-            };
-            (expr, "NULL::bigint".to_string(), ord)
+            (
+                format!(
+                    ", (SELECT {col} FROM \"public\".\"pseudonyms\" \
+                     WHERE pseudonyms.user_id = users.id {del_filter}AND pseudonyms.account_id = {ra} \
+                     ORDER BY workflow_state, CASE WHEN pseudonyms.sis_user_id IS NOT NULL THEN 0 ELSE 1 END, \
+                     pseudonyms.unique_id COLLATE \"public\".\"und-u-kn-true\", position LIMIT 1) AS {alias}"
+                ),
+                format!("{alias}{order_tail}"),
+            )
         }
         _ => (
-            "NULL::text".to_string(),
-            "NULL::bigint".to_string(),
-            r#"u.sortable_name COLLATE "public"."und-u-kn-true" ASC, u.id ASC"#,
+            r#", "users"."sortable_name" COLLATE "public"."und-u-kn-true""#.to_string(),
+            r#""users"."sortable_name" COLLATE "public"."und-u-kn-true" ASC, "users"."id" ASC"#.to_string(),
         ),
     };
 
-    let is_last_act = q.sort_field == "last_activity_at";
-
-    // Build visible user IDs CTE.
-    sql.push_str(
-        "WITH visible_users AS ( \
-           SELECT DISTINCT u.id \
-           FROM public.users u \
-           INNER JOIN public.enrollments e ON e.user_id = u.id \
-           WHERE e.course_id = $1 \
-             AND e.type <> 'StudentViewEnrollment' ",
-    );
-    match q.visibility {
-        VisibilityFilter::Full => {
-            sql.push_str("AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted') ");
-        }
-        VisibilityFilter::Sections(_) => {
-            sql.push_str(
-                "AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted') \
-                 AND e.course_section_id = ANY($3) ",
-            );
-        }
-        VisibilityFilter::Limited => {
-            sql.push_str(
-                "AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
-                 AND e.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment') ",
-            );
-        }
-        VisibilityFilter::SectionsLimited(_) => {
-            sql.push_str(
-                "AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
-                 AND e.course_section_id = ANY($3) \
-                 AND e.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment') ",
-            );
-        }
-    }
-    if q.role_ids.is_some() {
-        sql.push_str("AND e.role_id = ANY($4) ");
-    }
-    sql.push_str(") ");
-
-    if is_last_act {
-        sql.push_str(&format!(
-            "SELECT id, name, pronouns, avatar_image_url, avatar_image_source, avatar_state, \
-                    NULL::text AS sort_key_str, NULL::bigint AS sort_key_i64 \
-             FROM ( \
-               SELECT u.id, u.name, u.pronouns, u.avatar_image_url, u.avatar_image_source, \
-                      u.avatar_state, {sort_expr_str} AS sort_ts \
-               FROM public.users u \
-               INNER JOIN visible_users vu ON vu.id = u.id \
-               WHERE 1=1 "
+    let from_sql = if let Some(term) = q.search_term {
+        let pat_q = pg_quote(&like_pat(term));
+        let base_join = format!(
+            "FROM \"public\".\"users\" INNER JOIN \"public\".\"enrollments\" ON \"users\".\"id\" = \"enrollments\".\"user_id\""
+        );
+        let pseudo_lj = format!(
+            "LEFT JOIN \"public\".\"pseudonyms\" ON pseudonyms.user_id = users.id \
+             AND pseudonyms.account_id = {ra} AND pseudonyms.workflow_state = 'active'"
+        );
+        let logins_lj = format!(
+            "LEFT JOIN \"public\".\"pseudonyms\" AS logins ON logins.user_id = users.id \
+             AND logins.account_id = {ra} AND logins.workflow_state = 'active'"
+        );
+        let mut branches = Vec::new();
+        // name_sql
+        branches.push(format!(
+            "SELECT DISTINCT users.*, MAX(pseudonyms.current_login_at) as last_login {base_join} {pseudo_lj} \
+             WHERE {enr_where} AND (LOWER(COALESCE(users.name, users.short_name)) LIKE LOWER({pat_q})) GROUP BY \"users\".\"id\""
         ));
-    } else {
-        sql.push_str(&format!(
-            "SELECT u.id, u.name, u.pronouns, u.avatar_image_url, u.avatar_image_source, \
-                    u.avatar_state, {sort_expr_str} AS sort_key_str, {sort_expr_i64} AS sort_key_i64 \
-             FROM public.users u \
-             INNER JOIN visible_users vu ON vu.id = u.id \
-             WHERE 1=1 "
-        ));
-    }
-
-    if q.search_term.is_some() {
-        sql.push_str("AND (LOWER(COALESCE(u.name, u.short_name, '')) LIKE LOWER($5) ");
-        if q.search_id.is_some() {
-            sql.push_str("OR u.id = $6 ");
+        if let Some(sid) = q.search_id {
+            branches.push(format!(
+                "SELECT DISTINCT users.*, MAX(pseudonyms.current_login_at) as last_login {base_join} {pseudo_lj} \
+                 WHERE {enr_where} AND \"users\".\"id\" = {sid} GROUP BY \"users\".\"id\""
+            ));
         }
         if q.include_login_search {
-            sql.push_str(
-                "OR EXISTS (SELECT 1 FROM public.pseudonyms ps \
-                   WHERE ps.user_id = u.id AND ps.account_id = $2 \
-                     AND ps.workflow_state = 'active' \
-                     AND LOWER(ps.unique_id) LIKE LOWER($5)) ",
-            );
+            branches.push(format!(
+                "SELECT DISTINCT users.*, MAX(logins.current_login_at) as last_login {base_join} \
+                 INNER JOIN \"public\".\"pseudonyms\" ON \"pseudonyms\".\"user_id\" = \"users\".\"id\" {logins_lj} \
+                 WHERE {enr_where} AND \"pseudonyms\".\"account_id\" = {ra} \
+                 AND (LOWER(pseudonyms.unique_id) LIKE LOWER({pat_q})) \
+                 AND \"pseudonyms\".\"workflow_state\" = 'active' GROUP BY \"users\".\"id\""
+            ));
         }
         if q.include_sis_search {
-            sql.push_str(
-                "OR EXISTS (SELECT 1 FROM public.pseudonyms ps \
-                   WHERE ps.user_id = u.id AND ps.account_id = $2 \
-                     AND ps.workflow_state IN ('active', 'suspended') \
-                     AND (LOWER(ps.sis_user_id) LIKE LOWER($5) \
-                          OR LOWER(ps.integration_id) LIKE LOWER($5))) ",
-            );
+            branches.push(format!(
+                "SELECT DISTINCT users.*, MAX(logins.current_login_at) as last_login {base_join} \
+                 INNER JOIN \"public\".\"pseudonyms\" ON \"pseudonyms\".\"user_id\" = \"users\".\"id\" {logins_lj} \
+                 WHERE {enr_where} AND (LOWER(pseudonyms.sis_user_id) LIKE LOWER({pat_q})) \
+                 AND \"pseudonyms\".\"account_id\" = {ra} \
+                 AND \"pseudonyms\".\"workflow_state\" IN ('active', 'suspended') GROUP BY \"users\".\"id\""
+            ));
+            branches.push(format!(
+                "SELECT DISTINCT users.*, MAX(logins.current_login_at) as last_login {base_join} \
+                 INNER JOIN \"public\".\"pseudonyms\" ON \"pseudonyms\".\"user_id\" = \"users\".\"id\" {logins_lj} \
+                 WHERE {enr_where} AND (LOWER(pseudonyms.integration_id) LIKE LOWER({pat_q})) \
+                 AND \"pseudonyms\".\"account_id\" = {ra} \
+                 AND \"pseudonyms\".\"workflow_state\" IN ('active', 'suspended') GROUP BY \"users\".\"id\""
+            ));
         }
         if q.include_email_search {
-            sql.push_str(
-                "OR EXISTS (SELECT 1 FROM public.communication_channels cc \
-                   WHERE cc.user_id = u.id AND cc.path_type = 'email' \
-                     AND cc.workflow_state IN ('active', 'unconfirmed') \
-                     AND LOWER(cc.path) LIKE LOWER($5)) ",
-            );
+            branches.push(format!(
+                "SELECT DISTINCT users.*, MAX(pseudonyms.current_login_at) as last_login {base_join} \
+                 INNER JOIN \"public\".\"communication_channels\" ON \"communication_channels\".\"user_id\" = \"users\".\"id\" {pseudo_lj} \
+                 WHERE {enr_where} AND \"communication_channels\".\"workflow_state\" IN ('active', 'unconfirmed') \
+                 AND \"communication_channels\".\"path_type\" = 'email' \
+                 AND (LOWER(communication_channels.path) LIKE LOWER({pat_q})) GROUP BY \"users\".\"id\""
+            ));
         }
-        sql.push_str(") ");
-    }
-
-    if is_last_act {
-        sql.push_str(&format!(") u ORDER BY {order_clause} LIMIT $7"));
+        let union_sql = branches.join("\nUNION\n");
+        format!(
+            "FROM ({union_sql}) AS users INNER JOIN \"public\".\"enrollments\" ON \"users\".\"id\" = \"enrollments\".\"user_id\""
+        )
     } else {
-        sql.push_str(&format!("ORDER BY {order_clause} LIMIT $7"));
-    }
-
-    let empty_i64: &[i64] = &[];
-    let sec_ids: &[i64] = match q.visibility {
-        VisibilityFilter::Sections(s) | VisibilityFilter::SectionsLimited(s) => s,
-        _ => empty_i64,
+        "FROM \"public\".\"users\" INNER JOIN \"public\".\"enrollments\" ON \"users\".\"id\" = \"enrollments\".\"user_id\"".to_string()
     };
-    let role_ids: &[i64] = q.role_ids.unwrap_or(empty_i64);
-    let pat = q.search_term.map(|t| {
-        let esc = t
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        format!("%{esc}%")
-    });
 
-    sqlx::query_as(&sql)
-        .bind(q.course_id)
-        .bind(q.root_account_id)
-        .bind(sec_ids)
-        .bind(role_ids)
-        .bind(pat.as_deref().unwrap_or(""))
-        .bind(q.search_id.unwrap_or(-1))
-        .bind(q.limit)
-        .fetch_all(pool)
-        .await
+    let sql = format!(
+        "SELECT DISTINCT users.*{select_extra} {from_sql} \
+         WHERE {enr_where}{role_clause} \
+         AND (enrollments.type <> 'StudentViewEnrollment') \
+         ORDER BY {order_clause} LIMIT {} OFFSET 0",
+        q.limit
+    );
+    let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    rows.iter()
+        .map(|r| {
+            Ok(CoursePeopleUserRow {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                pronouns: r.try_get("pronouns")?,
+                avatar_image_url: r.try_get("avatar_image_url")?,
+                avatar_image_source: r.try_get("avatar_image_source")?,
+                avatar_state: r.try_get("avatar_state")?,
+            })
+        })
+        .collect()
 }
 
 /// Picks the implicit pseudonym per user in `account_id` matching
@@ -361,6 +357,78 @@ pub async fn implicit_pseudonyms_for_users(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|r| (r.user_id, r)).collect())
+}
+
+/// Primary email per user (`User#email`: unretired email channel with lowest position).
+pub async fn primary_emails_for_users(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (cc.user_id) cc.user_id, cc.path
+         FROM public.communication_channels cc
+         WHERE cc.user_id = ANY($1)
+           AND cc.path_type = 'email'
+           AND cc.workflow_state <> 'retired'
+         ORDER BY cc.user_id, cc.position ASC, cc.id ASC",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Associated root account ids per user (`User#associated_root_accounts`).
+pub async fn associated_root_accounts_for_users(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT user_id, root_account_id
+         FROM (
+           SELECT uaa.user_id, COALESCE(NULLIF(a.root_account_id, 0), a.id) AS root_account_id
+             FROM public.user_account_associations uaa
+             INNER JOIN public.accounts a ON a.id = uaa.account_id
+            WHERE uaa.user_id = ANY($1) AND a.workflow_state <> 'deleted'
+           UNION
+           SELECT p.user_id, COALESCE(NULLIF(a.root_account_id, 0), a.id) AS root_account_id
+             FROM public.pseudonyms p
+             INNER JOIN public.accounts a ON a.id = p.account_id
+            WHERE p.user_id = ANY($1) AND p.workflow_state <> 'deleted' AND a.workflow_state <> 'deleted'
+         ) t",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (uid, aid) in rows {
+        map.entry(uid).or_default().push(aid);
+    }
+    Ok(map)
+}
+
+/// `Account.find_by_domain(host)&.id`.
+pub async fn account_id_by_domain(pool: &PgPool, host: &str) -> Result<Option<i64>, sqlx::Error> {
+    let has_table: bool = sqlx::query_scalar("SELECT to_regclass('account_domains') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !has_table {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "SELECT account_id FROM account_domains
+         WHERE LOWER(host) = LOWER($1) AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(host)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Loads non-deleted, non-concluded, non-pending enrollments for `user_ids` in
@@ -414,55 +482,4 @@ pub async fn course_people_enrollments(
         .bind(user_ids)
         .fetch_all(pool)
         .await
-}
-
-/// The first course roster page in `UserSearch.order_scope`'s own SQL for an
-/// ascending `section_name` or `role` sort (no ORDER BY tie-breaker), for a
-/// viewer with full roster visibility, no search and no role filter. The
-/// course id is inlined as Rails inlines it, so Postgres plans and orders the
-/// ties the same way.
-pub async fn course_people_rails_order(
-    pool: &PgPool,
-    course_id: i64,
-    sort_field: &str,
-) -> Result<Vec<CoursePeopleUserRow>, sqlx::Error> {
-    use sqlx::Row;
-    let c = course_id;
-    let sub = match sort_field {
-        "section_name" => format!(
-            "(SELECT course_sections.name FROM \"public\".\"enrollments\" LEFT JOIN \"public\".\"course_sections\" \
-             ON enrollments.course_section_id = course_sections.id WHERE enrollments.user_id = users.id \
-             AND enrollments.workflow_state <> 'deleted' AND enrollments.type <> 'ObserverEnrollment' \
-             AND enrollments.course_id = {c} ORDER BY course_sections.name ASC NULLS LAST LIMIT 1) AS section_name"
-        ),
-        _ => format!(
-            "(SELECT CASE WHEN type = 'TeacherEnrollment' THEN 0 WHEN type = 'TaEnrollment' THEN 1 \
-             WHEN type = 'StudentEnrollment' THEN 2 WHEN type = 'ObserverEnrollment' THEN 3 \
-             WHEN type = 'DesignerEnrollment' THEN 4 ELSE NULL END as role FROM \"public\".\"enrollments\" \
-             WHERE enrollments.user_id = users.id AND enrollments.workflow_state <> 'deleted' \
-             AND enrollments.course_id = {c} ORDER BY role ASC NULLS LAST LIMIT 1) AS role"
-        ),
-    };
-    let key = if sort_field == "section_name" { "section_name" } else { "role" };
-    let sql = format!(
-        "SELECT DISTINCT users.*, {sub} FROM \"public\".\"users\" INNER JOIN \"public\".\"enrollments\" \
-         ON \"users\".\"id\" = \"enrollments\".\"user_id\" WHERE \"enrollments\".\"course_id\" = {c} \
-         AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted')) \
-         AND (enrollments.type <> 'StudentViewEnrollment') ORDER BY {key} LIMIT 20 OFFSET 0"
-    );
-    let rows = sqlx::query(&sql).fetch_all(pool).await?;
-    rows.iter()
-        .map(|r| {
-            Ok(CoursePeopleUserRow {
-                id: r.try_get("id")?,
-                name: r.try_get("name")?,
-                pronouns: r.try_get("pronouns")?,
-                avatar_image_url: r.try_get("avatar_image_url")?,
-                avatar_image_source: r.try_get("avatar_image_source")?,
-                avatar_state: r.try_get("avatar_state")?,
-                sort_key_str: if key == "section_name" { r.try_get(key)? } else { None },
-                sort_key_i64: if key == "role" { r.try_get::<Option<i32>, _>(key)?.map(i64::from) } else { None },
-            })
-        })
-        .collect()
 }
