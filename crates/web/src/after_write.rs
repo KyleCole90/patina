@@ -30,6 +30,9 @@ struct State {
     /// `@context` when the action doesn't take it from the route: `""`
     /// when the controller never runs `get_context`, else its `t=…;i=…;`.
     context: Option<String>,
+    /// Backtrace owning team when it differs from the controller's team
+    /// (e.g. a GraphQL mutation file owned by `vice`).
+    team: Option<&'static str>,
 }
 
 tokio::task_local! {
@@ -66,6 +69,11 @@ pub(crate) fn note_no_context() {
 /// The action loads `@context` itself (a section or enrollment param).
 pub(crate) fn note_context(class: &str, id: i64) {
     let _ = STATE.try_with(|s| s.borrow_mut().context = Some(format!("t={class};i={id};")));
+}
+
+/// Overrides the report's `inst.team` (e.g. from a GraphQL mutation file).
+pub(crate) fn note_team(team: &'static str) {
+    let _ = STATE.try_with(|s| s.borrow_mut().team = Some(team));
 }
 
 /// The first error behind a request's `AFTER_WRITE`.
@@ -225,15 +233,16 @@ pub(crate) struct PageRaise {
 }
 
 pub(crate) fn page_raise(parts: &Parts) -> Option<PageRaise> {
-    let (raised, context) = STATE
+    let (raised, context, noted_team) = STATE
         .try_with(|s| {
             let s = s.borrow();
-            (s.raised.clone(), s.context.clone())
+            (s.raised.clone(), s.context.clone(), s.team)
         })
         .ok()?;
     let (class, message) = raised?;
     let path_params = error_report::route_path_parameters(parts);
-    let (meta_headers, team) = meta_and_team(parts, &path_params, context.as_deref());
+    let (meta_headers, default_team) = meta_and_team(parts, &path_params, context.as_deref());
+    let team = noted_team.map(String::from).unwrap_or(default_team);
     let in_context = !context_meta(&path_params).is_empty();
     Some(PageRaise { class, message, meta_headers, team, in_context })
 }
@@ -292,9 +301,9 @@ async fn report(
     parts: &Parts,
     body: Body,
 ) -> Result<Option<i64>, canvas_db::Error> {
-    let Ok((who, raised, context)) = STATE.try_with(|s| {
+    let Ok((who, raised, context, noted_team)) = STATE.try_with(|s| {
         let s = s.borrow();
-        (s.who.clone(), s.raised.clone(), s.context.clone())
+        (s.who.clone(), s.raised.clone(), s.context.clone(), s.team)
     }) else {
         return Ok(None);
     };
@@ -305,7 +314,8 @@ async fn report(
         .extensions
         .get::<crate::request_context::RequestContext>();
     let path_params = error_report::route_path_parameters(parts);
-    let (meta, team) = meta_and_team(parts, &path_params, context.as_deref());
+    let (meta, default_team) = meta_and_team(parts, &path_params, context.as_deref());
+    let team = noted_team.map(String::from).unwrap_or(default_team);
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
     let request_parameters = error_report::inspect_body(content_type, &bytes).unwrap_or_else(|| "{}".into());
