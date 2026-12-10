@@ -209,24 +209,33 @@ pub(crate) async fn nav_cache_ok(e: &Env<'_>, deployment_ids: &[i64]) -> Result<
     Ok(())
 }
 
-/// `value_to_boolean(params.require(:available))`.
-fn available_param(e: &Env<'_>) -> Result<bool, Fallback> {
-    match e.call.params.value("available") {
-        Some(api::Param::Bool(b)) => Ok(*b),
-        Some(v) => match v.text().map(str::to_ascii_lowercase).as_deref() {
-            Some("true" | "1" | "t" | "yes" | "y" | "on") => Ok(true),
-            Some("false" | "0" | "f" | "no" | "n" | "off") => Ok(false),
-            _ => Err(Fallback("context control available that isn't a boolean")),
+/// `value_to_boolean(params.require(:available))`: returns `Err(Ok(400))` on
+/// missing/blank (`ActionController::ParameterMissing`).
+fn available_param(e: &Env<'_>) -> Result<Result<bool, Response>, Fallback> {
+    let v = match e.call.params.require("available") {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(e.render(err)?)),
+    };
+    let b = match v {
+        api::Param::Bool(b) => *b,
+        v => match v.text().map(str::to_ascii_lowercase).as_deref() {
+            Some("true" | "1" | "t" | "yes" | "y" | "on") => true,
+            Some("false" | "0" | "f" | "no" | "n" | "off") => false,
+            Some(other) => api::paginate::ruby_to_i(other) != 0,
+            None => return Err(Fallback("context control available that isn't a boolean")),
         },
-        None => Err(Fallback("context control update without available")),
-    }
+    };
+    Ok(Ok(b))
 }
 
 handler!(update, "account_id", |e, acc, p, _path| {
+    let available = match available_param(&e)? {
+        Ok(b) => b,
+        Err(res) => return Ok(res),
+    };
     let Some(c) = control(&e, &acc, &p).await? else {
         return e.render(ApiError::NotFound);
     };
-    let available = available_param(&e)?;
     let target = history_target(&e, &c).await?;
     nav_cache_ok(&e, &[c.deployment_id]).await?;
     let mut tpl = Templates::new(&e);

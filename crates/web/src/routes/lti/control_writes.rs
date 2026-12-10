@@ -76,7 +76,7 @@ struct Ctl {
     course_id: Option<i64>,
     deployment_id: Option<i64>,
     available: bool,
-    root_account_id: i64,
+    root_account_id: Option<i64>,
     path: String,
 }
 
@@ -284,13 +284,12 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         let (root_account_id, path) = match (account_id, course_id) {
             (Some(a), _) => {
                 let root = accounts.iter().find(|x| x.0 == a).and_then(|x| x.1).filter(|r| *r != 0);
-                let root = root.ok_or(Fallback("context controls bulk for a root account"))?;
                 (root, account_path(chains.get(&a).ok_or(Fallback("context controls bulk chain missing"))?))
             }
             (None, Some(c)) => {
                 let (_, ca, root) = courses.iter().find(|x| x.0 == c).copied().ok_or(Fallback("context controls bulk course missing"))?;
                 let chain = chains.get(&ca).ok_or(Fallback("context controls bulk chain missing"))?;
-                (root, format!("{}c{c}.", account_path(chain)))
+                (Some(root), format!("{}c{c}.", account_path(chain)))
             }
             _ => unreachable!("validated above"),
         };
@@ -401,6 +400,9 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         anchors.retain(|a| !existing.contains(&(a.account_id.expect("anchor"), a.deployment_id.expect("anchor"))));
     }
     ctls.extend(anchors);
+    if ctls.iter().any(|c| c.root_account_id.is_none()) {
+        return Err(Fallback("context controls bulk for a root account"));
+    }
     super::context_controls::nav_cache_ok(e, &dep_ids).await?;
     let comment = match e.call.params.value("comment") {
         None | Some(Param::Null) => None,
@@ -418,7 +420,7 @@ async fn bulk(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         app_id: Some(app_id),
         created_by_id: user,
         updated_by_id: user,
-        root_account_id: c.root_account_id,
+        root_account_id: c.root_account_id.expect("checked"),
         path: c.path.clone(),
     };
     let course_rows: Vec<UpsertControl> = ctls.iter().filter(|c| c.course_id.is_some()).map(upsert).collect();
@@ -489,7 +491,6 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     };
     let (account_id, course_id) = match (account_id, course_id) {
         (None, None) => return Ok(errors(e, json!("Either account_id or course_id must be present."))),
-        (Some(_), Some(_)) => return Err(Fallback("context control create with an account and a course")),
         ids => ids,
     };
     if rows::active_control_exists(e.pool, templates, reg.id, account_id, course_id, deployment_id).await? {
@@ -504,11 +505,30 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
     let Some(dep) = grows::deployments_by_ids(e.pool, &[deployment_id]).await?.pop() else {
         return e.render(ApiError::NotFound);
     };
+    // when both `account_id` and `course_id` are given, `build_anchor_control`
+    // still runs `Course.find(course_id)` (404 if missing), then `save!` always
+    // fails `validate_context_presence` (plus `context_belongs_to_deployment`)
+    if let (Some(a), Some(c)) = (account_id, course_id) {
+        if rows::courses_accounts(e.pool, &[c]).await?.is_empty() {
+            return e.render(ApiError::NotFound);
+        }
+        let mut errs = vec!["Exactly one context must be present"];
+        if dep.context_type == "Course" {
+            if c != dep.context_id {
+                errs.push("Context must be the deployment's context");
+            }
+        } else {
+            let subs: HashSet<i64> = grows::sub_account_ids_by_parent(e.pool, &[dep.context_id]).await?.into_iter().map(|r| r.1).collect();
+            if a != dep.context_id && !subs.contains(&a) {
+                errs.push("Context must belong to the deployment's context");
+            }
+        }
+        return Ok(errors(e, json!(errs)));
+    }
     // the context: `Course.find` raises 404 here too
     let (ctx_account, root_account_id) = match (account_id, course_id) {
         (Some(a), _) => match rows::accounts_roots(e.pool, &[a]).await?.pop() {
-            Some((_, Some(root))) if root != 0 => (a, root),
-            Some(_) => return Err(Fallback("context control create for a root account")),
+            Some((_, root)) => (a, root.filter(|r| *r != 0).unwrap_or(a)),
             None => return Err(Fallback("context control create for a missing account")),
         },
         (None, Some(c)) => match rows::courses_accounts(e.pool, &[c]).await?.pop() {
@@ -558,7 +578,12 @@ async fn create_one(e: &Env<'_>, acc: &AccountRow, reg_raw: &str) -> Outcome {
         ctx_account == dep.context_id || subs.contains(&ctx_account)
     };
     if !belongs {
-        return Ok(errors(e, json!(["Context must belong to the deployment's context"])));
+        let msg = if dep.context_type == "Course" {
+            "Context must be the deployment's context"
+        } else {
+            "Context must belong to the deployment's context"
+        };
+        return Ok(errors(e, json!([msg])));
     }
     // the anchor duplicating the control fails its uniqueness check after
     // the control saves: the transaction rolls back, and `control.errors`

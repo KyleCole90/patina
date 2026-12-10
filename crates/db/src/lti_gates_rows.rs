@@ -625,13 +625,13 @@ pub async fn active_registration_full(pool: &PgPool, id: i64) -> Result<Option<R
         .await
 }
 
-/// `Lti::Registration.active.where(account:)`, in id order (the caller
-/// sorts); `template_registration_id IS NULL` unless `with_copies`.
+/// `Lti::Registration.active.where(account:)`, in table order (matching Rails
+/// without an extra `ORDER BY`); `template_registration_id IS NULL` unless `with_copies`.
 pub async fn account_registrations_full(pool: &PgPool, account_id: i64, with_copies: bool) -> Result<Vec<RegistrationFull>, sqlx::Error> {
     let copies = if with_copies { "" } else { " AND r.template_registration_id IS NULL" };
     sqlx::query_as(&format!(
         "SELECT {REG_FULL_COLS} FROM public.lti_registrations r
-         WHERE r.account_id = $1 AND r.workflow_state <> 'deleted'{copies} ORDER BY r.id"
+         WHERE r.account_id = $1 AND r.workflow_state <> 'deleted'{copies}"
     ))
     .bind(account_id)
     .fetch_all(pool)
@@ -792,34 +792,68 @@ pub async fn utid_registrations(pool: &PgPool, utid: &str) -> Result<(Vec<Option
     Ok((manual, ims))
 }
 
-/// The ORDER BY of `ListRegistrationService#apply_database_sort` for
-/// `sort` (`lti_version` and `status` aside, which the caller handles).
-fn registration_order(sort: &str, desc: bool) -> String {
-    let dir = if desc { "DESC" } else { "ASC" };
-    match sort {
-        "name" => format!("LOWER(r.name) {dir}"),
-        "nickname" => format!("LOWER(COALESCE(r.admin_nickname, '')) {dir}"),
-        "updated" => format!("r.updated_at {dir}"),
-        "installed_by" => format!("LOWER(cu.name) {dir} NULLS FIRST"),
-        "updated_by" => format!("LOWER(uu.name) {dir} NULLS FIRST"),
-        "on" => format!("r.workflow_state {dir}"),
-        _ => format!("r.created_at {dir}"),
-    }
-}
-
 /// An account's active registrations (local copies included) in the
-/// database's order for `sort`.
-pub async fn registration_ids_ordered(pool: &PgPool, account_id: i64, sort: &str, desc: bool) -> Result<Vec<i64>, sqlx::Error> {
-    let order = registration_order(sort, desc);
-    sqlx::query_scalar(&format!(
-        "SELECT r.id FROM public.lti_registrations r
-           LEFT OUTER JOIN public.users cu ON cu.id = r.created_by_id
-           LEFT OUTER JOIN public.users uu ON uu.id = r.updated_by_id
-         WHERE r.account_id = $1 AND r.workflow_state <> 'deleted' ORDER BY {order}"
-    ))
-    .bind(account_id)
-    .fetch_all(pool)
-    .await
+/// database's exact query order for `ListRegistrationService#apply_database_sort`
+/// (same joins, search `WHERE`, and `ORDER BY` as Rails so ties match Postgres heap order).
+pub async fn registration_ids_ordered(
+    pool: &PgPool,
+    account_id: i64,
+    sort: &str,
+    desc: bool,
+    dr_update: bool,
+    terms: Option<&[String]>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let dir = if desc { "DESC" } else { "ASC" };
+    let mut sql = String::from("SELECT r.id FROM public.lti_registrations r");
+    match sort {
+        "installed_by" => {
+            sql.push_str(" LEFT OUTER JOIN public.users AS created_by_users ON created_by_users.id = r.created_by_id");
+        }
+        "updated_by" => {
+            sql.push_str(" LEFT OUTER JOIN public.users AS updated_by_users ON updated_by_users.id = r.updated_by_id");
+        }
+        "status" if dr_update => {
+            sql.push_str(
+                " LEFT OUTER JOIN (SELECT DISTINCT ON (lti_registration_id) lti_registration_id, id, accepted_at, rejected_at \
+                 FROM public.lti_registration_update_requests ORDER BY lti_registration_id, created_at DESC) AS pending_updates \
+                 ON pending_updates.lti_registration_id = r.id",
+            );
+        }
+        _ => {}
+    }
+    sql.push_str(" WHERE r.workflow_state <> 'deleted' AND r.account_id = $1");
+    let mut patterns: Vec<String> = Vec::new();
+    if let Some(ts) = terms {
+        for t in ts {
+            let escaped = t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            patterns.push(format!("%{escaped}%"));
+            let idx = patterns.len() + 1;
+            sql.push_str(&format!(
+                " AND (LOWER(r.name) LIKE ${idx} OR LOWER(r.admin_nickname) LIKE ${idx} OR LOWER(r.vendor) LIKE ${idx})"
+            ));
+        }
+    }
+    match sort {
+        "lti_version" => {}
+        "status" if dr_update => {
+            sql.push_str(&format!(
+                " ORDER BY CASE WHEN pending_updates.id IS NOT NULL AND pending_updates.accepted_at IS NULL \
+                 AND pending_updates.rejected_at IS NULL THEN 1 ELSE 0 END {dir}"
+            ));
+        }
+        "name" => sql.push_str(&format!(" ORDER BY LOWER(r.name) {dir}")),
+        "nickname" => sql.push_str(&format!(" ORDER BY LOWER(COALESCE(r.admin_nickname, '')) {dir}")),
+        "updated" => sql.push_str(&format!(" ORDER BY r.updated_at {dir}")),
+        "installed_by" => sql.push_str(&format!(" ORDER BY LOWER(created_by_users.name) {dir} NULLS FIRST")),
+        "updated_by" => sql.push_str(&format!(" ORDER BY LOWER(updated_by_users.name) {dir} NULLS FIRST")),
+        "on" => sql.push_str(&format!(" ORDER BY r.workflow_state {dir}")),
+        _ => sql.push_str(&format!(" ORDER BY r.created_at {dir}")),
+    }
+    let mut q = sqlx::query_scalar(&sql).bind(account_id);
+    for p in &patterns {
+        q = q.bind(p);
+    }
+    q.fetch_all(pool).await
 }
 
 /// `Lti::Overlay.where(account:, registration: ids)`.

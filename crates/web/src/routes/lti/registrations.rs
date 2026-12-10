@@ -467,34 +467,66 @@ async fn key_registration(e: &Env<'_>, raw: &str) -> Result<Result<Option<i64>, 
     }
 }
 
-// `overlay_history`: the overlay's versions in table order, up to `limit`
-handler!(overlay_history, Some("lti_registrations_next"), |e, acc, p| {
-    let Some(id) = int_id(&e, param(&p, "id"))? else {
-        return e.render(ApiError::NotFound);
-    };
-    let Some(reg) = rows::active_registration_full(e.pool, id).await? else {
-        return e.render(ApiError::NotFound);
-    };
-    if let Some(res) = wrong_account(&e, &reg, &acc) {
-        return Ok(res);
-    }
-    let Some(o) = overlay_for(&e, reg.id, reg.account_id, acc.id).await? else {
-        return Ok(e.call.json(json!([])));
-    };
-    // `validate_limit_param`: its error renders, then the action renders
-    // again (a 500)
-    let limit = match e.call.params.value("limit") {
-        None | Some(Param::Null) => api::paginate::PER_PAGE,
-        Some(Param::Str(s)) if s.trim().is_empty() => api::paginate::PER_PAGE,
-        Some(Param::Str(s) | Param::Num(s)) => api::paginate::ruby_to_i(s),
-        Some(_) => return Err(Fallback("lti overlay history limit that isn't a scalar")),
-    };
-    if limit <= 0 || limit > api::paginate::MAX_PER_PAGE {
-        return Err(Fallback("lti overlay history with an invalid limit"));
-    }
-    let vs = canvas_db::lti_reg_rows::overlay_versions(e.pool, o.id, false, limit).await?;
-    Ok(e.call.json(overlay_versions_json(&e, &vs, acc.id).await?))
-});
+// `overlay_history`: the overlay's versions in table order, up to `limit`.
+// On an invalid limit `validate_limit_param` renders 422 JSON, then
+// `.limit(rendered_json)` raises `ArgumentError`; Rails captures the
+// ErrorReport and keeps the 422 response (`rescue::log_only`).
+pub async fn overlay_history(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let raw = param(&p, "account_id").to_string();
+    let raw_id = param(&p, "id").to_string();
+    let json = gates::api_json(&req);
+    let activity = req.extensions().get::<crate::activity::ActivitySlot>().cloned();
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    let req = Request::from_parts(parts, body);
+    api::serve_json(app, req, move |call| async move {
+        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::Registrations(Some("lti_registrations_next"))).await?);
+        let Some(id) = int_id(&e, &raw_id)? else {
+            return e.render(ApiError::NotFound);
+        };
+        let Some(reg) = rows::active_registration_full(e.pool, id).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if let Some(res) = wrong_account(&e, &reg, &acc) {
+            return Ok(res);
+        }
+        let Some(o) = overlay_for(&e, reg.id, reg.account_id, acc.id).await? else {
+            return Ok(e.call.json(json!([])));
+        };
+        let limit = match e.call.params.value("limit") {
+            None | Some(Param::Null) => api::paginate::PER_PAGE,
+            Some(Param::Str(s)) if s.trim().is_empty() => api::paginate::PER_PAGE,
+            Some(Param::Str(s) | Param::Num(s)) => api::paginate::ruby_to_i(s),
+            Some(_) => return Err(Fallback("lti overlay history limit that isn't a scalar")),
+        };
+        if limit <= 0 || limit > api::paginate::MAX_PER_PAGE {
+            let msg = if limit <= 0 {
+                "limit must be a positive integer".to_string()
+            } else {
+                format!("limit cannot exceed {}", api::paginate::MAX_PER_PAGE)
+            };
+            let body = json!({ "errors": [{ "code": "invalid_limit", "message": msg }] });
+            let body_str = serde_json::to_string(&body).unwrap_or_default();
+            let exc_msg = format!("invalid value for Integer(): {body_str:?}");
+            let act = crate::rescue::Action {
+                controller: "lti/registrations",
+                action: "overlay_history",
+                path_params: &[("account_id", raw.as_str()), ("id", raw_id.as_str())],
+                format_json: true,
+                context: Some(("Account", acc.id)),
+            };
+            let raised = crate::rescue::Raised { class: "ArgumentError", message: &exc_msg };
+            crate::rescue::log_only(&e.call.ctx, &facts, &act, &raised).await?;
+            if let Some(slot) = &activity {
+                slot.clear();
+            }
+            return Ok(e.call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, body));
+        }
+        let vs = canvas_db::lti_reg_rows::overlay_versions(e.pool, o.id, false, limit).await?;
+        Ok(e.call.json(overlay_versions_json(&e, &vs, acc.id).await?))
+    })
+    .await
+}
 
 // `reset`: `overlay_for(@context)&.update!(data: {}, updated_by:)`, then
 // the registration with its overlay and versions
@@ -839,9 +871,7 @@ handler!(list, None, |e, acc, _p| {
     if let Some(res) = list_param_errors(&e)? {
         return Ok(res);
     }
-    if acc.id == e.site_admin {
-        return Err(Fallback("lti registrations list in Site Admin"));
-    }
+    let is_sa = acc.id == e.site_admin;
     let mut inc = vec!["account_binding".to_string()];
     inc.extend(includes(&e)?.into_iter().filter(|i| i != "overlay_versions"));
     let terms = search_terms(&e)?;
@@ -849,7 +879,7 @@ handler!(list, None, |e, acc, _p| {
     let desc = e.call.params.get("dir").unwrap_or("desc") == "desc";
     let templates = e.account_flag(acc.id, "lti_registrations_templates").await?;
     let mut regs = rows::account_registrations_full(e.pool, acc.id, templates).await?;
-    if !templates {
+    if !templates && !is_sa {
         // `forced_on_in_site_admin`, then `inherited_on_registrations`
         // (consortia add none: a root account is its own settings root)
         let forced = rows::site_admin_forced_on_registrations(e.pool, e.site_admin).await?;
@@ -877,7 +907,7 @@ handler!(list, None, |e, acc, _p| {
     let ids: Vec<i64> = regs.iter().map(|r| r.id).collect();
     let mut overlays = rows::overlays_for_list(e.pool, acc.id, &ids).await?;
     let mut bindings = rows::bindings_for_list(e.pool, acc.id, &ids).await?;
-    if !templates {
+    if !templates && !is_sa {
         // `find_all_in_site_admin` for the Site Admin registrations
         // (`MultiCache`: the null store in tests, the same rows otherwise),
         // after the account's own: `group_by(...).first` keeps the own
@@ -908,61 +938,43 @@ handler!(list, None, |e, acc, _p| {
         one(binding_by.contains_key(&b.registration_id) as usize + 1, "lti registrations list with two bindings")?;
         binding_by.insert(b.registration_id, b);
     }
-    // the sort: `ORDER BY` under templates, `sort_by` otherwise; either
-    // leaves ties in an order Rust can't reproduce, so ties fall back
-    let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
-    if sort == "status" && templates && e.account_flag(e.site_admin, "lti_dr_registrations_update").await? {
-        return Err(Fallback("lti registrations status sort"));
-    }
-    let user_key = |n: &Option<String>| -> Result<Key, Fallback> {
-        match n {
-            None => Ok(Key::Nil),
-            Some(_) => lower(n).map(Key::S),
+    let regs: Vec<RegistrationFull> = if templates {
+        // `apply_database_sort`: run the exact SQL query (same joins, search WHERE, ORDER BY)
+        let dr_update = sort == "status" && e.account_flag(e.site_admin, "lti_dr_registrations_update").await?;
+        let order = rows::registration_ids_ordered(e.pool, acc.id, &sort, desc, dr_update, terms.as_deref()).await?;
+        let mut by_id: HashMap<i64, RegistrationFull> = regs.into_iter().map(|r| (r.id, r)).collect();
+        let mut ordered = Vec::with_capacity(order.len());
+        for id in order {
+            let r = by_id.remove(&id).ok_or(Fallback("lti registrations changed while listing"))?;
+            ordered.push(r);
         }
-    };
-    let mut keyed: Vec<(Key, RegistrationFull)> = Vec::with_capacity(regs.len());
-    for r in regs {
-        let k = match (sort.as_str(), templates) {
-            ("name", _) => Key::S(lower(&Some(r.name.clone()))?),
-            ("nickname", _) => Key::S(lower(&r.admin_nickname)?),
-            ("updated", _) => Key::T(r.updated_at),
-            ("installed", _) => Key::T(r.created_at),
-            ("installed_by", true) => user_key(&r.created_by_name)?,
-            ("updated_by", true) => user_key(&r.updated_by_name)?,
-            ("installed_by", false) => Key::S(lower(&r.created_by_name)?),
-            ("updated_by", false) => Key::S(lower(&r.updated_by_name)?),
-            ("on", true) => Key::S(r.workflow_state.clone()),
-            ("on", false) if deactivate => Key::S(r.workflow_state.clone()),
-            ("on", false) => Key::S(binding_by.get(&r.id).map_or(String::new(), |b| b.workflow_state.clone())),
-            // `apply_database_sort`'s `else`: `created_at`
-            ("status", true) => Key::T(r.created_at),
-            _ => Key::Nil,
-        };
-        keyed.push((k, r));
-    }
-    if keyed.len() > 1 {
-        let mut ks: Vec<&Key> = keyed.iter().map(|(k, _)| k).collect();
-        ks.sort_by(|a, b| a.partial_cmp(b).expect("keys of one kind"));
-        if ks.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Fallback("lti registrations sort with ties"));
-        }
-    }
-    if templates {
-        // the database's collation orders text, so take its order
-        let order = rows::registration_ids_ordered(e.pool, acc.id, &sort, desc).await?;
-        let pos: HashMap<i64, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-        if keyed.iter().any(|(_, r)| !pos.contains_key(&r.id)) {
-            return Err(Fallback("lti registrations changed while listing"));
-        }
-        keyed.sort_by_key(|(_, r)| pos[&r.id]);
+        ordered
     } else {
-        // `sort_by` then `reverse` for `desc`
+        // `sort_registrations`: Ruby 3.4 glibc `qsort_r` `sort_by` on String/Time keys is stable,
+        // followed by `.reverse` for `desc`.
+        let deactivate = e.account_flag(acc.id, "lti_deactivate_registrations").await?;
+        let mut keyed: Vec<(Key, RegistrationFull)> = Vec::with_capacity(regs.len());
+        for r in regs {
+            let k = match sort.as_str() {
+                "name" => Key::S(lower(&Some(r.name.clone()))?),
+                "nickname" => Key::S(lower(&r.admin_nickname)?),
+                "updated" => Key::T(r.updated_at),
+                "installed" => Key::T(r.created_at),
+                "installed_by" => Key::S(lower(&r.created_by_name)?),
+                "updated_by" => Key::S(lower(&r.updated_by_name)?),
+                "on" if deactivate => Key::S(r.workflow_state.clone()),
+                "on" => Key::S(binding_by.get(&r.id).map_or(String::new(), |b| b.workflow_state.clone())),
+                // `lti_version` is constant "1.3"; unknown / `status` return nil: all tie
+                _ => Key::Nil,
+            };
+            keyed.push((k, r));
+        }
         keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("keys of one kind"));
         if desc {
             keyed.reverse();
         }
-    }
-    let regs: Vec<RegistrationFull> = keyed.into_iter().map(|(_, r)| r).collect();
+        keyed.into_iter().map(|(_, r)| r).collect()
+    };
     let total = regs.len();
     let per_page = e.call.params.get("per_page").map_or(15, api::paginate::ruby_to_i).clamp(1, api::paginate::MAX_PER_PAGE);
     let current = e.call.params.get("page").map_or(1, |p| i128::from(api::paginate::ruby_to_i(p)));

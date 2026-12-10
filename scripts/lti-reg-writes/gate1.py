@@ -33,14 +33,36 @@ def run(cases, rails, rust, setup):
     for c in cases:
         name, method, path, body, tok = c[:5]
         ctype = c[5] if len(c) > 5 else "application/json"
+        extra_hdrs = c[6] if len(c) > 6 else None
         res, writes = [], []
         for base, side in ((rails, "rails"), (rust, "rust")):
             w = setup[side]
             ints, text = gate.namer(w)
             x = d.mark()
-            st, ct, cc, link, b, hdrs = gate.request(base, method, gate.fill(path, w), gate.fill(body, w), w.get(tok, tok) if tok else None, ctype)
+            if extra_hdrs:
+                import urllib.error, urllib.request
+                h = {"Host": "www.example.com", "Accept": "application/json", **extra_hdrs}
+                if tok:
+                    h["Authorization"] = "Bearer " + w.get(tok, tok)
+                b_in = gate.fill(body, w)
+                data = None
+                if b_in is not None:
+                    data = b_in if isinstance(b_in, bytes) else json.dumps(b_in).encode()
+                    h["Content-Type"] = ctype
+                req_obj = urllib.request.Request(base + gate.fill(path, w), data=data, headers=h, method=method)
+                try:
+                    rr = urllib.request.urlopen(req_obj, timeout=120)
+                except urllib.error.HTTPError as e:
+                    rr = e
+                st, ct, cc, link, b, hdrs = rr.status, rr.headers.get("Content-Type"), rr.headers.get("Cache-Control"), rr.headers.get("Link"), rr.read().decode(), rr.headers
+            else:
+                st, ct, cc, link, b, hdrs = gate.request(base, method, gate.fill(path, w), gate.fill(body, w), w.get(tok, tok) if tok else None, ctype)
             ch = d.changes(x)
             gate.mask_error_reports(ch)
+            for r in ch.get("error_reports", []):
+                if isinstance(r.get("data"), str):
+                    # Mime::Type#hash uses Ruby's per-process random SipHash seed
+                    r["data"] = re.sub(r"(?m)^  hash: -?\d+$", "  hash: HASH", r["data"])
             if side == "rust":
                 served = "rust" if rust_served(hdrs) else "proxy"
             norm = d.normalize(ch, ints, mask_cols=gate.ERROR_MASK + gate.RANDOM + ("lti_guid",))
@@ -165,6 +187,7 @@ ov = [
     ("overlay history limit blank", "GET", OVH + "?limit=", None, "admin_tok"),
     ("overlay history limit 0", "GET", OVH + "?limit=0", None, "admin_tok"),
     ("overlay history limit 101", "GET", OVH + "?limit=101", None, "admin_tok"),
+    ("overlay history limit invalid", "GET", OVH + "?limit=invalid", None, "admin_tok"),
     ("overlay history no overlay", "GET", REGS + "/{reg2}/overlay_history", None, "admin_tok"),
     ("overlay history other root", "GET", "/api/v1/accounts/{troot}/lti_registrations/{reg}/overlay_history", None, "admin_tok"),
     ("overlay history missing", "GET", REGS + "/999999999/overlay_history", None, "admin_tok"),
@@ -314,6 +337,25 @@ unb = [
     ("tool destroy templates on", "DELETE", "/api/v1/accounts/{troot}/external_tools/{ttool}", None, "admin_tok"),
 ]
 
-sets = {"unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
+w21b1 = [
+    ("ur show post override", "POST", UR, {}, "admin_tok", "application/json", {"X-Http-Method-Override": "GET"}),
+    ("ur show post override missing", "POST", REGS + "/{reg}/update_requests/999999999", {}, "admin_tok", "application/json", {"X-Http-Method-Override": "GET"}),
+    ("ur show post override teacher", "POST", UR, {}, "teacher_tok", "application/json", {"X-Http-Method-Override": "GET"}),
+    ("ur show post override logged out", "POST", UR, {}, None, "application/json", {"X-Http-Method-Override": "GET"}),
+    ("list ties on", "GET", REGS + "?sort=on&dir=asc", None, "admin_tok"),
+    ("list ties lti_version", "GET", REGS + "?sort=lti_version&dir=desc", None, "admin_tok"),
+    ("list ties status", "GET", REGS + "?sort=status&dir=desc", None, "admin_tok"),
+    ("list templates status", "GET", TREGS + "?sort=status&dir=desc", None, "admin_tok"),
+    ("list templates lti_version", "GET", TREGS + "?sort=lti_version", None, "admin_tok"),
+    ("list templates on", "GET", TREGS + "?sort=on", None, "admin_tok"),
+    ("ctl create other root account", "POST", CTL, lambda w: {"account_id": w["troot"]}, "admin_tok"),
+    ("ctl bulk other root account", "POST", CTL + "/bulk", lambda w: [{"account_id": w["troot"]}], "admin_tok"),
+    ("ctl create both", "POST", CTL, lambda w: {"account_id": w["sub"], "course_id": w["course"]}, "admin_tok"),
+    ("ctl create both outside", "POST", CTL, lambda w: {"account_id": w["other_sub"], "course_id": w["course"]}, "admin_tok"),
+    ("ctl update missing available", "PUT", CTL + "/999999999", {"not_available": True}, "admin_tok"),
+    ("ctl update blank available", "PUT", CTL + "/999999999", {"available": ""}, "admin_tok"),
+]
+
+sets = {"w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

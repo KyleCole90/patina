@@ -147,24 +147,43 @@ macro_rules! action {
     };
 }
 
-action!(show, Action::ShowUpdateRequest, |e, acc, p| {
-    let reg = match registration(&e, &p).await? {
+async fn show_body(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> Outcome {
+    let reg = match registration(e, p).await? {
         Ok(r) => r,
         Err(res) => return Ok(res),
     };
-    let u = match int_id(&e, param(&p, "update_request_id"))? {
+    let u = match int_id(e, param(p, "update_request_id"))? {
         Some(id) => reg_rows::update_request(e.pool, id, Some(reg.id), false).await?,
         None => None,
     };
     let Some(u) = u else {
         return e.render(ApiError::NotFound);
     };
-    if let Some(res) = not_ours(&e, &reg, &acc) {
+    if let Some(res) = not_ours(e, &reg, acc) {
         return Ok(res);
     }
-    let out: Outcome = Ok(e.call.json(update_request_json(&e, &u, acc.id).await?));
-    out
+    Ok(e.call.json(update_request_json(e, &u, acc.id).await?))
+}
+
+action!(show, Action::ShowUpdateRequest, |e, acc, p| {
+    show_body(&e, &acc, &p).await
 });
+
+/// `POST .../update_requests/:update_request_id` via `Rack::MethodOverride`
+/// (`X-HTTP-Method-Override: GET` or `_method=GET`, e.g. `get ..., params:, as: :json`).
+pub async fn show_post(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let json = gates::api_json(&req);
+    let header = crate::routes::users::method_override_header(&req);
+    api::serve_json(app, req, move |call| async move {
+        let ov = call.params.get("_method").or(header.as_deref());
+        if !ov.is_some_and(|m| m.trim().eq_ignore_ascii_case("get")) {
+            return Err(Fallback::method_override_or_no_route(ov));
+        }
+        let (e, ctx) = gates::pass!(chain(&call, json, &p, Action::ShowUpdateRequest).await?);
+        show_body(&e, &ctx.acc, &p).await
+    })
+    .await
+}
 
 action!(latest, Action::LatestUpdateRequest, |e, acc, p| {
     let reg = match registration(&e, &p).await? {

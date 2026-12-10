@@ -47,7 +47,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/reset", ported(put(super::registrations::reset)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/install_from_template", ported(post(super::registration_writes::install_from_template)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/latest_update_request", ported(get(super::update_requests::latest)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}", ported(get(super::update_requests::show)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}", ported(get(super::update_requests::show).post(super::update_requests::show_post)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/update_requests/{update_request_id}/apply", ported(put(super::registration_writes::apply_update_request)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/context_search", ported(get(cs::context_search).post(cs::context_search)))
         // `Lti::ContextControlsController` and `Lti::DeploymentsController`
