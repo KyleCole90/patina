@@ -523,15 +523,6 @@ pub(super) async fn serialize_new_quiz_json(
     periods: &[qdb::GradingPeriodRow],
     now: chrono::NaiveDateTime,
 ) -> Result<Value, Fallback> {
-    if let Some(desc) = &nq.description {
-        if desc.contains("/files/")
-            || desc.contains("$CANVAS_")
-            || desc.contains("instructure_file_link")
-        {
-            return Err(Fallback("new quiz description user_content rewrite"));
-        }
-    }
-
     let base = BaseDates {
         due_at: nq.due_at,
         unlock_at: nq.unlock_at,

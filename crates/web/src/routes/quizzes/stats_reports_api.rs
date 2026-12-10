@@ -924,19 +924,18 @@ async fn outstanding_grade_action(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let now = call.ctx.clock.now_naive();
+    let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
+        && super::common::feature_enabled(
+            &call,
+            canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+            "timer_without_autosubmission",
+        )
+        .await?;
     // `grade_by_ids`: `quiz.quiz_submissions.where(id:).select(&:needs_grading?)`
-    if quiz.disable_timer_autosubmission {
-        return Err(Fallback("outstanding_quiz_submissions grade_by_ids timer autosubmission"));
-    }
     let mut pending = Vec::new();
     for qs in qdb::quiz_submissions_by_ids(pool, quiz.id, &ids).await? {
-        // `overdue_and_needs_submission?` needs an `end_at`
-        let untimed = qs.is_untaken() && qs.end_at.is_none();
-        if untimed || !super::show_page::submission_needs_grading(&qs, &quiz, now, false, false) {
+        if !super::common::submission_needs_grading_full(pool, course.id, &quiz, &qs, now, timer_autosubmit_disabled, false, false).await? {
             continue;
-        }
-        if qs.is_completed() {
-            return Err(Fallback("outstanding_quiz_submissions grade_by_ids completed ungraded"));
         }
         pending.push(qs);
     }
@@ -1434,18 +1433,30 @@ async fn submission_users_message_action(
         return Ok(unauthorized(&call));
     }
     // `Array(params[:conversations]).first`
-    let conv = match call.params.value("conversations") {
+    let conv_val = match call.params.value("conversations") {
         Some(Param::List(items)) => items.first(),
-        Some(p @ Param::Hash(_)) => Some(p),
-        _ => None,
+        Some(p) => Some(p),
+        None => None,
     };
-    let Some(Param::Hash(conv)) = conv else {
-        return Err(Fallback("submission_users message without a conversation"));
+    let conv = match conv_val {
+        None => {
+            // `render json: [], status: :invalid_request` raises ArgumentError in Rack
+            return Err(Fallback::raised(
+                "ArgumentError",
+                "Unrecognized status code :invalid_request".into(),
+            ));
+        }
+        Some(Param::Hash(h)) => h,
+        Some(_) => {
+            // `conversation[:body]` on a String raises TypeError
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".into(),
+            ));
+        }
     };
     let text = |k: &str| conv.get(k).and_then(Param::text).map(str::to_string);
-    let Some(body) = text("body").filter(|b| !b.trim().is_empty()) else {
-        return Err(Fallback("submission_users message without a body"));
-    };
+    let body = text("body");
     let subject = text("subject");
     if cp.has_limited_section_visibility || quiz.only_visible_to_overrides {
         return Err(Fallback("submission_users message scoped recipients"));
@@ -1474,13 +1485,10 @@ async fn submission_users_message_action(
     let root = call.ctx.domain_root_account.id;
     // `Conversation.build_message(sender, body, root_account_id:)`, saved by
     // `generate` (no `root_account_ids` yet: there's no conversation)
-    let msg = canvas_db::inbox_store::insert_conversation_message(
-        pool, None, uid, &body, false, false, Some("Account"), Some(root), None, None, None, None, false, false, None, now,
-    )
-    .await?;
+    let msg_id = qdb::insert_quiz_conversation_message(pool, uid, body.as_deref(), root, now).await?;
     let ids_csv = known.iter().map(|k| k.user.id.to_string()).collect::<Vec<_>>().join(",");
     let batch = canvas_db::inbox_store::create_conversation_batch(
-        pool, uid, msg.id, &ids_csv, "", None, Some(course.id), subject.as_deref(), false, "created", now,
+        pool, uid, msg_id, &ids_csv, "", None, Some(course.id), subject.as_deref(), false, "created", now,
     )
     .await?;
     // `queue_delivery`: `delay.deliver(update_progress: true)`

@@ -7,9 +7,8 @@
 
 use std::collections::HashMap;
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::SET_COOKIE;
 use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
 use canvas_db::feature_flags::ContextRef;
@@ -25,42 +24,8 @@ use super::common::{
     load_course_perm, parse_id, quiz_submission_grants_right,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback};
+use crate::api::{self, ApiError, Call};
 use crate::redirect;
-
-pub(super) fn parse_raw_incoming_map(
-    query: Option<&str>,
-    content_type: Option<&str>,
-    body: &[u8],
-) -> Option<Map<String, Value>> {
-    let mut out = Map::new();
-    let ct = content_type.unwrap_or("").to_ascii_lowercase();
-    if ct.contains("application/json") {
-        if !body.is_empty() {
-            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) else {
-                return None;
-            };
-            out.extend(obj);
-        }
-    } else if !body.is_empty() {
-        // Only handle flat form keys directly; nested bracket keys fall back cleanly.
-        for (k, v) in form_urlencoded::parse(body) {
-            if k.contains('[') {
-                return None;
-            }
-            out.insert(k.into_owned(), Value::String(v.into_owned()));
-        }
-    }
-    if let Some(q) = query {
-        for (k, v) in form_urlencoded::parse(q.as_bytes()) {
-            if k.contains('[') {
-                return None;
-            }
-            out.insert(k.into_owned(), Value::String(v.into_owned()));
-        }
-    }
-    Some(out)
-}
 
 pub async fn backup(
     State(app): State<AppState>,
@@ -70,23 +35,9 @@ pub async fn backup(
     let lang = accept_language(&req);
     let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
-        return api::serve_json(app, Request::from_parts(parts, Body::empty()), |_| async {
-            Err(Fallback("quiz backup body too large"))
-        })
-        .await;
-    };
-    let ct = parts
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
-    let headers = parts.headers.clone();
-    let req = Request::from_parts(parts, Body::from(bytes));
+    let headers = req.headers().clone();
     api::serve_json_no_csrf(app, req, move |call| async move {
-        let res = backup_or_record_action(call, headers, course_id, quiz_id, None, lang, false, raw_map, remote_ip).await?;
+        let res = backup_or_record_action(call, headers, course_id, quiz_id, None, lang, false, remote_ip).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
@@ -100,23 +51,9 @@ pub async fn record_answer_post(
     let lang = accept_language(&req);
     let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
-        return api::serve_json(app, Request::from_parts(parts, Body::empty()), |_| async {
-            Err(Fallback("quiz record_answer body too large"))
-        })
-        .await;
-    };
-    let ct = parts
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
-    let headers = parts.headers.clone();
-    let req = Request::from_parts(parts, Body::from(bytes));
+    let headers = req.headers().clone();
     api::serve_json_no_csrf(app, req, move |call| async move {
-        let res = backup_or_record_action(call, headers, course_id, quiz_id, Some(sub_id), lang, true, raw_map, remote_ip).await?;
+        let res = backup_or_record_action(call, headers, course_id, quiz_id, Some(sub_id), lang, true, remote_ip).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
@@ -262,19 +199,14 @@ async fn backup_or_record_action(
     _raw_sub_id: Option<String>,
     lang: Option<String>,
     is_record_answer: bool,
-    raw_map: Option<Map<String, Value>>,
     remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
 
-    // Leaving (clears the session access code) or anonymous submissions -> fallback to Rails
-    if call
+    let leaving = call
         .params
         .get("leaving")
-        .is_some_and(|s| matches!(s, "1" | "true" | "t"))
-    {
-        return Err(Fallback("quiz_submissions backup preview or leaving"));
-    }
+        .is_some_and(|s| matches!(s, "1" | "true" | "t"));
     // a logged-out taker (a public course) is found by `temporary_user_code`
     let me_opt = call.ctx.login.as_ref().map(|l| l.user.id);
     let me = me_opt.unwrap_or(0);
@@ -293,24 +225,34 @@ async fn backup_or_record_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
+    let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+        &call.ctx.app.cookie_key,
+        &headers,
+        call.ctx.clock.now().timestamp(),
+    );
+    let mut sess_dirty = false;
+    if leaving {
+        super::common::delete_session_access_code(&mut sess, quiz.id);
+        sess_dirty = true;
+    }
+    let attach_sess = |mut resp: Response, sess: &mut crate::routes::auth::session_cookie::SessionHash, dirty: bool| -> Response {
+        if dirty {
+            let cookie = sess.to_set_cookie(&call.ctx.app.cookie_key, call.ctx.clock.now().timestamp());
+            resp.headers_mut().append(SET_COOKIE, cookie);
+        }
+        resp
+    };
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me_opt).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me_opt, true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.submit {
-        return Ok(unauthorized(&call));
+        return Ok(attach_sess(unauthorized(&call), &mut sess, sess_dirty));
     }
 
     let previewing = call.params.get("preview").is_some() && rights.preview;
-    let temp_code = {
-        let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
-            &call.ctx.app.cookie_key,
-            &headers,
-            call.ctx.clock.now().timestamp(),
-        );
-        super::common::temporary_user_code(&sess)
-    };
+    let temp_code = super::common::temporary_user_code(&sess);
     let sub = if previewing || me_opt.is_none() {
         match temp_code.as_deref() {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, code).await?,
@@ -323,9 +265,18 @@ async fn backup_or_record_action(
         let provided_tok = call.params.get("validation_token");
         if s.validation_token.as_deref() != provided_tok || provided_tok.is_none() {
             if is_record_answer {
-                return Err(Fallback("quiz_submissions record_answer invalid token flash"));
+                let quiz_url = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
+                return super::submit::redirect_with_flash(
+                    &call,
+                    sess,
+                    &quiz_url,
+                    &[(
+                        "error",
+                        "This quiz submission could not be verified as belonging to you.  Please try again.",
+                    )],
+                );
             }
-            return Ok(unauthorized(&call));
+            return Ok(attach_sess(unauthorized(&call), &mut sess, sess_dirty));
         }
     }
 
@@ -342,7 +293,7 @@ async fn backup_or_record_action(
     let hard_end_at = effective_lock_at_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
 
     let Some(qs) = sub else {
-        return Ok(backup_json_response(&call, false, None, hard_end_at, false, now));
+        return Ok(attach_sess(backup_json_response(&call, false, None, hard_end_at, false, now), &mut sess, sess_dirty));
     };
 
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
@@ -356,7 +307,11 @@ async fn backup_or_record_action(
     if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         let ip = super::common::quiz_client_ip(&call, &headers, remote_ip).await?;
         if super::common::ip_denied(quiz.ip_filter.as_deref(), ip)? {
-            return Ok(backup_json_response(&call, false, Some(&qs), hard_end_at, timer_autosubmit_disabled, now));
+            return Ok(attach_sess(
+                backup_json_response(&call, false, Some(&qs), hard_end_at, timer_autosubmit_disabled, now),
+                &mut sess,
+                sess_dirty,
+            ));
         }
     }
     let can_update = quiz_submission_grants_right(
@@ -380,13 +335,17 @@ async fn backup_or_record_action(
         || can_update;
 
     if !allowed || qs.is_completed() || (overdue && !previewing) {
-        return Ok(backup_json_response(
-            &call,
-            false,
-            Some(&qs),
-            hard_end_at,
-            timer_autosubmit_disabled,
-            now,
+        return Ok(attach_sess(
+            backup_json_response(
+                &call,
+                false,
+                Some(&qs),
+                hard_end_at,
+                timer_autosubmit_disabled,
+                now,
+            ),
+            &mut sess,
+            sess_dirty,
         ));
     }
 
@@ -396,11 +355,8 @@ async fn backup_or_record_action(
         _ => Map::new(),
     };
 
-    let Some(raw_incoming) = raw_map else {
-        return Err(Fallback("quiz backup nested params"));
-    };
     // `params.to_unsafe_h`: body, then query, then path parameters.
-    let mut all = raw_incoming;
+    let mut all = call.params.tree_json();
     let action = if is_record_answer { "record_answer" } else { "backup" };
     all.insert("controller".into(), Value::String("quizzes/quiz_submissions".into()));
     all.insert("action".into(), Value::String(action.into()));
@@ -474,15 +430,19 @@ async fn backup_or_record_action(
             .filter(|s| s.starts_with('/') && !s.starts_with("//"))
             .map(|s| format!("{}{s}", call.origin))
             .unwrap_or_else(|| format!("{}/courses/{}/quizzes/{}/take", call.origin, course.id, quiz.id));
-        Ok(redirect::found(&next_path).into_response())
+        Ok(attach_sess(redirect::found(&next_path).into_response(), &mut sess, sess_dirty))
     } else {
-        Ok(backup_json_response(
-            &call,
-            true,
-            Some(&qs),
-            hard_end_at,
-            timer_autosubmit_disabled,
-            now,
+        Ok(attach_sess(
+            backup_json_response(
+                &call,
+                true,
+                Some(&qs),
+                hard_end_at,
+                timer_autosubmit_disabled,
+                now,
+            ),
+            &mut sess,
+            sess_dirty,
         ))
     }
 }

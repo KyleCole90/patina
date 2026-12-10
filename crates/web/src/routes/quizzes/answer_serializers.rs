@@ -182,8 +182,7 @@ fn parse_numeric_answer(p: &Param) -> f64 {
 }
 
 /// Serialize a user-supplied answer for `question_id` into `submission_data` key-value pairs.
-/// Returns `Ok(Ok(map))` on success, `Ok(Err(msg))` for a 400 validation rejection,
-/// or `Err(Fallback(...))` for an unsupported edge case (e.g. HTML sanitization needed).
+/// Returns `Ok(Ok(map))` on success or `Ok(Err(msg))` for a 400 validation rejection.
 pub fn serialize_submission_answer(
     qtype: &str,
     qid: i64,
@@ -219,9 +218,7 @@ pub fn serialize_submission_answer(
             let Some(html) = param_to_string_strict(answer) else {
                 return Ok(Err("answer must be of type String".to_string()));
             };
-            if html.contains('<') || html.contains('>') {
-                return Err(Fallback("quiz answer essay html sanitization"));
-            }
+            let html = crate::user_content::sanitize(&html)?;
             if html.chars().count() >= MAX_TEXTUAL_ANSWER_LENGTH {
                 return Ok(Err("Text is too long.".to_string()));
             }
@@ -361,7 +358,9 @@ pub fn serialize_submission_answer(
             Ok(Ok(out))
         }
         "text_only_question" => Ok(Ok(out)),
-        _ => Err(Fallback("quiz answer serialize unknown question type")),
+        // `AnswerSerializers::Unknown#serialize` returns `nil`; the controller's
+        // `unless rc.valid?` then raises `NoMethodError`.
+        _ => Err(Fallback::nil_method("valid?")),
     }
 }
 
@@ -460,6 +459,7 @@ pub fn deserialize_submission_answer(
             Ok(first.unwrap_or(Value::Null))
         }
         "text_only_question" => Ok(Value::Null),
-        _ => Err(Fallback("quiz_submission_questions answer deserialize complex type")),
+        // `AnswerSerializers::Unknown#deserialize` returns `nil`.
+        _ => Ok(Value::Null),
     }
 }

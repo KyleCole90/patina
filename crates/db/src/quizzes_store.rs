@@ -658,14 +658,45 @@ pub async fn find_quiz_submission(
     q.fetch_optional(pool).await
 }
 
-/// `quiz.quiz_submissions.where(id: ids)`: no ORDER BY, as Rails reads them.
+/// `quiz.quiz_submissions.where(id: ids)`: no ORDER BY and `IN (...)`, matching
+/// Rails' SQL so Postgres picks the same scan order.
 pub async fn quiz_submissions_by_ids(
     pool: &PgPool,
     quiz_id: i64,
     ids: &[i64],
 ) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
-    let sql = format!("SELECT {QS_COLS} FROM public.quiz_submissions WHERE quiz_id = $1 AND id = ANY($2)");
-    sqlx::query_as(&sql).bind(quiz_id).bind(ids).fetch_all(pool).await
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders: Vec<String> = (0..ids.len()).map(|i| format!("${}", i + 2)).collect();
+    let sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions WHERE quiz_id = $1 AND id IN ({})",
+        placeholders.join(", ")
+    );
+    let mut q = sqlx::query_as(&sql).bind(quiz_id);
+    for &id in ids {
+        q = q.bind(id);
+    }
+    q.fetch_all(pool).await
+}
+
+/// `course.enrollments.for_user(user).active_by_date.maximum("enrollment_states.state_valid_until")`:
+/// fallback end_at in `Quizzes::Quiz#build_submission_end_at(..., with_time_limit: false)`.
+pub async fn course_user_active_enrollment_valid_until(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MAX(es.state_valid_until) \
+         FROM public.enrollments e \
+         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 AND es.state = 'active'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn find_quiz_submission_for_user(
@@ -3396,6 +3427,17 @@ pub async fn find_assessment_question(
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
+pub async fn find_assessment_questions_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<AssessmentQuestionRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {AQ_COLS} FROM public.assessment_questions WHERE id = ANY($1)");
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
 pub async fn find_assessment_question_bank_title(
     pool: &PgPool,
     bank_id: i64,
@@ -5352,4 +5394,29 @@ pub async fn rebuild_quiz_submission_attachment_associations(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Inserts a template `conversation_messages` row for `QuizUserMessager` where `body` may be NULL.
+pub async fn insert_quiz_conversation_message(
+    pool: &PgPool,
+    author_id: i64,
+    body: Option<&str>,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.conversation_messages \
+         (conversation_id, author_id, created_at, generated, body, forwarded_message_ids, \
+          attachment_ids, media_comment_id, media_comment_type, \
+          context_id, context_type, has_attachments, has_media_objects, root_account_ids, \
+          automated, updated_at) \
+         VALUES (NULL, $1, $4, false, $2, NULL, NULL, NULL, NULL, $3, 'Account', false, false, NULL, false, $4) \
+         RETURNING id",
+    )
+    .bind(author_id)
+    .bind(body)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
 }

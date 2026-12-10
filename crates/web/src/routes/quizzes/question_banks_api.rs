@@ -11,7 +11,7 @@ use canvas_policy::ids::{CourseId, UserId};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{Outcome, accept_language, english, ruby_array, unauthorized};
-use super::common::{QUESTION_DATA_OUTPUT_FIELDS, decode_yaml_json, fmt_time, load_course_perm, site_admin_feature_enabled};
+use super::common::{QUESTION_DATA_OUTPUT_FIELDS, decode_yaml_json, fmt_time, load_course_perm};
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Page};
 
@@ -30,10 +30,11 @@ pub async fn questions(State(app): State<AppState>, Path(id): Path<String>, req:
     api::serve(app, req, move |call| questions_action(call, id, lang)).await
 }
 
-/// A bank's context, as `Course.find` / `Account.find` load it.
+/// A bank's context, as `Course.find` / `Account.find` / `User.find` load it.
 enum BankContext {
     Course(i64),
     Account { id: i64, root_id: i64 },
+    User(i64),
 }
 
 impl BankContext {
@@ -48,9 +49,6 @@ impl BankContext {
                 let Some(course) = canvas_db::serializer_rows::courses(pool, &[id]).await?.pop() else {
                     return Ok(None);
                 };
-                if course.workflow_state == "deleted" {
-                    return Err(Fallback("question_banks api deleted course"));
-                }
                 Ok(Some(BankContext::Course(course.id)))
             }
             "Account" => {
@@ -60,7 +58,8 @@ impl BankContext {
                 let root_id = if account.root_account_id != 0 { account.root_account_id } else { account.id };
                 Ok(Some(BankContext::Account { id: account.id, root_id }))
             }
-            _ => Err(Fallback("question_banks api context type")),
+            "User" => Ok(Some(BankContext::User(id))),
+            _ => Ok(None),
         }
     }
 
@@ -75,6 +74,7 @@ impl BankContext {
             BankContext::Account { id, root_id } => {
                 Ok(super::question_banks::account_bank_rights(call, id, root_id).await?.0)
             }
+            BankContext::User(id) => Ok(call.ctx.login.as_ref().is_some_and(|l| l.user.id == id)),
         }
     }
 
@@ -82,6 +82,7 @@ impl BankContext {
         match *self {
             BankContext::Course(id) => ("Course", id),
             BankContext::Account { id, .. } => ("Account", id),
+            BankContext::User(id) => ("User", id),
         }
     }
 }
@@ -89,18 +90,10 @@ impl BankContext {
 /// `question_bank_json`: `api_json(bank, only: [...])` in column order, then
 /// the question count and `context_code`.
 fn bank_json(b: &AssessmentQuestionBankRow, count: Option<i64>) -> Result<Value, Fallback> {
-    let (Some(ctx_type), Some(ctx_id)) = (b.context_type.as_deref(), b.context_id) else {
-        return Err(Fallback("question_banks api bank without a context"));
-    };
-    let code = match ctx_type {
-        "Course" => "course",
-        "Account" => "account",
-        _ => return Err(Fallback("question_banks api context type")),
-    };
     let mut m = Map::new();
     m.insert("id".into(), json!(b.id));
-    m.insert("context_id".into(), json!(ctx_id));
-    m.insert("context_type".into(), json!(ctx_type));
+    m.insert("context_id".into(), json!(b.context_id));
+    m.insert("context_type".into(), json!(b.context_type));
     m.insert("title".into(), json!(b.title));
     m.insert("workflow_state".into(), json!(b.workflow_state));
     m.insert("created_at".into(), fmt_time(Some(b.created_at)));
@@ -108,7 +101,11 @@ fn bank_json(b: &AssessmentQuestionBankRow, count: Option<i64>) -> Result<Value,
     if let Some(n) = count {
         m.insert("assessment_question_count".into(), json!(n));
     }
-    m.insert("context_code".into(), json!(format!("{code}_{ctx_id}")));
+    let context_code = match (b.context_type.as_deref(), b.context_id) {
+        (Some(t), Some(id)) => Value::String(format!("{}_{id}", t.to_ascii_lowercase())),
+        _ => Value::Null,
+    };
+    m.insert("context_code".into(), context_code);
     Ok(Value::Object(m))
 }
 
@@ -170,14 +167,12 @@ async fn readable_bank(call: &Call, raw_id: &str) -> Result<Result<AssessmentQue
     let Some(bank) = bank else {
         return Ok(Err(refuse(call)));
     };
-    let (Some(ctx_type), Some(ctx_id)) = (bank.context_type.as_deref(), bank.context_id) else {
-        return Err(Fallback("question_banks api bank without a context"));
-    };
-    let Some(ctx) = BankContext::find(call, ctx_type, &ctx_id.to_string()).await? else {
-        return Err(Fallback("question_banks api bank context not found"));
-    };
-    if ctx.read_question_banks(call).await? {
-        return Ok(Ok(bank));
+    if let (Some(ctx_type), Some(ctx_id)) = (bank.context_type.as_deref(), bank.context_id) {
+        if let Some(ctx) = BankContext::find(call, ctx_type, &ctx_id.to_string()).await? {
+            if ctx.read_question_banks(call).await? {
+                return Ok(Ok(bank));
+            }
+        }
     }
     // `assessment_question_bank_users.where(user_id: user).exists?`
     if let Some(l) = &call.ctx.login {
@@ -210,29 +205,34 @@ async fn questions_action(call: Call, raw_id: String, lang: Option<String>) -> O
         Ok(b) => b,
         Err(resp) => return Ok(resp),
     };
-    if ruby_array(&call.params, "include").unwrap_or_default().iter().any(|i| i == "assessment_question") {
-        // `question.assessment_question` on an AssessmentQuestion: NoMethodError
-        return Err(Fallback("question_banks api include assessment_question"));
+    let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    if includes.iter().any(|i| i == "assessment_question") {
+        // `question.assessment_question` on an AssessmentQuestion raises `NoMethodError`
+        return Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'assessment_question' for an instance of AssessmentQuestion".to_string(),
+        ));
     }
-    if site_admin_feature_enabled(&call, "ams_add_question_bank_to_quiz_question").await? {
-        return Err(Fallback("question_banks api ams_add_question_bank_to_quiz_question"));
-    }
-    let plain_html = ruby_array(&call.params, "include").unwrap_or_default().iter().any(|i| i == "plain_html");
+    let plain_html = includes.iter().any(|i| i == "plain_html");
     let pool = call.ctx.app.db.default_pool();
     let total = qdb::count_active_assessment_questions(pool, bank.id).await?;
     let page = Page::from_params(&call.params, total as usize).ok_or(Fallback::INVALID_PAGE)?;
     let offset = (page.current - 1).saturating_mul(i128::from(page.per_page));
-    let offset = i64::try_from(offset).map_err(|_| Fallback("question_banks api page past i64"))?;
-    let rows = qdb::page_active_assessment_questions(pool, bank.id, page.per_page, offset).await?;
-    let (ctx_type, ctx_id) = match (bank.context_type.as_deref(), bank.context_id) {
-        (Some(t @ ("Course" | "Account")), Some(id)) => (t, id),
-        _ => return Err(Fallback("question_banks api context type")),
+    let rows = match i64::try_from(offset) {
+        Ok(off) => qdb::page_active_assessment_questions(pool, bank.id, page.per_page, off).await?,
+        Err(_) => Vec::new(),
+    };
+    let ctx_for_rewrite = match (bank.context_type.as_deref(), bank.context_id) {
+        (Some(t @ ("Course" | "Account")), Some(id)) => Some((t, id)),
+        _ => None,
     };
     let mut out = Vec::with_capacity(rows.len());
     for aq in &rows {
         let mut v = aq_question_json(aq)?;
         if !plain_html {
-            super::common::rewrite_question_html_in(&call, &mut v, ctx_type, ctx_id, &format!("quiz_question_{}", aq.id)).await?;
+            if let Some((ctx_type, ctx_id)) = ctx_for_rewrite {
+                super::common::rewrite_question_html_in(&call, &mut v, ctx_type, ctx_id, &format!("quiz_question_{}", aq.id)).await?;
+            }
         }
         out.push(v);
     }

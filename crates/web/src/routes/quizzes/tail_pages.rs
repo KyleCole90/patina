@@ -165,15 +165,20 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
     if !rights.read_statistics {
         return quiz_unauthorized(&req, &shell, ctx, &headers, course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default()), Map::new()).await;
     }
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
     let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
     let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
     let teasers = questions.len() > 25;
+    let is_public = course_env.is_public.unwrap_or(false);
     let mut decoded_questions: Vec<(qdb::QuizQuestionRow, Value)> = Vec::with_capacity(questions.len());
     for q in questions {
-        let qd = super::common::decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
-        if qd.get("question_text").and_then(Value::as_str).is_some_and(|s| s.contains("/files/") || s.contains("$CANVAS_") || s.contains("equation_image")) {
-            return Err(Fallback("quizzes#read_only question user_content"));
-        }
+        let mut qd = super::common::decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        let qloc = format!("quiz_question_{}", q.id);
+        super::edit_page::rewrite_question_display_html(&ureq, "Course", course_id, Some(me), is_public, &qloc, &mut qd).await?;
         decoded_questions.push((q, qd));
     }
 
@@ -184,11 +189,6 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
         html_escape(&quiz_url)
     );
     // `user_content(@quiz.description, location: "quiz_#{@quiz.id}")`
-    let ureq = crate::user_content::Req {
-        ctx: &req.ctx,
-        origin: &shell.base_url,
-        no_verifiers: req.params.get("no_verifiers").is_some(),
-    };
     let location = format!("quiz_{}", quiz.id);
     let uc = crate::user_content::Content {
         ctx_type: "Course",
@@ -196,7 +196,7 @@ async fn read_only_page(req: Req, raw_course: String, raw_quiz: String, headers:
         media_ctx: None,
         location: Some(&location),
         viewer: Some(me),
-        is_public: course_env.is_public.unwrap_or(false),
+        is_public,
     };
     let desc = match quiz.description.as_deref() {
         Some(d) => crate::user_content::rewrite_html(&ureq, d, &uc).await?,
@@ -368,9 +368,6 @@ async fn submission_html_inner(
         return Ok(res);
     }
 
-    if quiz.one_time_results {
-        return Err(Fallback("quizzes#submission_html one_time_results lock"));
-    }
     let sub = sub.unwrap();
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -396,7 +393,15 @@ async fn submission_html_inner(
     let qs_attachments = qdb::quiz_submission_attachments(pool, sub.id).await?;
     let results_visible = results_visible_for_user(&quiz, &sub, rights.review_grades);
     let show_correct = show_correct_answers_for_user(&quiz, &sub, rights.grade, Some(me), now);
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
     let html = render_quiz_submission_results_html(
+        &ureq,
+        Some(me),
+        cp.course_is_public,
         &shell.base_url,
         course_id,
         &quiz,
@@ -415,7 +420,19 @@ async fn submission_html_inner(
         false,
         now,
         None,
-    )?;
+    )
+    .await?;
+
+    if quiz.one_time_results
+        && !rights.preview
+        && !sub.is_settings_only()
+        && results_visible
+        && !sub.has_seen_results.unwrap_or(false)
+    {
+        qdb::mark_quiz_submission_results_seen(pool, sub.id)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     let mut res = Response::new(axum::body::Body::from(html));
     *res.status_mut() = StatusCode::OK;

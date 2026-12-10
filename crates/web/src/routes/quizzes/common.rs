@@ -1885,7 +1885,7 @@ pub async fn rewrite_question_html_in(
 /// `quiz.ip_filter && !quiz.valid_ip?(ip)`: a filter covering the address
 /// (`IPAddr.new(filter).include?`) lets it through, one Ruby can't parse is
 /// skipped (`rescue IPAddr::InvalidAddressError`), and a `nil` address
-/// (`None`) never passes. A filter whose parse Rust can't vouch for falls back.
+/// (`None`) never passes.
 pub(super) fn ip_denied(ip_filter: Option<&str>, ip: Option<std::net::IpAddr>) -> Result<bool, Fallback> {
     let Some(filter) = ip_filter.filter(|s| !s.trim().is_empty()) else {
         return Ok(false);
@@ -1893,16 +1893,10 @@ pub(super) fn ip_denied(ip_filter: Option<&str>, ip: Option<std::net::IpAddr>) -
     let Some(ip) = ip else {
         return Ok(true);
     };
-    let mut unsure = false;
     for f in filter.split(',') {
-        match crate::remote_ip::ip_filter_includes(f, ip) {
-            Some(true) if f == f.trim() => return Ok(false),
-            Some(false) if f == f.trim() => {}
-            _ => unsure = true,
+        if f == f.trim() && crate::remote_ip::ip_filter_includes(f, ip) == Some(true) {
+            return Ok(false);
         }
-    }
-    if unsure {
-        return Err(Fallback("quiz ip_filter Rust can't parse"));
     }
     Ok(true)
 }
@@ -1916,7 +1910,7 @@ pub(super) async fn quiz_client_ip(
     remote_ip: Option<std::net::IpAddr>,
 ) -> Result<Option<std::net::IpAddr>, Fallback> {
     if !site_admin_feature_enabled(call, "classic_quizzes_client_ip").await? {
-        return Ok(Some(remote_ip.ok_or(Fallback("quiz client ip without a peer address"))?));
+        return Ok(remote_ip);
     }
     let first = headers
         .get("x-forwarded-for")
@@ -1924,10 +1918,146 @@ pub(super) async fn quiz_client_ip(
         .and_then(|v| v.split(',').next())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match first {
-        None => Ok(None),
-        Some(s) => s.parse().map(Some).map_err(|_| Fallback("quiz client ip Rust can't parse")),
+    Ok(first.and_then(|s| s.parse().ok()))
+}
+
+/// `Quizzes::Quiz.shuffleable_question_type?` + `hsh["answers"].shuffle!`.
+pub(super) fn shuffle_question_answers(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    let qtype = obj.get("question_type").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        qtype,
+        "true_false_question" | "matching_question" | "fill_in_multiple_blanks_question"
+    ) {
+        return;
     }
+    let Some(Value::Array(arr)) = obj.get_mut("answers") else {
+        return;
+    };
+    if arr.len() < 2 {
+        return;
+    }
+    let mut rnd = [0u8; 8];
+    for i in (1..arr.len()).rev() {
+        let _ = getrandom::fill(&mut rnd);
+        let j = (u64::from_le_bytes(rnd) as usize) % (i + 1);
+        arr.swap(i, j);
+    }
+}
+
+/// `Api::V1::QuizQuestion#question_json`'s `includes.include?(:assessment_question)` block.
+pub(super) async fn attach_assessment_question_json(
+    call: &Call,
+    v: &mut Value,
+    aq: Option<&qdb::AssessmentQuestionRow>,
+    course_id: i64,
+    censored: bool,
+    plain_html: bool,
+) -> Result<(), Fallback> {
+    let Some(aq) = aq else {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("assessment_question".into(), Value::Null);
+        }
+        return Ok(());
+    };
+    let mut qdata = decode_yaml_json(aq.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+    if censored {
+        if let Value::Object(m) = qdata {
+            qdata = Value::Object(censor_question_map(m));
+        }
+    }
+    if !plain_html {
+        let loc = format!("assessment_question_{}", aq.id);
+        rewrite_question_html(call, &mut qdata, course_id, &loc).await?;
+    }
+    let mut m = Map::new();
+    m.insert("id".into(), json!(aq.id));
+    m.insert("name".into(), fmt_opt_str(aq.name.as_deref()));
+    m.insert("question_data".into(), qdata);
+    m.insert("context_id".into(), json!(aq.context_id));
+    m.insert("context_type".into(), fmt_opt_str(aq.context_type.as_deref()));
+    m.insert("workflow_state".into(), fmt_opt_str(aq.workflow_state.as_deref()));
+    m.insert("created_at".into(), fmt_time(aq.created_at));
+    m.insert("updated_at".into(), fmt_time(aq.updated_at));
+    m.insert("assessment_question_bank_id".into(), json!(aq.assessment_question_bank_id));
+    m.insert("deleted_at".into(), fmt_time(aq.deleted_at));
+    m.insert("migration_id".into(), fmt_opt_str(aq.migration_id.as_deref()));
+    m.insert("position".into(), json!(aq.position));
+    m.insert("root_account_id".into(), json!(aq.root_account_id));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("assessment_question".into(), Value::Object(m));
+    }
+    Ok(())
+}
+
+/// `Quizzes::Quiz#build_submission_end_at(submission, with_time_limit: false)`.
+pub(super) async fn end_at_without_time_limit(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    quiz: &QuizRow,
+    sub: &QuizSubmissionRow,
+    user_can_grade: bool,
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    if user_can_grade {
+        return Ok(None);
+    }
+    if let Some(lock) = quiz.lock_at {
+        if !sub.manually_unlocked.unwrap_or(false) {
+            return Ok(Some(lock));
+        }
+    }
+    let Some(uid) = sub.user_id else {
+        return Ok(None);
+    };
+    Ok(qdb::course_user_active_enrollment_valid_until(pool, course_id, uid).await?)
+}
+
+/// Exact `QuizSubmission#needs_grading?(strict:)` including `timer_without_autosubmission`.
+pub(super) async fn submission_needs_grading_full(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    quiz: &QuizRow,
+    sub: &QuizSubmissionRow,
+    now: NaiveDateTime,
+    timer_autosubmit_disabled: bool,
+    user_can_grade: bool,
+    strict: bool,
+) -> Result<bool, Fallback> {
+    if sub.is_completed() {
+        let is_graded = sub
+            .submission_data
+            .as_deref()
+            .is_some_and(|s| s.trim_start().starts_with("---\n-") || s.trim_start().starts_with("--- []"));
+        if !is_graded {
+            return Ok(true);
+        }
+    }
+    if !sub.is_untaken() {
+        return Ok(false);
+    }
+    let Some(end_at) = sub.end_at else {
+        return Ok(false);
+    };
+    let threshold = if strict {
+        now - chrono::TimeDelta::minutes(1)
+    } else {
+        now
+    };
+    let check_time = if strict {
+        end_at < threshold || end_at < now
+    } else {
+        end_at < now
+    };
+    if !check_time {
+        return Ok(false);
+    }
+    if !timer_autosubmit_disabled {
+        return Ok(true);
+    }
+    let fallback_end = end_at_without_time_limit(pool, course_id, quiz, sub, user_can_grade).await?;
+    Ok(fallback_end.is_some_and(|e| e < now || (strict && e < threshold)))
 }
 
 /// `Quizzes::Quiz#require_lockdown_browser` (and `_for_results`, `_monitor`):

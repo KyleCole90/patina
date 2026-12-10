@@ -250,11 +250,36 @@ struct GroupFields {
 }
 
 fn extract_group_params(call: &Call) -> Result<GroupFields, Fallback> {
-    let Some(Param::List(arr)) = call.params.value("quiz_groups") else {
-        return Err(Fallback("quiz_groups param missing or not array"));
+    let arr = match call.params.value("quiz_groups") {
+        Some(Param::List(arr)) => arr,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("[]")),
+        Some(Param::Str(s)) => {
+            return if s.is_empty() {
+                Err(Fallback::nil_method("permit"))
+            } else {
+                Err(Fallback::no_method_on("permit", &Param::Str(String::new())))
+            };
+        }
+        Some(Param::Hash(h)) => match h.get("0") {
+            Some(Param::Hash(obj)) => {
+                let get_str = |k: &str| obj.get(k).and_then(Param::text).map(str::to_string);
+                let name = if obj.contains_key("name") { Some(get_str("name")) } else { None };
+                return Ok(GroupFields {
+                    name,
+                    pick_count_raw: get_str("pick_count"),
+                    question_points_raw: get_str("question_points"),
+                    bank_id_raw: get_str("assessment_question_bank_id"),
+                });
+            }
+            Some(other) => return Err(Fallback::no_method_on("permit", other)),
+            None => return Err(Fallback::nil_method("permit")),
+        },
+        Some(other) => return Err(Fallback::no_method_on("[]", other)),
     };
-    let Some(Param::Hash(obj)) = arr.first() else {
-        return Err(Fallback("quiz_groups[0] missing"));
+    let obj = match arr.first() {
+        Some(Param::Hash(obj)) => obj,
+        None => return Err(Fallback::nil_method("permit")),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     let get_str = |k: &str| -> Option<String> {
         obj.get(k).and_then(Param::text).map(str::to_string)
@@ -632,12 +657,8 @@ async fn groups_destroy_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    // If the group contains questions with linked assessment_questions, let Rails run dependent destroy callbacks
-    if qdb::count_active_questions_in_group(pool, group.id).await? > 0 {
-        return Err(Fallback("quiz_groups destroy with child questions"));
-    }
-
     let now = call.ctx.clock.now_naive();
+    qdb::soft_delete_quiz_questions_in_group(pool, group.id, now).await?;
     qdb::delete_quiz_group(pool, group.id).await?;
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -787,9 +808,7 @@ async fn questions_index_action(
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
-    if includes.iter().any(|i| i == "assessment_question") {
-        return Err(Fallback("quiz_questions include assessment_question"));
-    }
+    let include_aq = includes.iter().any(|i| i == "assessment_question");
     let plain_html = includes.iter().any(|i| i == "plain_html");
     let include_bank_id =
         site_admin_feature_enabled(&call, "ams_add_question_bank_to_quiz_question").await?;
@@ -859,11 +878,8 @@ async fn questions_index_action(
                     ));
                 }
             }
-            if quiz.shuffle_answers && !rights.manage {
-                return Err(Fallback("quiz_questions shuffle_answers for student"));
-            }
         }
-
+        let shuffle = quiz.shuffle_answers && !rights.manage;
         let parsed_qdata = decode_yaml_json(qs.quiz_data.as_deref())?;
         let qdata_arr = parsed_qdata
             .as_ref()
@@ -890,6 +906,16 @@ async fn questions_index_action(
             HashMap::new()
         };
 
+        let aq_map: HashMap<i64, qdb::AssessmentQuestionRow> = if include_aq {
+            qdb::find_assessment_questions_by_ids(pool, &aq_ids)
+                .await?
+                .into_iter()
+                .map(|a| (a.id, a))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         let Some(page) = Page::from_params(&call.params, questions.len()) else {
             return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
         };
@@ -904,6 +930,13 @@ async fn questions_index_action(
             let mut v = serialize_question_json(q, qdata_by_id.get(&q.id), censored, include_bank_id, bank_id)?;
             if !plain_html {
                 rewrite_question_html(&call, &mut v, course.id, &format!("quiz_question_{}", q.id)).await?;
+            }
+            if shuffle {
+                super::common::shuffle_question_answers(&mut v);
+            }
+            if include_aq {
+                let aq = q.assessment_question_id.and_then(|id| aq_map.get(&id));
+                super::common::attach_assessment_question_json(&call, &mut v, aq, course.id, censored, plain_html).await?;
             }
             out.push(v);
         }
@@ -933,6 +966,16 @@ async fn questions_index_action(
         HashMap::new()
     };
 
+    let aq_map: HashMap<i64, qdb::AssessmentQuestionRow> = if include_aq {
+        qdb::find_assessment_questions_by_ids(pool, &aq_ids)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let Some(page) = Page::from_params(&call.params, questions.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
@@ -944,6 +987,10 @@ async fn questions_index_action(
         let mut v = serialize_question_json(q, None, false, include_bank_id, bank_id)?;
         if !plain_html {
             rewrite_question_html(&call, &mut v, course.id, &format!("quiz_question_{}", q.id)).await?;
+        }
+        if include_aq {
+            let aq = q.assessment_question_id.and_then(|id| aq_map.get(&id));
+            super::common::attach_assessment_question_json(&call, &mut v, aq, course.id, false, plain_html).await?;
         }
         out.push(v);
     }
@@ -1000,9 +1047,7 @@ async fn questions_show_action(
     }
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
-    if includes.iter().any(|i| i == "assessment_question") {
-        return Err(Fallback("quiz_questions show include assessment_question"));
-    }
+    let include_aq = includes.iter().any(|i| i == "assessment_question");
     let plain_html = includes.iter().any(|i| i == "plain_html");
     let include_bank_id =
         site_admin_feature_enabled(&call, "ams_add_question_bank_to_quiz_question").await?;
@@ -1024,6 +1069,13 @@ async fn questions_show_action(
     if !plain_html {
         let location = format!("quiz_question_{}", question.id);
         rewrite_question_html(&call, &mut v, course.id, &location).await?;
+    }
+    if include_aq {
+        let aq = match question.assessment_question_id {
+            Some(aq_id) => qdb::find_assessment_question(pool, aq_id).await?,
+            None => None,
+        };
+        super::common::attach_assessment_question_json(&call, &mut v, aq.as_ref(), course.id, false, plain_html).await?;
     }
     Ok(call.json(v))
 }

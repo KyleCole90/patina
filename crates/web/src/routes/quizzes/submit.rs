@@ -9,10 +9,9 @@
 //! anonymous takers, module items, regrades, outcome alignments, IP filters,
 //! LockDown Browser) go to Rails.
 
-use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
-use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
+use axum::http::header::SET_COOKIE;
 use axum::response::Response;
 use canvas_core::yaml::{self, Time as YamlTime, Value as Yaml};
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow, QuizRow, QuizSubmissionRow};
@@ -26,7 +25,6 @@ use super::common::{
     load_observer_context, parse_id, quiz_visible_to_user,
 };
 use super::grader;
-use super::web_mutations::parse_raw_incoming_map;
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
@@ -39,24 +37,9 @@ pub async fn create_web(
     let lang = accept_language(&req);
     let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
     let xhr = crate::routes::inbox::is_xhr(&req);
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = to_bytes(body, 2 * 1024 * 1024).await else {
-        return api::serve(app, Request::from_parts(parts, Body::empty()), |_| async {
-            Err(Fallback("quiz submit body too large"))
-        })
-        .await;
-    };
-    let ct = parts
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let raw_map = parse_raw_incoming_map(None, ct.as_deref(), &bytes);
-    let query_map = parse_raw_incoming_map(parts.uri.query(), None, &[]);
-    let headers = parts.headers.clone();
-    let req = Request::from_parts(parts, Body::from(bytes));
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
-        let res = create_action(call, headers, course_id, quiz_id, lang, raw_map, query_map, remote_ip).await?;
+        let res = create_action(call, headers, course_id, quiz_id, lang, remote_ip).await?;
         Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
     })
     .await
@@ -106,7 +89,7 @@ fn params_yaml(map: &Map<String, Value>) -> Yaml {
     )
 }
 
-fn redirect_with_flash(
+pub(super) fn redirect_with_flash(
     call: &Call,
     mut sess: SessionHash,
     target: &str,
@@ -146,18 +129,16 @@ async fn create_action(
     raw_course_id: String,
     raw_quiz_id: String,
     lang: Option<String>,
-    body_map: Option<Map<String, Value>>,
-    query_map: Option<Map<String, Value>>,
     remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let course = match find_course(&call, &raw_course_id).await? {
         Ok(c) => c,
-        Err(_) => return Err(Fallback("quiz submit course not found")),
+        Err(_) => return Err(Fallback::NOT_FOUND),
     };
     english_context(&call, &course).await?;
     let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
-        return Err(Fallback("quiz submit quiz not found"));
+        return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", course.id, None)));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
@@ -207,13 +188,6 @@ async fn create_action(
         return redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]);
     }
 
-    let Some(mut body) = body_map else {
-        return Err(Fallback("quiz submit nested params"));
-    };
-    let Some(query) = query_map else {
-        return Err(Fallback("quiz submit nested params"));
-    };
-
     let found = if previewing {
         match super::common::temporary_user_code(&sess) {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?,
@@ -246,9 +220,7 @@ async fn create_action(
     }
 
     // `params.to_unsafe_h`: body, then query, then path parameters.
-    for (k, v) in query {
-        body.insert(k, v);
-    }
+    let mut body = call.params.tree_json();
     for (k, v) in [
         ("controller", "quizzes/quiz_submissions".to_string()),
         ("action", "create".to_string()),
@@ -379,7 +351,12 @@ pub(super) async fn grade_outstanding(
         Some(Value::Array(_)) => return Err(Fallback("outstanding grade already graded")),
         _ => Map::new(),
     };
-    complete(ctx, course, quiz, qs, stored, Map::new(), &tags, Completion::Outstanding, now).await
+    let mode = if qs.is_completed() {
+        Completion::OutstandingCompleted
+    } else {
+        Completion::Outstanding
+    };
+    complete(ctx, course, quiz, qs, stored, Map::new(), &tags, mode, now).await
 }
 
 /// Which `SubmissionGrader#grade_submission` caller runs: the web form's
@@ -391,6 +368,8 @@ pub(super) enum Completion {
     Web,
     Api,
     Outstanding,
+    /// `needs_grading?` checked `completed? && !graded?`, reading `submission_data` first.
+    OutstandingCompleted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,7 +398,7 @@ async fn complete(
     // `submission_data[:attempt] == attempt` (backups store it as an Integer)
     let same_attempt = stored.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt));
     let (snap, params_hash, event) = match mode {
-        Completion::Outstanding => (None, stored, None),
+        Completion::Outstanding | Completion::OutstandingCompleted => (None, stored, None),
         Completion::Api => {
             // `complete!` with no data: `snapshot!({}, full_snapshot: true)` merges the
             // answers into a plain `{}` (a Hash, not indifferent access)
@@ -454,12 +433,15 @@ async fn complete(
     // `finished_at ||= opts[:finished_at] || Time.zone.now` (grade_by_ids passes
     // `finished_at_fallback`: `[end_at, now].min`)
     let finished_at = match mode {
-        Completion::Outstanding => qs.finished_at.unwrap_or_else(|| qs.end_at.map_or(now, |e| e.min(now))),
+        Completion::Outstanding | Completion::OutstandingCompleted => {
+            qs.finished_at.unwrap_or_else(|| qs.end_at.map_or(now, |e| e.min(now)))
+        }
         _ => qs.finished_at.unwrap_or(now),
     };
     // `[end_at, now].min` keeps `end_at` on a tie
-    let finished_is_end_at =
-        mode == Completion::Outstanding && qs.finished_at.is_none() && qs.end_at.is_some_and(|e| e <= now);
+    let finished_is_end_at = matches!(mode, Completion::Outstanding | Completion::OutstandingCompleted)
+        && qs.finished_at.is_none()
+        && qs.end_at.is_some_and(|e| e <= now);
 
     if for_assignment {
         // under a collector: the save below runs the module actions it owes
@@ -527,6 +509,14 @@ async fn complete(
             instance: sg::QuizSubmissionInstance::Found,
         };
         let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
+        // In Rails, `after_save :save_assignment_submission` runs `ScoreStatisticsGenerator`
+        // before `after_update :grade_submission!` transitions `workflow_state` to `graded`,
+        // running `ScoreStatisticsGenerator` a second time (which advances `score_statistics_id_seq`).
+        if before_state.as_deref() != Some("graded") && qs.workflow_state != grade.workflow_state {
+            canvas_db::score_statistics::update(pool, course.id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        }
         // `update_final_score`'s `multiple_module_actions`, inline outside production
         let sub = crate::routes::modules::module_action::with_module_actions(
             ctx,
@@ -635,17 +625,86 @@ pub(super) fn question_answered_event(
             continue;
         }
         let qtype = qj.get("question_type").and_then(Value::as_str).unwrap_or("");
-        let answer = match qtype {
-            "multiple_choice_question" | "true_false_question" | "short_answer_question"
-            | "essay_question" | "numerical_question" | "text_only_question" => {
-                super::answer_serializers::deserialize_submission_answer(
-                    qtype, qid, &qj, params, true,
-                )?
+        // `quiz_question.symbolize_keys` is shallow, so nested `answers` hashes
+        // with plain string keys expose `nil` for `answer[:id]` / `answer[:blank_id]`,
+        // while `HashWithIndifferentAccess` or symbol-keyed entries expose their keys.
+        let nested_sym_ok = |ans_yaml: &Yaml, key: &str| -> bool {
+            match ans_yaml {
+                Yaml::HashWithIndifferentAccess(_) => true,
+                Yaml::Hash(entries) => entries.iter().any(|(k, _)| matches!(k, Yaml::Symbol(s) if s == key)),
+                _ => false,
             }
-            // `quiz_question.symbolize_keys` turns the nested answers into
-            // string-keyed hashes, so `answer[:id]` is nil and nothing matches.
-            "multiple_answers_question" => Value::Array(Vec::new()),
-            _ => return Err(Fallback("quiz submit answer event question type")),
+        };
+        let raw_answers: &[Yaml] = match q {
+            Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries
+                .iter()
+                .find_map(|(k, v)| match (k, v) {
+                    (Yaml::Str(s) | Yaml::Symbol(s), Yaml::Array(a)) if s == "answers" => Some(a.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[]),
+            _ => &[],
+        };
+        let answer = match qtype {
+            "multiple_choice_question"
+            | "true_false_question"
+            | "short_answer_question"
+            | "essay_question"
+            | "numerical_question"
+            | "calculated_question"
+            | "file_upload_question"
+            | "text_only_question" => super::answer_serializers::deserialize_submission_answer(
+                qtype, qid, &qj, params, true,
+            )?,
+            "multiple_answers_question" => {
+                if raw_answers.iter().any(|a| nested_sym_ok(a, "id")) {
+                    super::answer_serializers::deserialize_submission_answer(qtype, qid, &qj, params, true)?
+                } else {
+                    Value::Array(Vec::new())
+                }
+            }
+            "matching_question" => {
+                if raw_answers.iter().any(|a| nested_sym_ok(a, "id")) {
+                    super::answer_serializers::deserialize_submission_answer(qtype, qid, &qj, params, true)?
+                } else {
+                    let blank_key = format!("question_{qid}_answer_");
+                    let mid = params
+                        .get(&blank_key)
+                        .and_then(|v| match v {
+                            Value::String(s) if !s.trim().is_empty() => Some(Value::String(s.clone())),
+                            Value::Number(n) => Some(Value::String(n.to_string())),
+                            _ => None,
+                        })
+                        .unwrap_or(Value::Null);
+                    Value::Array(
+                        raw_answers
+                            .iter()
+                            .map(|_| serde_json::json!({ "answer_id": "", "match_id": mid }))
+                            .collect(),
+                    )
+                }
+            }
+            "fill_in_multiple_blanks_question" | "multiple_dropdowns_question" => {
+                if raw_answers.iter().any(|a| nested_sym_ok(a, "blank_id")) {
+                    super::answer_serializers::deserialize_submission_answer(qtype, qid, &qj, params, true)?
+                } else if raw_answers.is_empty() {
+                    Value::Object(Map::new())
+                } else {
+                    let bkey = format!("question_{qid}_{}", super::answer_serializers::variable_id(""));
+                    let val = params
+                        .get(&bkey)
+                        .and_then(|v| match v {
+                            Value::String(s) if !s.trim().is_empty() => Some(Value::String(s.clone())),
+                            Value::Number(n) => Some(Value::String(n.to_string())),
+                            _ => None,
+                        })
+                        .unwrap_or(Value::Null);
+                    let mut m = Map::new();
+                    m.insert(String::new(), val);
+                    Value::Object(m)
+                }
+            }
+            _ => Value::Null,
         };
         answers.push(serde_json::json!({
             "quiz_question_id": qid.to_string(),
@@ -755,6 +814,7 @@ fn graded_leading(mode: Completion) -> &'static [&'static str] {
         Completion::Web => &["quiz_id", "id", "submission_data", "manually_scored", "score"],
         Completion::Api => &["quiz_id", "id", "manually_scored", "score", "submission_data"],
         Completion::Outstanding => &["quiz_id", "manually_scored", "score", "submission_data"],
+        Completion::OutstandingCompleted => &["quiz_id", "submission_data", "manually_scored", "score"],
     }
 }
 

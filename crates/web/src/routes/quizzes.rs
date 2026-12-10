@@ -284,6 +284,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/question_banks/{id}", ported(get(question_banks_api::show)))
         .route("/api/v1/question_banks/{id}/questions", ported(get(question_banks_api::questions)))
         .route(
+            "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}",
+            ported(get(super::chrome::action_not_found_route)),
+        )
+        .route(
             "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}/formatted_answer",
             ported(get(submissions_api::submission_questions_formatted_answer)),
         )
@@ -522,6 +526,14 @@ pub fn routes() -> Router<AppState> {
                     .delete(question_banks::account_bank_delete)
                     .post(question_banks::account_bank_post_item),
             ),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/edit",
+            ported(get(not_found::question_banks_action_not_found)),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/edit",
+            ported(get(not_found::question_banks_action_not_found)),
         )
         .route(
             "/courses/{course_id}/question_banks/{question_bank_id}/questions",

@@ -419,22 +419,8 @@ pub async fn submissions_complete(
 ) -> Response {
     let lang = accept_language(&req);
     let remote_ip = crate::remote_ip::remote_ip(req.headers(), crate::remote_ip::peer(&req));
-    let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024).await else {
-        return api::serve_json(app, Request::from_parts(parts, axum::body::Body::empty()), |_| async {
-            Err(Fallback("quiz complete body too large"))
-        })
-        .await;
-    };
-    let ct = parts
-        .headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let raw = super::web_mutations::parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
-    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     api::serve_json(app, req, move |call| {
-        submissions_complete_action(call, course_id, quiz_id, submission_id, lang, raw, remote_ip)
+        submissions_complete_action(call, course_id, quiz_id, submission_id, lang, remote_ip)
     })
     .await
 }
@@ -763,12 +749,54 @@ async fn submissions_index_action(
         return Ok(unauthorized(&call));
     };
 
-    // If any submission needs auto-grading (overdue untaken), let Rails grade it via OutstandingQuizSubmissionManager
-    if subs
-        .iter()
-        .any(|s| s.is_untaken() && s.end_at.is_some_and(|e| e < now))
-    {
-        return Err(Fallback("quiz_submissions index overdue needs_grading"));
+    // `OutstandingQuizSubmissionManager.new(@quiz).delay_if_production.grade_by_ids(ids)`:
+    // grades inline outside production, then renders the unreloaded `subs`.
+    let mut uniq_ids: Vec<i64> = Vec::with_capacity(subs.len());
+    for s in &subs {
+        if !uniq_ids.contains(&s.id) {
+            uniq_ids.push(s.id);
+        }
+    }
+    let mut graded_any = false;
+    if !uniq_ids.is_empty() {
+        let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
+            && feature_enabled(
+                &call,
+                ContextRef::Account(course.root_account_id),
+                "timer_without_autosubmission",
+            )
+            .await?;
+        let mut pending = Vec::new();
+        for qs in qdb::quiz_submissions_by_ids(pool, quiz.id, &uniq_ids).await? {
+            let needs = super::common::submission_needs_grading_full(
+                pool,
+                course.id,
+                &quiz,
+                &qs,
+                now,
+                timer_autosubmit_disabled,
+                false,
+                false,
+            )
+            .await?;
+            if needs {
+                pending.push(qs);
+            }
+        }
+        if !pending.is_empty() {
+            // Pre-check render fallbacks before writing so `render_quiz_submissions_payload` can't fail after a write.
+            let includes = ruby_array(&call.params, "include").unwrap_or_default();
+            if includes.iter().any(|i| i == "submission") && quiz.assignment_id.is_none() {
+                return Err(Fallback("quiz_submissions include submission without assignment"));
+            }
+            if includes.iter().any(|i| i == "user") && subs.iter().any(|s| s.user_id.is_none()) {
+                return Err(Fallback("quiz_submissions include user nil user_id"));
+            }
+            graded_any = true;
+            for qs in pending {
+                super::submit::grade_outstanding(&call.ctx, &course, &quiz, qs, now).await?;
+            }
+        }
     }
 
     let body = render_quiz_submissions_payload(
@@ -781,7 +809,8 @@ async fn submissions_index_action(
         &cp,
         &rights,
     )
-    .await?;
+    .await
+    .map_err(|e| if graded_any { Fallback::after_write(e) } else { e })?;
     let mut res = call.json(body);
     if let Some(link) = link_opt {
         res = api::with_link(res, &link);
@@ -1003,7 +1032,6 @@ async fn submissions_complete_action(
     raw_quiz_id: String,
     raw_sub_id: String,
     lang: Option<String>,
-    raw: Option<Map<String, Value>>,
     remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
@@ -1074,8 +1102,7 @@ async fn submissions_complete_action(
         }
     }
     // `participant.ip_address = request.remote_ip`
-    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+    if super::common::ip_denied(quiz.ip_filter.as_deref(), remote_ip)? {
         return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
     // Validate ownership token
@@ -1105,9 +1132,7 @@ async fn submissions_complete_action(
     }
 
     // `@service.complete` -> `QuizSubmission#complete!(params)`
-    let Some(mut params) = raw else {
-        return Err(Fallback("quiz_submissions complete nested params"));
-    };
+    let mut params = call.params.tree_json();
     for (k, v) in [
         ("controller", "quizzes/quiz_submissions_api".to_string()),
         ("action", "complete".to_string()),
@@ -1207,7 +1232,10 @@ async fn extensions_create_action(
     let mut parsed_exts: Vec<(i64, &indexmap::IndexMap<String, Param>)> = Vec::new();
     for item in ext_list {
         let Param::Hash(obj) = item else {
-            return Err(Fallback("quiz_extensions item not hash"));
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".to_string(),
+            ));
         };
         let Some(uid) = obj
             .get("user_id")
@@ -1475,9 +1503,7 @@ async fn submission_questions_index_action(
         return Ok(unauthorized(&call));
     }
 
-    if quiz.shuffle_answers && !rights.manage {
-        return Err(Fallback("quiz_submission_questions shuffle_answers"));
-    }
+    let shuffle = quiz.shuffle_answers && !rights.manage;
 
     let parsed_qdata = decode_yaml_json(qs.quiz_data.as_deref())?;
     let qdata_arr = parsed_qdata
@@ -1510,7 +1536,14 @@ async fn submission_questions_index_action(
         let mut base_json = serialize_question_json(q, qd, true, false, None)?;
         rewrite_question_html(&call, &mut base_json, course.id, &format!("quiz_submission_{}", qs.id)).await?;
         if inc_qq {
-            qq_out.push(base_json.clone());
+            let mut qq_item = base_json.clone();
+            if shuffle {
+                super::common::shuffle_question_answers(&mut qq_item);
+            }
+            qq_out.push(qq_item);
+        }
+        if shuffle {
+            super::common::shuffle_question_answers(&mut base_json);
         }
         let mut obj = match base_json {
             Value::Object(m) => m,
@@ -1836,8 +1869,7 @@ async fn flag_action(
         }
     }
     // `participant.ip_address = request.remote_ip`
-    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+    if super::common::ip_denied(quiz.ip_filter.as_deref(), remote_ip)? {
         return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
     let provided_tok = call.params.get("validation_token");
@@ -1858,21 +1890,26 @@ async fn flag_action(
         ));
     }
 
-    // Merge `question_{id}_marked` into submission_data YAML and persist
-    let mut sub_map = match decode_yaml_json(qs.submission_data.as_deref())? {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
-    };
-    sub_map.insert(format!("question_{}_marked", question.id), Value::Bool(flagged));
-    sub_map.insert("attempt".into(), Value::Number(req_att.into()));
-    sub_map.insert(
-        "validation_token".into(),
-        Value::String(provided_tok.unwrap_or("").to_string()),
-    );
-    sub_map.insert("cnt".into(), Value::Number(2.into()));
+    // `flag_current_question`: `question_record = {}.with_indifferent_access`,
+    // `snapshot: false` -> `cnt: 1` (so `(1 + 1) % 5 = 2`, no snapshot).
+    let mut incoming_entries = vec![
+        (yaml::Value::Str(format!("question_{}_marked", question.id)), yaml::Value::Bool(flagged)),
+        (yaml::Value::Str("validation_token".into()), yaml::Value::Str(provided_tok.unwrap_or("").to_string())),
+        (yaml::Value::Str("cnt".into()), yaml::Value::Int(1)),
+    ];
+    let incoming_yaml = yaml::Value::HashWithIndifferentAccess(std::mem::take(&mut incoming_entries));
+    let (new_yaml, snap_yaml, sub_map) = backup_submission_data_yaml(
+        qs.submission_data.as_deref(),
+        incoming_yaml,
+        qs.attempt.unwrap_or(req_att),
+    )?;
 
     // the question as rendered, before the write: a rewrite can fall back
-    let parsed_qdata = decode_yaml_json(qs.quiz_data.as_deref())?;
+    let quiz_data_yaml = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(s) => crate::api::raised::yaml(s)?,
+        None => yaml::Value::Array(Vec::new()),
+    };
+    let parsed_qdata = Some(super::common::yaml_to_json(&quiz_data_yaml));
     let qd = parsed_qdata
         .as_ref()
         .and_then(Value::as_array)
@@ -1883,6 +1920,7 @@ async fn flag_action(
 
     let mut base_json = serialize_question_json(&question, qd, true, false, None)?;
     rewrite_question_html(&call, &mut base_json, course.id, &format!("quiz_submission_{}", qs.id)).await?;
+    let event = super::submit::question_answered_event(&quiz_data_yaml, &sub_map)?;
     let mut obj = match base_json {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -1896,8 +1934,14 @@ async fn flag_action(
     obj.insert("flagged".into(), Value::Bool(flagged));
     obj.insert("answer".into(), ans);
 
-    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
+    if let Some(snap) = snap_yaml {
+        let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, qs.attempt.unwrap_or(req_att), &snap, now).await;
+    }
+    let encoded_yaml = yaml::encode(&new_yaml);
     qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
+    if let Some(answers) = event {
+        super::submit::insert_answered_event(pool, &qs, qs.attempt.unwrap_or(req_att), answers, now).await?;
+    }
 
     Ok(call.json(json!({ "quiz_submission_questions": [Value::Object(obj)] })))
 }
@@ -2029,8 +2073,7 @@ async fn submissions_create_action(
         }
     }
     // `participant.ip_address = request.remote_ip`
-    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+    if super::common::ip_denied(quiz.ip_filter.as_deref(), remote_ip)? {
         return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
 
@@ -2268,8 +2311,7 @@ async fn submission_questions_answer_action(
         }
     }
     // `participant.ip_address = request.remote_ip`
-    let ip = remote_ip.ok_or(Fallback("quiz ip_filter without a peer address"));
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) && super::common::ip_denied(quiz.ip_filter.as_deref(), Some(ip?))? {
+    if super::common::ip_denied(quiz.ip_filter.as_deref(), remote_ip)? {
         return Ok(reject_json(&call, StatusCode::FORBIDDEN, "IP address denied"));
     }
     let provided_tok = call.params.get("validation_token");
@@ -2362,20 +2404,28 @@ async fn submission_questions_answer_action(
         }
     }
 
-    let mut sub_map = match decode_yaml_json(qs.submission_data.as_deref())? {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
-    };
-    for (k, v) in &record {
-        sub_map.insert(k.clone(), v.clone());
-    }
-    sub_map.insert("attempt".into(), Value::Number(req_att.into()));
-    sub_map.insert(
-        "validation_token".into(),
-        Value::String(provided_tok.unwrap_or("").to_string()),
-    );
-    sub_map.insert("cnt".into(), Value::Number(1.into()));
+    // `QuizSubmissionService#update_question`: `question_record` is a plain Ruby Hash
+    // with string keys, merged with `{ validation_token:, cnt: 5 }` (Symbol keys).
+    let mut incoming_entries: Vec<(yaml::Value, yaml::Value)> = record
+        .into_iter()
+        .map(|(k, v)| (yaml::Value::Str(k), json_to_yaml(&v)))
+        .collect();
+    incoming_entries.push((
+        yaml::Value::Symbol("validation_token".into()),
+        yaml::Value::Str(provided_tok.unwrap_or("").to_string()),
+    ));
+    incoming_entries.push((yaml::Value::Symbol("cnt".into()), yaml::Value::Int(5)));
+    let incoming_yaml = yaml::Value::Hash(incoming_entries);
+    let (new_yaml, snap_yaml, sub_map) = backup_submission_data_yaml(
+        qs.submission_data.as_deref(),
+        incoming_yaml,
+        qs.attempt.unwrap_or(req_att),
+    )?;
 
+    let quiz_data_yaml = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(s) => crate::api::raised::yaml(s)?,
+        None => yaml::Value::Array(Vec::new()),
+    };
     // the answer as rendered, before any write: a rewrite can fall back
     let mut qsq_out = Vec::with_capacity(quiz_questions.len());
     for q in &quiz_questions {
@@ -2398,14 +2448,161 @@ async fn submission_questions_answer_action(
         obj.insert("answer".into(), ans);
         qsq_out.push(Value::Object(obj));
     }
+    let event = super::submit::question_answered_event(&quiz_data_yaml, &sub_map)?;
 
-    let snap_yaml = yaml::encode(&json_to_yaml(&Value::Object(record)));
-    let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, req_att, &snap_yaml, now).await;
+    if let Some(snap) = snap_yaml {
+        let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, qs.attempt.unwrap_or(req_att), &snap, now).await;
+    }
 
-    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
+    let encoded_yaml = yaml::encode(&new_yaml);
     qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
+    if let Some(answers) = event {
+        super::submit::insert_answered_event(pool, &qs, qs.attempt.unwrap_or(req_att), answers, now).await?;
+    }
 
     Ok(call.json(json!({ "quiz_submission_questions": qsq_out })))
+}
+
+/// Exact port of `Quizzes::QuizSubmission#backup_submission_data(params)` preserving
+/// Ruby `Hash` (with Symbol keys `:validation_token`, `:cnt`, `:attempt`) vs
+/// `ActiveSupport::HashWithIndifferentAccess` (all String keys) and snapshot timing.
+fn backup_submission_data_yaml(
+    existing_raw: Option<&str>,
+    incoming: yaml::Value,
+    attempt: i32,
+) -> Result<(yaml::Value, Option<String>, Map<String, Value>), Fallback> {
+    use yaml::Value as Y;
+    let existing = match existing_raw.filter(|s| !s.trim().is_empty()) {
+        Some(s) => crate::api::raised::yaml(s)?,
+        None => Y::Hash(Vec::new()),
+    };
+
+    let same_attempt = match &existing {
+        Y::Hash(entries) => entries.iter().any(|(k, v)| {
+            matches!(k, Y::Symbol(s) if s == "attempt") && matches!(v, Y::Int(n) if *n == i64::from(attempt))
+        }),
+        Y::HashWithIndifferentAccess(entries) => entries.iter().any(|(k, v)| {
+            matches!(k, Y::Str(s) | Y::Symbol(s) if s == "attempt") && matches!(v, Y::Int(n) if *n == i64::from(attempt))
+        }),
+        _ => false,
+    };
+
+    fn key_eq(a: &Y, b: &Y, indifferent: bool) -> bool {
+        if indifferent {
+            match (a, b) {
+                (Y::Str(x) | Y::Symbol(x), Y::Str(y) | Y::Symbol(y)) => x == y,
+                _ => a == b,
+            }
+        } else {
+            a == b
+        }
+    }
+
+    fn set_entry(entries: &mut Vec<(Y, Y)>, key: Y, val: Y, indifferent: bool) {
+        let key = if indifferent {
+            match key {
+                Y::Symbol(s) => Y::Str(s),
+                other => other,
+            }
+        } else {
+            key
+        };
+        if let Some((_, existing_v)) = entries.iter_mut().find(|(k, _)| key_eq(k, &key, indifferent)) {
+            *existing_v = val;
+        } else {
+            entries.push((key, val));
+        }
+    }
+
+    fn get_sym<'a>(entries: &'a [(Y, Y)], name: &str, indifferent: bool) -> Option<&'a Y> {
+        entries.iter().find_map(|(k, v)| {
+            let matched = if indifferent {
+                matches!(k, Y::Str(s) | Y::Symbol(s) if s == name)
+            } else {
+                matches!(k, Y::Symbol(s) if s == name)
+            };
+            matched.then_some(v)
+        })
+    }
+
+    fn deep_merge_yaml(dst: &mut Vec<(Y, Y)>, src: Vec<(Y, Y)>, indifferent: bool) {
+        for (k, v) in src {
+            let norm_k = if indifferent {
+                match k {
+                    Y::Symbol(s) => Y::Str(s),
+                    other => other,
+                }
+            } else {
+                k
+            };
+            if let Some((_, existing_v)) = dst.iter_mut().find(|(dk, _)| key_eq(dk, &norm_k, indifferent)) {
+                match (existing_v, v) {
+                    (Y::Hash(de), Y::Hash(se) | Y::HashWithIndifferentAccess(se)) => {
+                        deep_merge_yaml(de, se, false);
+                    }
+                    (Y::HashWithIndifferentAccess(de), Y::Hash(se) | Y::HashWithIndifferentAccess(se)) => {
+                        deep_merge_yaml(de, se, true);
+                    }
+                    (slot, val) => *slot = val,
+                }
+            } else {
+                dst.push((norm_k, v));
+            }
+        }
+    }
+
+    let snap_before_mutation = if same_attempt { Some(incoming.clone()) } else { None };
+    let (mut entries, indifferent) = if same_attempt {
+        let src_entries = match incoming {
+            Y::Hash(e) | Y::HashWithIndifferentAccess(e) => e,
+            _ => Vec::new(),
+        };
+        match existing {
+            Y::Hash(mut de) => {
+                deep_merge_yaml(&mut de, src_entries, false);
+                (de, false)
+            }
+            Y::HashWithIndifferentAccess(mut de) => {
+                deep_merge_yaml(&mut de, src_entries, true);
+                (de, true)
+            }
+            _ => (src_entries, false),
+        }
+    } else {
+        match incoming {
+            Y::Hash(e) => (e, false),
+            Y::HashWithIndifferentAccess(e) => (e, true),
+            _ => (Vec::new(), false),
+        }
+    };
+
+    // `new_params[:attempt] = attempt`
+    set_entry(&mut entries, Y::Symbol("attempt".into()), Y::Int(i64::from(attempt)), indifferent);
+    // `new_params[:cnt] ||= 0; new_params[:cnt] = (new_params[:cnt].to_i + 1) % 5`
+    let prev_cnt = match get_sym(&entries, "cnt", indifferent) {
+        Some(Y::Int(n)) => *n,
+        Some(Y::Str(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    let next_cnt = (prev_cnt + 1) % 5;
+    set_entry(&mut entries, Y::Symbol("cnt".into()), Y::Int(next_cnt), indifferent);
+
+    let new_yaml = if indifferent {
+        Y::HashWithIndifferentAccess(entries)
+    } else {
+        Y::Hash(entries)
+    };
+    let snap_yaml = if next_cnt == 1 {
+        let snap_val = snap_before_mutation.as_ref().unwrap_or(&new_yaml);
+        Some(yaml::encode(snap_val))
+    } else {
+        None
+    };
+    let sub_map = match super::common::yaml_to_json(&new_yaml) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    Ok((new_yaml, snap_yaml, sub_map))
 }
 
 // ============================================================================
@@ -2418,59 +2615,91 @@ pub async fn web_submission_show(
     Path((course_id, quiz_id, submission_id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
-    let lang = accept_language(&req);
-    api::serve(app, req, move |call| {
-        web_submission_show_action(call, course_id, quiz_id, submission_id, lang)
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| {
+        web_submission_show_action(req, headers, course_id, quiz_id, submission_id)
     })
     .await
 }
 
 async fn web_submission_show_action(
-    call: Call,
+    req: crate::page::Req,
+    headers: axum::http::HeaderMap,
     raw_course_id: String,
     raw_quiz_id: String,
     raw_sub_id: String,
-    lang: Option<String>,
-) -> Outcome {
-    if call.ctx.login.is_none() {
+) -> Result<Response, Fallback> {
+    use super::not_found::{Before, course_not_found, find_active_course, quiz_not_found, quiz_unauthorized_on};
+    crate::api::format::segment(&raw_course_id)?;
+    crate::api::format::segment(&raw_quiz_id)?;
+    crate::api::format::segment(&raw_sub_id)?;
+    if req.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    if let Some(resp) = require_user(&call)? {
-        return Ok(resp);
-    }
-    english(&call, lang.as_deref()).await?;
-    let course = match find_course(&call, &raw_course_id).await? {
-        Ok(c) => c,
-        Err(_) => return Err(Fallback("web quiz_submissions#show HTML not found")),
+    let Some(course_id) = find_active_course(&req, &raw_course_id, "").await? else {
+        return Box::pin(course_not_found(&req, &headers, Before::NoTab)).await;
     };
-    english_context(&call, &course).await?;
-    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
-        return Err(Fallback("web quiz_submissions#show HTML not found"));
+    let shell = crate::page::Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(quiz_id) = crate::api::find::find_id(&raw_quiz_id)? else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
     };
-    let pool = call.ctx.app.db.default_pool();
-    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
-        return Err(Fallback("web quiz_submissions#show HTML not found"));
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
     };
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let Some(qs) = resolve_quiz_submission(pool, Some(quiz.id), &raw_sub_id, me, false).await?
+    let me = shell.user.id;
+    let Some(qs) = resolve_quiz_submission(pool, Some(quiz.id), &raw_sub_id, Some(me), false).await?
     else {
-        return Err(Fallback("web quiz_submissions#show HTML not found"));
+        return Box::pin(quiz_not_found(&req, &shell, course_id, &headers, Before::NoTab)).await;
     };
-    let now = call.ctx.clock.now_naive();
-    let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
-    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, now).await?;
+    let ctx = crate::page::CourseShell::load(
+        &req,
+        &shell,
+        course_id,
+        &[
+            "read",
+            "read_as_admin",
+            "manage",
+            "manage_course_content_edit",
+            "manage_assignments_add",
+            "manage_assignments_edit",
+            "manage_assignments_delete",
+            "manage_grades",
+            "view_all_grades",
+            "participate_as_student",
+        ],
+    )
+    .await?;
+    let course_env = canvas_db::page_env_store::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let course = canvas_db::serializer_rows::courses(pool, &[course_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback::NOT_FOUND)?;
+    let cp = super::show_page::course_perms_from_shell(
+        pool,
+        &ctx,
+        course_id,
+        course_env.is_public.unwrap_or(false),
+        me,
+    )
+    .await?;
+    let now = req.ctx.clock.now_naive();
+    let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), true, has_gp, now).await?;
     let can_read = quiz_submission_grants_right(
-        pool, &course, &quiz, &qs, &rights, &cp, me, now, false, "read",
+        pool, &course, &quiz, &qs, &rights, &cp, Some(me), now, false, "read",
     )
     .await?;
     if !can_read {
-        return Err(Fallback("web quiz_submissions#show HTML unauthorized"));
+        let public = course_env.is_public.unwrap_or(false).then(|| course_env.name.unwrap_or_default());
+        return quiz_unauthorized_on(&req, &shell, ctx, &headers, public, Map::new(), None).await;
     }
     let mut url = format!(
         "{}/courses/{}/quizzes/{}/history",
-        call.origin, course.id, quiz.id
+        shell.base_url, course.id, quiz.id
     );
     if let Some(uid) = qs.user_id {
         url.push_str(&format!("?user_id={uid}"));

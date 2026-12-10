@@ -699,7 +699,7 @@ pub(super) async fn quizzes_show_inner(
     if preview && !rights.preview {
         return Err(Fallback("quizzes#show preview param without preview rights"));
     }
-    let submission = if preview {
+    let mut submission = if preview {
         let key = &req.ctx.app.cookie_key;
         let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(key, &headers, req.ctx.clock.now().timestamp());
         let Some(code) = super::common::temporary_user_code(&sess) else {
@@ -713,11 +713,26 @@ pub(super) async fn quizzes_show_inner(
         return Err(Fallback("quizzes#show preview without a completed preview submission"));
     }
     if let Some(ref sub) = submission {
-        if submission_needs_grading(sub, &quiz, now, timer_autosubmit_disabled, false) {
-            return Err(Fallback("quizzes#show submission needs grading"));
-        }
         if sub.is_preview() {
             return Err(Fallback("quizzes#show preview submission"));
+        }
+        if super::common::submission_needs_grading_full(
+            pool,
+            course_id,
+            &quiz,
+            sub,
+            now,
+            timer_autosubmit_disabled,
+            false,
+            false,
+        )
+        .await?
+        {
+            let qsid = sub.id;
+            let to_grade = submission.take().unwrap();
+            // write-safety: grades; Rails' rerun finds it graded
+            super::submit::grade_outstanding(&req.ctx, &course_row, &quiz, to_grade, now).await?;
+            submission = qdb::find_quiz_submission(pool, Some(quiz.id), qsid, false).await?;
         }
     }
 
@@ -1259,6 +1274,9 @@ pub(super) async fn quizzes_show_inner(
                 None
             };
             let results_html = super::history_page::render_quiz_submission_results_html(
+                &ureq,
+                Some(me),
+                cp.course_is_public,
                 &shell.base_url,
                 course_id,
                 &quiz,
@@ -1277,7 +1295,8 @@ pub(super) async fn quizzes_show_inner(
                 false,
                 now,
                 preview_points,
-            )?;
+            )
+            .await?;
             if sub_is_posted || sub.was_preview.unwrap_or(false) {
                 if mode == ShowMode::Show {
                     env.insert("IS_SURVEY".into(), json!(quiz.is_survey()));

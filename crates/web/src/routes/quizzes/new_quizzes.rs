@@ -162,7 +162,14 @@ async fn launch_page(
         None => Default::default(),
     };
     let Some(asg) = aid.and_then(|aid| meta.get(&aid)) else {
-        return Err(Fallback("new_quizzes#launch assignment not found"));
+        return Box::pin(super::not_found::quiz_not_found(
+            &req,
+            &shell,
+            cid,
+            &headers,
+            super::not_found::Before::NoTab,
+        ))
+        .await;
     };
     if !asg.quiz_lti {
         return crate::routes::discussions::pages::render_course_unauthorized(

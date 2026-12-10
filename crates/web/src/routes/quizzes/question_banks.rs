@@ -1207,18 +1207,6 @@ fn render_find_outcome_dialog(out: &mut String, origin: &str, prefix: &str) {
     );
 }
 
-fn qb_text_needs_rewrite(s: Option<&str>) -> bool {
-    let Some(t) = s else {
-        return false;
-    };
-    t.contains("/files/")
-        || t.contains("$CANVAS_")
-        || t.contains("equation_image")
-        || t.contains("<iframe")
-        || t.contains("<script")
-        || t.contains("math_equation_latex")
-}
-
 async fn bank_show_html_inner(
     req: Req,
     headers: axum::http::HeaderMap,
@@ -1475,21 +1463,28 @@ async fn bank_show_html_inner(
     };
     let page_aqs: Vec<&AssessmentQuestionRow> = all_aqs.iter().take(50).collect();
 
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
+    let is_public = match kind {
+        BankCtxKind::Course => canvas_db::page_env_store::course_env(pool, ctx_id)
+            .await?
+            .and_then(|e| e.is_public)
+            .unwrap_or(false),
+        _ => false,
+    };
+    let ctx_type = match kind {
+        BankCtxKind::Course => "Course",
+        BankCtxKind::Account => "Account",
+        BankCtxKind::User => "User",
+    };
     let mut decoded_aqs: Vec<(&AssessmentQuestionRow, Value)> = Vec::with_capacity(page_aqs.len());
     for aq in page_aqs {
-        let qd = decode_yaml_json(aq.question_data.as_deref())?.unwrap_or_else(|| json!({}));
-        if qb_text_needs_rewrite(qd.get("question_text").and_then(Value::as_str)) {
-            return Err(Fallback("question_banks#show question_text user_content"));
-        }
-        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
-            for a in arr {
-                if qb_text_needs_rewrite(a.get("html").and_then(Value::as_str))
-                    || qb_text_needs_rewrite(a.get("comments_html").and_then(Value::as_str))
-                {
-                    return Err(Fallback("question_banks#show answer user_content"));
-                }
-            }
-        }
+        let mut qd = decode_yaml_json(aq.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        let loc = format!("assessment_question_{}", aq.id);
+        super::edit_page::rewrite_question_display_html(&ureq, ctx_type, ctx_id, Some(me), is_public, &loc, &mut qd).await?;
         decoded_aqs.push((aq, qd));
     }
 

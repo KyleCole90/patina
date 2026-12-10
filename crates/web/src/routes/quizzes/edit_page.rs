@@ -79,16 +79,75 @@ pub async fn quizzes_edit(
     page::serve(app, req, move |req| quizzes_edit_inner(req, headers, course, id)).await
 }
 
-fn text_needs_user_content_rewrite(s: Option<&str>) -> bool {
-    let Some(t) = s else {
-        return false;
+/// Rewrites a decoded question's display HTML fields the way `_display_question`
+/// and `_display_answer` run `user_content(...)` / `Sanitize.clean`, saving the
+/// raw `question_text` and `text_after_answers` under `__raw_*` for `<textarea>`s.
+pub(super) async fn rewrite_question_display_html(
+    ureq: &crate::user_content::Req<'_>,
+    ctx_type: &'static str,
+    ctx_id: i64,
+    viewer: Option<i64>,
+    is_public: bool,
+    location: &str,
+    qd: &mut Value,
+) -> Result<(), Fallback> {
+    let uc = crate::user_content::Content {
+        ctx_type,
+        ctx_id,
+        media_ctx: None,
+        location: Some(location),
+        viewer,
+        is_public,
     };
-    t.contains("/files/")
-        || t.contains("$CANVAS_")
-        || t.contains("equation_image")
-        || t.contains("<iframe")
-        || t.contains("<script")
-        || t.contains("math_equation_latex")
+    if let Some(obj) = qd.as_object_mut() {
+        for (key, raw_key) in [
+            ("question_text", "__raw_question_text"),
+            ("text_after_answers", "__raw_text_after_answers"),
+        ] {
+            if let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                obj.insert(raw_key.to_string(), Value::String(raw.clone()));
+                if !raw.is_empty() {
+                    let rewritten = crate::user_content::rewrite_html(ureq, &raw, &uc).await?;
+                    obj.insert(key.to_string(), Value::String(rewritten));
+                }
+            }
+        }
+        for key in [
+            "correct_comments_html",
+            "incorrect_comments_html",
+            "neutral_comments_html",
+        ] {
+            if let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                if !raw.is_empty() {
+                    let clean = crate::user_content::sanitize(&raw)?;
+                    let rewritten = crate::user_content::rewrite_html(ureq, &clean, &uc).await?;
+                    obj.insert(key.to_string(), Value::String(rewritten));
+                }
+            }
+        }
+        if let Some(Value::Array(arr)) = obj.get_mut("answers") {
+            for a in arr.iter_mut() {
+                if let Some(aobj) = a.as_object_mut() {
+                    for key in ["html", "left_html"] {
+                        if let Some(raw) = aobj.get(key).and_then(Value::as_str).map(str::to_string) {
+                            if !raw.is_empty() {
+                                let rewritten = crate::user_content::rewrite_html(ureq, &raw, &uc).await?;
+                                aobj.insert(key.to_string(), Value::String(rewritten));
+                            }
+                        }
+                    }
+                    if let Some(raw) = aobj.get("comments_html").and_then(Value::as_str).map(str::to_string) {
+                        if !raw.is_empty() {
+                            let clean = crate::user_content::sanitize(&raw)?;
+                            let rewritten = crate::user_content::rewrite_html(ureq, &clean, &uc).await?;
+                            aobj.insert("comments_html".to_string(), Value::String(rewritten));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn account_inherited_i64(chain: &[penv::AccountSettingRow], key: &str) -> i64 {
@@ -245,7 +304,7 @@ async fn quizzes_edit_inner(
         Locks { object, content: object && r("content"), points: object && r("points") }
     });
     if locks.content && quiz.description.is_none() {
-        return Err(Fallback("quizzes#edit locked content without description"));
+        return Err(Fallback::nil_method("html_safe"));
     }
     if has_gp {
         return Err(Fallback("quizzes#edit grading periods"));
@@ -254,10 +313,21 @@ async fn quizzes_edit_inner(
     // `current_quiz_question_regrades` feed `ENV.REGRADE_OPTIONS`
     if has_student_submissions && qdb::quiz_has_regrades(pool, quiz.id).await? {
         return Err(Fallback("quizzes#edit has student submissions"));
-}
-    if text_needs_user_content_rewrite(quiz.description.as_deref()) {
-        return Err(Fallback("quizzes#edit description user_content"));
     }
+
+    let ureq = crate::user_content::Req {
+        ctx: &req.ctx,
+        origin: &shell.base_url,
+        no_verifiers: req.params.get("no_verifiers").is_some(),
+    };
+    let rendered_api_desc = super::common::api_description(
+        &ureq,
+        &quiz,
+        course_id,
+        Some(me),
+        cp.course_is_public,
+    )
+    .await?;
 
     let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
     // `@banks_hash = get_banks(@quiz)`
@@ -270,43 +340,17 @@ async fn quizzes_edit_inner(
     // Decode questions and validate they are supported by our direct renderer.
     let mut decoded_questions: Vec<(QuizQuestionRow, Value)> = Vec::with_capacity(questions.len());
     for q in questions {
-        let qd = decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        let mut qd = decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
         let qtype = qd
             .get("question_type")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if qtype == "missing_word_question" && text_needs_user_content_rewrite(qd.get("text_after_answers").and_then(Value::as_str)) {
-            return Err(Fallback("quizzes#edit text_after_answers user_content"));
-        }
         // a calculated question renders its variables and solutions when editing
         if qtype == "calculated_question" && !(teasers && q.quiz_group_id.is_none()) && calculated_holders(Some(&qd)).is_none() {
             return Err(Fallback("quizzes#edit calculated question values"));
         }
-        if text_needs_user_content_rewrite(qd.get("question_text").and_then(Value::as_str))
-            || text_needs_user_content_rewrite(
-                qd.get("correct_comments_html").and_then(Value::as_str),
-            )
-            || text_needs_user_content_rewrite(
-                qd.get("incorrect_comments_html").and_then(Value::as_str),
-            )
-            || text_needs_user_content_rewrite(
-                qd.get("neutral_comments_html").and_then(Value::as_str),
-            )
-        {
-            return Err(Fallback("quizzes#edit question user_content"));
-        }
-        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
-            for a in arr {
-                if text_needs_user_content_rewrite(a.get("html").and_then(Value::as_str))
-                    || text_needs_user_content_rewrite(a.get("left_html").and_then(Value::as_str))
-                    || text_needs_user_content_rewrite(
-                        a.get("comments_html").and_then(Value::as_str),
-                    )
-                {
-                    return Err(Fallback("quizzes#edit answer user_content"));
-                }
-            }
-        }
+        let loc = format!("quiz_question_{}", q.id);
+        rewrite_question_display_html(&ureq, "Course", course_id, Some(me), cp.course_is_public, &loc, &mut qd).await?;
         decoded_questions.push((q, qd));
     }
 
@@ -539,7 +583,7 @@ async fn quizzes_edit_inner(
         .assignment_id
         .is_none_or(|aid| !subs_asg_ids.contains(&aid));
     let now = req.ctx.clock.now_naive();
-    let quiz_json_val = serialize_quiz_json_parts(
+    let mut quiz_json_val = serialize_quiz_json_parts(
         &shell.base_url,
         Some(me),
         now,
@@ -561,6 +605,9 @@ async fn quizzes_edit_inner(
         &QuizJsonOpts::default(),
     )
     .await?;
+    if let Some(rendered) = rendered_api_desc {
+        super::common::set_api_description(&mut quiz_json_val, rendered);
+    }
 
     let mut env = Map::new();
     insert_rce_js_env(
@@ -1084,7 +1131,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
         let sel = if qtype == t { " selected" } else { "" };
         let _ = write!(
             out,
-            "          <option value='{t}'{sel}>{}</option>\n",
+            "          <option value='{t}'{sel} >{}</option>\n",
             render_quiz_type(Some(t))
         );
     }
@@ -1204,7 +1251,8 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     let limit_checked = if aa > 1 { " checked" } else { "" };
     let _ = write!(
         out,
-        "        <div class=\"option-group\">\n\
+        "        <!-- Multiple Attempts -->\n\
+                 <div class=\"option-group\">\n\
                    <label class=\"checkbox\" for=\"multiple_attempts_option\">\n\
                      <input type=\"checkbox\"{multi_checked} name=\"multiple_attempts\" value=\"1\" id=\"multiple_attempts_option\" />\n\
                      Allow Multiple Attempts\n\
@@ -1264,7 +1312,8 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
         .unwrap_or_default();
     let _ = write!(
         out,
-        "        <div class=\"option-group\">\n\
+        "        <!-- Response/CA Visibility -->\n\
+                 <div class=\"option-group\">\n\
                    <label class=\"checkbox\" for=\"never_hide_results\">\n\
                      <input type=\"hidden\" name=\"quiz[hide_results][never]\" value=\"0\"/>\n\
                      <input type=\"checkbox\" name=\"quiz[hide_results][never]\" value=\"1\" id=\"never_hide_results\"{never_checked} />\n\
@@ -1361,7 +1410,8 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     };
     let _ = write!(
         out,
-        "        <div class=\"option-group\">\n\
+        "        <!-- OQAAT -->\n\
+                 <div class=\"option-group\">\n\
                    <label class=\"checkbox\" for=\"quiz_one_question_at_a_time\">\n\
                      <input type=\"hidden\" name=\"quiz[one_question_at_a_time]\" value=\"0\" autocomplete=\"off\" />\n\
                      <input type=\"checkbox\" name=\"quiz[one_question_at_a_time]\" id=\"quiz_one_question_at_a_time\" value=\"1\" class=\"element_toggler\"{oqaat_chk} />\n\
@@ -1386,6 +1436,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     let _ = write!(
         out,
         "        <p class=\"option-caption\"><strong>Quiz Restrictions</strong></p>\n\
+                 <!-- Quiz Restrictions -->\n\
                  <div class=\"option-group\">\n\
                    <label class=\"checkbox\" for=\"enable_quiz_access_code\">\n\
                      <input type=\"checkbox\"{ac_chk} id=\"enable_quiz_access_code\">\n\
@@ -1663,7 +1714,7 @@ pub(super) fn render_question_teaser(out: &mut String, cid: i64, qid: i64, quest
     );
 }
 
-fn question_type_info(qtype: &str) -> (&'static str, &'static str, &'static str) {
+pub(super) fn question_type_info(qtype: &str) -> (&'static str, &'static str, &'static str) {
     // Returns (entry_type, display_answers, answer_type)
     match qtype {
         "multiple_choice_question" | "true_false_question" => ("radio", "multiple", "select_answer"),
@@ -1732,12 +1783,26 @@ pub(super) fn render_display_question(
         ""
     };
 
+    let raw_qtext = question
+        .and_then(|(_, qd)| {
+            qd.get("__raw_question_text")
+                .or_else(|| qd.get("question_text"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let raw_text_after = question
+        .and_then(|(_, qd)| {
+            qd.get("__raw_text_after_answers")
+                .or_else(|| qd.get("text_after_answers"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
     let _ = write!(
         out,
         "<div role=\"region\" aria-label=\"Question\" class=\"quiz_sortable question_holder {group_cls}\" id=\"{holder_id}\" style=\"{holder_style}\" data-group-id=\"{gid_attr}\">\n\
            <div style=\"display: block; height: 1px; overflow: hidden;\">&nbsp;</div>\n\
            <a name=\"question_{anchor_id}\"></a>\n\
-           <div class=\"display_question question {qtype}{unanswered}\" id=\"question_{q_id_str}\">\n"
+           <div class=\"display_question question {qtype}{unanswered} \" id=\"question_{q_id_str}\">\n"
     );
     render_move_handle(out);
     // `unless content_is_locked` / `unless points_are_locked`
@@ -1757,7 +1822,7 @@ pub(super) fn render_display_question(
     };
     let _ = write!(
         out,
-        "    <div class=\"header\">\n\
+        "    <div class=\"header\" >\n\
                <span class=\"name question_name\" role=\"heading\" aria-level=\"2\">{}</span>\n\
                <span class=\"question_points_holder\" style=\"{pts_hide}\">\n\
                  <span class=\"points question_points\">{pts_str}</span> pts\n\
@@ -1784,8 +1849,8 @@ pub(super) fn render_display_question(
                </div>\n\
                <div class=\"answers\">\n",
         html_escape(qname),
-        html_escape(text_after),
-        html_escape(qtext),
+        html_escape(raw_text_after),
+        html_escape(raw_qtext),
         // `hash_get(question, :regrade_option)` (`false` prints as such)
         regrade_opt = question
             .and_then(|(_, qd)| qd.get("regrade_option"))
@@ -1941,12 +2006,12 @@ pub(super) fn render_display_question(
         let hide_box = if txt.is_empty() && html.is_empty() {
             " style='display:none;'"
         } else {
-            ""
+            " "
         };
         let hide_txt = if !html.is_empty() {
             " style='display:none;'"
         } else {
-            ""
+            " "
         };
         let _ = write!(
             out,
@@ -2149,9 +2214,6 @@ pub(super) fn render_display_question_for_bank(
     let qtext = question
         .and_then(|(_, qd)| qd.get("question_text").and_then(Value::as_str))
         .unwrap_or("");
-    let text_after = question
-        .and_then(|(_, qd)| qd.get("text_after_answers").and_then(Value::as_str))
-        .unwrap_or("");
     let pts = question
         .and_then(|(_, qd)| qd.get("points_possible").and_then(Value::as_f64))
         .unwrap_or(0.0);
@@ -2167,17 +2229,31 @@ pub(super) fn render_display_question_for_bank(
         ""
     };
 
+    let raw_qtext = question
+        .and_then(|(_, qd)| {
+            qd.get("__raw_question_text")
+                .or_else(|| qd.get("question_text"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let raw_text_after = question
+        .and_then(|(_, qd)| {
+            qd.get("__raw_text_after_answers")
+                .or_else(|| qd.get("text_after_answers"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
     let _ = write!(
         out,
         "<div role=\"region\" aria-label=\"Question\" class=\"quiz_sortable question_holder \" id=\"{holder_id}\" style=\"{holder_style}\" data-group-id=\"\">\n\
            <div style=\"display: block; height: 1px; overflow: hidden;\">&nbsp;</div>\n\
            <a name=\"question_{anchor_id}\"></a>\n\
-           <div class=\"display_question question {qtype}{unanswered}\" id=\"question_{q_id_str}\">\n"
+           <div class=\"display_question question {qtype}{unanswered} \" id=\"question_{q_id_str}\">\n"
     );
     render_move_handle(out);
     let _ = write!(
         out,
-        "    <div class=\"header\">\n\
+        "    <div class=\"header\" >\n\
                <span class=\"name question_name\" role=\"heading\" aria-level=\"2\">{}</span>\n\
                <span class=\"question_points_holder\" style=\"{pts_hide}\">\n\
                  <span class=\"points question_points\">{pts_str}</span> pts\n\
@@ -2192,7 +2268,7 @@ pub(super) fn render_display_question_for_bank(
                <span class=\"regrade_disabled\">0</span>\n\
                <span class=\"question_type\">{qtype}</span>\n\
                <span class=\"answer_selection_type\"></span>\n\
-               <a href=\"{ctx_prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\">&nbsp;</a>\n\
+               <a href=\"{ctx_prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
                <span class=\"assessment_question_id\">{aq_id}</span>\n\
              </div>\n\
              <div class=\"text\">\n\
@@ -2203,8 +2279,8 @@ pub(super) fn render_display_question_for_bank(
                <div id=\"question_{q_id_str}_question_text\" class=\"question_text user_content\">{qtext}</div>\n\
                <div class=\"answers\">\n",
         html_escape(qname),
-        html_escape(text_after),
-        html_escape(qtext),
+        html_escape(raw_text_after),
+        html_escape(raw_qtext),
     );
     if let Some((qid, qd)) = question {
         out.push_str("        <div class=\"answers_wrapper\">\n");
@@ -2292,49 +2368,49 @@ pub(super) fn render_display_answer(
     // the correct answers (matching answers use `matching_answer_title`)
     let answer_title = if is_matching { String::new() } else { super::history_page::answer_title_attr(text, false, correct, true) };
     let sel_hide = if answer_type == "select_answer" {
-        ""
+        " "
     } else {
         " style='display:none;'"
     };
     let short_hide = if answer_type == "short_answer" {
-        ""
+        " "
     } else {
         " style='display:none;'"
     };
     let match_hide = if answer_type == "matching_answer" {
-        ""
+        " "
     } else {
         " style='display:none;'"
     };
     let exact_hide = if number_type == "exact" {
-        ""
+        " "
     } else {
         " style='display:none;'"
     };
     let prec_hide = if number_type == "precision" {
-        ""
+        " "
     } else {
         " style='display:none;'"
     };
     let range_hide = if number_type == "range" {
-        ""
+        " "
     } else {
         " style='display:none;'"
     };
     let text_hide = if !html.is_empty() {
         " style='display:none;'"
     } else {
-        ""
+        " "
     };
     let left_hide = if !left_html.is_empty() {
         " style='display:none;'"
     } else {
-        ""
+        " "
     };
     let left_html_hide = if left_html.is_empty() {
         " style='display:none;'"
     } else {
-        ""
+        " "
     };
     // `comment_get(answer, :comments)`: the `comments_html` when the key is there
     // (even blank, which Ruby treats as present), else the escaped `comments`
@@ -2347,7 +2423,7 @@ pub(super) fn render_display_answer(
     let comment_txt_hide = if !comments_html.is_empty() {
         " style='display:none;'"
     } else {
-        ""
+        " "
     };
 
     let _ = write!(

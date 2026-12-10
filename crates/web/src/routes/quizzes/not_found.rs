@@ -58,13 +58,10 @@ pub(super) fn uncastable_id(raw: &str) -> bool {
 
 /// `api_find(Course.active, params[:course_id])` for a quiz page: the id of an
 /// active course, `None` when `find` raises (no such row, a deleted course, or an
-/// id with no leading digits). A prefixed id (`sis_course_id:`) still goes to Rails.
-pub(super) async fn find_active_course(req: &Req, raw: &str, label: &'static str) -> Result<Option<i64>, Fallback> {
-    let Some(id) = super::common::parse_id(raw)? else {
-        if uncastable_id(raw) && !raw.contains(':') {
-            return Ok(None);
-        }
-        return Err(Fallback(label));
+/// id with no leading digits).
+pub(super) async fn find_active_course(req: &Req, raw: &str, _label: &'static str) -> Result<Option<i64>, Fallback> {
+    let Some(id) = crate::api::find::course_id_in(&req.ctx, raw).await? else {
+        return Ok(None);
     };
     let pool = req.ctx.app.db.default_pool();
     let course = canvas_db::nav_tabs::course(pool, id).await?;
@@ -148,4 +145,78 @@ pub(super) async fn course_rce_env(req: &Req, shell: &Shell, ctx: &CourseShell) 
     )
     .await?;
     Ok(env)
+}
+
+/// `AbstractController::ActionNotFound` on `QuestionBanksController` (which
+/// overrides `use_new_math_equation_handling? => false`, i.e. `legacy_math: true`).
+pub(super) async fn question_banks_action_not_found(
+    axum::extract::State(app): axum::extract::State<crate::AppState>,
+    req: axum::extract::Request,
+) -> Response {
+    use axum::http::{HeaderValue, StatusCode, header};
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    if xhr || req.headers().contains_key(header::AUTHORIZATION) {
+        return super::super::chrome::action_not_found_route(
+            axum::extract::State(app),
+            req,
+        )
+        .await;
+    }
+    let (mut parts, _) = req.into_parts();
+    let ext = parts
+        .uri
+        .path()
+        .rsplit('/')
+        .next()
+        .and_then(|seg| seg.rsplit_once('.'))
+        .map(|(_, e)| e.to_string());
+    let keep_accept = parts.method == axum::http::Method::GET && ext.as_deref() == Some("json");
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    if !keep_accept {
+        parts
+            .headers
+            .insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+    }
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::empty());
+    page::serve(app, req, move |mut r| async move {
+        r.ctx.localized = true;
+        let mut shell = if r.ctx.login.is_some() {
+            page::Shell::load(&r).await?
+        } else {
+            page::Shell::load_anonymous(&r).await?
+        };
+        shell.fullpath = match shell.fullpath.split_once('?') {
+            Some((_, q)) => format!("/404?{q}"),
+            None => "/404".into(),
+        };
+        let l = shell.locale.as_str();
+        let title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
+        let heading = crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]);
+        let mut p = page::Page {
+            title: Some(title),
+            js_bundles: vec!["not_found_index"],
+            css_bundles: vec!["not_found_index"],
+            content: format!(
+                "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>",
+                crate::page::nav::esc(&heading)
+            ),
+            skip_translation_preload: true,
+            js_env_from_view: false,
+            legacy_math: true,
+            ..Default::default()
+        };
+        p.env.insert(
+            "SENTRY_BOOT_MESSAGE".into(),
+            serde_json::json!("Invalid authenticity token on post"),
+        );
+        let mut res = page::render(&r, &shell, p).await?;
+        *res.status_mut() = StatusCode::NOT_FOUND;
+        Ok(res)
+    })
+    .await
 }
