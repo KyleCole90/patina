@@ -46,7 +46,7 @@ async fn new_page(mut req: Req, code: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let root_id = req.ctx.domain_root_account.id;
     // `infer_signup_info`: an unknown code raises RecordNotFound
-    let course = db::course_for_code(pool, root_id, &code).await?.ok_or(Fallback("self_enrollments#new unknown code"))?;
+    let course = db::course_for_code(pool, root_id, &code).await?.ok_or(Fallback::NOT_FOUND)?;
     let name = course.name.clone().unwrap_or_default();
     if crate::i18n::mt_value(&name).is_none() {
         return Err(Fallback("self_enrollments#new markdown course name"));

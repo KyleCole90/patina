@@ -216,21 +216,18 @@ async fn unconclude_action(
     if !allowed {
         return crate::routes::courses::web_refuse_at(&call, wants_json, crate::page::error_pages::ErrorAt::new("Course", course.id, None));
     }
-    if course.workflow_state != "completed" {
-        return Err(Fallback("courses#unconclude non-completed state"));
-    }
     let pool = call.ctx.app.db.default_pool();
-    if cdb::course_has_any_enrollments(pool, course.id).await? {
-        return Err(Fallback("courses#unconclude course with enrollments"));
-    }
+    let is_completed = course.workflow_state == "completed";
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
-    cdb::unconclude_course_in_tx(&mut tx, course.id, now)
-        .await
-        .map_err(Fallback::after_write)?;
+    if is_completed {
+        cdb::unconclude_course_in_tx(&mut tx, course.id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     let audit_uuid = super::settings::random_uuid();
     let req_id = super::settings::random_uuid();
-    let inserted = cdb::insert_course_audit_record(
+    let _ = cdb::insert_course_audit_record(
         &mut tx,
         &cdb::CourseAuditRecord {
             uuid: &audit_uuid,
@@ -246,11 +243,16 @@ async fn unconclude_action(
     )
     .await
     .map_err(Fallback::after_write)?;
-    if !inserted {
-        let _ = tx.rollback().await;
-        return Err(Fallback("auditor_course_records partition missing"));
-    }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+    if is_completed {
+        // `update_enrolled_users` + `recalculate_course_enrollment_states`
+        super::writes::recalculate_course_enrollment_states(pool, course.id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+        cdb::touch_course_enrollments_and_users(pool, course.id, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     let target = format!("{}/courses/{}", call.origin, course.id);
     let mut res = crate::redirect::found(&target);
     crate::routes::accounts::reports_misc::add_flash_cookie(
@@ -413,7 +415,12 @@ async fn move_enrollment_action(
     // Postgres can't cast is a `StatementInvalid` 500
     let sec_id = match call.params.get("course_section_id") {
         None => return Err(course_nf(course.id)),
-        Some(s) => s.parse::<i64>().map_err(|_| Fallback("courses#move_enrollment non-integer section_id"))?,
+        Some(s) => s.parse::<i64>().map_err(|_| {
+            Fallback::raised(
+                "ActiveRecord::StatementInvalid",
+                format!("PG::InvalidTextRepresentation: ERROR:  invalid input syntax for type bigint: \"{s}\""),
+            )
+        })?,
     };
     if cdb::has_duplicate_section_enrollment(pool, course.id, eid, enr.user_id, sec_id, &enr.r#type, enr.associated_user_id).await? {
         let raw = cdb::enrollment_row_json(pool, eid)

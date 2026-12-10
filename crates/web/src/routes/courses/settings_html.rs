@@ -1718,10 +1718,8 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
         }
         content.push_str("</select>");
     } else {
-        if eff_tz.contains('/') {
-            return Err(Fallback("courses#settings read-only IANA time zone"));
-        }
-        let _ = write!(content, "{}", html_escape(eff_tz));
+        let tz_name = crate::time_parse::account_zone_name(Some(eff_tz)).unwrap_or_else(|| eff_tz.to_string());
+        let _ = write!(content, "{}", html_escape(&tz_name));
     }
     content.push_str("</div>\n      </div>\n");
     // SIS ID
@@ -2204,21 +2202,31 @@ async fn course_settings_page(req: Req, raw_id: String, headers: axum::http::Hea
     );
 
     // More options
-    if sdb::root_self_registration(pool, course.root_account_id).await? {
-        return Err(Fallback("courses#settings root self registration"));
-    }
+    let root_self_reg = sdb::root_self_registration(pool, course.root_account_id).await?;
     // `enroll_url(@context.self_enrollment_code || '{{ self_enrollment_code }}')`
     let self_enrolling = course.self_enrollment.unwrap_or(false);
-    let enroll_code = match course.self_enrollment_code.as_deref() {
-        Some(code) if code.bytes().all(|b| b.is_ascii_alphanumeric()) => code.to_string(),
-        Some(_) => return Err(Fallback("courses#settings self_enrollment_code")),
-        None => "%7B%7B%20self_enrollment_code%20%7D%7D".to_string(),
-    };
+    let raw_code = course.self_enrollment_code.as_deref().unwrap_or("{{ self_enrollment_code }}");
+    let mut enroll_code = String::with_capacity(raw_code.len());
+    for b in raw_code.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            enroll_code.push(b as char);
+        } else {
+            let _ = write!(enroll_code, "%{b:02X}");
+        }
+    }
     let message_style = if self_enrolling && self_enrollment_allowed && !is_master_course { "" } else { "display: none;" };
-    let _ = write!(
-        content,
-        "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"{message_style}\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/{enroll_code}</b>\n</span>\n"
-    );
+    if root_self_reg {
+        let esc_code = html_escape(raw_code);
+        let _ = write!(
+            content,
+            "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"{message_style}\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/{enroll_code}</b>. Alternatively, they can sign up at <b>{base_url}/register</b> and\nuse the following join code: <b>{esc_code}</b>\n</span>\n"
+        );
+    } else {
+        let _ = write!(
+            content,
+            "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"{message_style}\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/{enroll_code}</b>\n</span>\n"
+        );
+    }
     if !elementary_homeroom {
         content.push_str("          <div class=\"course_form_more_options\" style=\"padding-left: 20px;\">\n");
         if self_enrollment_allowed {

@@ -69,10 +69,6 @@ async fn api_show_action(
     let pool = call.ctx.app.db.default_pool();
     let params = &call.params;
 
-    if params.has("teacher_limit") {
-        return Err(Fallback("course show teacher_limit"));
-    }
-
     let mut includes = ruby_array(params, "include").unwrap_or_default();
     let include_all = includes.iter().any(|i| i == "all_courses");
     let include_observed = includes.iter().any(|i| i == "observed_users");
@@ -280,9 +276,10 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
 
     // Check unported params / includes up front
-    if params.has("teacher_limit") {
-        return Err(Fallback("courses_for_user teacher_limit"));
-    }
+    let teacher_limit = params
+        .get("teacher_limit")
+        .filter(|s| !s.is_empty())
+        .map(api::paginate::ruby_to_i);
     let mut includes = ruby_array(params, "include").unwrap_or_default();
     includes.retain(|i| i != "permissions");
     let include_observed = includes.iter().any(|i| i == "observed_users");
@@ -667,6 +664,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                         enrollments: Some(&eids),
                         prefer_friendly_name: true,
                     })?;
+                    let obj = apply_teacher_limit(obj, teacher_limit);
                     let Some(prog) = progress.get(cid) else { return Ok(Value::Object(obj)) };
                     // `hash["course_progress"]` lands just before `apply_assignment_group_weights`
                     let mut out = serde_json::Map::new();
@@ -686,6 +684,26 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         .await??;
 
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+fn apply_teacher_limit(
+    obj: serde_json::Map<String, Value>,
+    limit: Option<i64>,
+) -> serde_json::Map<String, Value> {
+    let Some(threshold) = limit else { return obj };
+    let count = match obj.get("teachers") {
+        Some(Value::Array(arr)) if !arr.is_empty() && (arr.len() as i64) > threshold => arr.len(),
+        _ => return obj,
+    };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "teachers" {
+            out.insert("teacher_count".into(), json!(count));
+        } else {
+            out.insert(k, v);
+        }
+    }
+    out
 }
 
 fn is_admin_or_sv(kind: &str) -> bool {

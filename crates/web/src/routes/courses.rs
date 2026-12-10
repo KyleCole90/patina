@@ -23,8 +23,10 @@ mod w16_b2;
 mod w16_b2_more;
 pub(crate) use w16_b2::offline_web_export_enabled;
 mod fuc_tail;
+mod horizon;
 mod notebook;
 mod locks;
+mod translation;
 mod writes;
 pub(crate) use writes::recalculate_course_enrollment_states_of;
 
@@ -353,7 +355,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/youtube_migration/scan/{scan_id}", ported(put(fuc_tail::update_youtube_migration_scan)))
         .route("/api/v1/courses/{course_id}/youtube_migration/convert", ported(post(fuc_tail::start_youtube_migration_convert)))
         .route("/courses/{course_id}/locks", ported(get(fuc_tail::locks)))
-        .route("/courses/{course_id}/start_offline_web_export", ported(get(fuc_tail::start_offline_web_export)))
+        .route(
+            "/courses/{course_id}/start_offline_web_export",
+            ported(get(fuc_tail::start_offline_web_export).post(fuc_tail::start_offline_web_export)),
+        )
+        .route("/courses/{course_id}/translate", ported(post(translation::translate)))
+        .route("/courses/{course_id}/translate/feedback", ported(post(translation::translation_feedback)))
+        .route("/courses/{course_id}/translate/paragraph", ported(post(translation::translate_paragraph)))
+        .route("/courses/{course_id}/canvas_career_conversion", ported(post(horizon::convert_course)))
+        .route("/courses/{course_id}/canvas_career_reversion", ported(post(horizon::revert_course)))
         .route("/courses/{course_id}/observer_pairing_codes.csv", ported(get(w16_b2_more::observer_pairing_codes_csv)))
         .route("/courses/{course_id}/unconclude", ported(post(w16_b2_more::unconclude)))
         .route("/courses/{course_id}/link_enrollment", ported(post(w16_b2_more::link_enrollment)))
@@ -633,14 +643,11 @@ pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
 
 /// An API action's answer on its non-`/api` `.json` route:
 /// `render_json_unauthorized` adds `WWW-Authenticate` only
-/// `if api_request?`, and `RecordNotFound` is the HTML 404 page, which
-/// Rails renders without the head scripts a `.json` path drops (a read,
-/// so Rails answers it).
+/// `if api_request?`, and `RecordNotFound` renders the HTML 404 page
+/// (without head scripts/js_env, handled by `page::error_pages::rescue`).
 pub(crate) fn non_api_json(out: Outcome) -> Outcome {
-    const NOT_FOUND: Fallback = Fallback("RecordNotFound page on a .json route");
     match out {
-        Err(f) if f.0 == Fallback::NOT_FOUND.0 => Err(NOT_FOUND),
-        Ok(res) if res.status() == axum::http::StatusCode::NOT_FOUND => Err(NOT_FOUND),
+        Ok(res) if res.status() == axum::http::StatusCode::NOT_FOUND => Err(Fallback::NOT_FOUND),
         Ok(mut res) => {
             res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
             Ok(res)
@@ -749,8 +756,8 @@ pub(crate) fn ruby_array(params: &Params, name: &str) -> Option<Vec<String>> {
     params.get(name).map(|v| vec![v.to_string()])
 }
 
-/// `UserSearch.validate_enrollment_types`; `None` is its 400.
-fn enrollment_types(raw: &[String]) -> Option<Vec<String>> {
+/// `UserSearch.validate_enrollment_types`; `Err(bad)` is its 400.
+pub(crate) fn parse_enrollment_types(raw: &[String]) -> Result<Vec<String>, String> {
     raw.iter()
         .map(|t| {
             let mut camel: String = t
@@ -771,7 +778,11 @@ fn enrollment_types(raw: &[String]) -> Option<Vec<String>> {
                 "StudentViewEnrollment",
                 "ObserverEnrollment",
             ];
-            READABLE.contains(&camel.as_str()).then_some(camel)
+            if READABLE.contains(&camel.as_str()) {
+                Ok(camel)
+            } else {
+                Err(t.clone())
+            }
         })
         .collect()
 }
@@ -920,14 +931,28 @@ async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool)
         let mut resolved = Vec::new();
         for name in &rnames {
             let Some(rid) = cdb::course_role_id_by_name(pool, course.root_account_id, &chain_ids, name).await? else {
-                return Err(Fallback("enrollment_role unknown role name"));
+                return Err(Fallback::raised("NoMethodError", "undefined method 'id' for nil".into()));
             };
             resolved.push(rid);
         }
         (Some(resolved), None)
     } else {
         let t = match raw_types.as_deref().filter(|t| !t.is_empty()) {
-            Some(t) => Some(enrollment_types(t).ok_or(Fallback("invalid enrollment_type (400)"))?),
+            Some(t) => match parse_enrollment_types(t) {
+                Ok(v) => Some(v),
+                Err(bad) => {
+                    if log_roster {
+                        log_roster_access(&call, &course).await?;
+                    }
+                    return Ok(call.error(ApiError::Json(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "status": "bad_request",
+                            "message": format!("Invalid enrollment type: {bad}")
+                        }),
+                    )));
+                }
+            },
             None => None,
         };
         (None, t)
@@ -1221,7 +1246,7 @@ async fn log_roster_access(call: &Call, course: &db::Course) -> Result<(), Fallb
 
 /// The `Link` header for an ordinal page with no total (`total_entries:
 /// nil`): folio knows the last page only once there is no next one.
-fn links(call: &Call, path: &str, page: &Page, has_next: bool) -> String {
+pub(crate) fn links(call: &Call, path: &str, page: &Page, has_next: bool) -> String {
     let mut base = format!("{}{path}?", call.origin);
     let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
     if !query.is_empty() {

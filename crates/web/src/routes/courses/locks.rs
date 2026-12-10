@@ -21,7 +21,7 @@ pub(super) fn lock_value(info: Option<LockInfo>) -> Value {
 pub(super) async fn assignment_locks(
     call: &Call,
     course_id: i64,
-    me: i64,
+    me: Option<i64>,
     ids: &[i64],
 ) -> Result<Vec<(i64, Option<LockInfo>)>, Fallback> {
     if ids.is_empty() {
@@ -33,12 +33,12 @@ pub(super) async fn assignment_locks(
     let need = AssignmentNeed {
         course: Some(course_id),
         assignments: ids.to_vec(),
-        users: vec![me],
-        viewer: Some(me),
+        users: me.into_iter().collect(),
+        viewer: me,
         ..AssignmentNeed::default()
     };
     let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
-    let (gs, cw) = arows.policy_scopes(Some(me), domain_root);
+    let (gs, cw) = arows.policy_scopes(me, domain_root);
     let mut sperm = SubPerm::load(call, &gs, &cw, None).await?;
     let ek = sub_encryption_key(call)?.to_string();
     let jk = sub_jwt_key()?;
@@ -67,12 +67,12 @@ pub(super) async fn assignment_locks(
 pub(super) async fn quiz_locks(
     call: &Call,
     course_id: i64,
-    me: i64,
+    me: Option<i64>,
     ids: &[i64],
     perm: &mut super::Perm<'_>,
 ) -> Result<Vec<(String, Value)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let rows = canvas_db::locks_rows::course_active_quizzes(pool, course_id, ids, me).await?;
+    let rows = canvas_db::locks_rows::course_active_quizzes_opt(pool, course_id, ids, me).await?;
     if rows.iter().any(|q| q.has_overrides || q.has_module_tags) {
         return Err(Fallback("courses#locks quiz with overrides or module items"));
     }
@@ -82,7 +82,7 @@ pub(super) async fn quiz_locks(
     let missing_participate = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course_id)];
-            !c.is_public && !p.grants(c, Some(UserId(me)), "participate_as_student")
+            !c.is_public && !p.grants(c, me.map(UserId), "participate_as_student")
         })
         .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -116,7 +116,7 @@ pub(super) async fn quiz_locks(
 }
 
 /// `locked_by_assignment?`: `assignment.low_level_locked_for?(user)` for a graded quiz.
-async fn quiz_assignment_lock(call: &Call, course_id: i64, me: i64, assignment_id: Option<i64>) -> Result<Option<LockInfo>, Fallback> {
+async fn quiz_assignment_lock(call: &Call, course_id: i64, me: Option<i64>, assignment_id: Option<i64>) -> Result<Option<LockInfo>, Fallback> {
     let Some(aid) = assignment_id else {
         return Ok(None);
     };
@@ -129,7 +129,7 @@ async fn quiz_assignment_lock(call: &Call, course_id: i64, me: i64, assignment_i
 pub(super) async fn topic_locks(
     call: &Call,
     course_id: i64,
-    me: i64,
+    me: Option<i64>,
     ids: &[i64],
 ) -> Result<Vec<(i64, Option<LockInfo>)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -148,7 +148,7 @@ pub(super) async fn topic_locks(
         &DiscussionNeed {
             course: Some(course_id),
             topics: topic_ids.clone(),
-            viewer: Some(me),
+            viewer: me,
             include_assignment: true,
             ..DiscussionNeed::default()
         },
@@ -156,7 +156,7 @@ pub(super) async fn topic_locks(
         now,
     )
     .await?;
-    let (gs, cw, fs) = drows.policy_scopes(Some(me), domain_root);
+    let (gs, cw, fs) = drows.policy_scopes(me, domain_root);
     let mut dperm = crate::routes::discussions::DiscPerm::load(call, &gs, &cw, &fs).await?;
     let enc_key = crate::routes::discussions::encryption_key(call)?;
     let jwt_key = crate::routes::discussions::jwt_encryption_key()?;

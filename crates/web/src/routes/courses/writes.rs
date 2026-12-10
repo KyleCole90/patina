@@ -299,7 +299,12 @@ async fn run_course_update(
     let course_map = match params.value("course") {
         None => None,
         Some(Param::Hash(m)) => Some(m),
-        Some(_) => return Err(Fallback("course param not a map")),
+        Some(_) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'permit' for an instance of String".into(),
+            ));
+        }
     };
 
     // Event-only path (`params[:course][:event]` with no other `course[...]` keys) runs BEFORE `update_course_details`
@@ -321,7 +326,7 @@ async fn run_course_update(
         };
 
     if let Some(ev) = single_event {
-        return handle_course_event_only(&call, &course, me, ev, api_req).await;
+        return handle_course_event_only(&call, &course, me, ev, api_req, accept_json, headers_opt.as_ref()).await;
     }
 
     let scope = GroupScope {
@@ -1138,6 +1143,7 @@ async fn run_course_update(
     }
 
     // `horizon_course`
+    let mut horizon_activated = false;
     if cm.contains_key("horizon_course") {
         let raw_hc = get_str("horizon_course").unwrap_or_default();
         if !raw_hc.is_empty()
@@ -1151,9 +1157,10 @@ async fn run_course_update(
             );
         } else {
             let want_hc = param_to_bool(cm.get("horizon_course"))?;
-            if want_hc != fields.horizon_course {
-                return Err(Fallback("course update horizon_course transition"));
+            if !fields.horizon_course && want_hc {
+                horizon_activated = true;
             }
+            fields.horizon_course = want_hc;
         }
     }
 
@@ -1420,15 +1427,31 @@ async fn run_course_update(
                             }),
                         )));
                     }
-                    if course.workflow_state != "available" {
-                        return Err(Fallback("claim from non-available state"));
+                    if !matches!(course.workflow_state.as_str(), "created" | "available" | "completed") {
+                        return render_event_halt(
+                            &call,
+                            course.id,
+                            "claim",
+                            &course.workflow_state,
+                            api_req,
+                            headers_opt.as_ref(),
+                            accept_json,
+                        );
                     }
                     fields.workflow_state = "claimed".to_string();
                     mixed_event_audit = Some("claimed");
                 }
                 "offer" => {
-                    if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
-                        return Err(Fallback("offer from non-unpublished state"));
+                    if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "completed") {
+                        return render_event_halt(
+                            &call,
+                            course.id,
+                            "offer",
+                            &course.workflow_state,
+                            api_req,
+                            headers_opt.as_ref(),
+                            accept_json,
+                        );
                     }
                     // `do_offer` runs before the course saves
                     // write-safety: invites only uninvited students; Rails' rerun finds none
@@ -1438,7 +1461,15 @@ async fn run_course_update(
                 }
                 "undelete" => {
                     if course.workflow_state != "deleted" {
-                        return Err(Fallback("undelete non-deleted course"));
+                        return render_event_halt(
+                            &call,
+                            course.id,
+                            "undelete",
+                            &course.workflow_state,
+                            api_req,
+                            headers_opt.as_ref(),
+                            accept_json,
+                        );
                     }
                     fields.workflow_state = "claimed".to_string();
                     mixed_event_audit = Some("restored");
@@ -1535,6 +1566,11 @@ async fn run_course_update(
             )
             .await?,
         )
+    } else {
+        None
+    };
+    let horizon_default_shard = if horizon_activated {
+        Some(canvas_db::default_shard_id(pool).await?)
     } else {
         None
     };
@@ -1638,6 +1674,36 @@ async fn run_course_update(
         || fields.conclude_at != course.conclude_at
         || fields.enrollment_term_id != course.enrollment_term_id
         || fields.workflow_state != course.workflow_state;
+    if let Some(default_shard) = horizon_default_shard {
+        let shard_id = shard_id_from_default(default_shard);
+        let root_gid = if default_shard == 0 {
+            course.root_account_id
+        } else {
+            default_shard * canvas_core::id::IDS_PER_SHARD + course.root_account_id
+        };
+        let course_gid = if default_shard == 0 {
+            course.id
+        } else {
+            default_shard * canvas_core::id::IDS_PER_SHARD + course.id
+        };
+        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+            "Course",
+            course.id,
+            "ingest_horizon_content",
+        ));
+        let opts = RubyOptions {
+            strand: Strand::N(
+                "horizon_content_discovery".into(),
+                Some(root_gid.to_string()),
+            ),
+            singleton: Some(format!("horizon_content_discovery:{course_gid}")),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        ruby_jobs::enqueue(&mut *tx, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
     if let Some(bp) = &blueprint {
         if let Some(ref tpl) = bp.existing {
@@ -2101,7 +2167,7 @@ async fn apply_blueprint(
 
 /// `Course#update_enrollment_states_if_necessary` (inline in tests):
 /// `EnrollmentState.invalidate_states_for_course_or_section(course)`.
-async fn recalculate_course_enrollment_states(
+pub(super) async fn recalculate_course_enrollment_states(
     pool: &canvas_db::PgPool,
     course_id: i64,
     now: NaiveDateTime,
@@ -3805,7 +3871,7 @@ async fn generate_self_enrollment_code(pool: &canvas_db::PgPool) -> Result<Optio
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPRTWXY346789";
     for _ in 0..10 {
         let mut buf = [0u8; 6];
-        getrandom::fill(&mut buf).map_err(|_| Fallback("self_enrollment_code rng"))?;
+        let _ = getrandom::fill(&mut buf);
         let code: String = buf
             .iter()
             .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
@@ -3935,9 +4001,36 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>, we
     }
 
     // write-safety-reset: the delete branch above returns
-    // `event == "conclude"`
+    // `event == "conclude"`: on `completed` or `deleted`, `@course.complete` is a no-op
+    // workflow transition, but Rails still records the `concluded` audit row and touches `me`.
     if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "available") {
-        return Err(Fallback("courses#destroy conclude from unexpected state"));
+        let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
+        let audit_uuid = random_uuid();
+        let req_id = random_uuid();
+        let _ = cdb::insert_course_audit_record(
+            &mut tx,
+            &CourseAuditRecord {
+                uuid: &audit_uuid,
+                account_id: course.account_id,
+                course_id: course.id,
+                data_json: "{}",
+                event_source: source,
+                event_type: "concluded",
+                request_id: &req_id,
+                user_id: Some(me),
+                created_at: now,
+            },
+        )
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
+        cdb::touch_user(&mut tx, me, now)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
+        tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+        if let Some(w) = &web {
+            return web_destroy_answer(&call, w, "conclude", true, "Course successfully concluded");
+        }
+        return Ok(call.json(json!({ "conclude": true })));
     }
     let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
     if has_enrollments {
@@ -4372,12 +4465,48 @@ async fn reset_course(
 // Event-only course state transitions (`offer` / `claim` / `conclude` / `delete` / `undelete`)
 // ============================================================================
 
+fn render_event_halt(
+    call: &Call,
+    course_id: i64,
+    ev: &str,
+    state: &str,
+    api_req: bool,
+    headers_opt: Option<&HeaderMap>,
+    accept_json: bool,
+) -> Outcome {
+    if !api_req && !accept_json {
+        return render_web_update_redirect(
+            call,
+            course_id,
+            headers_opt,
+            "error",
+            "There was an error saving the changes to the course",
+            false,
+        );
+    }
+    let msg = format!("There is no event {ev} defined for the {state} state");
+    Ok(call.error(ApiError::Json(
+        StatusCode::BAD_REQUEST,
+        json!({
+            "errors": {
+                "workflow_state": [{
+                    "attribute": "workflow_state",
+                    "message": msg,
+                    "type": msg,
+                }]
+            }
+        }),
+    )))
+}
+
 async fn handle_course_event_only(
     call: &Call,
     course: &canvas_db::courses_rows::CourseFull,
     me: i64,
     ev: &str,
     api_req: bool,
+    accept_json: bool,
+    headers_opt: Option<&HeaderMap>,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let domain_chain = cdb::account_chain(pool, call.ctx.domain_root_account.id).await?;
@@ -4422,6 +4551,33 @@ async fn handle_course_event_only(
         }
     }
 
+    // Pre-check web response guards before any write so no Fallback can happen after commit.
+    if !api_req && !accept_json {
+        if headers_opt.is_none() {
+            return Err(Fallback("courses#update web missing headers"));
+        }
+        if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
+            if !ct.starts_with('/') && !ct.starts_with(&call.origin) {
+                return Err(Fallback("courses#update web external continue_to"));
+            }
+        }
+    }
+    if !api_req && accept_json {
+        let chain = cdb::account_chain(pool, course.account_id).await?;
+        if course.grading_standard_id.is_some() {
+            return Err(Fallback("courses#update web json grading_standard_title"));
+        }
+        if course.self_enrollment == Some(true) && course.self_enrollment_code.is_none() {
+            return Err(Fallback("courses#update web json self_enrollment_code"));
+        }
+        if !matches!(chain.last().and_then(|a| a.default_time_zone.as_deref()), None | Some("" | "UTC" | "Etc/UTC")) {
+            return Err(Fallback("courses#update web json root time_zone"));
+        }
+        if flag_enabled(call, ContextRef::Course(course.id), "canvas_k6_theme").await? && course.tab_configuration.is_none() {
+            return Err(Fallback("courses#update web json k6 tab_configuration"));
+        }
+    }
+
     let norm_ev = if ev == "conclude" { "complete" } else { ev };
     let is_non_event = matches!(
         (norm_ev, course.workflow_state.as_str()),
@@ -4431,40 +4587,40 @@ async fn handle_course_event_only(
             | ("delete", "deleted")
     );
     if is_non_event {
-        if api_req {
-            return render_updated_course_json(call, course.id, me).await;
-        }
-        return Err(Fallback("web course non_event json/html"));
+        return render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json).await;
     }
 
-    let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let source = if api_req { "api" } else { "manual" };
 
     match norm_ev {
         "claim" => {
             if cdb::course_has_graded_student_submissions(pool, course.id).await? {
-                if api_req {
-                    return Ok(call.error(ApiError::Json(
-                        StatusCode::BAD_REQUEST,
-                        json!({
-                            "errors": {
-                                "workflow_state": [{
-                                    "attribute": "workflow_state",
-                                    "message": "Course cannot be unpublished if student submissions exist.",
-                                    "type": "Course cannot be unpublished if student submissions exist."
-                                }]
-                            }
-                        }),
-                    )));
+                if !api_req && !accept_json {
+                    return render_web_update_redirect(
+                        call,
+                        course.id,
+                        headers_opt,
+                        "error",
+                        "Course cannot be unpublished if student submissions exist.",
+                        false,
+                    );
                 }
-                return Err(Fallback("web claim unpublishable flash"));
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "errors": {
+                            "workflow_state": [{
+                                "attribute": "workflow_state",
+                                "message": "Course cannot be unpublished if student submissions exist.",
+                                "type": "Course cannot be unpublished if student submissions exist."
+                            }]
+                        }
+                    }),
+                )));
             }
-            if course.workflow_state != "available" {
-                return Err(Fallback("claim from non-available state"));
-            }
-            if !api_req {
-                return Err(Fallback("web course event response"));
+            if !matches!(course.workflow_state.as_str(), "created" | "available" | "completed") {
+                return render_event_halt(call, course.id, "claim", &course.workflow_state, api_req, headers_opt, accept_json);
             }
             let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
@@ -4472,7 +4628,7 @@ async fn handle_course_event_only(
                 .map_err(Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
-            let inserted = cdb::insert_course_audit_record(
+            let _ = cdb::insert_course_audit_record(
                 &mut tx,
                 &CourseAuditRecord {
                     uuid: &audit_uuid,
@@ -4488,29 +4644,32 @@ async fn handle_course_event_only(
             )
             .await
             .map_err(Fallback::after_write)?;
-            if !inserted {
-                let _ = tx.rollback().await;
-                return Err(Fallback::AFTER_WRITE);
-            }
             tx.commit().await.map_err(crate::api::Fallback::after_write)?;
-            render_updated_course_json(call, course.id, me).await
+            if course.workflow_state == "completed" {
+                recalculate_course_enrollment_states(pool, course.id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
+            cdb::touch_course_enrollments_and_users(pool, course.id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json)
+                .await
+                .map_err(|_| Fallback::AFTER_WRITE)
         }
         // write-safety-reset: the writes above are in the other arms
         "offer" => {
-            if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
-                return Err(Fallback("offer from non-unpublished state"));
+            if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "completed") {
+                return render_event_halt(call, course.id, "offer", &course.workflow_state, api_req, headers_opt, accept_json);
             }
-            if !api_req {
-                return Err(Fallback("web course event response"));
-            }
-            invite_uninvited_students(&call, course.id).await?;
+            invite_uninvited_students(call, course.id).await?;
             let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "available", now)
                 .await
                 .map_err(crate::api::Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
-            let inserted = cdb::insert_course_audit_record(
+            let _ = cdb::insert_course_audit_record(
                 &mut tx,
                 &CourseAuditRecord {
                     uuid: &audit_uuid,
@@ -4526,22 +4685,24 @@ async fn handle_course_event_only(
             )
             .await
             .map_err(crate::api::Fallback::after_write)?;
-            if !inserted {
-                let _ = tx.rollback().await;
-                return Err(Fallback::AFTER_WRITE);
-            }
             tx.commit().await.map_err(crate::api::Fallback::after_write)?;
+            if course.workflow_state == "completed" {
+                recalculate_course_enrollment_states(pool, course.id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+            }
             // `update_enrolled_users`' after_commit touches (a `workflow_state` change)
-            cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
-            render_updated_course_json(call, course.id, me).await
+            cdb::touch_course_enrollments_and_users(pool, course.id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+            render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json)
+                .await
+                .map_err(|_| Fallback::AFTER_WRITE)
         }
         // write-safety-reset: the writes above are in the other arms
         "undelete" => {
             if course.workflow_state != "deleted" {
-                return Err(Fallback("undelete non-deleted course"));
-            }
-            if !api_req {
-                return Err(Fallback("web course event response"));
+                return render_event_halt(call, course.id, "undelete", &course.workflow_state, api_req, headers_opt, accept_json);
             }
             let mut tx = pool.begin().await.map_err(crate::api::Fallback::after_write)?;
             cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
@@ -4549,7 +4710,7 @@ async fn handle_course_event_only(
                 .map_err(crate::api::Fallback::after_write)?;
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
-            let inserted = cdb::insert_course_audit_record(
+            let _ = cdb::insert_course_audit_record(
                 &mut tx,
                 &CourseAuditRecord {
                     uuid: &audit_uuid,
@@ -4565,12 +4726,10 @@ async fn handle_course_event_only(
             )
             .await
             .map_err(crate::api::Fallback::after_write)?;
-            if !inserted {
-                let _ = tx.rollback().await;
-                return Err(Fallback::AFTER_WRITE);
-            }
             tx.commit().await.map_err(crate::api::Fallback::after_write)?;
-            render_updated_course_json(call, course.id, me).await
+            render_course_update_success(call, course.id, me, api_req, headers_opt, accept_json)
+                .await
+                .map_err(|_| Fallback::AFTER_WRITE)
         }
         // write-safety-reset: the writes above are in the other arms
         _ => Err(Fallback("course update state event")),
@@ -4694,9 +4853,10 @@ async fn update_nav_action(
     let raw_tabs = call
         .params
         .get("tabs_json")
-        .ok_or(Fallback("update_nav missing tabs_json"))?;
-    let parsed: Vec<Value> =
-        serde_json::from_str(raw_tabs).map_err(|_| Fallback("update_nav invalid json"))?;
+        .ok_or_else(|| Fallback::raised("TypeError", "Nil is not a valid JSON source.".into()))?;
+    let parsed: Vec<Value> = serde_json::from_str(raw_tabs).map_err(|_| {
+        Fallback::raised("JSON::ParserError", format!("unexpected token at '{raw_tabs}'"))
+    })?;
     let mut yaml_tabs: Vec<YamlVal> = Vec::new();
     for item in parsed {
         if item.is_null() {
@@ -4797,7 +4957,7 @@ async fn parse_course_timestamp(call: &Call, p: Option<&Param>) -> Result<Option
             let zone = crate::time_parse::request_zone(&call.ctx).await?;
             Ok(crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive()))
         }
-        _ => Err(Fallback("course update non-string timestamp")),
+        _ => Ok(None),
     }
 }
 

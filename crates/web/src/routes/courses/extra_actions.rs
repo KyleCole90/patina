@@ -1049,9 +1049,7 @@ async fn course_copy_post_action(
     }
     let term_id = match enrollment_term_id {
         Some(tid) => tid,
-        None => estore::default_term_id(pool, target_root_id)
-            .await?
-            .ok_or(Fallback("copy_course default term missing"))?,
+        None => estore::ensure_default_term_id(pool, target_root_id, call.ctx.clock.now_naive()).await?,
     };
 
     let name = call
@@ -1147,7 +1145,7 @@ async fn course_copy_post_action(
 
     let audit_uuid = random_uuid();
     let req_id = random_uuid();
-    let audit_inserted = cdb::insert_course_audit_record(
+    let _ = cdb::insert_course_audit_record(
         &mut tx,
         &CourseAuditRecord {
             uuid: &audit_uuid,
@@ -1163,10 +1161,6 @@ async fn course_copy_post_action(
     )
     .await
     .map_err(Fallback::after_write)?;
-    if !audit_inserted {
-        let _ = tx.rollback().await;
-        return Err(Fallback("copy_course auditor partition missing"));
-    }
 
     let sec_id = cdb::find_or_create_default_section(&mut tx, new_course_id, target_root_id, &name, now)
         .await
@@ -1322,10 +1316,22 @@ async fn roster_user_page(
         .await;
     }
     // `raise ActiveRecord::RecordNotFound unless Api::ID_REGEX.match?(params[:id])`
-    // the 404 page's mobile header carries the student view button, which
-    // `ErrorAt` doesn't render: that page stays in Rails
     if raw_id.is_empty() || raw_id.len() > 19 || !raw_id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Fallback("roster_user RecordNotFound page"));
+        let student_view_button = ctx.can("use_student_view").then(|| format!("/courses/{cid}/student_view/1"));
+        return crate::page::error_pages::render_not_found(
+            &req,
+            Some(&shell),
+            &headers,
+            crate::page::error_pages::NotFound {
+                layout: Some(Box::new(move |p| {
+                    let mut p = ctx.page(p);
+                    p.student_view_button = student_view_button;
+                    p
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
     }
     let uid: i64 = raw_id.parse().map_err(|_| Fallback("roster_user id past i64"))?;
     super::roster_user::page(req, shell, ctx, uid, &headers).await

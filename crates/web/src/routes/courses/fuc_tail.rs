@@ -193,9 +193,6 @@ async fn locks_action(call: Call, raw_course: String, wants_json: bool, lang: Op
         if !matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic") {
             continue;
         }
-        let Some(me) = me else {
-            return Err(Fallback("courses#locks logged out"));
-        };
         // `where(id: ids)`: an id `where` can't cast matches no row
         let ids: Vec<i64> = ids.iter().filter_map(|i| crate::api::find::where_id(i)).collect();
         let pool = call.ctx.app.db.default_pool();
@@ -238,18 +235,31 @@ pub(super) async fn render_404_message(
 }
 
 pub async fn start_offline_web_export(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    crate::page::serve(app, req, move |req| start_offline_web_export_page(req, course_id, headers)).await
+    if req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD {
+        let headers = req.headers().clone();
+        return crate::page::serve(app, req, move |req| start_offline_web_export_page(req, course_id, headers)).await;
+    }
+    let (parts, body) = req.into_parts();
+    let parts_clone = parts.clone();
+    let req = Request::from_parts(parts, body);
+    api::serve_json(app, req, move |call| async move {
+        let headers = parts_clone.headers.clone();
+        let mut page_req = crate::page::Req::from_parts(call.ctx, &parts_clone);
+        page_req.params = call.params;
+        start_offline_web_export_page(page_req, course_id, headers).await
+    })
+    .await
 }
 
-/// `courses#start_offline_web_export`: the 404 page unless
-/// `allow_web_export_download?`; creating the export stays in Rails.
+/// `courses#start_offline_web_export`: 404 unless `allow_web_export_download?`,
+/// else creates a `WebZipExport` + `Progress` (unless one is already running)
+/// and enqueues `WebZipExport#export`, redirecting to `offline_web_exports`.
 async fn start_offline_web_export_page(
     req: crate::page::Req,
     raw_course: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    // require_user (a logged-out viewer falls back here), then require_context
+    // require_user (a logged-out viewer gets redirect_to_login), then require_context
     let shell = crate::page::Shell::load(&req).await?;
     let cid = match super::page_course_id(&req, &raw_course, &headers, None).await? {
         Ok(id) => id,
@@ -268,8 +278,55 @@ async fn start_offline_web_export_page(
         acct_enabled
     };
     let allow_user = ctx.can("participate_as_student") || ctx.can("read_as_admin");
-    if acct_enabled && course_enabled && allow_user {
-        return Err(Fallback("courses#start_offline_web_export create"));
+    if !(acct_enabled && course_enabled && allow_user) {
+        return render_404_message(&req, &shell, ctx, &headers).await;
     }
-    render_404_message(&req, &shell, ctx, &headers).await
+
+    // `WebZipExport#export` runs `MustViewModuleProgressor` synchronously before enqueueing.
+    if canvas_db::courses_rows::course_has_active_modules(pool, cid).await? {
+        return Err(Fallback("courses#start_offline_web_export active modules"));
+    }
+
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let cutoff = now - chrono::Duration::hours(2);
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+
+    let existing = canvas_db::courses_rows::running_web_zip_export(pool, cid, me).await?;
+    let mut tx = pool.begin().await.map_err(Fallback::after_write)?;
+    let mut already_running = false;
+    if let Some(existing) = existing {
+        let stuck = existing.progress_updated_at.is_some_and(|u| u < cutoff);
+        if stuck {
+            canvas_db::courses_rows::fail_stuck_web_zip_export(&mut *tx, existing.id, existing.progress_id, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        } else {
+            already_running = true;
+        }
+    }
+    if !already_running {
+        let (export_id, _progress_id) =
+            canvas_db::courses_rows::create_web_zip_export(&mut *tx, cid, me, now)
+                .await
+                .map_err(Fallback::after_write)?;
+        let pm = canvas_jobs::ruby::PerformableMethod::on_record("WebZipExport", export_id, "export")
+            .kwarg("synchronous", canvas_jobs::ruby::RubyValue::Bool(true))
+            .permanent_fail_cb("mark_as_failed")
+            .sender(canvas_jobs::ruby::Sender::SelfObject);
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(pm);
+        let opts = canvas_jobs::ruby::RubyOptions {
+            priority: canvas_jobs::queue::priority::LOW,
+            shard_id,
+            ..Default::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut *tx, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
+
+    let loc = format!("{}/courses/{cid}/offline_web_exports", req.base_url());
+    crate::routes::modules::redirect_302(&loc, true).map_err(|_| Fallback::AFTER_WRITE)
 }

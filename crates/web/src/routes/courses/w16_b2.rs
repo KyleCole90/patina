@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Outcome, Perm, accept_language, english, find_course_full, require_user};
 use crate::AppState;
-use crate::api::{self, Call, Fallback};
+use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
 
 /// `cache_buster`: `no-store` on every answer but an XHR's.
@@ -219,9 +219,10 @@ pub async fn limit_user(
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    let parts_clone = parts.clone();
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     api::serve_json(app, req, move |call| {
-        limit_user_action(call, course_id, user_id, xhr, wants_json, facts)
+        limit_user_action(call, course_id, user_id, xhr, wants_json, parts_clone, facts)
     })
     .await
 }
@@ -232,6 +233,7 @@ async fn limit_user_action(
     raw_user: String,
     xhr: bool,
     wants_json: bool,
+    parts: axum::http::request::Parts,
     facts: crate::rescue::RequestFacts,
 ) -> Outcome {
     let Some(me) = call.ctx.user_id() else {
@@ -266,9 +268,8 @@ async fn limit_user_action(
         })
         .await?;
     if !allowed {
-        let res = crate::routes::files::web_refuse(&call, wants_json, "courses#limit_user unauthorized")?;
         // the `else` branch's second `authorized_action` renders again:
-        // `DoubleRenderError`, reported after the 403 went out
+        // `DoubleRenderError`, reported after the first refusal goes out
         let act = crate::rescue::Action {
             controller: "courses",
             action: "limit_user",
@@ -280,7 +281,34 @@ async fn limit_user_action(
             class: "AbstractController::DoubleRenderError",
             message: DOUBLE_RENDER,
         };
-        crate::rescue::log_only(&call.ctx, &facts, &act, &raised).await?;
+        if wants_json {
+            let mut res = call.error(ApiError::Unauthorized);
+            res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
+            crate::rescue::log_only(&call.ctx, &facts, &act, &raised).await?;
+            return Ok(res);
+        }
+        let params = call.params;
+        let mut req = Req::from_parts(call.ctx, &parts);
+        req.params = params;
+        req.ctx.localized = true;
+        let shell = Shell::load(&req).await?;
+        let cs = CourseShell::load(&req, &shell, course.id, &[]).await?;
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts {
+            js_env_from_view: true,
+            ..Default::default()
+        };
+        let mut res = crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            cs,
+            &parts.headers,
+            opts,
+        )
+        .await?;
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        res.headers_mut().remove(header::PRAGMA);
+        crate::rescue::log_only(&req.ctx, &facts, &act, &raised).await?;
         return Ok(res);
     }
     let limited = call.params.get("limit") == Some("1");
@@ -430,7 +458,7 @@ async fn youtube_migration_page(req: Req, raw_course: String, headers: HeaderMap
     )
     .await?
     {
-        return Err(Fallback("courses#youtube_migration flag disabled 404"));
+        return super::fuc_tail::render_404_message(&req, &shell, ctx, &headers).await;
     }
     let allowed = ctx.can("manage_course_content_add")
         || ctx.can("manage_course_content_edit")
@@ -492,7 +520,10 @@ pub(super) async fn check_youtube_migration_api(
     )
     .await?;
     if !enabled {
-        return Err(Fallback("youtube_migration disabled 404 template"));
+        return Ok(Err(call.error(ApiError::Json(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }] }),
+        ))));
     }
     let allowed = perm
         .ask(|p| {

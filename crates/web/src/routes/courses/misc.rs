@@ -290,6 +290,63 @@ async fn ping_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     Ok(call.json(json!({ "success": true })))
 }
 
+const ALL_COURSE_RIGHTS: &[&str] = &[
+    "read", "read_outcomes", "read_syllabus", "read_files", "site_admin_self_token_create",
+    "become_user", "import_sis", "create_access_tokens", "delete_access_tokens",
+    "view_user_generated_access_tokens", "manage_account_memberships", "manage_account_settings",
+    "manage_alerts", "manage_catalog", "manage_courses_admin", "manage_courses_add",
+    "manage_courses_publish", "manage_courses_conclude", "manage_courses_reset",
+    "manage_courses_delete", "undelete_courses", "view_archived_courses", "manage_data_services",
+    "manage_course_visibility", "manage_developer_keys", "modify_site_admin_developer_keys",
+    "moderate_user_content", "view_feature_flags", "manage_feature_flags",
+    "manage_frozen_assignments", "manage_global_outcomes", "manage_jobs",
+    "manage_lti_registrations", "manage_release_notes", "manage_master_courses",
+    "manage_nav_menu_links", "manage_role_overrides", "manage_storage_quotas", "manage_sis",
+    "manage_site_settings", "manage_rate_limiting", "manage_internal_settings",
+    "manage_user_logins", "manage_dsr_requests", "manage_user_observers", "read_course_content",
+    "read_course_list", "read_messages", "reset_any_mfa", "view_course_changes",
+    "view_error_reports", "view_grade_changes", "view_jobs", "view_notifications",
+    "view_statistics", "create_collaborations", "create_conferences", "create_forum",
+    "generate_observer_pairing_code", "import_outcomes", "manage_lti_add", "manage_lti_edit",
+    "manage_lti_delete", "allow_course_admin_actions", "add_teacher_to_course",
+    "remove_teacher_from_course", "add_ta_to_course", "remove_ta_from_course",
+    "add_observer_to_course", "remove_observer_from_course", "add_designer_to_course",
+    "remove_designer_from_course", "manage_assignments_add", "manage_assignments_edit",
+    "manage_assignments_delete", "manage_account_calendar_visibility",
+    "manage_account_calendar_events", "manage_calendar", "manage_course_content_add",
+    "manage_course_content_edit", "manage_course_content_delete", "add_course_template",
+    "edit_course_template", "delete_course_template", "manage_account_banks",
+    "share_banks_with_subaccounts", "manage_files_add", "manage_files_edit",
+    "manage_files_delete", "manage_grades", "manage_groups_add", "manage_groups_manage",
+    "manage_groups_delete", "manage_tags_add", "manage_tags_manage", "manage_tags_delete",
+    "manage_interaction_alerts", "manage_outcomes", "manage_proficiency_calculations",
+    "manage_proficiency_scales", "manage_sections_add", "manage_sections_edit",
+    "manage_sections_delete", "manage_students", "add_student_to_course",
+    "remove_student_from_course", "temporary_enrollments_add", "temporary_enrollments_edit",
+    "temporary_enrollments_delete", "manage_rubrics", "manage_wiki_create", "manage_wiki_update",
+    "manage_wiki_delete", "moderate_forum", "new_quizzes_view_ip_address", "post_to_forum",
+    "proxy_assignment_submission", "read_announcements", "read_email_addresses", "read_forum",
+    "read_question_banks", "read_reports", "read_roster", "read_sis", "select_final_grade",
+    "send_messages", "send_messages_all", "view_audit_trail", "view_all_grades",
+    "view_group_pages", "view_quiz_answer_audits", "view_user_logins", "view_admin_analytics",
+    "view_analytics_hub", "view_ask_questions_pinboards", "view_ask_questions_analytics",
+    "manage_ask_questions_analytics_context", "view_students_in_need",
+    "view_students_in_need_in_course", "view_course_readiness",
+    "view_title_iv_financial_aid_report", "view_rsi_report", "view_accessibility_insights",
+    "manage_impact", "manage_institutional_tags_view", "manage_institutional_tags_create",
+    "manage_institutional_tags_edit", "access_oak", "access_oak_teacher",
+    "block_editor_template_editor", "block_editor_global_template_editor",
+    "new_quizzes_multiple_session_detection", "manage_users_in_bulk", "manage_rules_view",
+    "manage_rules_add", "manage_rules_edit", "manage_rules_delete", "manage_course_details",
+    "manage_course_navigation", "manage_course_feature_options", "edit_discussion_anonymity",
+    "edit_discussion_options", "edit_discussion_views", "apply_default_discussion_options",
+    "read_as_member", "participate_as_student", "read_grades", "reset_what_if_grades",
+    "read_as_admin", "manage", "update", "view_unpublished_items", "read_rubrics",
+    "use_student_view", "set_grading_scheme", "manage_grading_schemes", "reset_content",
+    "delete", "read_prior_roster", "direct_share", "edit_course_availability", "update_nav",
+    "update_course_details",
+];
+
 async fn permissions_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let course = match find_course_full(&call, &raw, false).await? {
@@ -305,30 +362,37 @@ async fn permissions_action(call: Call, raw: String, lang: Option<String>) -> Ou
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let requested = ruby_array(&call.params, "permissions").unwrap_or_default();
-    if requested.is_empty() {
-        return Err(Fallback("courses permissions empty list"));
-    }
     let can_read = perm
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    let out: Result<Map<String, Value>, Fallback> = perm
+    let requested = ruby_array(&call.params, "permissions").unwrap_or_default();
+    let out: Map<String, Value> = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let mut m = Map::new();
-            for r in &requested {
-                if canvas_policy::registry::get(r).is_none() {
-                    return Err(Fallback("courses permissions unknown right"));
+            if requested.is_empty() {
+                for &r in ALL_COURSE_RIGHTS {
+                    m.insert(r.to_string(), json!(p.grants(c, me.map(UserId), r)));
                 }
-                m.insert(r.clone(), json!(p.grants(c, me.map(UserId), r)));
+            } else {
+                for r in &requested {
+                    let granted = if ALL_COURSE_RIGHTS.contains(&r.as_str())
+                        || canvas_policy::registry::get(r).is_some()
+                    {
+                        p.grants(c, me.map(UserId), r)
+                    } else {
+                        false
+                    };
+                    m.insert(r.clone(), json!(granted));
+                }
             }
-            Ok(m)
+            m
         })
         .await?;
-    Ok(call.json(Value::Object(out?)))
+    Ok(call.json(Value::Object(out)))
 }
 
 async fn link_validation_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
@@ -495,7 +559,7 @@ async fn single_user_action(
     let target_uid = if clean_uid == "self" {
         match call.ctx.login.as_ref() {
             Some(l) => l.user.id,
-            None => return Err(Fallback("courses#user self logged out")),
+            None => return Ok(unauthorized(&call)),
         }
     } else if let Some(sis) = clean_uid.strip_prefix("sis_user_id:") {
         let pool = call.ctx.app.db.default_pool();

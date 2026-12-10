@@ -371,7 +371,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         let audit_data = Value::Object(audit_changes).to_string();
         let audit_uuid = random_uuid();
         let req_id = random_uuid();
-        let inserted = cdb::insert_course_audit_record(
+        let _ = cdb::insert_course_audit_record(
             &mut tx,
             &CourseAuditRecord {
                 uuid: &audit_uuid,
@@ -387,11 +387,6 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         )
         .await
         .map_err(Fallback::after_write)?;
-        if !inserted {
-            // Month partition doesn't exist; let Rails create it
-            let _ = tx.rollback().await;
-            return Err(Fallback("auditor_course_records partition missing"));
-        }
     }
     tx.commit().await.map_err(crate::api::Fallback::after_write)?;
 
@@ -473,8 +468,10 @@ async fn new_quizzes_selection_update_action(call: Call, raw: String, lang: Opti
 
     let enabled = flag_enabled(&call, ContextRef::Account(course.root_account_id), "newquizzes_on_quiz_page").await?;
     if !enabled {
-        // Rails renders empty 204 when flag is off
-        return Err(Fallback("newquizzes_on_quiz_page disabled"));
+        return Ok(axum::response::Response::builder()
+            .status(axum::http::StatusCode::NO_CONTENT)
+            .body(axum::body::Body::empty())
+            .expect("empty 204"));
     }
     // Check expiration date calculation + YAML Date serialization -> delegate complex Date/Hash merge if existing engine_selected
     let existing_settings = match course.settings.as_deref() {

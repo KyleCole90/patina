@@ -331,11 +331,15 @@ async fn course_show_page(
     cookie_header: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
-    let raw_id = crate::api::format::html_id(&raw_id, "courses#show non-html format suffix")?.to_string();
+    let (id_part, fmt) = crate::api::format::split(&raw_id)?;
+    let raw_id = id_part.to_string();
     let cid = match super::page_course_id(&req, &raw_id, &headers, None).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
+    if matches!(fmt, crate::api::format::Format::Other(_)) {
+        return Err(Fallback("courses#show non-html format suffix"));
+    }
     let has_reg_success = req.params.get("registration_success").is_some();
     // `embed` only changes the K-5 dashboard (`in_mobile_webview?` has no
     // callers); `invitation` and `verification` are read in `check_invitation`
