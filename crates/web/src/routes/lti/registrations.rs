@@ -111,6 +111,14 @@ fn overlay_data(o: &OverlayRow) -> Result<Map<String, Value>, Fallback> {
 const ROOT_KEYS: &[&str] = &["title", "description", "custom_fields", "target_link_uri", "oidc_initiation_url", "domain", "privacy_level"];
 const LAUNCH_SETTINGS_KEYS: &[&str] = &["message_settings", "custom_fields", "icon_url", "target_link_uri"];
 
+pub(super) fn apply_overlay_str(overlay_json: &str, config: Map<String, Value>) -> Result<Map<String, Value>, Fallback> {
+    let map = match serde_json::from_str(overlay_json) {
+        Ok(Value::Object(m)) => m,
+        _ => return Err(Fallback("lti overlay data that isn't a hash")),
+    };
+    apply_overlay(Some(&map), config)
+}
+
 /// `Lti::Overlay.apply_to(overlay, internal_config)`.
 fn apply_overlay(overlay: Option<&Map<String, Value>>, mut config: Map<String, Value>) -> Result<Map<String, Value>, Fallback> {
     let Some(overlay) = overlay.filter(|o| !o.is_empty()) else {
@@ -202,7 +210,7 @@ fn icon_url(config: &Map<String, Value>) -> Result<Value, Fallback> {
 /// for a Site Admin registration (`Lti::Overlay.find_in_site_admin`, whose
 /// `MultiCache` is the null store in tests and holds the same row
 /// otherwise).
-async fn overlay_for(e: &Env<'_>, reg_id: i64, reg_account: i64, root_account_id: i64) -> Result<Option<OverlayRow>, Fallback> {
+pub(super) async fn overlay_for(e: &Env<'_>, reg_id: i64, reg_account: i64, root_account_id: i64) -> Result<Option<OverlayRow>, Fallback> {
     let mut o = rows::overlays_for(e.pool, reg_id, root_account_id).await?;
     if o.len() > 1 {
         return Err(Fallback("lti registration with two overlays in an account"));

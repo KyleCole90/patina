@@ -49,7 +49,11 @@ def run(cases, rails, rust, setup):
             x = d.mark()
             if extra_hdrs:
                 import urllib.error, urllib.request
-                h = {"Host": "www.example.com", "Accept": "application/json", **extra_hdrs}
+                class NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+                opener = urllib.request.build_opener(NoRedirect())
+                h = {"Host": "www.example.com", "Accept": "application/json", **{k: gate.fill(v, w) for k, v in extra_hdrs.items()}}
                 if tok:
                     h["Authorization"] = "Bearer " + w.get(tok, tok)
                 b_in = gate.fill(body, w)
@@ -59,7 +63,7 @@ def run(cases, rails, rust, setup):
                     h["Content-Type"] = ctype
                 req_obj = urllib.request.Request(base + gate.fill(path, w), data=data, headers=h, method=method)
                 try:
-                    rr = urllib.request.urlopen(req_obj, timeout=120)
+                    rr = opener.open(req_obj, timeout=120)
                 except urllib.error.HTTPError as e:
                     rr = e
                 st, ct, cc, link, b, hdrs = rr.status, rr.headers.get("Content-Type"), rr.headers.get("Cache-Control"), rr.headers.get("Link"), rr.read().decode(), rr.headers
@@ -86,19 +90,31 @@ def run(cases, rails, rust, setup):
             # setup's own controls carry per-side ids
             tb = re.sub(r'"path":"([ac\d.]*)"', lambda m: '"path":"' + re.sub(r"([ac])(\d+)", lambda n: n[1] + ints.get(int(n[2]), n[2]), m[1]) + '"', b)
             tb = re.sub(r'TOOL_?:[0-9a-f]{40}|(?<=:)[0-9a-f]{40}(?=")', "HASH", text(tb))
+            tb = re.sub(r'"api_key":"[A-Za-z0-9]+"', '"api_key":"API_KEY"', tb)
+            tb = re.sub(r'registration_token=[A-Za-z0-9_.-]+', 'registration_token=JWT', tb)
+            tb = re.sub(r'"token":"eyJ[A-Za-z0-9_.-]+"', '"token":"JWT"', tb)
+            if w.get("root_host"):
+                tb = tb.replace(w["root_host"], "ROOT_HOST")
             for v in sorted(new_ids, key=lambda v: -len(str(v))):
                 tb = re.sub(rf"(?<![\d.\w]){v}(?![\d])", new_ids[v], tb)
             # setup's own rows (each table's ids start at a multiple of
             # 100000), once named and new rows are renamed
             tb = re.sub(r'"(\w*id)":([1-9]\d{5})\b', r'"\1":SETUP_ROW', tb)
             tb = re.sub(r'\[([1-9]\d{5})\]|"([1-9]\d{5})":', lambda m: "[SETUP_ROW]" if m[1] else '"SETUP_ROW":', tb)
+            loc = hdrs.get("Location")
+            if loc:
+                if w.get("root_host"):
+                    loc = loc.replace(w["root_host"], "ROOT_HOST")
+                loc = text(loc)
+                for v in sorted(new_ids, key=lambda v: -len(str(v))):
+                    loc = re.sub(rf"(?<![\d.\w]){v}(?![\d])", new_ids[v], loc)
             # bookmark tokens carry a per-side timestamp and id
-            res.append((st, ct, cc, re.sub(r"page=bookmark:[\w-]+", "page=bookmark:TOKEN", text(str(link))), tb))
+            res.append((st, ct, cc, re.sub(r"page=bookmark:[\w-]+", "page=bookmark:TOKEN", text(str(link))), loc, tb))
             writes.append(rename(gate.walk(norm, text), new_ids))
         diffs = d.diff(writes[0], writes[1])
         ok = res[0] == res[1] and not diffs
         same += ok
-        print(("SAME" if ok else "DIFF"), res[0][0], res[1][0], f"[{served}]", name, res[0][4][:120], "| writes:", ",".join(sorted(writes[0])) or "-")
+        print(("SAME" if ok else "DIFF"), res[0][0], res[1][0], f"[{served}]", name, res[0][5][:120], "| writes:", ",".join(sorted(writes[0])) or "-")
         if res[0] != res[1]:
             print("  rails", res[0])
             print("  rust ", res[1])
@@ -418,6 +434,124 @@ w21b2 = [
     ("ur show after accept", "GET", UR, None, "admin_tok"),
 ]
 
-sets = {"w21b2": w21b2, "w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
+OIDC_VALID = {
+    "application_type": "web",
+    "grant_types": ["client_credentials", "implicit"],
+    "response_types": ["id_token"],
+    "redirect_uris": ["https://dr.example.com/launch"],
+    "initiate_login_uri": "https://dr.example.com/login",
+    "client_name": "DR Gate1 Tool",
+    "jwks_uri": "https://dr.example.com/jwks",
+    "logo_uri": "https://dr.example.com/logo.png",
+    "token_endpoint_auth_method": "private_key_jwt",
+    "scope": "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem openid",
+    "https://purl.imsglobal.org/spec/lti-tool-configuration": {
+        "domain": "dr.example.com",
+        "target_link_uri": "https://dr.example.com/launch",
+        "description": "DR desc",
+        "claims": ["iss", "sub", "name", "email"],
+        "messages": [
+            {
+                "type": "LtiResourceLinkRequest",
+                "label": "DR Nav",
+                "placements": ["course_navigation"],
+            }
+        ],
+    },
+}
+
+TC_SETTINGS = {
+    "title": "TC API Tool",
+    "description": "TC API desc",
+    "target_link_uri": "https://tcapi.example.com/launch",
+    "oidc_initiation_url": "https://tcapi.example.com/login",
+    "public_jwk_url": "https://tcapi.example.com/jwks",
+    "scopes": ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"],
+    "custom_fields": {"existing": "1"},
+    "extensions": [
+        {
+            "platform": "canvas.instructure.com",
+            "domain": "tcapi.example.com",
+            "privacy_level": "public",
+            "settings": {
+                "text": "TC API",
+                "placements": [
+                    {"placement": "course_navigation", "message_type": "LtiResourceLinkRequest"},
+                    {"placement": "resource_selection", "message_type": "LtiDeepLinkingRequest"},
+                ],
+            },
+        }
+    ],
+}
+
+DR_HOST = {"Host": "{root_host}"}
+
+w21b3 = [
+    # --- ToolConfigurationsApiController (5 unregistered routes) ---
+    ("tc show account manual", "GET", "/api/lti/accounts/{root}/developer_keys/{dk}/tool_configuration", None, "admin_tok"),
+    ("tc show course manual", "GET", "/api/lti/courses/{course}/developer_keys/{dk}/tool_configuration", None, "admin_tok"),
+    ("tc show account ims", "GET", "/api/lti/accounts/{root}/developer_keys/{ims_dk}/tool_configuration", None, "admin_tok"),
+    ("tc show teacher unauth", "GET", "/api/lti/accounts/{root}/developer_keys/{dk}/tool_configuration", None, "teacher_tok"),
+    ("tc show missing dk", "GET", "/api/lti/accounts/{root}/developer_keys/999999999/tool_configuration", None, "admin_tok"),
+    ("tc show logged out", "GET", "/api/lti/accounts/{root}/developer_keys/{dk}/tool_configuration", None, None),
+    ("tc create ok", "POST", "/api/lti/accounts/{root}/developer_keys/tool_configuration", {
+        "developer_key": {"name": "TC Created Key", "email": "tc@example.com", "notes": "n1", "test_cluster_only": True, "redirect_uris": "https://tcapi.example.com/r1\nhttps://tcapi.example.com/r2", "scopes": ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"]},
+        "tool_configuration": {"privacy_level": "public", "disabled_placements": ["course_navigation"], "custom_fields": "foo=bar\nbaz=qux", "settings": TC_SETTINGS},
+    }, "admin_tok"),
+    ("tc create missing settings", "POST", "/api/lti/accounts/{root}/developer_keys/tool_configuration", {"tool_configuration": {}}, "admin_tok"),
+    ("tc create missing tc", "POST", "/api/lti/accounts/{root}/developer_keys/tool_configuration", {}, "admin_tok"),
+    ("tc create teacher", "POST", "/api/lti/accounts/{root}/developer_keys/tool_configuration", {"tool_configuration": {"settings": TC_SETTINGS}}, "teacher_tok"),
+    ("tc create logged out", "POST", "/api/lti/accounts/{root}/developer_keys/tool_configuration", {"tool_configuration": {"settings": TC_SETTINGS}}, None),
+    ("tc update ok", "PUT", "/api/lti/developer_keys/{dk}/tool_configuration", {
+        "developer_key": {"name": "TC Updated Key", "email": "upd@example.com", "notes": "n2"},
+        "tool_configuration": {"privacy_level": "anonymous", "settings": TC_SETTINGS},
+        "comment": "tc upd",
+    }, "admin_tok"),
+    ("tc update teacher", "PUT", "/api/lti/developer_keys/{dk}/tool_configuration", {"tool_configuration": {"settings": TC_SETTINGS}}, "teacher_tok"),
+    ("tc update missing", "PUT", "/api/lti/developer_keys/999999999/tool_configuration", {"tool_configuration": {"settings": TC_SETTINGS}}, "admin_tok"),
+    ("tc destroy ok", "DELETE", "/api/lti/developer_keys/{dk2}/tool_configuration", None, "admin_tok"),
+    ("tc destroy again 404", "DELETE", "/api/lti/developer_keys/{dk2}/tool_configuration", None, "admin_tok"),
+    ("tc destroy teacher", "DELETE", "/api/lti/developer_keys/{dk}/tool_configuration", None, "teacher_tok"),
+
+    # --- DynamicRegistrationController (8 gated + 3 unregistered routes) ---
+    ("dr registration_token", "GET", "/api/lti/accounts/{root}/registration_token?registration_url=https%3A%2F%2Fdr.example.com%2Freg", None, "admin_tok", "application/json", DR_HOST),
+    ("dr show", "GET", "/api/lti/accounts/{root}/registrations/{ims}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr show missing", "GET", "/api/lti/accounts/{root}/registrations/999999999", None, "admin_tok", "application/json", DR_HOST),
+    ("dr show teacher", "GET", "/api/lti/accounts/{root}/registrations/{ims}", None, "teacher_tok", "application/json", DR_HOST),
+    ("dr ims by uuid", "GET", "/api/lti/accounts/{root}/registrations/uuid/{ims_guid}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr ims by uuid missing", "GET", "/api/lti/accounts/{root}/registrations/uuid/does-not-exist", None, "admin_tok", "application/json", DR_HOST),
+    ("dr lti reg by uuid", "GET", "/api/lti/accounts/{root}/lti_registrations/uuid/{ims_guid}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr lti reg by uuid missing", "GET", "/api/lti/accounts/{root}/lti_registrations/uuid/does-not-exist", None, "admin_tok", "application/json", DR_HOST),
+    ("dr ur by uuid", "GET", "/api/lti/accounts/{root}/lti_registration_update_request/uuid/{ims_ur_uuid}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr ur by uuid missing", "GET", "/api/lti/accounts/{root}/lti_registration_update_request/uuid/123", None, "admin_tok", "application/json", DR_HOST),
+    ("dr view redirect", "GET", "/api/lti/accounts/{root}/registrations/{ims}/view", None, "admin_tok", "application/json", DR_HOST),
+    ("dr iframe missing url", "GET", "/api/lti/accounts/{root}/dr_iframe", None, "admin_tok", "application/json", DR_HOST),
+    ("dr iframe expired", "GET", "/api/lti/accounts/{root}/dr_iframe?url=http%3A%2F%2Ftestexample.com%3Fregistration_token%3D{dr_tok_expired}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr iframe other acct", "GET", "/api/lti/accounts/{root}/dr_iframe?url=http%3A%2F%2Ftestexample.com%3Fregistration_token%3D{dr_tok_other_acct}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr iframe other user", "GET", "/api/lti/accounts/{root}/dr_iframe?url=http%3A%2F%2Ftestexample.com%3Fregistration_token%3D{dr_tok_other_user}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr iframe ok", "GET", "/api/lti/accounts/{root}/dr_iframe?url=http%3A%2F%2Ftestexample.com%3Fregistration_token%3D{dr_tok}", None, "admin_tok", "application/json", DR_HOST),
+    ("dr overlay bad", "PUT", "/api/lti/accounts/{root}/registrations/{ims}/overlay", {"extra": 1}, "admin_tok", "application/json", DR_HOST),
+    ("dr overlay ok", "PUT", "/api/lti/accounts/{root}/registrations/{ims}/overlay", {"title": "DR Ov Title", "description": "DR Ov Desc", "placements": []}, "admin_tok", "application/json", DR_HOST),
+    ("dr show_configuration ok rw", "GET", "/api/lti/registrations/{ims}", None, "adv_tok_rw"),
+    ("dr show_configuration ok ro", "GET", "/api/lti/registrations/{ims}", None, "adv_tok_ro"),
+    ("dr show_configuration missing tok", "GET", "/api/lti/registrations/{ims}", None, None),
+    ("dr show_configuration wrong dk", "GET", "/api/lti/registrations/{ims}", None, "adv_tok_other"),
+    ("dr show_configuration bad scope", "GET", "/api/lti/registrations/{ims}", None, "adv_tok_noscope"),
+    ("dr create missing jwt", "POST", "/api/lti/registrations", OIDC_VALID, None),
+    ("dr create bad claims", "POST", "/api/lti/registrations", OIDC_VALID, "dr_tok_bad_claims"),
+    ("dr create invalid schema", "POST", "/api/lti/registrations", {}, "dr_tok"),
+    ("dr create ok", "POST", "/api/lti/registrations", OIDC_VALID, "dr_tok"),
+    ("dr update ok", "PUT", "/api/lti/registrations/{ims}", OIDC_VALID, "adv_tok_rw"),
+    ("dr update ro forbidden", "PUT", "/api/lti/registrations/{ims}", OIDC_VALID, "adv_tok_ro"),
+    ("dr update wrong dk", "PUT", "/api/lti/registrations/{ims}", OIDC_VALID, "adv_tok_other"),
+    ("dr update invalid schema", "PUT", "/api/lti/registrations/{ims}", {}, "adv_tok_rw"),
+
+    # --- Lti::RegistrationsController#destroy ---
+    ("reg destroy manual", "DELETE", "/api/v1/accounts/{root}/lti_registrations/{reg}", None, "admin_tok"),
+    ("reg destroy manual again", "DELETE", "/api/v1/accounts/{root}/lti_registrations/{reg}", None, "admin_tok"),
+    ("reg destroy ims", "DELETE", "/api/v1/accounts/{root}/lti_registrations/{ims_reg}", None, "admin_tok"),
+]
+
+sets = {"w21b3": w21b3, "w21b2": w21b2, "w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

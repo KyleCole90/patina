@@ -395,7 +395,7 @@ action!(create, Action::Create, |e, ctx, _p| {
         Some(_) => return Err(Fallback("lti registration create unified_tool_id non-string")),
     };
 
-    let (reg_id, placements) = reg_services::create_registration(
+    let (reg_id, placements, _custom_fields) = reg_services::create_registration(
         &e,
         &ctx.acc,
         user_id,
@@ -409,6 +409,7 @@ action!(create, Action::Create, |e, ctx, _p| {
             unified_tool_id,
             configuration: config,
             overlay,
+            developer_key_params: Map::new(),
         },
     )
     .await?;
@@ -449,7 +450,7 @@ action!(update, Action::Update, |e, ctx, _p| {
         &e,
         &ctx.acc,
         &reg,
-        user_id,
+        Some(user_id),
         UpdateInput {
             reg_params,
             config_params: config,
@@ -471,10 +472,39 @@ action!(update, Action::Update, |e, ctx, _p| {
     Ok(res)
 });
 
-action!(destroy, Action::Destroy, |e, _ctx, _p| {
-    let out: Outcome = Err(Fallback("lti registration destroy"));
-    let _ = &e;
-    out
+action!(destroy, Action::Destroy, |e, ctx, _p| {
+    let reg = ctx.reg.expect("loaded in before_action");
+    if ctx.acc.id != reg.account_id {
+        return Ok(e.call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({"errors": "registration does not belong to account"}),
+        ));
+    }
+    reg_services::destroy_registration(&e, &ctx.acc, &reg).await?;
+    let deleted = reg_rows::registration_full_any_state(e.pool, reg.id)
+        .await
+        .map_err(Fallback::after_write)?
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let loaded = super::registrations::load(&e, deleted)
+        .await
+        .map_err(Fallback::after_write)?;
+    let ov = super::registrations::overlay_for(&e, reg.id, reg.account_id, ctx.acc.resolved_root_id())
+        .await
+        .map_err(Fallback::after_write)?;
+    let binding = reg_rows::bindings_for_any_state(e.pool, reg.id, ctx.acc.id)
+        .await
+        .map_err(Fallback::after_write)?
+        .into_iter()
+        .next();
+    let includes = vec![
+        "account_binding".to_string(),
+        "configuration".to_string(),
+        "overlay".to_string(),
+    ];
+    let body = super::registrations::registration_json(&e, &loaded, &ctx.acc, &includes, binding.as_ref(), ov.as_ref(), None)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(e.call.json(body))
 });
 
 /// `Lti::InstallTemplateRegistrationService.new`'s `ArgumentError`s for a

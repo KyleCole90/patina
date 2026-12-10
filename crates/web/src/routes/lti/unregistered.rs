@@ -8,10 +8,12 @@ use super::external_content as ec;
 use super::context_controls as cc;
 use super::context_search as cs;
 use super::deployments as dp;
+use super::dynamic_registration as dr;
 use super::registrations as rg;
 use super::gates as g;
 use super::resource_links as rl;
 use super::service_gates as sg;
+use super::tool_configurations_api as tca;
 use super::tools_ctx as tc;
 use crate::AppState;
 use crate::routes::ported;
@@ -107,16 +109,35 @@ pub fn routes() -> Router<AppState> {
         .route("/api/lti/courses/{course_id}/tool_proxy", ported(post(sg::course_service)))
         .route("/api/lti/advantage_token", ported(get(sg::token)))
         .route("/api/lti/lti_2_token", ported(get(sg::token)))
-        // `Lti::IMS::DynamicRegistrationController` behind `require_user`
-        .route("/api/lti/accounts/{account_id}/registration_token", ported(get(g::dynamic_registration)))
-        .route("/api/lti/accounts/{account_id}/dr_iframe", ported(get(g::dynamic_registration)))
-        .route("/api/lti/accounts/{account_id}/registrations/{registration_id}", ported(get(g::dynamic_registration)))
-        .route("/api/lti/accounts/{account_id}/registrations/{registration_id}/view", ported(get(g::dynamic_registration)))
-        .route("/api/lti/accounts/{account_id}/registrations/{registration_id}/overlay", ported(put(g::dynamic_registration)))
-        .route("/api/lti/accounts/{account_id}/registrations/uuid/{registration_uuid}", ported(get(g::dynamic_registration)))
-        .route("/api/lti/accounts/{account_id}/lti_registrations/uuid/{registration_uuid}", ported(get(g::dynamic_registration)))
+        // `Lti::IMS::DynamicRegistrationController`
+        .route("/api/lti/accounts/{account_id}/registration_token", ported(get(dr::registration_token)))
+        .route("/api/lti/accounts/{account_id}/dr_iframe", ported(get(dr::dr_iframe)))
+        .route("/api/lti/accounts/{account_id}/registrations/{registration_id}", ported(get(dr::show)))
+        .route("/api/lti/accounts/{account_id}/registrations/{registration_id}/view", ported(get(dr::registration_view)))
+        .route("/api/lti/accounts/{account_id}/registrations/{registration_id}/overlay", ported(put(dr::update_registration_overlay)))
+        .route("/api/lti/accounts/{account_id}/registrations/uuid/{registration_uuid}", ported(get(dr::ims_registration_by_uuid)))
+        .route("/api/lti/accounts/{account_id}/lti_registrations/uuid/{registration_uuid}", ported(get(dr::lti_registration_by_uuid)))
         .route(
             "/api/lti/accounts/{account_id}/lti_registration_update_request/uuid/{registration_uuid}",
-            ported(get(g::dynamic_registration)),
+            ported(get(dr::lti_registration_update_request_by_uuid)),
+        )
+        .route("/api/lti/registrations", ported(post(dr::create)))
+        .route("/api/lti/registrations/{registration_id}", ported(get(dr::show_configuration).put(dr::update)))
+        // `Lti::ToolConfigurationsApiController`
+        .route(
+            "/api/lti/accounts/{account_id}/developer_keys/{developer_key_id}/tool_configuration",
+            ported(get(tca::show_account)),
+        )
+        .route(
+            "/api/lti/accounts/{account_id}/developer_keys/tool_configuration",
+            ported(post(tca::create)),
+        )
+        .route(
+            "/api/lti/courses/{course_id}/developer_keys/{developer_key_id}/tool_configuration",
+            ported(get(tca::show_course)),
+        )
+        .route(
+            "/api/lti/developer_keys/{developer_key_id}/tool_configuration",
+            ported(put(tca::update).delete(tca::destroy)),
         )
 }

@@ -184,12 +184,24 @@ fn redis(test_mode: bool) -> Option<RedisClient> {
 
 /// `CanvasHttp.get(url, redirect_limit:)`.
 pub async fn get(url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpResponse, HttpError> {
-    request("GET", url, redirect_limit, test_mode).await
+    let r = request_full("GET", url, redirect_limit, test_mode).await?;
+    Ok(HttpResponse { status: r.status, body: r.body })
+}
+
+/// `CanvasHttp.get(url, redirect_limit:)` returning response headers as well.
+pub async fn get_full(url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpFullResponse, HttpError> {
+    request_full("GET", url, redirect_limit, test_mode).await
 }
 
 /// `CanvasHttp.request(request_class, url, redirect_limit:)` with no body:
 /// `get`, `delete`, `head`. A redirect repeats the same method.
 pub async fn request(method: &'static str, url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpResponse, HttpError> {
+    let r = request_full(method, url, redirect_limit, test_mode).await?;
+    Ok(HttpResponse { status: r.status, body: r.body })
+}
+
+/// Like [`request`], returning lowercase response headers alongside status and body.
+pub async fn request_full(method: &'static str, url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpFullResponse, HttpError> {
     let mut url_str = url.to_string();
     let mut last: Option<Url> = None;
     let mut limit = redirect_limit;
@@ -233,7 +245,7 @@ pub async fn request(method: &'static str, url: &str, redirect_limit: u32, test_
             limit -= 1;
             continue;
         }
-        return Ok(HttpResponse { status: res.0, body: res.3 });
+        return Ok(HttpFullResponse { status: res.0, headers: res.2, body: res.3 });
     }
 }
 

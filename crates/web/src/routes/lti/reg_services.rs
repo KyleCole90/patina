@@ -10,12 +10,13 @@
 //! - `Lti::ApplyRegistrationUpdateRequestService`
 
 use canvas_core::id::IDS_PER_SHARD;
+use canvas_db::PgPool;
 use canvas_db::dev_keys_lti::{self, ImsRegistration};
 use canvas_db::lti_gates_rows::{self as grows, NewHistoryEntry, RegistrationFull};
 use canvas_db::lti_reg_rows::{
     self as reg_rows, DeveloperKeyFull, DeveloperKeyUpdate, ImsRegistrationUpdate, NewLtiDeployment,
     NewLtiDeveloperKey, NewRegistration, RegistrationPatch, ToolConfigFull, ToolConfigWrite,
-    UpdateRequestRow,
+    UpdateRequestInsert, UpdateRequestRow,
 };
 use canvas_db::lti_rows::{self as db, AccountRow};
 use canvas_jobs::ruby::{self as rjob, RubyJob, RubyOptions};
@@ -30,7 +31,109 @@ use super::settings::{
     ALL_PLACEMENTS, calculate_identity_hash, dump_settings, extension_keys_for_placement,
 };
 use crate::api::Fallback;
+use crate::routes::auth::redis_client::RedisClient;
 use crate::routes::dev_keys::{input::valid_url, lti_config, scopes};
+
+/// `TokenScopes::ALL_LTI_SCOPES` (`LTI_SCOPES.keys + LTI_HIDDEN_SCOPES.keys`).
+pub(super) const ALL_LTI_SCOPES: &[&str] = &[
+    "https://purl.imsglobal.org/spec/lti-reg/scope/registration.readonly",
+    "https://purl.imsglobal.org/spec/lti-reg/scope/registration",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly",
+    "https://purl.imsglobal.org/spec/lti-ags/scope/score",
+    "https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly",
+    "https://purl.imsglobal.org/spec/lti/scope/noticehandlers",
+    "https://purl.imsglobal.org/spec/lti/scope/asset.readonly",
+    "https://purl.imsglobal.org/spec/lti/scope/report",
+    "https://purl.imsglobal.org/spec/lti/scope/eula/deployment",
+    "https://purl.imsglobal.org/spec/lti/scope/eula/user",
+    "https://canvas.instructure.com/lti/public_jwk/scope/update",
+    "https://canvas.instructure.com/lti/account_lookup/scope/show",
+    "https://canvas.instructure.com/lti-ags/progress/scope/show",
+    "https://canvas.instructure.com/lti/page_content/show",
+    "https://canvas.instructure.com/lti/account_external_tools/scope/create",
+    "https://canvas.instructure.com/lti/account_external_tools/scope/destroy",
+    "https://canvas.instructure.com/lti/account_external_tools/scope/list",
+    "https://canvas.instructure.com/lti/account_external_tools/scope/show",
+    "https://canvas.instructure.com/lti/account_external_tools/scope/update",
+    "https://canvas.instructure.com/lti/data_services/scope/create",
+    "https://canvas.instructure.com/lti/data_services/scope/show",
+    "https://canvas.instructure.com/lti/data_services/scope/update",
+    "https://canvas.instructure.com/lti/data_services/scope/list",
+    "https://canvas.instructure.com/lti/data_services/scope/destroy",
+    "https://canvas.instructure.com/lti/data_services/scope/list_event_types",
+    "https://canvas.instructure.com/lti/feature_flags/scope/show",
+    "https://canvas.instructure.com/lti/replace_editor_contents",
+];
+
+#[allow(dead_code)]
+pub(super) enum ServiceError {
+    Fallback(Fallback),
+    RecordInvalid(Vec<(String, String, String)>),
+    Argument(String),
+}
+
+impl From<Fallback> for ServiceError {
+    fn from(f: Fallback) -> Self {
+        Self::Fallback(f)
+    }
+}
+
+impl From<canvas_db::Error> for ServiceError {
+    fn from(e: canvas_db::Error) -> Self {
+        Self::Fallback(Fallback::from(e))
+    }
+}
+
+/// Clear `MultiCache` keys in Redis for a Site Admin registration/developer key.
+/// In `test_mode`, Rails uses `NullStore`, so this is a no-op.
+pub(super) fn clear_multi_cache_for_reg(
+    test_mode: bool,
+    shard: i64,
+    reg_id: i64,
+    dk_id: i64,
+    vendor_code: Option<&str>,
+    is_site_admin: bool,
+) {
+    if test_mode || !is_site_admin {
+        return;
+    }
+    let Ok(mut r) = RedisClient::connect(test_mode) else { return };
+    let reg_gid = shard * IDS_PER_SHARD + reg_id;
+    let dk_gid = shard * IDS_PER_SHARD + dk_id;
+    let keys: Vec<String> = vec![
+        format!("lti_registration/{reg_gid}"),
+        format!("lti_registration_overlay/{reg_gid}"),
+        format!("lti_registration_account_binding/{reg_gid}"),
+        format!("developer_key/{dk_gid}"),
+    ];
+    for k in &keys {
+        let _ = r.cmd(&["DEL", k]);
+    }
+    if let Some(vc) = vendor_code.filter(|s| !s.is_empty()) {
+        let k = format!("developer_key_vendor_code/{vc}");
+        let _ = r.cmd(&["DEL", &k]);
+    }
+}
+
+/// Invalidate `Lti::NavigationCache` key in Redis (no-op in `test_mode`).
+#[allow(dead_code)]
+pub(super) fn invalidate_navigation_cache(
+    test_mode: bool,
+    shard: i64,
+    account_id: i64,
+    updated_at: NaiveDateTime,
+) {
+    if test_mode {
+        return;
+    }
+    let Ok(mut r) = RedisClient::connect(test_mode) else { return };
+    let acct_gid = shard * IDS_PER_SHARD + account_id;
+    let ts = updated_at.and_utc().timestamp();
+    let k = format!("lti_navigation_cache/{acct_gid}/{ts}");
+    let _ = r.cmd(&["DEL", &k]);
+}
 
 const PRIVACY_LEVELS: &[&str] = &["anonymous", "name_only", "email_only", "public"];
 const DEFAULT_PRIVACY_LEVEL: &str = "anonymous";
@@ -187,7 +290,7 @@ fn ruby_integer_opt(v: &Value) -> Option<i64> {
     }
 }
 
-fn generate_api_key() -> String {
+pub(super) fn generate_api_key() -> String {
     const CHARS: &[u8] = b"2346789acefhkmnrtuvwxyzABCDEFGHJKLMNPQRTUVWXYZ";
     let limit = 256 - 256 % CHARS.len();
     let mut out = String::with_capacity(64);
@@ -724,16 +827,55 @@ fn clean_bool_field(m: &mut Map<String, Value>, field: &str) {
 // DeveloperKey normalization & validation
 // ============================================================================
 
-struct PreparedDevKey {
-    name: Option<String>,
-    icon_url: Option<String>,
-    oidc_initiation_url: Option<String>,
-    public_jwk: Option<String>,
-    public_jwk_url: Option<String>,
-    redirect_uris: Vec<String>,
-    scopes_vec: Vec<String>,
-    scopes_yaml: Option<String>,
-    require_scopes: bool,
+pub(super) struct PreparedDevKey {
+    pub name: Option<String>,
+    pub icon_url: Option<String>,
+    pub email: Option<String>,
+    pub notes: Option<String>,
+    pub test_cluster_only: bool,
+    pub client_credentials_audience: Option<String>,
+    pub oidc_initiation_url: Option<String>,
+    pub public_jwk: Option<String>,
+    pub public_jwk_url: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub scopes_vec: Vec<String>,
+    pub scopes_yaml: Option<String>,
+    pub require_scopes: bool,
+}
+
+impl PreparedDevKey {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_new(
+        name: Option<String>,
+        icon_url: Option<String>,
+        email: Option<String>,
+        notes: Option<String>,
+        test_cluster_only: bool,
+        client_credentials_audience: Option<String>,
+        oidc_initiation_url: Option<String>,
+        public_jwk: Option<Value>,
+        public_jwk_url: Option<String>,
+        redirect_uris: Vec<String>,
+        scopes_in: Vec<String>,
+    ) -> Result<Self, Fallback> {
+        let mut p = validate_and_prepare_dk(
+            name,
+            icon_url,
+            oidc_initiation_url,
+            public_jwk,
+            public_jwk_url,
+            redirect_uris,
+            scopes_in,
+            false,
+            None,
+            true,
+        )?;
+        p.email = email;
+        p.notes = notes;
+        p.test_cluster_only = test_cluster_only;
+        p.client_credentials_audience = client_credentials_audience;
+        Ok(p)
+    }
 }
 
 fn dedup_strings(list: Vec<String>) -> Vec<String> {
@@ -820,6 +962,10 @@ fn validate_and_prepare_dk(
     Ok(PreparedDevKey {
         name,
         icon_url,
+        email: None,
+        notes: None,
+        test_cluster_only: false,
+        client_credentials_audience: None,
         oidc_initiation_url,
         public_jwk: public_jwk_str,
         public_jwk_url,
@@ -830,7 +976,7 @@ fn validate_and_prepare_dk(
     })
 }
 
-fn dk_manage_job(
+pub(super) fn dk_manage_job(
     dk_id: i64,
     dk_account_id: Option<i64>,
     method: &str,
@@ -1017,10 +1163,43 @@ fn set_extension_setting(
 
 /// Prepare a `ContextExternalTool` + primary `Lti::ContextControl` from a
 /// registration's effective configuration (no DB writes yet).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_new_external_tool(
     e: &Env<'_>,
     reg_id: i64,
     reg_account_id: i64,
+    developer_key_id: Option<i64>,
+    privacy_level: &str,
+    unified_tool_id: Option<&str>,
+    disabled_placements: &[String],
+    overlaid_config: &Map<String, Value>,
+    ctx: DeployContext,
+    available: Option<bool>,
+    enabled: bool,
+) -> Result<Result<PreparedDeployment, Map<String, Value>>, Fallback> {
+    let root_id = ctx.root_account_id();
+    let app_id = resolve_app_id(e, reg_id, reg_account_id, root_id).await?;
+    prepare_new_external_tool_with_app(
+        e.pool,
+        reg_id,
+        app_id,
+        developer_key_id,
+        privacy_level,
+        unified_tool_id,
+        disabled_placements,
+        overlaid_config,
+        ctx,
+        available,
+        enabled,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_new_external_tool_with_app(
+    pool: &PgPool,
+    reg_id: i64,
+    app_id: Option<i64>,
     developer_key_id: Option<i64>,
     privacy_level: &str,
     unified_tool_id: Option<&str>,
@@ -1151,16 +1330,12 @@ pub(super) async fn prepare_new_external_tool(
         return Ok(Err(errs));
     }
 
-    // 7. sync_app_id
-    let root_id = ctx.root_account_id();
-    let app_id = resolve_app_id(e, reg_id, reg_account_id, root_id).await?;
-
     // 8. Control path (`Account.account_chain_ids`)
     let chain_account_id = match ctx {
         DeployContext::Account { id, .. } => id,
         DeployContext::Course { account_id, .. } => account_id,
     };
-    let chain = db::account_chain(e.pool, chain_account_id).await?;
+    let chain = db::account_chain(pool, chain_account_id).await?;
     let mut path: String = chain.iter().rev().map(|a| format!("a{}.", a.id)).collect();
     if let DeployContext::Course { id, .. } = ctx {
         path.push_str(&format!("c{id}."));
@@ -1584,7 +1759,7 @@ async fn write_history_diff_tx(
     reg_id: i64,
     app_id: Option<i64>,
     root_account_id: i64,
-    user_id: i64,
+    user_id: Option<i64>,
     comment: Option<&str>,
     update_type: &str,
     now: NaiveDateTime,
@@ -1639,7 +1814,7 @@ async fn write_history_diff_tx(
             root_account_id,
             lti_registration_id: reg_id,
             app_id,
-            created_by_id: Some(user_id),
+            created_by_id: user_id,
             update_type,
             comment,
             diff: &diff_s,
@@ -1668,6 +1843,7 @@ pub(super) struct CreateInput {
     pub unified_tool_id: Option<String>,
     pub configuration: Map<String, Value>,
     pub overlay: Option<Map<String, Value>>,
+    pub developer_key_params: Map<String, Value>,
 }
 
 pub(super) async fn create_registration(
@@ -1675,10 +1851,7 @@ pub(super) async fn create_registration(
     acc: &AccountRow,
     user_id: i64,
     input: CreateInput,
-) -> Result<(i64, Vec<Value>), Fallback> {
-    if !e.call.ctx.app.test_mode && acc.id == e.site_admin {
-        return Err(Fallback("lti create registration in Site Admin with MultiCache"));
-    }
+) -> Result<(i64, Vec<Value>, Value), Fallback> {
     // Resolve workflow states
     let mut binding_ws = "on";
     let mut reg_ws = "active";
@@ -1736,7 +1909,7 @@ pub(super) async fn create_registration(
             .collect::<Result<Vec<_>, _>>()?,
         _ => vec![final_config.get("target_link_uri").and_then(Value::as_str).unwrap_or_default().to_string()],
     };
-    let dk_scopes = match final_config.get("scopes") {
+    let dk_scopes = match input.developer_key_params.get("scopes").or_else(|| final_config.get("scopes")) {
         Some(Value::Array(a)) => a
             .iter()
             .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("dk scopes non-string")))
@@ -1746,7 +1919,7 @@ pub(super) async fn create_registration(
     let dk_pub_jwk = final_config.get("public_jwk").cloned();
     let dk_pub_jwk_url = final_config.get("public_jwk_url").and_then(Value::as_str).map(str::to_string);
     let dk_oidc = final_config.get("oidc_initiation_url").and_then(Value::as_str).map(str::to_string);
-    let dk = validate_and_prepare_dk(
+    let mut dk = validate_and_prepare_dk(
         dk_name,
         dk_icon_url,
         dk_oidc,
@@ -1758,6 +1931,18 @@ pub(super) async fn create_registration(
         None,
         true,
     )?;
+    dk.email = input.developer_key_params.get("email").and_then(Value::as_str).map(str::to_string);
+    dk.notes = input.developer_key_params.get("notes").and_then(Value::as_str).map(str::to_string);
+    dk.test_cluster_only = input
+        .developer_key_params
+        .get("test_cluster_only")
+        .and_then(value_to_boolean)
+        .unwrap_or(false);
+    dk.client_credentials_audience = input
+        .developer_key_params
+        .get("client_credentials_audience")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     // If `lti_registrations_next` is enabled, pre-validate the root account deployment BEFORE writing
     let reg_next = e.account_flag(acc.id, "lti_registrations_next").await?;
@@ -1831,10 +2016,10 @@ pub(super) async fn create_registration(
             lti_registration_id: reg_id,
             name: dk.name.as_deref(),
             icon_url: dk.icon_url.as_deref(),
-            email: None,
-            notes: None,
-            test_cluster_only: false,
-            client_credentials_audience: None,
+            email: dk.email.as_deref(),
+            notes: dk.notes.as_deref(),
+            test_cluster_only: dk.test_cluster_only,
+            client_credentials_audience: dk.client_credentials_audience.as_deref(),
             public_jwk: dk.public_jwk.as_deref(),
             public_jwk_url: dk.public_jwk_url.as_deref(),
             redirect_uris: &dk.redirect_uris,
@@ -1922,7 +2107,8 @@ pub(super) async fn create_registration(
             .await
             .map_err(|_| Fallback::AFTER_WRITE)?;
     }
-    Ok((reg_id, tc.placements))
+    clear_multi_cache_for_reg(e.call.ctx.app.test_mode, shard, reg_id, dk_id, None, acc.id == e.site_admin);
+    Ok((reg_id, tc.placements, tc.custom_fields))
 }
 
 // ============================================================================
@@ -1943,12 +2129,9 @@ pub(super) async fn update_registration(
     e: &Env<'_>,
     acc: &AccountRow,
     reg: &RegistrationFull,
-    user_id: i64,
+    user_id: Option<i64>,
     input: UpdateInput,
 ) -> Result<(), Fallback> {
-    if !e.call.ctx.app.test_mode && (acc.id == e.site_admin || reg.account_id == e.site_admin) {
-        return Err(Fallback("lti update registration in Site Admin with MultiCache"));
-    }
     if input.comment.as_deref().is_some_and(|c| !blank_str(c) && c.chars().count() > 2000) {
         return Err(Fallback("lti update comment exceeds 2000 chars"));
     }
@@ -1997,7 +2180,7 @@ pub(super) async fn update_registration(
 
     // Plan everything BEFORE opening the transaction!
     let plan = plan_update(
-        e,
+        e.site_admin,
         acc,
         reg,
         &dk,
@@ -2014,7 +2197,8 @@ pub(super) async fn update_registration(
     let mut tx = e.pool.begin().await?;
     let jobs = execute_update_tx(
         &mut *tx,
-        e,
+        e.call.ctx.app.test_mode,
+        e.site_admin,
         acc,
         reg,
         &dk,
@@ -2033,6 +2217,14 @@ pub(super) async fn update_registration(
             .map_err(|_| Fallback::AFTER_WRITE)?;
     }
     tx.commit().await.map_err(Fallback::after_write)?;
+    clear_multi_cache_for_reg(
+        e.call.ctx.app.test_mode,
+        shard,
+        reg.id,
+        dk.id,
+        dk.vendor_code.as_deref(),
+        acc.id == e.site_admin || reg.account_id == e.site_admin,
+    );
     Ok(())
 }
 
@@ -2081,7 +2273,7 @@ fn base_config_from(manual: Option<&ToolConfigFull>, ims: Option<&ImsRegistratio
 
 #[allow(clippy::too_many_arguments)]
 async fn plan_update(
-    e: &Env<'_>,
+    site_admin: i64,
     acc: &AccountRow,
     reg: &RegistrationFull,
     dk: &DeveloperKeyFull,
@@ -2090,7 +2282,7 @@ async fn plan_update(
     existing_ctx_ov: Option<&reg_rows::OverlayState>,
     existing_reg_ov: Option<&reg_rows::OverlayState>,
     existing_sa_ov: Option<&reg_rows::OverlayState>,
-    user_id: i64,
+    user_id: Option<i64>,
     input: UpdateInput,
 ) -> Result<UpdatePlan, Fallback> {
     // 1. Old snapshot for track_changes
@@ -2113,7 +2305,7 @@ async fn plan_update(
     let mut binding_ws: Option<&'static str> = None;
     if let Some(ws) = reg_params.get("workflow_state").and_then(Value::as_str).map(str::to_string) {
         if let Some((mut b, r)) = resolve_workflow_state(&ws) {
-            if acc.id == e.site_admin && b == "on" {
+            if acc.id == site_admin && b == "on" {
                 b = "allow";
             }
             binding_ws = Some(b);
@@ -2160,7 +2352,7 @@ async fn plan_update(
             new_reg.vendor.as_deref(),
             new_reg.description.as_deref(),
         )?;
-        new_reg.updated_by_id = Some(user_id);
+        new_reg.updated_by_id = user_id;
     }
 
     // 4. apply_overlay_to_manual_configuration!
@@ -2332,7 +2524,7 @@ async fn plan_update(
             None => old_scopes.clone(),
             _ => return Err(Fallback("dk scopes non-array")),
         };
-        let prep = validate_and_prepare_dk(
+        let mut prep = validate_and_prepare_dk(
             name,
             icon_url,
             oidc,
@@ -2344,9 +2536,32 @@ async fn plan_update(
             Some((&old_scopes, dk.scopes.as_deref())),
             dk.is_lti_key,
         )?;
+        prep.email = match dk_patch.get("email") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => None,
+            _ => dk.email.clone(),
+        };
+        prep.notes = match dk_patch.get("notes") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => None,
+            _ => dk.notes.clone(),
+        };
+        prep.test_cluster_only = match dk_patch.get("test_cluster_only") {
+            Some(v) => value_to_boolean(v).unwrap_or(dk.test_cluster_only),
+            None => dk.test_cluster_only,
+        };
+        prep.client_credentials_audience = match dk_patch.get("client_credentials_audience") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => None,
+            _ => dk.client_credentials_audience.clone(),
+        };
         let scopes_removed = old_scopes.iter().any(|s| !prep.scopes_vec.contains(s));
         new_dk_full.name = prep.name.clone();
         new_dk_full.icon_url = prep.icon_url.clone();
+        new_dk_full.email = prep.email.clone();
+        new_dk_full.notes = prep.notes.clone();
+        new_dk_full.test_cluster_only = prep.test_cluster_only;
+        new_dk_full.client_credentials_audience = prep.client_credentials_audience.clone();
         new_dk_full.oidc_initiation_url = prep.oidc_initiation_url.clone();
         new_dk_full.public_jwk = prep.public_jwk.clone();
         new_dk_full.public_jwk_url = prep.public_jwk_url.clone();
@@ -2394,14 +2609,15 @@ async fn plan_update(
 #[allow(clippy::too_many_arguments)]
 async fn execute_update_tx(
     tx: &mut canvas_db::PgConnection,
-    e: &Env<'_>,
+    test_mode: bool,
+    site_admin: i64,
     acc: &AccountRow,
     reg: &RegistrationFull,
     dk: &DeveloperKeyFull,
     _manual: Option<&ToolConfigFull>,
     plan: &UpdatePlan,
     app_id: Option<i64>,
-    user_id: i64,
+    user_id: Option<i64>,
     now: NaiveDateTime,
     shard: i64,
 ) -> Result<Vec<(RubyJob, RubyOptions)>, canvas_db::Error> {
@@ -2419,7 +2635,7 @@ async fn execute_update_tx(
                 description: plan.new_reg.description.as_deref(),
                 workflow_state: &plan.new_reg.workflow_state,
                 lock_deploying: plan.new_reg.lock_deploying,
-                updated_by_id: Some(user_id),
+                updated_by_id: user_id,
             },
             now,
         )
@@ -2479,7 +2695,7 @@ async fn execute_update_tx(
                         &mut *tx,
                         acc.id,
                         ov_id,
-                        Some(user_id),
+                        user_id,
                         &Value::Array(ov.diff.clone()).to_string(),
                         root_id,
                         ov.new_data.is_empty(),
@@ -2487,10 +2703,10 @@ async fn execute_update_tx(
                     )
                     .await?;
                 }
-                reg_rows::update_overlay(&mut *tx, ov_id, Some(user_id), &data_s, now).await?;
+                reg_rows::update_overlay(&mut *tx, ov_id, user_id, &data_s, now).await?;
             }
             None => {
-                reg_rows::insert_overlay(&mut *tx, reg.id, acc.id, root_id, Some(user_id), &data_s, now).await?;
+                reg_rows::insert_overlay(&mut *tx, reg.id, acc.id, root_id, user_id, &data_s, now).await?;
             }
         }
     }
@@ -2502,6 +2718,10 @@ async fn execute_update_tx(
             &DeveloperKeyUpdate {
                 name: dku.name.as_deref(),
                 icon_url: dku.icon_url.as_deref(),
+                email: dku.email.as_deref(),
+                notes: dku.notes.as_deref(),
+                test_cluster_only: dku.test_cluster_only,
+                client_credentials_audience: dku.client_credentials_audience.as_deref(),
                 oidc_initiation_url: dku.oidc_initiation_url.as_deref(),
                 public_jwk: dku.public_jwk.as_deref(),
                 public_jwk_url: dku.public_jwk_url.as_deref(),
@@ -2512,7 +2732,7 @@ async fn execute_update_tx(
             now,
         )
         .await?;
-        if affected > 0 && scopes_removed && e.call.ctx.app.test_mode {
+        if affected > 0 && scopes_removed && test_mode {
             reg_rows::delete_active_access_tokens(&mut *tx, dk.id).await?;
         }
     }
@@ -2523,7 +2743,7 @@ async fn execute_update_tx(
             dk.account_id,
             "update_tools_on_active_shard!",
             dk.account_id,
-            e.site_admin,
+            site_admin,
             now,
             shard,
         ));
@@ -2539,8 +2759,8 @@ async fn execute_update_tx(
             dk.account_id,
             dk.has_tool_configuration,
             acc,
-            e.site_admin,
-            Some(user_id),
+            site_admin,
+            user_id,
             bws,
             false,
             now,
@@ -2928,7 +3148,7 @@ pub(super) async fn apply_update_request(
 
     // Plan inner UpdateRegistrationService against the UPDATED ims_registration!
     let inner_plan = plan_update(
-        e,
+        e.site_admin,
         acc,
         reg,
         &dk,
@@ -2937,7 +3157,7 @@ pub(super) async fn apply_update_request(
         existing_ctx_ov.as_ref(),
         existing_reg_ov.as_ref(),
         existing_sa_ov.as_ref(),
-        user_id,
+        Some(user_id),
         UpdateInput {
             reg_params,
             config_params: None,
@@ -2978,14 +3198,15 @@ pub(super) async fn apply_update_request(
     // Inner UpdateRegistrationService (also writes nested `manual_edit` history entry if inner diff present)
     let jobs = execute_update_tx(
         &mut *tx,
-        e,
+        e.call.ctx.app.test_mode,
+        e.site_admin,
         acc,
         reg,
         &dk,
         None,
         &inner_plan,
         app_id,
-        user_id,
+        Some(user_id),
         now,
         shard,
     )
@@ -3000,7 +3221,7 @@ pub(super) async fn apply_update_request(
         reg.id,
         app_id,
         root_id,
-        user_id,
+        Some(user_id),
         comment.as_deref(),
         "registration_update",
         now,
@@ -3018,5 +3239,396 @@ pub(super) async fn apply_update_request(
             .map_err(|_| Fallback::AFTER_WRITE)?;
     }
     tx.commit().await.map_err(Fallback::after_write)?;
+    clear_multi_cache_for_reg(
+        e.call.ctx.app.test_mode,
+        shard,
+        reg.id,
+        dk.id,
+        dk.vendor_code.as_deref(),
+        acc.id == e.site_admin || reg.account_id == e.site_admin,
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Service 5: Lti::Registration#destroy
+// ============================================================================
+
+pub(super) async fn destroy_registration(
+    e: &Env<'_>,
+    acc: &AccountRow,
+    reg: &RegistrationFull,
+) -> Result<(), Fallback> {
+    let templates = e.account_flag(acc.resolved_root_id(), "lti_registrations_templates").await?;
+    let parts = grows::registration_parts(e.pool, reg.id).await?;
+    let dk = match parts.developer_keys.first().copied() {
+        Some(id) => reg_rows::developer_key_full(e.pool, id).await?,
+        None => None,
+    };
+    let dkabs = match &dk {
+        Some(d) if reg.template_registration_id.is_none() => reg_rows::active_dkabs_for_key(e.pool, d.id).await?,
+        _ => Vec::new(),
+    };
+    let deployments = reg_rows::deployment_ids_for_reg(e.pool, reg.id, templates).await?;
+    let mut planned_destroys = Vec::with_capacity(deployments.len());
+    for (dep_id, _, _) in &deployments {
+        let Some(tool) = db::find_external_tool(e.pool, *dep_id).await? else {
+            continue;
+        };
+        planned_destroys.push(super::deployment_writes::plan_tool_destroy(e, &tool).await?);
+    }
+    let shard = canvas_db::default_shard_id(e.pool).await?;
+    let now = e.call.ctx.clock.now_naive();
+
+    let mut tx = e.pool.begin().await?;
+    reg_rows::soft_delete_tool_configs_for_reg(&mut *tx, reg.id, now)
+        .await
+        .map_err(Fallback::after_write)?;
+    reg_rows::soft_delete_ims_for_reg(&mut *tx, reg.id, now)
+        .await
+        .map_err(Fallback::after_write)?;
+
+    let mut jobs = Vec::new();
+    if reg.template_registration_id.is_none() {
+        if let Some(ref d) = dk {
+            for (dkab_id, dkab_account_id) in &dkabs {
+                reg_rows::soft_delete_dkab(&mut *tx, *dkab_id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+                if d.has_tool_configuration {
+                    jobs.push(dk_manage_job(
+                        d.id,
+                        d.account_id,
+                        "disable_tools_on_active_shard!",
+                        Some(*dkab_account_id),
+                        e.site_admin,
+                        now,
+                        shard,
+                    ));
+                }
+            }
+            if d.workflow_state != "deleted" {
+                reg_rows::soft_delete_developer_key(&mut *tx, d.id, now)
+                    .await
+                    .map_err(Fallback::after_write)?;
+                if d.has_tool_configuration {
+                    jobs.push(dk_manage_job(
+                        d.id,
+                        d.account_id,
+                        "destroy_tools_from_active_shard!",
+                        d.account_id,
+                        e.site_admin,
+                        now,
+                        shard,
+                    ));
+                }
+            }
+        }
+    }
+
+    reg_rows::soft_delete_reg_bindings_for_reg(&mut *tx, reg.id, now)
+        .await
+        .map_err(Fallback::after_write)?;
+
+    for d in &planned_destroys {
+        super::deployment_writes::write_tool_destroy(&mut *tx, d, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
+    reg_rows::soft_delete_registration(&mut *tx, reg.id, now)
+        .await
+        .map_err(Fallback::after_write)?;
+
+    for (job, opts) in &jobs {
+        rjob::enqueue(&mut *tx, job, opts, now)
+            .await
+            .map_err(|_| Fallback::AFTER_WRITE)?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
+
+    for d in &planned_destroys {
+        super::deployment_writes::touch_after_tool_destroy(e, d, now).await?;
+    }
+    if let Some(ref d) = dk {
+        clear_multi_cache_for_reg(
+            e.call.ctx.app.test_mode,
+            shard,
+            reg.id,
+            d.id,
+            d.vendor_code.as_deref(),
+            acc.id == e.site_admin || reg.account_id == e.site_admin,
+        );
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Service 6: Dynamic Registration initial deployment + unsaved auto-accept update
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn create_initial_ims_deployment_in_tx(
+    pool: &PgPool,
+    tx: &mut canvas_db::PgConnection,
+    root_account: &AccountRow,
+    reg_id: i64,
+    dk_id: i64,
+    ims: &ImsRegistration,
+    unified_tool_id: Option<&str>,
+    current_user_id: Option<i64>,
+    now: NaiveDateTime,
+    shard: i64,
+) -> Result<(i64, (RubyJob, RubyOptions)), Fallback> {
+    let ic = lti_config::internal_lti_configuration(ims)?;
+    let privacy_level = ic
+        .get("privacy_level")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_PRIVACY_LEVEL);
+    let prepared = match prepare_new_external_tool_with_app(
+        pool,
+        reg_id,
+        Some(reg_id),
+        Some(dk_id),
+        privacy_level,
+        unified_tool_id,
+        &[],
+        &ic,
+        DeployContext::Account {
+            id: root_account.id,
+            root_account_id: root_account.resolved_root_id(),
+        },
+        Some(false),
+        false,
+    )
+    .await?
+    {
+        Ok(p) => p,
+        Err(_) => return Err(Fallback::AFTER_WRITE),
+    };
+    write_new_external_tool(tx, &prepared, current_user_id, now, shard)
+        .await
+        .map_err(Fallback::after_write)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_unsaved_dr_update(
+    pool: &PgPool,
+    test_mode: bool,
+    shard: i64,
+    site_admin: i64,
+    root_account: &AccountRow,
+    reg: &RegistrationFull,
+    old_ims: &ImsRegistration,
+    uuid: Option<&str>,
+    created_by_id: Option<i64>,
+    reg_attrs: &Map<String, Value>,
+    now: NaiveDateTime,
+) -> Result<(), ServiceError> {
+    // `Lti::RegistrationUpdateRequest#most_recent?` on an unsaved record (`id == nil`):
+    // returns true iff there are NO existing update requests for this registration.
+    let newest = reg_rows::newest_update_requests(pool, reg.id).await?;
+    if !newest.is_empty() {
+        return Err(ServiceError::Argument(
+            "Cannot apply an update request that is not the most recent".to_string(),
+        ));
+    }
+
+    let dk = reg_rows::developer_key_full(pool, old_ims.developer_key_id)
+        .await?
+        .ok_or(Fallback("dr auto-accept missing developer_key"))?;
+
+    let client_name = reg_attrs
+        .get("client_name")
+        .and_then(Value::as_str)
+        .ok_or(Fallback("dr auto-accept missing client_name"))?
+        .to_string();
+    let jwks_uri = reg_attrs
+        .get("jwks_uri")
+        .and_then(Value::as_str)
+        .ok_or(Fallback("dr auto-accept missing jwks_uri"))?
+        .to_string();
+    let initiate_login_uri = reg_attrs
+        .get("initiate_login_uri")
+        .and_then(Value::as_str)
+        .ok_or(Fallback("dr auto-accept missing initiate_login_uri"))?
+        .to_string();
+    let redirect_uris: Vec<String> = reg_attrs
+        .get("redirect_uris")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let scopes_arr: Vec<String> = reg_attrs
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let logo_uri = reg_attrs.get("logo_uri").and_then(Value::as_str).map(str::to_string);
+    let client_uri = reg_attrs.get("client_uri").and_then(Value::as_str).map(str::to_string);
+    let tos_uri = reg_attrs.get("tos_uri").and_then(Value::as_str).map(str::to_string);
+    let policy_uri = reg_attrs.get("policy_uri").and_then(Value::as_str).map(str::to_string);
+    let lti_tool_config = reg_attrs
+        .get("lti_tool_configuration")
+        .cloned()
+        .ok_or(Fallback("dr auto-accept missing lti_tool_configuration"))?;
+    let lti_tool_config_str = lti_tool_config.to_string();
+
+    let mut updated_ims = old_ims.clone();
+    updated_ims.client_name = client_name.clone();
+    updated_ims.jwks_uri = jwks_uri.clone();
+    updated_ims.initiate_login_uri = initiate_login_uri.clone();
+    updated_ims.redirect_uris = redirect_uris.clone();
+    updated_ims.lti_tool_configuration = lti_tool_config_str.clone();
+    updated_ims.scopes = scopes_arr.clone();
+    updated_ims.logo_uri = logo_uri.clone();
+    updated_ims.client_uri = client_uri.clone();
+    updated_ims.tos_uri = tos_uri.clone();
+    updated_ims.policy_uri = policy_uri.clone();
+
+    let existing_ctx_ov = reg_rows::find_overlay(pool, reg.id, root_account.id).await?;
+    let existing_reg_ov = if reg.account_id == root_account.id {
+        existing_ctx_ov.clone()
+    } else {
+        reg_rows::find_overlay(pool, reg.id, reg.account_id).await?
+    };
+    let existing_sa_ov = if reg.account_id == site_admin && root_account.id != site_admin {
+        reg_rows::find_overlay(pool, reg.id, site_admin).await?
+    } else {
+        None
+    };
+    let outer_old_base = lti_config::internal_lti_configuration(old_ims)?;
+    let old_ctx_ov_map = match &existing_ctx_ov {
+        Some(o) => Some(parse_overlay_map(&o.data)?),
+        None => match &existing_sa_ov {
+            Some(o) => Some(parse_overlay_map(&o.data)?),
+            None => None,
+        },
+    };
+    let old_reg_ov_map = match &existing_reg_ov {
+        Some(o) => Some(parse_overlay_map(&o.data)?),
+        None => None,
+    };
+    let outer_old_snap = build_snapshot(reg, &outer_old_base, old_reg_ov_map.as_ref(), old_ctx_ov_map.as_ref(), &dk)?;
+
+    let mut reg_params = Map::new();
+    reg_params.insert("name".into(), Value::String(client_name.clone()));
+    let mut dev_key_params = Map::new();
+    dev_key_params.insert("name".into(), Value::String(client_name.clone()));
+    if let Some(ref v) = logo_uri {
+        dev_key_params.insert("icon_url".into(), Value::String(v.clone()));
+    }
+    dev_key_params.insert("oidc_initiation_url".into(), Value::String(initiate_login_uri.clone()));
+    dev_key_params.insert("public_jwk_url".into(), Value::String(jwks_uri.clone()));
+    dev_key_params.insert("redirect_uris".into(), json!(redirect_uris));
+    dev_key_params.insert("scopes".into(), json!(scopes_arr));
+
+    let inner_plan = plan_update(
+        site_admin,
+        root_account,
+        reg,
+        &dk,
+        None,
+        Some(&updated_ims),
+        existing_ctx_ov.as_ref(),
+        existing_reg_ov.as_ref(),
+        existing_sa_ov.as_ref(),
+        None,
+        UpdateInput {
+            reg_params,
+            config_params: None,
+            overlay_params: None,
+            dev_key_params,
+            comment: None,
+        },
+    )
+    .await?;
+
+    let root_id = root_account.resolved_root_id();
+    let app_id = Some(reg.id);
+    let today = now.date();
+    let ur_json = Value::Object(reg_attrs.clone()).to_string();
+
+    let mut tx = pool.begin().await?;
+    reg_rows::update_ims_registration(
+        &mut *tx,
+        old_ims.id,
+        &ImsRegistrationUpdate {
+            client_name: &client_name,
+            jwks_uri: &jwks_uri,
+            initiate_login_uri: &initiate_login_uri,
+            redirect_uris: &redirect_uris,
+            lti_tool_configuration: &lti_tool_config_str,
+            scopes: &scopes_arr,
+            logo_uri: logo_uri.as_deref(),
+            client_uri: client_uri.as_deref(),
+            tos_uri: tos_uri.as_deref(),
+            policy_uri: policy_uri.as_deref(),
+        },
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+
+    let jobs = execute_update_tx(
+        &mut *tx,
+        test_mode,
+        site_admin,
+        root_account,
+        reg,
+        &dk,
+        None,
+        &inner_plan,
+        app_id,
+        None,
+        now,
+        shard,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+
+    write_history_diff_tx(
+        &mut *tx,
+        &outer_old_snap,
+        &inner_plan.new_snap,
+        reg.id,
+        app_id,
+        root_id,
+        None,
+        None,
+        "registration_update",
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+
+    reg_rows::insert_update_request(
+        &mut *tx,
+        &UpdateRequestInsert {
+            root_account_id: reg.root_account_id,
+            lti_registration_id: reg.id,
+            uuid,
+            lti_ims_registration: &ur_json,
+            created_by_id,
+            accepted_at: Some(today),
+        },
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+
+    for (job, opts) in &jobs {
+        rjob::enqueue(&mut *tx, job, opts, now)
+            .await
+            .map_err(|_| Fallback::AFTER_WRITE)?;
+    }
+    tx.commit().await.map_err(Fallback::after_write)?;
+    clear_multi_cache_for_reg(
+        test_mode,
+        shard,
+        reg.id,
+        dk.id,
+        dk.vendor_code.as_deref(),
+        root_account.id == site_admin || reg.account_id == site_admin,
+    );
     Ok(())
 }

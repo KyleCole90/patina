@@ -124,10 +124,55 @@ out = { shard: Shard.default.id, sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_a
   Lti::AccountBindingService.call(account: root, user: admin, registration: sa_regs["LRW SA allow"], workflow_state: :on) if ENV["INHERIT"] == "1"
   # local copies of the allowed Site Admin template, for unbind
   [root, troot].each { |a| Lti::InstallTemplateRegistrationService.call(account: a, user: admin, template: sa_regs["LRW SA allow"]) } if ENV["UNBIND"] == "1"
+  b3_extra = {}
+  if ENV["B3"] == "1"
+    root.enable_feature!(:lti_dr_registrations_update)
+    sa.account_users.create!(user: admin)
+    root_host = "www.example.com"
+    DeveloperKeyAccountBinding.find_or_create_by!(developer_key: dk, account: root).update!(workflow_state: "on")
+    now_i = Time.zone.now.to_i
+    adv_tok = lambda do |key, scs|
+      JSON::JWT.new({
+        iss: "https://canvas.instructure.com",
+        sub: key.global_id,
+        aud: "http://www.example.com/login/oauth2/token",
+        iat: now_i,
+        exp: now_i + 3600,
+        nbf: now_i - 30,
+        jti: SecureRandom.uuid,
+        scopes: scs.join(" "),
+      }).sign(Canvas::Security.jwt_encryption_keys.first, :HS256).to_s
+    end
+    dr_jwt = lambda do |claims, exp = nil|
+      Canvas::Security.create_jwt(claims, exp || (Time.zone.now + 1.hour))
+    end
+    base_dr = {
+      uuid: SecureRandom.uuid,
+      initiated_at: Time.zone.now.iso8601,
+      user_id: admin.global_id,
+      root_account_global_id: root.global_id,
+      root_account_domain: root_host,
+      registration_url: "https://dr.example.com/register",
+    }
+    b3_extra = {
+      root_host:,
+      ims_guid: ims.guid,
+      ims_ur_uuid: ims_ur.uuid,
+      dr_tok: dr_jwt.call(base_dr),
+      dr_tok_expired: dr_jwt.call(base_dr, Time.zone.now - 1.hour),
+      dr_tok_bad_claims: dr_jwt.call({ user_id: admin.global_id }),
+      dr_tok_other_user: dr_jwt.call(base_dr.merge(user_id: teacher.global_id)),
+      dr_tok_other_acct: dr_jwt.call(base_dr.merge(root_account_global_id: troot.global_id)),
+      adv_tok_rw: adv_tok.call(dk, [TokenScopes::LTI_REGISTRATION_SCOPE]),
+      adv_tok_ro: adv_tok.call(dk, [TokenScopes::LTI_REGISTRATION_READ_ONLY_SCOPE]),
+      adv_tok_other: adv_tok.call(reg2.developer_key, [TokenScopes::LTI_REGISTRATION_SCOPE]),
+      adv_tok_noscope: adv_tok.call(dk, [TokenScopes::LTI_AGS_LINE_ITEM_SCOPE]),
+    }
+  end
   out[side] = { root: root.id, troot: troot.id, term: root.default_enrollment_term.id, tterm: troot.default_enrollment_term.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
                 admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
                 tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id, ttool: treg.deployments.first&.id,
-                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dk2: reg2.developer_key&.id, tdk: treg.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id, ims_dk: dk.id, ims_ur: ims_ur.id, manual_ur: manual_ur.id }
+                reg: reg.id, reg2: reg2.id, dk: reg.developer_key&.id, dkab: reg.developer_key&.developer_key_account_bindings&.first&.id, dk2: reg2.developer_key&.id, tdk: treg.developer_key&.id, ov: Lti::Overlay.find_by(registration: reg, account: root)&.id, treg: treg.id, ims_reg: ims.lti_registration_id, ims: ims.id, ims_dk: dk.id, ims_ur: ims_ur.id, manual_ur: manual_ur.id }.merge(b3_extra)
 end
 puts JSON.generate(out)

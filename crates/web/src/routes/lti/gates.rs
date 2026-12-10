@@ -15,7 +15,7 @@ use crate::api::{self, ApiError, Fallback};
 /// `require_context_with_permission`: for JSON `render_json_unauthorized`
 /// (403 for a user, without `render_unauthorized_action`'s cache headers);
 /// for HTML a flash and a redirect, which Rails renders.
-fn refuse(e: &Env<'_>, json: bool) -> Outcome {
+pub(super) fn refuse_permission(e: &Env<'_>, json: bool) -> Outcome {
     if !json {
         return Err(Fallback("lti permission denied as HTML (flash redirect)"));
     }
@@ -26,6 +26,10 @@ fn refuse(e: &Env<'_>, json: bool) -> Outcome {
         StatusCode::FORBIDDEN,
         json!({"status": "unauthorized", "errors": [{"message": "user not authorized to perform that action"}]}),
     ))
+}
+
+fn refuse(e: &Env<'_>, json: bool) -> Outcome {
+    refuse_permission(e, json)
 }
 
 /// `require_user` on the API: a 401 cached `no-cache` (unlike the
@@ -63,10 +67,6 @@ pub(super) enum Family {
     /// `Lti::AssetProcessorTiiMigrationsApiController`: the permission,
     /// then `require_feature_enabled` (`not_found`).
     TiiMigrations { root: bool },
-    /// `Lti::IMS::DynamicRegistrationController#require_account`:
-    /// `manage_developer_keys` on the account when it is the domain root
-    /// (Rails checks site admin otherwise).
-    DevKeys,
 }
 
 /// One gated account action: `reason` names what Rails still does.
@@ -151,15 +151,6 @@ pub(super) async fn account_checks<'a>(
             }
             Ok(Gate::Pass(e, acc))
         }
-        Family::DevKeys => {
-            if acc.id != call.ctx.domain_root_account.id {
-                return Err(Fallback("dynamic registration outside the domain root"));
-            }
-            if !e.grants_context(&ContextKind::Account(acc.clone()), "manage_developer_keys").await? {
-                return done(refuse(&e, json));
-            }
-            Ok(Gate::Pass(e, acc))
-        }
     }
 }
 
@@ -216,5 +207,4 @@ macro_rules! account_routes {
 account_routes! {
     tii_migrations_root, Family::TiiMigrations { root: true }, "tii migrations action";
     tii_migrations_any, Family::TiiMigrations { root: false }, "tii migrations create";
-    dynamic_registration, Family::DevKeys, "lti dynamic registration action";
 }
