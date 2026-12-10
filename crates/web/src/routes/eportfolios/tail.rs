@@ -40,7 +40,12 @@ pub(super) async fn reorder_categories(
         }
         let raw_order = match call.params.value("order") {
             None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),
-            Some(_) => call.params.get("order").ok_or(Fallback("eportfolios#reorder_categories non-string order"))?,
+            Some(other) => call.params.get("order").ok_or_else(|| {
+                Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'split' for {}", api::raised::receiver(other)),
+                )
+            })?,
         };
 
         let mut ids = Vec::new();
@@ -89,7 +94,12 @@ pub(super) async fn reorder_entries(
         }
         let raw_order = match call.params.value("order") {
             None | Some(api::Param::Null) => return Err(Fallback::nil_method("split")),
-            Some(_) => call.params.get("order").ok_or(Fallback("eportfolios#reorder_entries non-string order"))?,
+            Some(other) => call.params.get("order").ok_or_else(|| {
+                Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'split' for {}", api::raised::receiver(other)),
+                )
+            })?,
         };
 
         let mut ids = Vec::new();
@@ -143,8 +153,7 @@ async fn public_feed_action(call: Call, raw: String, xhr: bool) -> Outcome {
     let e = Env::new(&call, false, xhr).await?;
     let ep_id = e.local_id(id_str)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        // the 404 page under a non-HTML format leaves `js_env` empty
-        return Err(if atom { Fallback::NOT_FOUND } else { Fallback("eportfolios#public_feed non-atom 404") });
+        return Err(Fallback::NOT_FOUND);
     };
     let verifier_ok = call.params.get("verifier").is_some()
         && call.params.get("verifier") == ep.uuid.as_deref();
@@ -248,8 +257,10 @@ pub(super) async fn entry_attachment(
     req: Request,
 ) -> Response {
     let xhr = is_xhr(&req);
+    let headers = req.headers().clone();
+    let uri = req.uri().clone();
     api::serve(app, req, move |call| {
-        entry_attachment_action(call, eportfolio_id, entry_id, attachment_uuid, xhr)
+        entry_attachment_action(call, eportfolio_id, entry_id, attachment_uuid, xhr, headers, uri)
     })
     .await
 }
@@ -260,6 +271,8 @@ async fn entry_attachment_action(
     raw_entry: String,
     att_uuid: String,
     xhr: bool,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
 ) -> Outcome {
     // `before_action :require_user`
     if call.ctx.login.is_none() {
@@ -269,20 +282,28 @@ async fn entry_attachment_action(
     let ep_id = e.local_id(&raw_ep)?;
     let entry_id = e.local_id(&raw_entry)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback("eportfolio_entries#attachment not found"));
+        if xhr {
+            return Err(Fallback::NOT_FOUND);
+        }
+        let req = super::page_req_from_call(&call, &headers, &uri, true);
+        return super::not_found_after_rce(&req, &headers, true).await;
     };
     e.session_ep_ids = Some(super::session_eportfolio_ids(&call)?.1);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
-        // the HTML 401 page carries `rce_js_env`'s keys and the legacy math flag
         if !xhr {
-            return Err(Fallback("eportfolio_entries#attachment unauthorized page"));
+            let req = super::page_req_from_call(&call, &headers, &uri, true);
+            return super::unauthorized_after_rce(&req, &headers, true).await;
         }
         let at = crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() };
         return Err(Fallback::unauthorized_at(at));
     }
     if store::find_entry(e.pool, ep.id, entry_id).await?.is_none() {
-        return Err(Fallback("eportfolio_entries#attachment entry not found"));
+        if xhr {
+            return Err(Fallback::NOT_FOUND);
+        }
+        let req = super::page_req_from_call(&call, &headers, &uri, true);
+        return super::not_found_after_rce(&req, &headers, true).await;
     }
     let files = store::user_attachments(e.pool, ep.user_id).await?;
     let Some(att) = files.into_iter().find(|f| f.1.as_deref() == Some(att_uuid.as_str())) else {

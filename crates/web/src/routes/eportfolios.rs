@@ -8,7 +8,7 @@
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use canvas_core::id::GlobalId;
 use canvas_db::PgPool;
@@ -46,6 +46,9 @@ pub fn routes() -> Router<AppState> {
         .route("/eportfolios/{id}", ported(get(web_show).put(web_update).patch(web_update).delete(web_destroy).post(web_method_override)))
         .route("/eportfolios/{eportfolio_id}/recent_submissions", ported(get(web_recent_submissions)))
         .route("/eportfolios/{eportfolio_id}/export", ported(get(web_export)))
+        .route("/eportfolios/{eportfolio_id}/export.json", ported(get(web_export)))
+        .route("/eportfolios/{eportfolio_id}/export.html", ported(get(web_export)))
+        .route("/eportfolios/{eportfolio_id}/export.zip", ported(get(web_export)))
         .route("/eportfolios/{eportfolio_id}/reorder_categories", ported(post(tail::reorder_categories)))
         .route("/feeds/eportfolios/{eportfolio_id}", ported(get(tail::public_feed)))
         // EportfolioCategoriesController
@@ -69,6 +72,10 @@ pub fn routes() -> Router<AppState> {
                     .delete(entry_destroy)
                     .post(entry_method_override),
             ),
+        )
+        .route(
+            "/eportfolios/{eportfolio_id}/entries/{entry_id}/edit",
+            ported(get(crate::routes::chrome::routing_not_found_legacy_math_route)),
         )
         .route(
             "/eportfolios/{eportfolio_id}/entries/{entry_id}/files/{attachment_id}",
@@ -156,32 +163,76 @@ async fn html_user_index(State(app): State<AppState>, req: Request) -> Response 
     user_index_html::html_user_index(State(app), req).await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Json,
+    Html,
+    Zip,
+    Other,
+}
+
+fn export_format(req: &Request) -> ExportFormat {
+    let seg = req.uri().path().rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = seg.rsplit_once('.') {
+        return match crate::api::format::mime_symbol(ext) {
+            "json" => ExportFormat::Json,
+            "html" => ExportFormat::Html,
+            "zip" => ExportFormat::Zip,
+            _ => ExportFormat::Other,
+        };
+    }
+    if wants_json(req) {
+        return ExportFormat::Json;
+    }
+    let accept = crate::api::format::negotiated_accept(req.headers()).unwrap_or("");
+    if let Some(zp) = accept.find("application/zip") {
+        if accept.find("text/html").is_none_or(|hp| zp < hp) {
+            return ExportFormat::Zip;
+        }
+    }
+    ExportFormat::Html
+}
+
 async fn web_export(
     State(app): State<AppState>,
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "ContentZipper delayed job").await;
-    }
+    let fmt = export_format(&req);
     let xhr = is_xhr(&req);
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
         if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
+            if fmt == ExportFormat::Json || xhr {
+                return Ok(web_unauthenticated(&call));
+            }
+            if fmt == ExportFormat::Zip {
+                let mut res = (StatusCode::UNAUTHORIZED, "Unauthenticated").into_response();
+                res.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                return Ok(res);
+            }
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
-        web_export_action(&e, params).await.map(|r| e.finish(r))
+        web_export_action(&e, params, fmt, &headers).await
     })
     .await
 }
 
-/// `eportfolios#export` as JSON: the owner's latest `eportfolio.zip`, or a
-/// fresh one queued for `ContentZipper`. An existing zip (redirect, flash or
-/// file) goes to Rails.
-async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+/// `eportfolios#export`: the owner's latest `eportfolio.zip`, or a fresh one
+/// queued for `ContentZipper`.
+async fn web_export_action(
+    e: &Env<'_>,
+    params: Vec<(String, String)>,
+    fmt: ExportFormat,
+    headers: &axum::http::HeaderMap,
+) -> Outcome {
     use canvas_jobs::ruby::{self as ruby_jobs, shard_id_from_default};
     let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
@@ -189,42 +240,164 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        if fmt == ExportFormat::Json || e.xhr {
+            return Ok(e.finish(e.unauthorized()));
+        }
+        if fmt == ExportFormat::Zip {
+            let loc = format!("{}/eportfolios/{}/export", e.call.origin, ep.id);
+            let mut res = crate::redirect::found(&loc);
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip; charset=utf-8"),
+            );
+            return Ok(e.finish(res));
+        }
+        let at = crate::page::error_pages::ErrorAt {
+            no_context: true,
+            login_no_store: true,
+            ..Default::default()
+        };
+        return Err(Fallback::unauthorized_at(at));
     }
     let me = e.me().expect("update needs the owner logged in");
     let now = e.now();
     let mut atts = store::eportfolio_zip_attachments(e.pool, ep.id, me).await?;
     let attachment = atts.pop();
-    // `@attachments.where.not(id: @attachment).find_each(&:destroy_permanently_plus)`
-    if atts.iter().any(|a| a.filename.is_some()) {
-        return Err(Fallback("eportfolio export destroy stored file"));
-    }
     // `stale_zip_file?`, decided before anything is destroyed
     let stale = match &attachment {
         None => false,
         Some(att) => {
-            let created = att.created_at.ok_or(Fallback("eportfolio export zip without created_at"))?;
-            let newest = store::list_entries_for_eportfolio(e.pool, ep.id).await?.iter().map(|x| x.updated_at).max();
+            let Some(created) = att.created_at else {
+                return Err(Fallback::nil_method("<"));
+            };
+            let newest = store::list_entries_for_eportfolio(e.pool, ep.id)
+                .await?
+                .iter()
+                .map(|x| x.updated_at)
+                .max();
             created < now - chrono::Duration::hours(1) || newest.is_some_and(|n| created < n)
         }
     };
-    match &attachment {
-        Some(att) if stale && att.filename.is_some() => {
-            return Err(Fallback("eportfolio export destroy stale stored file"));
+    let local_store = if atts.iter().any(|a| a.filename.is_some())
+        || attachment.as_ref().is_some_and(|a| a.filename.is_some())
+    {
+        Some(crate::file_store::LocalStore::from_env(e.call.ctx.app.test_mode)?)
+    } else {
+        None
+    };
+    // Decide any non-writable/format fallbacks before deleting older zips.
+    let preloaded_zip_bytes = if let Some(ref att) = attachment
+        && !stale
+    {
+        if fmt == ExportFormat::Other {
+            return Err(Fallback::UNKNOWN_FORMAT);
         }
-        Some(_) if !stale => return Err(Fallback("eportfolio export existing zip")),
-        _ => {}
-    }
+        if att.workflow_state.as_deref() == Some("zipped")
+            && matches!(fmt, ExportFormat::Html | ExportFormat::Zip)
+        {
+            let fname = att
+                .filename
+                .as_deref()
+                .ok_or(Fallback("eportfolio export zipped without filename"))?;
+            let st = local_store.as_ref().expect("loaded above");
+            let path = st.full_filename(att.id, fname);
+            Some(std::fs::read(&path).map_err(|_| Fallback("eportfolio export local zip missing"))?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // `@attachments.where.not(id: @attachment).find_each(&:destroy_permanently_plus)`
     if !atts.is_empty() {
+        if let Some(ref st) = local_store {
+            for a in &atts {
+                if let Some(ref name) = a.filename {
+                    let _ = std::fs::remove_file(st.full_filename(a.id, name));
+                }
+            }
+        }
         let ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
         canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &ids).await?;
     }
-    if let Some(att) = &attachment {
-        canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &[att.id]).await?;
+    let attachment = match attachment {
+        Some(att) if stale => {
+            if let (Some(st), Some(name)) = (&local_store, &att.filename) {
+                let _ = std::fs::remove_file(st.full_filename(att.id, name));
+            }
+            canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &[att.id]).await?;
+            None
+        }
+        other => other,
+    };
+    if let Some(att) = attachment {
+        if att.workflow_state.as_deref() == Some("zipped") {
+            return match fmt {
+                ExportFormat::Json => {
+                    Ok(e.finish(e.call.json(crate::routes::submissions::zip_attachment_json(&att, now))))
+                }
+                ExportFormat::Html | ExportFormat::Zip => {
+                    let bytes = preloaded_zip_bytes.expect("checked above");
+                    let ct = match (&att.content_type, &att.encoding) {
+                        (Some(c), Some(enc)) if !enc.is_empty() => format!("{c}; charset={enc}"),
+                        (Some(c), _) => c.clone(),
+                        (None, _) => "application/octet-stream".into(),
+                    };
+                    let dname = att.filename.as_deref().unwrap_or("eportfolio.zip");
+                    let disp = format!("inline; {}", crate::file_store::disposition_filename(dname));
+                    let mut res = Response::new(axum::body::Body::from(bytes));
+                    let h = res.headers_mut();
+                    if let Ok(v) = HeaderValue::from_str(&ct) {
+                        h.insert(header::CONTENT_TYPE, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(&disp) {
+                        h.insert(header::CONTENT_DISPOSITION, v);
+                    }
+                    h.insert(
+                        header::HeaderName::from_static("content-transfer-encoding"),
+                        HeaderValue::from_static("binary"),
+                    );
+                    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+                    // `cancel_cache_buster`: no Pragma / no-store
+                    Ok(res)
+                }
+                ExportFormat::Other => unreachable!("checked before write"),
+            };
+        }
+        let msg = "File zipping still in process...";
+        let key = &e.call.ctx.app.cookie_key;
+        let now_ts = e.call.ctx.clock.now().timestamp();
+        let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(
+            key,
+            headers,
+            now_ts,
+            e.call.ctx.session_expire_after,
+        );
+        sess.flash_keep_set("notice", msg);
+        let cookie = sess.to_set_cookie(key, now_ts);
+        let mut res = match fmt {
+            ExportFormat::Json => e.call.json(crate::routes::submissions::zip_attachment_json(&att, now)),
+            ExportFormat::Html | ExportFormat::Zip => {
+                let loc = format!("{}/eportfolios/{}", e.call.origin, ep.id);
+                let mut res = crate::redirect::found(&loc);
+                if fmt == ExportFormat::Zip {
+                    res.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/zip; charset=utf-8"),
+                    );
+                }
+                res
+            }
+            ExportFormat::Other => unreachable!("checked before write"),
+        };
+        res.headers_mut().append(header::SET_COOKIE, cookie);
+        res.extensions_mut().insert(crate::page::FlashSwept);
+        return Ok(e.finish(res));
     }
     let root = e.call.ctx.domain_root_account.id;
     let uuid = crate::file_store::generate_uuid();
     let created = store::create_eportfolio_zip_attachment(e.pool, ep.id, me, root, &uuid, now).await?;
+    store::touch_eportfolio(e.pool, ep.id, now).await.map_err(Fallback::after_write)?;
     let shard_id = shard_id_from_default(e.shard);
     let (job, opts) = ruby_jobs::content_zipper_process_attachment(created.id, shard_id);
     // `ContentZipper.delay` from the controller: `Rails.env.local?` records `Sender::Other`
@@ -242,7 +415,7 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
-    Ok(e.call.json(crate::routes::submissions::zip_attachment_json(&created, now)))
+    Ok(e.finish(e.call.json(crate::routes::submissions::zip_attachment_json(&created, now))))
 }
 
 async fn html_named_category(
@@ -250,6 +423,12 @@ async fn html_named_category(
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
+    if params
+        .get(1)
+        .is_some_and(|(_, v)| v.starts_with("export.") && v.len() > "export.".len())
+    {
+        return web_export(State(app), Path(params), req).await;
+    }
     show_html::html_named(State(app), Path(params), req).await
 }
 
@@ -554,19 +733,22 @@ async fn entry_update(
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
+    let json_fmt = wants_json(&req);
     let xhr = is_xhr(&req);
+    let headers = req.headers().clone();
+    let uri = req.uri().clone();
     api::serve_json(app, req, move |call| async move {
         if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
+            if json_fmt || xhr {
+                return Ok(web_unauthenticated(&call));
+            }
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
-        entry_update_action(&e, params).await.map(|r| e.finish(r))
+        entry_update_action(&e, params, json_fmt, &headers, &uri).await
     })
     .await
 }
@@ -674,25 +856,31 @@ async fn entry_method_override(
     Path(params): Path<Vec<(String, String)>>,
     req: Request,
 ) -> Response {
-    if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
-    }
+    let json_fmt = wants_json(&req);
     let xhr = is_xhr(&req);
+    let headers = req.headers().clone();
+    let uri = req.uri().clone();
     api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
         // the router 404s an un-overridden POST before any filter runs
         if !matches!(method.as_deref(), Some("put" | "patch" | "delete")) {
             return Err(Fallback::method_override_or_no_route(method.as_deref()));
         }
+        if !json_fmt && method.as_deref() == Some("delete") {
+            return Err(Fallback("eportfolio HTML form"));
+        }
         if call.ctx.login.is_none() {
-            return Ok(web_unauthenticated(&call));
+            if json_fmt || xhr {
+                return Ok(web_unauthenticated(&call));
+            }
+            return Err(Fallback::LOGIN_REQUIRED);
         }
         let e = Env::new(&call, false, xhr).await?;
         if let Some(res) = e.reject_student_view().await? {
             return Ok(e.finish(res));
         }
         match method.as_deref() {
-            Some("put") | Some("patch") => entry_update_action(&e, params).await.map(|r| e.finish(r)),
+            Some("put") | Some("patch") => entry_update_action(&e, params, json_fmt, &headers, &uri).await,
             Some("delete") => entry_destroy_action(&e, params).await.map(|r| e.finish(r)),
             _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
@@ -704,8 +892,88 @@ async fn entry_method_override(
 /// controllers run it before `get_eportfolio`): the 404 page with its env.
 /// `legacy_math`: the action is in `eportfolio_entries`, where
 /// `use_new_math_equation_handling?` is false.
-async fn not_found_after_rce(
+pub(super) async fn not_found_after_rce(
     req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    legacy_math: bool,
+) -> Result<Response, Fallback> {
+    not_found_after_rce_ep(req, headers, legacy_math, None).await
+}
+
+pub(super) async fn not_found_after_rce_ep(
+    req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    legacy_math: bool,
+    ep_id: Option<i64>,
+) -> Result<Response, Fallback> {
+    use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
+    let shell = match req.ctx.login {
+        Some(_) => crate::page::Shell::load(req).await?,
+        None => crate::page::Shell::load_anonymous(req).await?,
+    };
+    let mut env = Map::new();
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool: req.ctx.app.db.default_pool(),
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: req.ctx.login.is_some(),
+            context: RceContext::None,
+            account_chain: None,
+        },
+    )
+    .await?;
+    if let Some(id) = ep_id {
+        env.insert("eportfolio_id".into(), json!(id.to_string()));
+    }
+    let layout = move |mut p: crate::page::Page| {
+        p.legacy_math = legacy_math;
+        p
+    };
+    let nf = crate::page::error_pages::NotFound { env, layout: Some(Box::new(layout)), ..Default::default() };
+    crate::page::error_pages::render_not_found(req, Some(&shell), headers, nf).await
+}
+
+/// `render_unauthorized_action` after `rce_js_env`: HTML 401 page with RCE env
+/// and `legacy_math`.
+pub(super) async fn unauthorized_after_rce(
+    req: &crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    legacy_math: bool,
+) -> Result<Response, Fallback> {
+    use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
+    let shell = crate::page::Shell::load(req).await?;
+    let mut env = Map::new();
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool: req.ctx.app.db.default_pool(),
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: RceContext::None,
+            account_chain: None,
+        },
+    )
+    .await?;
+    crate::routes::groups_collab::pages::render_unauthorized_no_context_wrap(
+        req,
+        &shell,
+        headers,
+        Box::new(move |mut p| {
+            p.env = env;
+            p.legacy_math = legacy_math;
+            p.js_env_from_view = false;
+            p
+        }),
+    )
+    .await
+}
+
+/// `RecordInvalid` (422) after `rce_js_env` (`eportfolio_entries#update`).
+pub(super) async fn unprocessable_after_rce(
+    req: &mut crate::page::Req,
     headers: &axum::http::HeaderMap,
     legacy_math: bool,
 ) -> Result<Response, Fallback> {
@@ -732,7 +1000,7 @@ async fn not_found_after_rce(
         p
     };
     let nf = crate::page::error_pages::NotFound { env, layout: Some(Box::new(layout)), ..Default::default() };
-    crate::page::error_pages::render_not_found(req, Some(&shell), headers, nf).await
+    crate::page::error_pages::render_unprocessable(req, Some(&shell), headers, nf).await
 }
 
 /// The session and its `eportfolio_ids` (Integers).
@@ -800,7 +1068,7 @@ impl<'a> Env<'a> {
         // resource lookup, failing closed if the root account row is missing.
         let raw_settings = store::account_settings(pool, call.ctx.domain_root_account.id)
             .await?
-            .ok_or(Fallback("missing domain_root_account"))?;
+            .ok_or(Fallback::NOT_FOUND)?;
         let root_settings = Settings::parse(raw_settings.as_deref());
         if check_verified && root_settings.truthy("require_confirmed_email") {
             return Err(Fallback("require_confirmed_email"));
@@ -836,7 +1104,7 @@ impl<'a> Env<'a> {
         if let Some(none) = crate::api::find::no_row(raw) {
             return Ok(none);
         }
-        let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
+        let id = GlobalId::parse(raw).ok_or(Fallback::NOT_FOUND)?;
         if id.shard() != 0 && id.shard() != self.shard {
             return Ok(id.0);
         }
@@ -882,6 +1150,27 @@ impl<'a> Env<'a> {
             debug_assert!(!is_fake, "a handler skipped reject_student_view");
         }
         Ok(facts)
+    }
+
+    async fn deprecation_notice(&self) -> Result<bool, Fallback> {
+        if !matches!(self.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
+            return Ok(false);
+        }
+        let root_id = self.call.ctx.domain_root_account.id;
+        let site_admin_id = canvas_db::accounts::special(self.pool, "site_admin").await?.map(|a| a.id);
+        let fenv = FlagEnv {
+            pool: self.pool,
+            registry: &self.call.ctx.app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(root_id),
+            local: self.call.ctx.app.test_mode,
+        };
+        let Some(target) =
+            canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(root_id)).await?
+        else {
+            return Ok(false);
+        };
+        Ok(fenv.feature_enabled(&target, "eportfolio_deprecation_notice").await?)
     }
 
     fn eportfolios_enabled(&self, facts: &Facts, user_id: i64) -> bool {
@@ -1348,7 +1637,12 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         let spam = e.nested_param("eportfolio", "spam_status");
         if let Some(ref s) = spam {
             if !matches!(s.as_str(), "flagged_as_possible_spam" | "marked_as_safe" | "marked_as_spam") {
-                return Err(Fallback("eportfolio validation error"));
+                let errors = crate::api::error::record_errors(&[(
+                    "spam_status",
+                    "is not included in the list",
+                    "inclusion",
+                )]);
+                return Ok(e.call.enc.render(StatusCode::BAD_REQUEST, errors));
             }
         }
         (ep.name.clone(), ep.public, spam.or_else(|| ep.spam_status.clone()))
@@ -1406,7 +1700,7 @@ async fn web_destroy_html(e: &Env<'_>, params: Vec<(String, String)>, headers: &
     if !e.ep_grants(&facts, &ep, "delete").await? {
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, ..Default::default() }));
     }
-    let me = e.me().ok_or(Fallback("eportfolio HTML form"))?;
+    let me = e.me().ok_or(Fallback::LOGIN_REQUIRED)?;
     let key = &e.call.ctx.app.cookie_key;
     let now_ts = e.call.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers_with_expiry(key, headers, now_ts, e.call.ctx.session_expire_after);
@@ -1499,9 +1793,6 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
     }
     if e.ep_grants(&facts, &ep, "manage").await? && e.me() == Some(ep.user_id) {
         let subs = store::owner_recent_submissions(e.pool, ep.user_id).await?;
-        if subs.windows(2).any(|w| w[0].6 == w[1].6) {
-            return Err(Fallback("recent_submissions order ties"));
-        }
         let Some(page) = Page::from_params(&e.call.params, subs.len()) else {
             return Ok(e.call.error(ApiError::Status(StatusCode::NOT_FOUND)));
         };
@@ -1742,7 +2033,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     }
     let raw_cat_id = e
         .nested_param("eportfolio_entry", "eportfolio_category_id")
-        .ok_or(Fallback("missing eportfolio_category_id"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let cat_id = e.local_id(&raw_cat_id)?;
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
         return Err(Fallback::NOT_FOUND);
@@ -1771,7 +2062,9 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         base_slug
     };
     if slug.chars().count() > 255 {
-        return Err(Fallback("entry validation error"));
+        crate::api::locale::english(&e.call.ctx, crate::api::locale::Context::None).await?;
+        let errors = crate::api::error::record_errors(&[("slug", "is too long (maximum is 255 characters)", "too_long")]);
+        return Ok(e.call.enc.render(StatusCode::OK, errors));
     }
     if ep.spam_status.is_none() {
         e.check_spam_settings_empty(true).await?;
@@ -1805,18 +2098,67 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     Ok(e.call.json(obj))
 }
 
-async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+pub(crate) fn page_req_from_call(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    html_format: bool,
+) -> crate::page::Req {
+    let hv = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (scheme, host) = call
+        .origin
+        .split_once("://")
+        .map(|(s, h)| (s.to_string(), h.to_string()))
+        .unwrap_or_else(|| ("http".into(), "localhost".into()));
+    let path = uri.path().to_string();
+    let fullpath = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| path.clone());
+    let mut ctx = call.ctx.clone();
+    ctx.localized = true;
+    crate::page::Req {
+        ctx,
+        params: call.params.clone(),
+        host,
+        scheme,
+        path,
+        fullpath,
+        accept_language: hv("accept-language"),
+        user_agent: hv("user-agent"),
+        test_host: call.ctx.test_host.clone(),
+        cdn_host: hv("x-canvas-test-cdn-host"),
+        html_format,
+    }
+}
+
+async fn entry_update_action(
+    e: &Env<'_>,
+    params: Vec<(String, String)>,
+    json_fmt: bool,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> Outcome {
     let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let entry_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
     let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
-        return Err(Fallback::NOT_FOUND);
+        if json_fmt || e.xhr {
+            return Err(Fallback::NOT_FOUND);
+        }
+        let req = page_req_from_call(e.call, headers, uri, true);
+        return not_found_after_rce(&req, headers, true).await;
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "update").await? {
-        return Ok(e.unauthorized());
+        if json_fmt || e.xhr {
+            return Ok(e.finish(e.unauthorized()));
+        }
+        let req = page_req_from_call(e.call, headers, uri, true);
+        return unauthorized_after_rce(&req, headers, true).await;
     }
     let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
-        return Err(Fallback::NOT_FOUND);
+        if json_fmt || e.xhr {
+            return Err(Fallback::NOT_FOUND);
+        }
+        let req = page_req_from_call(e.call, headers, uri, true);
+        return not_found_after_rce(&req, headers, true).await;
     };
     let content_yaml = if e.top_param("section_count").is_some() {
         Some(parse_content(e, &ep).await?)
@@ -1838,7 +2180,8 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         .or_else(|| entry.name.clone())
         .unwrap_or_else(|| "Page Name".into());
     if new_name.chars().count() > 255 {
-        return Err(Fallback("entry validation error"));
+        let mut req = page_req_from_call(e.call, headers, uri, !json_fmt);
+        return unprocessable_after_rce(&mut req, headers, true).await;
     }
     let allow_comments = match e.nested_param("eportfolio_entry", "allow_comments") {
         Some(v) => Some(parse_bool(&v)),
@@ -1867,7 +2210,8 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         entry.slug.clone().unwrap_or_default()
     };
     if slug.chars().count() > 255 {
-        return Err(Fallback("entry validation error"));
+        let mut req = page_req_from_call(e.call, headers, uri, !json_fmt);
+        return unprocessable_after_rce(&mut req, headers, true).await;
     }
     if ep.spam_status.is_none() {
         e.check_spam_settings_empty(true).await?;
@@ -1886,7 +2230,11 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
     )
     .await?;
     store::touch_eportfolio(e.pool, ep.id, now).await?;
-    Ok(e.call.json(eportfolio_entry_as_json(&updated).map_err(Fallback::after_write)?))
+    if !json_fmt {
+        let loc = format!("{}/eportfolios/{}/entries/{}", e.call.origin, ep.id, updated.id);
+        return Ok(e.finish(crate::redirect::found(&loc)));
+    }
+    Ok(e.finish(e.call.json(eportfolio_entry_as_json(&updated).map_err(Fallback::after_write)?)))
 }
 
 async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
@@ -1930,7 +2278,7 @@ async fn parse_content(e: &Env<'_>, ep: &EportfolioRow) -> Result<String, Fallba
                         (R::Symbol("content".into()), R::Str(content.to_string())),
                     ])]);
                     let doc = encode_ruby(&item);
-                    let body = doc.strip_prefix("---\n").ok_or(Fallback("eportfolio content yaml"))?;
+                    let body = doc.strip_prefix("---\n").unwrap_or(&doc);
                     items.push(body.to_string());
                 }
             }

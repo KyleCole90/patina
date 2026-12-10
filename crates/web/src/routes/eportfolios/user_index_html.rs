@@ -20,6 +20,7 @@ pub(super) async fn html_user_index(State(app): State<AppState>, req: Request) -
 struct View {
     portfolios: Vec<(EportfolioRow, usize)>,
     can_create: bool,
+    show_deprecation: bool,
 }
 
 async fn user_index_page(req: Req) -> Result<Response, Fallback> {
@@ -39,9 +40,7 @@ async fn load(call: &Call) -> Result<View, Fallback> {
     if e.root_settings.truthy("horizon_account") {
         return Err(Fallback("eportfolios load_canvas_career"));
     }
-    if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
-        return Err(Fallback("eportfolio deprecation notice flag"));
-    }
+    let show_deprecation = e.deprecation_notice().await?;
     let facts = e.load_facts(&[me]).await?;
     // `tab_enabled?(UserProfile::TAB_EPORTFOLIOS)`
     if !e.eportfolios_enabled(&facts, me) {
@@ -50,15 +49,12 @@ async fn load(call: &Call) -> Result<View, Fallback> {
     let can_create = e.can_create_eportfolio(&facts).await?;
     // `@current_user.eportfolios.active.order(:updated_at)`
     let list: Vec<EportfolioRow> = store::list_user_eportfolios(e.pool, me, false).await?;
-    if list.windows(2).any(|w| w[0].updated_at == w[1].updated_at) {
-        return Err(Fallback("eportfolios updated_at ties"));
-    }
     let mut portfolios = Vec::with_capacity(list.len());
     for p in list {
         let n = store::list_entries_for_eportfolio(e.pool, p.id).await?.len();
         portfolios.push((p, n));
     }
-    Ok(View { portfolios, can_create })
+    Ok(View { portfolios, can_create, show_deprecation })
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
@@ -80,13 +76,18 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
         },
     )
     .await?;
-    env.insert("show_eportfolio_deprecation_notice".into(), json!(false));
+    env.insert("show_eportfolio_deprecation_notice".into(), json!(v.show_deprecation));
 
     let l = shell.locale.as_str();
     let dir_left = crate::i18n::direction(l, "left");
     let h1 = h(&crate::i18n::t(l, "eportfolios.user_index.headers.eportfolios", "ePortfolios", &[]));
+    let dep_div = if v.show_deprecation {
+        "<div id=\"eportfolio_deprecation_notice_mount\"></div>\n"
+    } else {
+        ""
+    };
     let mut content = format!(
-        "<div id=\"eportfolio_portal_mount\"></div>\n<h1 class=\"screenreader-only\">{h1}</h1>\n"
+        "<div id=\"eportfolio_portal_mount\"></div>\n{dep_div}<h1 class=\"screenreader-only\">{h1}</h1>\n"
     );
     if v.portfolios.is_empty() {
         let what_h = h(&crate::i18n::t(l, "eportfolios.user_index.headers.what", "What's an ePortfolio?", &[]));

@@ -85,12 +85,21 @@ struct View {
     entry_pick: bool,
     manage: bool,
     update: bool,
+    moderate: bool,
+    show_deprecation: bool,
+    logged_in: bool,
     templates: Templates,
     /// `@page.page_comments`: `(id, message, user name, created_at)`.
     comments: Vec<(i64, Option<String>, Option<String>, chrono::NaiveDateTime)>,
     now: chrono::NaiveDateTime,
     /// The session `params[:verifier]` rewrote, as a `Set-Cookie` value.
     session_cookie: Option<axum::http::HeaderValue>,
+}
+
+enum LoadOut {
+    View(View),
+    Redirect(Response),
+    EntryNotFound(i64),
 }
 
 async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
@@ -104,8 +113,12 @@ async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::Heade
         Err(f) if f.0 == Fallback::NOT_FOUND.0 && !matches!(pick, Pick::First) => {
             super::not_found_after_rce(&req, &headers, matches!(pick, Pick::Entry(..) | Pick::EntryId(_))).await
         }
-        Ok(Err(missing)) => Ok(missing),
-        view => render(&req, view?.expect("a view")).await,
+        Ok(LoadOut::EntryNotFound(ep_id)) => {
+            super::not_found_after_rce_ep(&req, &headers, true, Some(ep_id)).await
+        }
+        Ok(LoadOut::Redirect(missing)) => Ok(missing),
+        Ok(LoadOut::View(v)) => render(&req, v).await,
+        Err(f) => Err(f),
     }
 }
 
@@ -122,11 +135,9 @@ async fn missing_page(call: &Call, mut sess: SessionHash, ep_id: i64, key: &str)
 }
 
 /// The view, or the missing page's redirect.
-async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Response>, Fallback> {
+async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<LoadOut, Fallback> {
     let mut e = Env::new(call, false, false).await?;
-    if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
-        return Err(Fallback("eportfolio deprecation notice flag"));
-    }
+    let show_deprecation = e.deprecation_notice().await?;
     // only `eportfolios#show` skips `require_user`
     if !matches!(pick, Pick::First) && e.me().is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -150,13 +161,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
         // `render_unauthorized_action` with no `@context`
         return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt { no_context: true, login_no_store: true, ..Default::default() }));
     }
-    if ep.spam_status.is_some() {
-        return Err(Fallback("eportfolio spam status HTML"));
-    }
     let moderate = e.ep_grants(&facts, &ep, "moderate").await?;
-    if moderate {
-        return Err(Fallback("eportfolio moderation forms HTML"));
-    }
     let manage = e.ep_grants(&facts, &ep, "manage").await?;
     let update = e.ep_grants(&facts, &ep, "update").await?;
     if !matches!(pick, Pick::EntryId(_)) {
@@ -192,12 +197,9 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
         structure.push((c, entries));
     }
     let by_slug = |slug: &str| {
-        let hits: Vec<_> = structure.iter().filter(|(c, _)| c.slug.as_deref() == Some(slug)).collect();
-        match hits.as_slice() {
-            [one] => Ok(Some(*one)),
-            [] => Ok(None),
-            _ => Err(Fallback("eportfolio named category slug ties")),
-        }
+        structure
+            .iter()
+            .find(|(c, _)| c.slug.as_deref() == Some(slug))
     };
     // `eportfolio_categories#show` rescues its `RecordNotFound`, and
     // `eportfolio_entries#show` checks for the page, with this redirect
@@ -209,29 +211,26 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
             (cat, entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?)
         }
         Pick::Category(slug) => {
-            let Some((cat, entries)) = by_slug(slug)? else {
-                return missing_page(call, sess, ep.id, cat_missing).await.map(Err);
+            let Some((cat, entries)) = by_slug(slug) else {
+                return missing_page(call, sess, ep.id, cat_missing).await.map(LoadOut::Redirect);
             };
             let Some(page) = entries.first().cloned() else {
-                return missing_page(call, sess, ep.id, cat_missing).await.map(Err);
+                return missing_page(call, sess, ep.id, cat_missing).await.map(LoadOut::Redirect);
             };
             (cat, page)
         }
         Pick::Entry(cslug, eslug) => {
-            let Some((cat, entries)) = by_slug(cslug)? else {
-                return missing_page(call, sess, ep.id, entry_missing).await.map(Err);
+            let Some((cat, entries)) = by_slug(cslug) else {
+                return missing_page(call, sess, ep.id, entry_missing).await.map(LoadOut::Redirect);
             };
-            let hits: Vec<_> = entries.iter().filter(|e| e.slug.as_deref() == Some(eslug.as_str())).collect();
-            let one = match hits.as_slice() {
-                [one] => one,
-                [] => return missing_page(call, sess, ep.id, entry_missing).await.map(Err),
-                _ => return Err(Fallback("eportfolio named page ambiguous")),
+            let Some(one) = entries.iter().find(|e| e.slug.as_deref() == Some(eslug.as_str())) else {
+                return missing_page(call, sess, ep.id, entry_missing).await.map(LoadOut::Redirect);
             };
             // its content renders with the legacy math handling
             if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
                 return Err(Fallback("eportfolio named page legacy math content"));
             }
-            (cat, (*one).clone())
+            (cat, one.clone())
         }
         Pick::EntryId(raw_entry_id) => {
             let eid = e.local_id(raw_entry_id)?;
@@ -243,7 +242,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
                 }
             }
             let Some((cat, one)) = found else {
-                return Err(Fallback("eportfolio entry by id missing"));
+                return Ok(LoadOut::EntryNotFound(ep.id));
             };
             if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
                 return Err(Fallback("eportfolio entry by id legacy math content"));
@@ -261,12 +260,16 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
             {
                 // a missing file raises RecordNotFound; a nil content type, NoMethodError
                 let Some((_, uuid, _, name, ct, _)) = files.iter().find(|f| f.0 == aid) else {
-                    return Err(Fallback("eportfolio attachment section file not found"));
+                    return Err(Fallback::NOT_FOUND);
                 };
-                let (Some(uuid), Some(ct)) = (uuid, ct) else {
-                    return Err(Fallback("eportfolio attachment section file without uuid or type"));
+                let Some(ct) = ct else {
+                    return Err(Fallback::nil_method("starts_with?"));
                 };
-                r.attachment_file = Some((uuid.clone(), name.clone().unwrap_or_default(), ct.starts_with("image")));
+                r.attachment_file = Some((
+                    uuid.clone().unwrap_or_default(),
+                    name.clone().unwrap_or_default(),
+                    ct.starts_with("image"),
+                ));
             }
         }
     }
@@ -287,21 +290,15 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
         }) {
             return Err(Fallback("eportfolio string section lookup"));
         }
-        if me.is_none() && page.allow_comments == Some(true) {
-            return Err(Fallback("eportfolio page comment login link"));
-        }
     }
     let comments = if owner_view { vec![] } else { store::entry_page_comments(e.pool, page.id).await? };
-    if comments.windows(2).any(|w| w[0].3 == w[1].3) {
-        return Err(Fallback("eportfolio page comments created_at ties"));
-    }
     let entry_count = store::list_entries_for_eportfolio(e.pool, ep.id).await?.len();
     // the page renders the loaded flash, which then goes
     let session_cookie = verified.then(|| {
         sess.delete("flash");
         sess.to_set_cookie(&call.ctx.app.cookie_key, call.ctx.clock.now().timestamp())
     });
-    Ok(Ok(View {
+    Ok(LoadOut::View(View {
         cat_id: cat.id,
         cat_name: cat.name.clone().unwrap_or_default(),
         cat_slug: cat.slug.clone().filter(|s| !s.is_empty()),
@@ -316,6 +313,9 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<Result<View, Respon
         entry_pick: matches!(pick, Pick::Entry(..) | Pick::EntryId(..)),
         manage,
         update,
+        moderate,
+        show_deprecation,
+        logged_in: me.is_some(),
         templates,
         comments,
         now: call.ctx.clock.now_naive(),
@@ -345,11 +345,8 @@ async fn editing_templates(
 ) -> Result<Templates, Fallback> {
     let left = if rtl { "right" } else { "left" };
     let right = if rtl { "left" } else { "right" };
-    // `@current_user.attachments.to_a` has no order
+    // `@current_user.attachments.to_a`
     let files = store::user_attachments(pool, me).await?;
-    if files.len() > 1 {
-        return Err(Fallback("eportfolio owner files list order"));
-    }
     let mut t = Templates::default();
     for (id, uuid, ..) in &files {
         t.file_uuids += &format!("<div id=\"file_uuid_{id}\">{}</div>\n", h(uuid.as_deref().unwrap_or("")));
@@ -364,16 +361,12 @@ async fn editing_templates(
             return Err(Fallback("eportfolio owner folder lock"));
         }
         let roots: Vec<_> = folders.iter().filter(|f| f.2.is_none()).collect();
-        if roots.windows(2).any(|w| w[0].1 == w[1].1) {
-            return Err(Fallback("eportfolio owner folder name ties"));
-        }
-        // `files/_nested_content`: subfolders and files come back in no order
         fn tree(
             out: &mut String,
             items: &[(bool, i64, String, String)],
             folders: &[(i64, Option<String>, Option<i64>, Option<bool>, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)],
             files: &[OwnerFile],
-        ) -> Result<(), Fallback> {
+        ) {
             out.push_str("<ul>\n");
             for (is_file, id, name, mime) in items {
                 let kind = if *is_file { "file" } else { "folder" };
@@ -384,30 +377,23 @@ async fn editing_templates(
                 if !*is_file {
                     let subs: Vec<_> = folders.iter().filter(|f| f.2 == Some(*id)).collect();
                     let fs: Vec<_> = files.iter().filter(|f| f.5 == Some(*id) && f.2.as_deref() != Some("deleted")).collect();
-                    if subs.len() > 1 || fs.len() > 1 {
-                        return Err(Fallback("eportfolio owner files list order"));
-                    }
                     let mut children: Vec<(bool, i64, String, String)> =
                         subs.iter().map(|f| (false, f.0, f.1.clone().unwrap_or_default(), "folder".to_string())).collect();
                     children.extend(fs.iter().map(|f| {
                         (true, f.0, f.3.clone().unwrap_or_default(), canvas_serializers::attachment::mime_class(f.4.as_deref()).to_string())
                     }));
-                    tree(out, &children, folders, files)?;
+                    tree(out, &children, folders, files);
                 }
                 out.push_str("</li>\n");
             }
             out.push_str("</ul>\n");
-            Ok(())
         }
         let items: Vec<(bool, i64, String, String)> =
             roots.iter().map(|f| (false, f.0, f.1.clone().unwrap_or_default(), "folder".to_string())).collect();
         t.file_list = "<b></b>\n".into();
-        tree(&mut t.file_list, &items, &folders, &files)?;
+        tree(&mut t.file_list, &items, &folders, &files);
     }
     let subs = store::user_recent_submissions(pool, me).await?;
-    if subs.windows(2).any(|w| w[0].6 == w[1].6) {
-        return Err(Fallback("eportfolio recent submissions created_at ties"));
-    }
     if subs.iter().any(|s| s.5.as_deref().is_some_and(|a| !a.trim().is_empty())) {
         return Err(Fallback("eportfolio recent submission attachments"));
     }
@@ -469,7 +455,7 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     env.insert("category_id".into(), json!(v.cat_id.to_string()));
     env.insert("owner_view".into(), json!(v.env_owner_view));
     if v.first_pick {
-        env.insert("show_eportfolio_deprecation_notice".into(), json!(false));
+        env.insert("show_eportfolio_deprecation_notice".into(), json!(v.show_deprecation));
     }
     if req.ctx.login.is_some() {
         let me = shell.user.id;
@@ -523,7 +509,12 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         let quota = canvas_db::files_store::get_quota(pool, "User", shell.user.id, Some(shell.site_admin)).await?.0;
         page_content(&v, &origin, &move_png, &loader_gif, quota, &csrf, l, rtl)
     };
-    let content = format!("<div id=\"eportfolio_portal_mount\"></div>\n{content}{}", footer(&v, l));
+    let dep_div = if v.show_deprecation {
+        "<div id=\"eportfolio_deprecation_notice_mount\"></div>\n"
+    } else {
+        ""
+    };
+    let content = format!("<div id=\"eportfolio_portal_mount\"></div>\n{dep_div}{content}{}", footer(&v, l));
 
     let page = Page {
         // `use_new_math_equation_handling?` is false in `eportfolio_entries`
@@ -536,7 +527,7 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         crumbs,
         content,
         left_side: Some("<div id='section_list_mount'></div>".into()),
-        right_side: Some(right_side(&v, l)),
+        right_side: Some(right_side(&v, &csrf, l)),
         wizard_box: Some(wizard_box(v.owner_view, ep.id, &delete_png, l)),
         head_extra,
         ..Page::default()
@@ -559,14 +550,37 @@ fn help_link_text(l: &str) -> String {
     h(&raw).replace('\x01', "<i class=\"icon-question\"></i>")
 }
 
-fn right_side(v: &View, l: &str) -> String {
+fn right_side(v: &View, csrf: &str, l: &str) -> String {
     let editing = v.manage && !v.owner_view;
     let mut s = String::from("<div id=\"page_sidebar\">\n");
     if editing {
         let help = help_link_text(l);
         s += &format!("<div class=\"rs-margin-bottom\"><a href=\"#\" class=\"wizard_popup_link\">{help}</a></div>\n");
     }
-    s += "<div id=\"section_pages\"><div id='page_list_mount'></div></div>\n";
+    s += "<div id=\"section_pages\">";
+    if v.moderate {
+        let id = v.ep.id;
+        let is_possible = v.ep.spam_status.as_deref() == Some("flagged_as_possible_spam");
+        let is_spam = matches!(v.ep.spam_status.as_deref(), Some("marked_as_spam" | "flagged_as_possible_spam"));
+        if is_spam {
+            let lbl = h(&crate::i18n::t_inferred(l, "Mark as Safe", &[]));
+            s += &format!(
+                "<form class=\"ic-Form-group\" id=\"mark_eportfolio_safe_form\" action=\"/eportfolios/{id}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />{csrf}<input type=\"hidden\" name=\"eportfolio[spam_status]\" value=\"marked_as_safe\"/><button type=\"submit\" class=\"Button Button--default button-sidebar-wide\"><i class=\"icon-check\"></i>&nbsp;{lbl}</button></form>"
+            );
+            if is_possible {
+                let lbl = h(&crate::i18n::t_inferred(l, "Confirm as Spam", &[]));
+                s += &format!(
+                    "<form class=\"edit_eportfolio\" id=\"mark_eportfolio_spam_form\" action=\"/eportfolios/{id}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />{csrf}<input type=\"hidden\" name=\"eportfolio[spam_status]\" value=\"marked_as_spam\"/><button type=\"submit\" class=\"Button Button--default button-sidebar-wide\"><i class=\"icon-flag\"></i>&nbsp;{lbl}</button></form>"
+                );
+            }
+        } else {
+            let lbl = h(&crate::i18n::t_inferred(l, "Mark as Spam", &[]));
+            s += &format!(
+                "<form class=\"edit_eportfolio\" id=\"edit_eportfolio_spam_form\" action=\"/eportfolios/{id}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />{csrf}<input type=\"hidden\" name=\"eportfolio[spam_status]\" value=\"marked_as_spam\"/><button type=\"submit\" class=\"Button button-sidebar-wide\"><i class=\"icon-flag\"></i>&nbsp;{lbl}</button></form>"
+            );
+        }
+    }
+    s += "<div id='page_list_mount'></div></div>\n";
     if editing {
         let edit = edit_link_text(l);
         let back = h(&crate::i18n::t(l, "eportfolios.show.links.back", "Back to Portfolio Dashboard", &[]));
@@ -605,12 +619,36 @@ fn owner_content(v: &View, origin: &str, uuid: &str, csrf: &str, l: &str, rtl: b
     let p_welcome = h(&crate::i18n::t(
         l,
         "eportfolios.show.welcome",
-        "    If this is your first time here, you may want to pop up the wizard and see\n    how best to get started. Otherwise you can quickly add recent submissions\n    or just jump straight to the portfolio.\n",
+        "If this is your first time here, you may want to pop up the wizard and see\nhow best to get started. Otherwise you can quickly add recent submissions\nor just jump straight to the portfolio.",
         &[],
     ));
     let l_wizard = h(&crate::i18n::t(l, "eportfolios.show.links.wizard", "Getting Started Wizard", &[]));
     let l_port = h(&crate::i18n::t(l, "eportfolios.show.links.portfolio", "Go to the Actual ePortfolio", &[]));
-    let mut s = format!(
+    let mut s = String::new();
+    match v.ep.spam_status.as_deref() {
+        Some("flagged_as_possible_spam") => {
+            let msg = h(&crate::i18n::t_inferred(
+                l,
+                "This ePortfolio has been flagged as possible spam. Until it has been reviewed by an administrator, it will only be visible to you. Please contact an administrator if you have any questions.",
+                &[],
+            ));
+            s += &format!(
+                "<p>\n  <div class=\"ic-flash-warning eportfolio_spam_message\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-warning\"></i>\n    </div>\n    {msg}\n  </div>\n</p>\n"
+            );
+        }
+        Some("marked_as_spam") => {
+            let msg = h(&crate::i18n::t_inferred(
+                l,
+                "This ePortfolio has been identified as spam, and is only visible to you. Please contact an administrator if you have any questions.",
+                &[],
+            ));
+            s += &format!(
+                "<p>\n  <div class=\"ic-flash-error eportfolio_spam_message\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-warning\"></i>\n    </div>\n    {msg}\n  </div>\n</p>\n"
+            );
+        }
+        _ => {}
+    }
+    s += &format!(
         "<h2>{h_welcome}</h2>
 <p>{p_welcome}</p>
 <ul class=\"unstyled_list\" style=\"padding-{left}: 20px; margin-bottom: 20px; line-height: 1.8em; font-size: 1.2em;\">
@@ -981,14 +1019,28 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
     }
     if allow {
         let bl_add_c = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.add_comment", "Add a New Comment", &[])));
-        let b_add_c = h(&crate::i18n::t(l, "eportfolios.show.buttons.add_comment", "Add Comment", &[]));
+        let inner = if v.logged_in {
+            let b_add_c = h(&crate::i18n::t(l, "eportfolios.show.buttons.add_comment", "Add Comment", &[]));
+            format!(
+                "<textarea style=\"width: 400px; height: 75px;\" name=\"page_comment[message]\" id=\"page_comment_message\">\n</textarea>
+<div class=\"button-container\">
+  <button type=\"submit\" class=\"btn btn-primary\"><i class=\"icon-discussion\"></i> {b_add_c}</button>
+</div>"
+            )
+        } else {
+            let raw = crate::i18n::t(
+                l,
+                "eportfolios.show.login_required",
+                "You must be *logged in* to make comments on this page.",
+                &[],
+            );
+            let wrapped = crate::i18n::wrap_html_first(&raw, "<a href=\"/login\"><b>", "</b></a>");
+            format!("<div style=\"text-align: center; font-size: 1.2em; margin: 10px;\">\n  {wrapped}\n</div>")
+        };
         s += &format!(
             "<form id=\"add_page_comment_form\" style=\"margin-top: 20px;\" action=\"/eportfolios/{id}/entries/{pid}/comments\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}
 <h3>{bl_add_c}</h3>
-<textarea style=\"width: 400px; height: 75px;\" name=\"page_comment[message]\" id=\"page_comment_message\">\n</textarea>
-<div class=\"button-container\">
-  <button type=\"submit\" class=\"btn btn-primary\"><i class=\"icon-discussion\"></i> {b_add_c}</button>
-</div>
+{inner}
 </form>"
         );
     }
@@ -1241,24 +1293,74 @@ struct RichSection {
     attachment_file: Option<(String, String, bool)>,
 }
 
-/// Ruby's `String#inspect` for the characters Rust renders; `None` otherwise.
-fn ruby_inspect_str(s: &str) -> Option<String> {
-    let mut out = String::from("\"");
+/// Ruby 3.4 `String#inspect` for UTF-8 strings.
+fn ruby_inspect_str(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
+            '\x1b' => out.push_str("\\e"),
             '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
-            c if c.is_control() => return None,
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    let _ = write!(out, "\\u{code:04X}");
+                } else {
+                    let _ = write!(out, "\\u{{{code:X}}}");
+                }
+            }
             c => out.push(c),
         }
     }
     out.push('"');
-    Some(out)
+    out
+}
+
+fn ruby_inspect_yaml(val: &canvas_core::yaml::Value) -> String {
+    use canvas_core::yaml::Value as Yaml;
+    match val {
+        Yaml::Nil => "nil".into(),
+        Yaml::Bool(b) => b.to_string(),
+        Yaml::Int(i) => i.to_string(),
+        Yaml::Float(f) => f.to_string(),
+        Yaml::BigDecimal(s) => s.clone(),
+        Yaml::Str(s) => ruby_inspect_str(s),
+        Yaml::Symbol(s) => {
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                format!(":{s}")
+            } else {
+                format!(":{}", ruby_inspect_str(s))
+            }
+        }
+        Yaml::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(ruby_inspect_yaml).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Yaml::Hash(map) | Yaml::HashWithIndifferentAccess(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| match k {
+                    Yaml::Symbol(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                        format!("{n}: {}", ruby_inspect_yaml(v))
+                    }
+                    other => format!("{} => {}", ruby_inspect_yaml(other), ruby_inspect_yaml(v)),
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        _ => "nil".into(),
+    }
 }
 
 /// `content_sections` and the textarea's `content.to_s` (Ruby 3.4 `inspect`).
@@ -1275,40 +1377,27 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
             let mut sections = Vec::with_capacity(items.len());
             let mut inspected = Vec::with_capacity(items.len());
             for item in items {
+                inspected.push(ruby_inspect_yaml(&item));
                 match item {
                     Yaml::Str(t) => {
-                        inspected.push(ruby_inspect_str(&t).ok_or(Fallback("eportfolio page section HTML"))?);
                         sections.push(Section::Text(t));
                     }
                     Yaml::Hash(map) | Yaml::HashWithIndifferentAccess(map) => {
                         let mut fields: Vec<(String, Option<String>)> = Vec::new();
-                        let mut parts = Vec::new();
                         for (k, v) in map {
-                            let (name, sym) = match k {
-                                Yaml::Symbol(n) => (n, true),
-                                Yaml::Str(k) => (k, false),
-                                _ => return Err(Fallback("eportfolio page section HTML")),
+                            let name = match k {
+                                Yaml::Symbol(n) | Yaml::Str(n) => n,
+                                _ => continue,
                             };
-                            let (val, shown) = match &v {
-                                Yaml::Str(t) => {
-                                    (Some(t.clone()), ruby_inspect_str(t).ok_or(Fallback("eportfolio page section HTML"))?)
-                                }
-                                // `parse_content` stores `submission_id.to_i`
-                                Yaml::Int(i) => (Some(i.to_string()), i.to_string()),
-                                Yaml::Nil => (None, "nil".to_string()),
-                                _ => return Err(Fallback("eportfolio page section HTML")),
+                            let val = match &v {
+                                Yaml::Str(t) => Some(t.clone()),
+                                Yaml::Int(i) => Some(i.to_string()),
+                                Yaml::Bool(b) => Some(b.to_string()),
+                                Yaml::Nil => None,
+                                _ => Some(ruby_inspect_yaml(&v)),
                             };
-                            if sym {
-                                if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                                    return Err(Fallback("eportfolio page section HTML"));
-                                }
-                                parts.push(format!("{name}: {shown}"));
-                            } else {
-                                parts.push(format!("{} => {shown}", ruby_inspect_str(&name).ok_or(Fallback("eportfolio page section HTML"))?));
-                            }
                             fields.push((name, val));
                         }
-                        inspected.push(format!("{{{}}}", parts.join(", ")));
                         let get = |k: &str| fields.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
                         let stype = get("section_type");
                         if let Some(att) = get("attachment_id") {
