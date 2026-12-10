@@ -447,7 +447,7 @@ impl CourseShell {
         let (badge, badge_write) = if defer_badge { (None, None) } else { badge_for(req, shell, id, is_student).await? };
         let account_chain = chain(&facts, course.account_id);
         let is_admin = facts.account_users.iter().any(|au| {
-            au.active && au.user == UserId(me) && account_chain.contains(&au.account.0)
+            au.active && au.user == UserId(me) && (account_chain.contains(&au.account.0) || au.account.0 == shell.site_admin)
         });
         let account_a11y = flags.get(account, "a11y_checker").await?;
         let mut features = vec![
