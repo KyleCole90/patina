@@ -177,8 +177,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
     let target_id = parse_local_id(&user_id)?;
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
-        // the web (non-API) 404 body
-        return Err(Fallback("update_avatar_image missing user"));
+        return Err(Fallback::NOT_FOUND);
     }
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
         return Ok(unauthorized(&call));
@@ -260,7 +259,7 @@ async fn report_avatar_image_action(call: Call, user_id: String, headers: axum::
     let target_id = parse_local_id(&user_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
-        return Err(Fallback("report_avatar_image missing user"));
+        return Err(Fallback::NOT_FOUND);
     };
     let cookie_key = &call.ctx.app.cookie_key;
     let now_ts = call.ctx.clock.now().timestamp();
@@ -468,7 +467,8 @@ fn build_user_json_full(
     }
 
     if has(includes, "locale") {
-        json.insert("locale".into(), u.locale.clone().map_or(Value::Null, Value::String));
+        let loc = u.locale.as_deref().filter(|l| crate::api::locale::available(l));
+        json.insert("locale".into(), loc.map_or(Value::Null, |l| Value::String(l.to_string())));
     }
     if has(includes, "effective_locale") && view.viewer == Some(u.id) {
         json.insert("effective_locale".into(), Value::String(extra.viewer_locale.clone()));
@@ -1895,6 +1895,11 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
     };
 
     let origin = call.origin.as_str();
+    let file_assoc = if matches!(user.avatar_image_source.as_deref(), Some("attachment" | "external")) {
+        Some(file_association_access_any(&call, target_id).await?)
+    } else {
+        None
+    };
     let (mut json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = perm
         .ask(|p| {
             let view = View {
@@ -1920,7 +1925,7 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
                 "avatars",
             );
             if user_avatars_on {
-                let av = resolve_avatar_url(&view, u, None)?;
+                let av = resolve_avatar_url(&view, u, file_assoc)?;
                 full.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
             }
             // Slice to exact keys in order. `login_id` never comes from
@@ -2006,7 +2011,8 @@ pub(crate) async fn user_profile_action(call: Call, user_id_raw: String, include
         .or(root_tz.as_deref())
         .unwrap_or("UTC");
     json.insert("time_zone".into(), Value::String(crate::time_parse::tzinfo_name(raw_tz)?));
-    json.insert("locale".into(), user.locale.clone().map_or(Value::Null, Value::String));
+    let loc = user.locale.as_deref().filter(|l| crate::api::locale::available(l));
+    json.insert("locale".into(), loc.map_or(Value::Null, |l| Value::String(l.to_string())));
 
     if target_id == me {
         json.insert("effective_locale".into(), Value::String(viewer_locale));
@@ -2091,7 +2097,7 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
         let me = login.user.id;
         let pool = call.ctx.app.db.default_pool();
         if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
-            return Err(Fallback("profile#profile_pics unregistered"));
+            return super::registration_incomplete(&call, wants_json, xhr);
         }
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -2105,7 +2111,7 @@ pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) 
             .ask(|p| p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "update_avatar"))
             .await?;
         if !allowed {
-            return Err(Fallback("profile#profile_pics unauthorized"));
+            return Err(Fallback::UNAUTHORIZED);
         }
         if db::user_has_profile_pic_attachments(pool, me).await? {
             return Err(Fallback("avatar attachment_json"));
@@ -2188,6 +2194,30 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
 // GET /images/users/:user_id (`users#avatar_image`)
 // ============================================================================
 
+/// Write `_normandy_session` when a logged-in non-API session request arrived
+/// without a session cookie (e.g. `X-Canvas-Test-Pseudonym` / fresh session).
+pub(crate) async fn sync_fresh_session(call: &Call, res: &mut Response) -> Result<(), Fallback> {
+    if let Some(l) = &call.ctx.login
+        && matches!(l.source, crate::auth::Source::Session)
+        && call.ctx.session_cookie.is_none()
+        && !res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|v| v.as_bytes().starts_with(b"_normandy_session="))
+    {
+        let pool = call.ctx.app.db.default_pool();
+        let base = crate::session_sync::global_base(pool).await?;
+        let gid = base + l.real.as_ref().map_or(l.user.id, |r| r.user.id);
+        let key = &call.ctx.app.cookie_key;
+        let now_ts = call.ctx.clock.now().timestamp();
+        let mut sess = crate::routes::auth::session_cookie::SessionHash::from_ctx(&call.ctx);
+        sess.set_i64("user_id", gid);
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    }
+    Ok(())
+}
+
 async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let root_id = call.ctx.domain_root_account.id;
@@ -2199,53 +2229,60 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
     let root = &rows.accounts[&root_id];
     let default_fallback = avatar_fallback_url(None, &call.origin);
 
-    if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
-        return Ok(crate::redirect::found(&default_fallback));
-    }
-    let Some((uid_str, sig)) = key_raw.split_once('-') else {
-        return Ok(crate::redirect::found(&default_fallback));
-    };
-    let enc_key = &call.ctx.app.encryption_keys[0];
-    // Verify HMAC-SHA1(key, uid_str)[0..10] using `construct_token`? No, Rails signs `uid_str` directly.
-    // Let's verify using pure-Rust HMAC-SHA1 via `canvas_core` or `hmac`+`sha1` — since `sha1` isn't in web Cargo.toml,
-    // check whether we can fall back or compute SHA-1 directly (25 lines). Let's compute exact HMAC-SHA1 right here!
-    let expected = hmac_sha1_hex_10(enc_key.as_bytes(), uid_str.as_bytes());
-    if sig != expected {
-        return Ok(crate::redirect::found(&default_fallback));
-    }
-    let uid = parse_local_id(uid_str)?;
-    let setting = root.settings.str("avatars").unwrap_or("enabled");
-    let Some(user) = db::find_user(pool, uid).await? else {
-        return Ok(crate::redirect::found(&default_fallback));
-    };
-    let url = if setting == "disabled" {
+    let url = if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
         default_fallback
-    } else {
-        let approved = user.avatar_state.as_deref() == Some("approved");
-        let source = user.avatar_image_source.as_deref();
-        if (setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only")
-            && user.avatar_image_url.is_some()
-        {
-            let image_url = user.avatar_image_url.as_deref().unwrap_or_default();
-            let located = if matches!(source, Some("attachment" | "external"))
-                && file_association_access_any(&call, uid).await?
-            {
-                avatar_location(uid, image_url).ok_or(Fallback("avatar_location unparsable URL"))?
-            } else {
-                image_url.to_string()
-            };
-            avatar_fallback_url(Some(&located), &call.origin)
-        } else if setting == "enabled" && source == Some("gravatar") {
-            let email = canvas_db::users::email(pool, uid).await?;
-            gravatar_url(email.as_deref(), 50, None, &call.origin)
-        } else {
+    } else if let Some((uid_str, sig)) = key_raw.split_once('-') {
+        let enc_key = &call.ctx.app.encryption_keys[0];
+        let expected = &hmac_sha1_hex(enc_key.as_bytes(), uid_str.as_bytes())[..10];
+        if sig != expected {
             default_fallback
+        } else {
+            let uid = parse_local_id(uid_str)?;
+            let setting = root.settings.str("avatars").unwrap_or("enabled");
+            if let Some(user) = db::find_user(pool, uid).await? {
+                if setting == "disabled" {
+                    default_fallback
+                } else {
+                    let approved = user.avatar_state.as_deref() == Some("approved");
+                    let source = user.avatar_image_source.as_deref();
+                    if (setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only")
+                        && user.avatar_image_url.is_some()
+                    {
+                        let image_url = user.avatar_image_url.as_deref().unwrap_or_default();
+                        let located = if matches!(source, Some("attachment" | "external"))
+                            && file_association_access_any(&call, uid).await?
+                        {
+                            avatar_location(uid, image_url).ok_or(Fallback("avatar_location unparsable URL"))?
+                        } else {
+                            image_url.to_string()
+                        };
+                        avatar_fallback_url(Some(&located), &call.origin)
+                    } else if setting == "enabled" && source == Some("gravatar") {
+                        let email = canvas_db::users::email(pool, uid).await?;
+                        gravatar_url(email.as_deref(), 50, None, &call.origin)
+                    } else {
+                        default_fallback
+                    }
+                }
+            } else {
+                default_fallback
+            }
         }
+    } else {
+        default_fallback
     };
-    Ok(crate::redirect::found(&url))
+    let mut res = crate::redirect::found(&url);
+    if call.ctx.login.is_none() && call.ctx.session_cookie.is_none() {
+        if let Some(rc) = &call.ctx.request_context {
+            rc.forget_session_id();
+        }
+    } else {
+        sync_fresh_session(&call, &mut res).await?;
+    }
+    Ok(res)
 }
 
-fn hmac_sha1_hex_10(key: &[u8], data: &[u8]) -> String {
+pub(super) fn hmac_sha1_hex(key: &[u8], data: &[u8]) -> String {
     fn sha1(data: &[u8]) -> [u8; 20] {
         let mut msg = data.to_vec();
         let bit_len = (data.len() as u64) * 8;
@@ -2314,8 +2351,8 @@ fn hmac_sha1_hex_10(key: &[u8], data: &[u8]) -> String {
     outer.extend_from_slice(&ih);
     let digest = sha1(&outer);
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(10);
-    for &b in &digest[..5] {
+    let mut out = String::with_capacity(40);
+    for &b in &digest {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0xf) as usize] as char);
     }
@@ -2410,7 +2447,7 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "manage"))
         .await?;
     if !allowed {
-        return Err(Fallback("manageable_courses unauthorized html/text 401"));
+        return Err(Fallback::UNAUTHORIZED);
     }
 
     if let Some(ccid_raw) = call.params.get("current_course_id").filter(|s| !s.is_empty()) {
@@ -2588,7 +2625,7 @@ async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "merge"))
         .await?;
     if !allowed {
-        return Err(Fallback("user_for_merge unauthorized html/text 401"));
+        return Err(Fallback::UNAUTHORIZED);
     }
 
     let includes = vec!["email".to_string()];
@@ -2681,7 +2718,7 @@ async fn grades_for_student_action(call: Call) -> Outcome {
         })
         .await?;
     if !can_read_grades {
-        return Err(Fallback("grades_for_student unauthorized html/text 401"));
+        return Err(Fallback::UNAUTHORIZED);
     }
 
     let csettings = Settings::parse(enr.course_settings.as_deref());
@@ -2747,22 +2784,7 @@ fn parse_grading_scheme_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
         return Ok(default_grading_scheme());
     };
     let decoded = crate::api::raised::yaml(s)?;
-    let Yaml::Array(rows) = decoded else {
-        return Err(Fallback("non-array grading_standard data"));
-    };
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Yaml::Array(pair) = row else {
-            return Err(Fallback("non-pair grading_standard entry"));
-        };
-        if pair.len() != 2 {
-            return Err(Fallback("grading_standard pair len"));
-        }
-        let name = pair[0].as_str().ok_or(Fallback("grading_standard name"))?;
-        let val = pair[1].as_f64().ok_or(Fallback("grading_standard val"))?;
-        out.push(json!([name, val]));
-    }
-    Ok(Value::Array(out))
+    crate::api::raised::yaml_as_json(&decoded)
 }
 
 fn default_grading_scheme() -> Value {
@@ -2866,7 +2888,7 @@ async fn expire_mobile_sessions_action(call: Call, path_id: Option<String>) -> O
                 .kwarg("skip_admins", RubyValue::Bool(skip_admins)),
         );
         let opts = RubyOptions { shard_id, ..RubyOptions::default() };
-        let mut conn = pool.acquire().await.map_err(|_| Fallback::after_write(Fallback("db conn")))?;
+        let mut conn = pool.acquire().await.map_err(crate::api::raised::db_err)?;
         ruby_jobs::enqueue(&mut conn, &job, &opts, now)
             .await
             .map_err(Fallback::after_write)?;
@@ -3694,17 +3716,21 @@ async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, n
 
 /// `user.associated_root_accounts.any? { |a| a.feature_enabled?(:file_association_access) }`.
 async fn file_association_access_any(call: &Call, user_id: i64) -> Result<bool, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    file_association_access_any_ctx(&call.ctx, user_id).await
+}
+
+pub(crate) async fn file_association_access_any_ctx(ctx: &crate::ctx::Ctx, user_id: i64) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
     let roots = db::user_associated_active_root_account_ids(pool, user_id).await?;
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await?
         .map(|a| a.id);
     let env = canvas_flags::Env {
         pool,
-        registry: &call.ctx.app.flags,
+        registry: &ctx.app.flags,
         site_admin_id,
-        domain_root_account_id: Some(call.ctx.domain_root_account.id),
-        local: call.ctx.app.test_mode,
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
     };
     for root in roots {
         let target = canvas_flags::Target::account(&env, root).await?;

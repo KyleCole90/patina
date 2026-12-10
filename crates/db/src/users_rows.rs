@@ -3471,13 +3471,22 @@ pub struct ShowUserRow {
     pub workflow_state: String,
     pub has_otp: bool,
     pub preferences: Option<String>,
+    pub merged_into_user_id: Option<i64>,
+    pub merged_into_user_name: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_state: Option<String>,
 }
 
 pub async fn show_user(pool: &PgPool, id: i64) -> Result<Option<ShowUserRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, short_name, sortable_name, pronouns, time_zone, workflow_state,
-                otp_secret_key_enc IS NOT NULL AS has_otp, preferences
-         FROM public.users WHERE id = $1",
+        "SELECT u.id, u.name, u.short_name, u.sortable_name, u.pronouns, u.time_zone, u.workflow_state,
+                u.otp_secret_key_enc IS NOT NULL AS has_otp, u.preferences,
+                u.merged_into_user_id, mu.name AS merged_into_user_name,
+                u.avatar_image_url, u.avatar_image_source, u.avatar_state
+         FROM public.users u
+         LEFT JOIN public.users mu ON mu.id = u.merged_into_user_id
+         WHERE u.id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -3490,14 +3499,21 @@ pub async fn show_user(pool: &PgPool, id: i64) -> Result<Option<ShowUserRow>, sq
 pub struct ShowEnrollmentRow {
     pub id: i64,
     pub course_id: i64,
+    pub course_account_id: i64,
+    pub course_root_account_id: i64,
     pub kind: String,
     pub workflow_state: String,
     pub role_name: String,
     pub role_built_in: bool,
     pub associated_user_id: Option<i64>,
+    pub associated_user_name: Option<String>,
     pub temporary_source: Option<i64>,
+    pub temporary_source_name: Option<String>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
     pub course_name: Option<String>,
     pub course_state: String,
+    pub course_settings: Option<String>,
     pub term_name: Option<String>,
     pub section_name: Option<String>,
     /// The stored `enrollment_states` columns, current or not.
@@ -3510,10 +3526,15 @@ pub struct ShowEnrollmentRow {
 
 pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnrollmentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.id, e.course_id, e.type AS kind, e.workflow_state, r.name AS role_name,
+        "SELECT e.id, e.course_id, c.account_id AS course_account_id, c.root_account_id AS course_root_account_id,
+                e.type AS kind, e.workflow_state, r.name AS role_name,
                 r.workflow_state = 'built_in' AS role_built_in, e.associated_user_id,
+                au.name AS associated_user_name,
                 e.temporary_enrollment_source_user_id AS temporary_source,
-                c.name AS course_name, c.workflow_state AS course_state, t.name AS term_name,
+                tu.name AS temporary_source_name,
+                e.start_at, e.end_at,
+                c.name AS course_name, c.workflow_state AS course_state, c.settings AS course_settings,
+                t.name AS term_name,
                 cs.name AS section_name, es.state AS date_state, es.restricted_access,
                 es.state_is_current, es.access_is_current, es.state_valid_until
          FROM public.enrollments e
@@ -3522,11 +3543,62 @@ pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnr
          LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
          LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
          LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         LEFT JOIN public.users au ON au.id = e.associated_user_id
+         LEFT JOIN public.users tu ON tu.id = e.temporary_enrollment_source_user_id
          WHERE e.user_id = $1 AND e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted'
          ORDER BY e.id",
     )
     .bind(user_id)
     .fetch_all(pool)
+    .await
+}
+
+/// Account metadata for each login's account on `users#show`.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowLoginAccount {
+    pub id: i64,
+    pub name: Option<String>,
+    pub settings: Option<String>,
+    pub canvas_auth: bool,
+}
+
+pub async fn show_login_accounts(pool: &PgPool, ids: &[i64]) -> Result<Vec<ShowLoginAccount>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.name, a.settings,
+                EXISTS (SELECT 1 FROM public.authentication_providers ap
+                        WHERE ap.account_id = a.id AND ap.workflow_state = 'active' AND ap.auth_type = 'canvas') AS canvas_auth
+         FROM public.accounts a
+         WHERE a.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn show_auth_provider_types(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, auth_type FROM public.authentication_providers WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn user_has_any_pseudonym_in_account(
+    pool: &PgPool,
+    account_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND user_id = $2)",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_one(pool)
     .await
 }
 
@@ -4972,14 +5044,14 @@ pub async fn adminable_accounts(pool: &PgPool, user_id: i64) -> Result<Vec<(i64,
     .await
 }
 
-/// `Account.root_accounts.active.non_shadow`: (id, name, settings YAML).
+/// `Account.root_accounts.active.non_shadow`: (id, name, settings YAML), in Rails' SQL heap order.
 pub async fn active_root_accounts(pool: &PgPool) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, settings FROM public.accounts
          WHERE root_account_id = 0 AND id <> 0 AND workflow_state <> 'deleted'
-           AND id >= 0 AND id < 10000000000000
-         ORDER BY id",
+           AND id >= 0 AND id < 10000000000000",
     )
+    .persistent(false)
     .fetch_all(pool)
     .await
 }
@@ -5401,4 +5473,129 @@ pub async fn career_experience_set_state(
         .execute(pool)
         .await
         .map(drop)
+}
+
+/// `OAuthRequest.where(token:, service:).first` for `users#oauth_success`.
+#[derive(Clone, Debug, FromRow)]
+pub struct OAuthRequestRow {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub return_url: Option<String>,
+    pub original_host_with_port: Option<String>,
+}
+
+pub async fn find_oauth_request(
+    pool: &PgPool,
+    token: &str,
+    service: Option<&str>,
+) -> Result<Option<OAuthRequestRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, return_url, original_host_with_port
+         FROM public.oauth_requests
+         WHERE token = $1 AND service IS NOT DISTINCT FROM $2
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(token)
+    .bind(service)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `CanvasCareer::ExperienceResolver` queries for a user on a domain root account.
+#[derive(Clone, Debug, Default)]
+pub struct CareerResolverData {
+    pub enrollment_horizon_flags: Vec<bool>,
+    pub career_enrollment_roles: Vec<String>,
+    pub account_user_account_ids: Vec<i64>,
+    pub account_chains: Vec<(i64, Vec<i64>)>,
+    pub has_active_experience: bool,
+}
+
+pub async fn career_resolver_data(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<CareerResolverData, sqlx::Error> {
+    let enrollment_horizon_flags: Vec<bool> = sqlx::query_scalar(
+        "SELECT DISTINCT c.horizon_course
+         FROM public.courses c
+         WHERE c.workflow_state <> 'deleted'
+           AND c.id IN (
+             SELECT e.course_id
+             FROM public.enrollments e
+             JOIN public.enrollment_states es ON es.enrollment_id = e.id
+             WHERE e.user_id = $1
+               AND es.restricted_access = false
+               AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+           )",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let career_enrollment_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT e.type
+         FROM public.enrollments e
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         JOIN public.courses c ON c.id = e.course_id
+         WHERE e.user_id = $1
+           AND es.restricted_access = false
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+           AND c.workflow_state <> 'deleted'
+           AND c.horizon_course = true",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let account_user_account_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT account_id FROM public.account_users WHERE user_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut account_chains = Vec::with_capacity(account_user_account_ids.len());
+    if !account_user_account_ids.is_empty() {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "WITH RECURSIVE chain(orig_id, id, parent_id) AS (
+               SELECT a.id, a.id, a.parent_account_id
+               FROM public.accounts a
+               WHERE a.id = ANY($1)
+               UNION ALL
+               SELECT c.orig_id, p.id, p.parent_account_id
+               FROM chain c
+               JOIN public.accounts p ON p.id = c.parent_id
+               WHERE c.parent_id IS NOT NULL
+             )
+             SELECT orig_id, id FROM chain",
+        )
+        .bind(&account_user_account_ids)
+        .fetch_all(pool)
+        .await?;
+        for &aid in &account_user_account_ids {
+            let ids: Vec<i64> = rows.iter().filter(|(o, _)| *o == aid).map(|(_, id)| *id).collect();
+            account_chains.push((aid, ids));
+        }
+    }
+
+    let has_active_experience = career_experience_active(pool, user_id, root_account_id)
+        .await?
+        .is_some();
+
+    Ok(CareerResolverData {
+        enrollment_horizon_flags,
+        career_enrollment_roles,
+        account_user_account_ids,
+        account_chains,
+        has_active_experience,
+    })
+}
+
+pub async fn message_has_notification(pool: &PgPool, message_id: i64) -> Result<bool, sqlx::Error> {
+    let n: Option<Option<i64>> = sqlx::query_scalar("SELECT notification_id FROM public.messages WHERE id = $1 LIMIT 1")
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(n.flatten().is_some())
 }
