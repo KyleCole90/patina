@@ -112,6 +112,41 @@ pub async fn account_chain_has_grading_standard(pool: &PgPool, account_id: i64) 
     .await
 }
 
+/// Effective grading standard for a course (`Course#grading_standard` or `Account#default_grading_standard`).
+pub async fn effective_grading_standard(
+    pool: &PgPool,
+    account_id: i64,
+    grading_standard_id: Option<i64>,
+) -> Result<Option<(Option<String>, Option<i32>, bool, f64)>, Error> {
+    let gs_id = if let Some(id) = grading_standard_id.filter(|&id| id > 0) {
+        Some(id)
+    } else {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "WITH RECURSIVE chain(id, parent_account_id, grading_standard_id, depth) AS ( \
+               SELECT id, parent_account_id, grading_standard_id, 0 FROM accounts WHERE id = $1 \
+               UNION ALL \
+               SELECT a.id, a.parent_account_id, a.grading_standard_id, c.depth + 1 \
+               FROM accounts a JOIN chain c ON a.id = c.parent_account_id WHERE c.depth < 50) \
+             SELECT grading_standard_id FROM chain \
+             WHERE grading_standard_id IS NOT NULL ORDER BY depth ASC LIMIT 1",
+        )
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+    };
+    let Some(id) = gs_id else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT data, version, COALESCE(points_based, FALSE), COALESCE(scaling_factor, 1.0)::float8 \
+         FROM public.grading_standards WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// `Auditors::GradeChange.record(override_grade_change:)` (ActiveRecord stream).
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_override_grade_change(
