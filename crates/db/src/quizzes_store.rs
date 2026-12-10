@@ -5420,3 +5420,48 @@ pub async fn insert_quiz_conversation_message(
     .fetch_one(pool)
     .await
 }
+
+/// `Course#users_visible_to(user, include_inactive: true)` membership check for
+/// one target user (`limited_section_ids = Some(secs)` when the caller is
+/// section-limited).
+pub async fn user_visible_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    target_user_id: i64,
+    limited_section_ids: Option<&[i64]>,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = match limited_section_ids {
+        Some(secs) => {
+            if secs.is_empty() {
+                return Ok(false);
+            }
+            sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM public.enrollments \
+                    WHERE course_id = $1 AND user_id = $2 \
+                      AND course_section_id = ANY($3) \
+                      AND workflow_state IN ('active', 'completed', 'inactive') \
+                 )",
+            )
+            .bind(course_id)
+            .bind(target_user_id)
+            .bind(secs)
+            .fetch_one(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM public.enrollments \
+                    WHERE course_id = $1 AND user_id = $2 \
+                      AND workflow_state IN ('active', 'completed', 'inactive') \
+                 )",
+            )
+            .bind(course_id)
+            .bind(target_user_id)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    Ok(exists)
+}

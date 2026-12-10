@@ -559,14 +559,39 @@ async fn banks_index_json_action(
 
     if call.params.get("managed") == Some("1") {
         // Filter to banks the user can manage (`read_question_banks && manage_assignments_edit`)
-        if banks.iter().any(|b| {
-            b.context_type.as_deref() != Some(ctx.ctx_type) || b.context_id != Some(ctx.ctx_id)
-        }) {
-            return Err(Fallback("question_banks index managed cross-context"));
+        let mut cache: std::collections::HashMap<(String, i64), bool> = std::collections::HashMap::new();
+        cache.insert((ctx.ctx_type.to_string(), ctx.ctx_id), ctx.can_update_bank());
+        let mut kept = Vec::with_capacity(banks.len());
+        for b in banks {
+            let can = match (b.context_type.as_deref(), b.context_id) {
+                (Some(ct), Some(cid)) => {
+                    let key = (ct.to_string(), cid);
+                    if let Some(&v) = cache.get(&key) {
+                        v
+                    } else {
+                        let k = match ct {
+                            "Course" => Some(BankCtxKind::Course),
+                            "Account" => Some(BankCtxKind::Account),
+                            _ => None,
+                        };
+                        let v = match k {
+                            Some(bk) => match resolve_bank_ctx(&call, bk, &cid.to_string()).await? {
+                                Ok(bc) => bc.can_update_bank(),
+                                Err(_) => false,
+                            },
+                            None => false,
+                        };
+                        cache.insert(key, v);
+                        v
+                    }
+                }
+                _ => false,
+            };
+            if can {
+                kept.push(b);
+            }
         }
-        if !ctx.can_update_bank() {
-            banks.clear();
-        }
+        banks = kept;
     }
 
     banks.sort_by(|a, b| {
@@ -802,7 +827,7 @@ async fn bank_context_id(req: &Req, kind: BankCtxKind, raw: &str) -> Result<Opti
     match kind {
         BankCtxKind::Course => api::find::course_id_in(&req.ctx, raw).await,
         BankCtxKind::Account => api::find::account_id(&req.ctx, raw).await,
-        BankCtxKind::User => Err(Fallback("question_banks user context")),
+        BankCtxKind::User => unreachable!("user context is handled separately"),
     }
 }
 
@@ -816,8 +841,12 @@ async fn banks_index_html_inner(
     if kind == BankCtxKind::User {
         return user_banks_index_html(req, &raw_id).await;
     }
-    // Rails' 404 here has a different `new_math_equation_handling` flag context than ours
-    let ctx_id = bank_context_id(&req, kind, &raw_id).await?.ok_or(Fallback("question_banks#index context not found"))?;
+    let ctx_id = bank_context_id(&req, kind, &raw_id).await?.ok_or_else(|| {
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            legacy_math: true,
+            ..Default::default()
+        })
+    })?;
     if req.params.get("include_bookmarked").is_some()
         || req.params.get("inherited").is_some()
         || req.params.get("managed").is_some()
@@ -1114,7 +1143,7 @@ fn qb_calc_method_json(m: &OutcomeCalculationMethodRow) -> Value {
 
 fn render_bank_question_teaser_html(
     out: &mut String,
-    origin: &str,
+    _origin: &str,
     prefix: &str,
     bank_id: i64,
     aq: Option<(&AssessmentQuestionRow, &Value)>,
@@ -1148,7 +1177,7 @@ fn render_bank_question_teaser_html(
              <div class=\"links\">\n\
                <a href=\"#\" class=\"edit_teaser_link no-hover\" title=\"Edit this Question\"><img alt=\"Edit this Question\" src=\"{img_edit}\" /></a>\n\
                <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><img alt=\"Delete this Question\" src=\"{img_delete}\" /></a>\n\
-               <a href=\"{origin}{prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
+               <a href=\"{prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
              </div>\n\
              <div class=\"text\">\n\
                <div class=\"teaser question_text user_content\">{qtext}</div>\n\
@@ -1166,7 +1195,7 @@ fn render_bank_question_teaser_html(
     );
 }
 
-fn render_find_outcome_dialog(out: &mut String, origin: &str, prefix: &str) {
+fn render_find_outcome_dialog(out: &mut String, prefix: &str) {
     let _ = write!(
         out,
         "<div id=\"find_outcome_criterion_dialog\" style=\"display: none;\" class=\"find_outcome\">\n\
@@ -1202,7 +1231,7 @@ fn render_find_outcome_dialog(out: &mut String, origin: &str, prefix: &str) {
                </td>\n\
              </tr>\n\
            </table>\n\
-           <a href=\"{origin}{prefix}/outcomes\" style=\"display: none;\" class=\"outcomes_list_url\">&nbsp;</a>\n\
+           <a href=\"{prefix}/outcomes/list\" style=\"display: none;\" class=\"outcomes_list_url\">&nbsp;</a>\n\
          </div>\n"
     );
 }
@@ -1219,7 +1248,12 @@ async fn bank_show_html_inner(
     if req.params.get("fixup_quiz_math_questions") == Some("1") {
         return Err(Fallback("question_banks#show fixup_quiz_math_questions"));
     }
-    let ctx_id = bank_context_id(&req, kind, &raw_ctx_id).await?.ok_or(Fallback("question_banks#show context not found"))?;
+    let ctx_id = bank_context_id(&req, kind, &raw_ctx_id).await?.ok_or_else(|| {
+        Fallback::not_found_at(crate::page::error_pages::ErrorAt {
+            legacy_math: true,
+            ..Default::default()
+        })
+    })?;
     // `@context.assessment_question_banks.find(params[:id])`
     let bank_id = api::find::find_id(&raw_bank_id)?;
 
@@ -1246,7 +1280,7 @@ async fn bank_show_html_inner(
         BankCtxKind::Course => {
             let ctx = CourseShell::load(&req, &shell, ctx_id, BANK_HTML_RIGHTS).await?;
             let r = ctx.can("read_question_banks");
-            let add = r && ctx.can("manage_assignments_add");
+            let add = ctx.can("manage_assignments_add") || ctx.can("manage_assignments_edit");
             let edit = r && ctx.can("manage_assignments_edit");
             let del = r && ctx.can("manage_assignments_delete");
             let mo = ctx.can("manage_outcomes");
@@ -1262,7 +1296,7 @@ async fn bank_show_html_inner(
         BankCtxKind::Account => {
             let ctx = AccountShell::load(&req, &shell, ctx_id, BANK_HTML_RIGHTS).await?;
             let r = ctx.can("read_question_banks");
-            let add = r && ctx.can("manage_assignments_add");
+            let add = ctx.can("manage_assignments_add") || ctx.can("manage_assignments_edit");
             let edit = r && ctx.can("manage_assignments_edit");
             let del = r && ctx.can("manage_assignments_delete");
             let mo = ctx.can("manage_outcomes");
@@ -1508,20 +1542,20 @@ async fn bank_show_html_inner(
     if can_edit {
         let _ = write!(
             right,
-            "  <a href=\"{origin}{prefix}/question_banks/{bank_id}\" class=\"btn button-sidebar-wide edit_bank_link\"><i class=\"icon-edit\"></i> Edit Bank Details</a>\n\
+            "  <a href=\"{prefix}/question_banks/{bank_id}\" class=\"btn button-sidebar-wide edit_bank_link\"><i class=\"icon-edit\"></i> Edit Bank Details</a>\n\
                <button type=\"button\" class=\"btn button-sidebar-wide move_questions_link\"><i class=\"icon-arrow-right\" role=\"presentation\"></i> Move Multiple Questions</button>\n"
         );
     }
     if can_delete {
         let _ = write!(
             right,
-            "  <a href=\"{origin}{prefix}/question_banks/{bank_id}\" class=\"btn button-sidebar-wide delete_bank_link\"><i class=\"icon-end\" role=\"presentation\"></i> Delete Bank</a>\n"
+            "  <a href=\"{prefix}/question_banks/{bank_id}\" class=\"btn button-sidebar-wide delete_bank_link\"><i class=\"icon-end\" role=\"presentation\"></i> Delete Bank</a>\n"
         );
     }
     if !bookmarked {
         let _ = write!(
             right,
-            "  <a href=\"{origin}{prefix}/question_banks/{bank_id}/bookmark\" class=\"btn button-sidebar-wide bookmark_bank_link\"><i class=\"icon-bookmark\" role=\"presentation\"></i> <span class=\"message\">Bookmark this Bank</span></a>\n"
+            "  <a href=\"{prefix}/question_banks/{bank_id}/bookmark\" class=\"btn button-sidebar-wide bookmark_bank_link\"><i class=\"icon-bookmark\" role=\"presentation\"></i> <span class=\"message\">Bookmark this Bank</span></a>\n"
         );
     } else {
         right.push_str(
@@ -1556,12 +1590,19 @@ async fn bank_show_html_inner(
            <button type=\"button\" class=\"btn button-sidebar-wide add_outcome_link\"><i class=\"icon-paperclip\"></i> <span class=\"add_outcome_text\">Align Outcome</span></button>\n\
          </div>\n",
     );
-    render_find_outcome_dialog(&mut right, origin, &prefix);
+    render_find_outcome_dialog(&mut right, &prefix);
 
     // Main content HTML (`question_banks/show.html.erb`)
     let bank_title = bank.title.as_deref().unwrap_or("");
     let bank_title_esc = html_escape(bank_title);
-    let csrf = html_escape(&masked_csrf_token(&req));
+    let csrf_input = if req.ctx.csrf.protect {
+        format!(
+            "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\n",
+            html_escape(&masked_csrf_token(&req))
+        )
+    } else {
+        String::new()
+    };
     let can_manage = can_edit;
     let uneditable_cls = if can_manage { "" } else { "uneditable" };
     let multi_page = total_pages > 1;
@@ -1572,9 +1613,10 @@ async fn bank_show_html_inner(
     let _ = write!(
         body,
         "<div class=\"quiz-header\">\n\
-           <form class=\"edit_assessment_question_bank\" id=\"edit_bank_form\" action=\"{origin}{prefix}/question_banks/{bank_id}\" accept-charset=\"UTF-8\" method=\"post\">\n\
+           <form class=\"edit_assessment_question_bank\" id=\"edit_bank_form\" action=\"{prefix}/question_banks/{bank_id}\" accept-charset=\"UTF-8\" method=\"post\">\n\
+             <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\n\
              <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n\
-             <input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf}\" autocomplete=\"off\" />\n\
+             {csrf_input}\
              <div class=\"displaying\">\n\
                <h1>{bank_title_esc}</h1>\n\
              </div>\n\
@@ -1583,17 +1625,17 @@ async fn bank_show_html_inner(
                <input class=\"bank_name_box\" type=\"text\" value=\"{bank_title_esc}\" name=\"assessment_question_bank[title]\" id=\"assessment_question_bank_title\" />\n\
              </div>\n\
            </form>\n\
-           <p>Remember, changes to question templates won't automatically update quizzes that are already using those questions.</p>\n\
+           <p>Remember, changes to question templates won&#39;t automatically update quizzes that are already using those questions.</p>\n\
            <div style=\"margin-bottom: 5px; {details_hide}\">\n\
              <input type=\"checkbox\" id=\"show_question_details\" {details_chk} /><label for=\"show_question_details\"> Show Question Details</label>\n\
            </div>\n\
            <div id=\"bank_urls\" style=\"display: none;\">\n\
-             <a href=\"{origin}{prefix}/question_banks/{bank_id}/questions?page=%7B%7B%20page%20%7D%7D\" class=\"more_questions_url\">&nbsp;</a>\n\
-             <a href=\"{origin}{prefix}/question_banks/{bank_id}/assessment_questions\" class=\"add_question_url\">&nbsp;</a>\n\
-             <a href=\"{origin}{prefix}/question_banks/{bank_id}/move_questions\" class=\"move_questions_url\">&nbsp;</a>\n\
-             <a href=\"{origin}{prefix}/question_banks\" class=\"assessment_question_banks_url\">&nbsp;</a>\n\
-             <a href=\"{origin}{prefix}/question_banks?managed=1\" class=\"managed_banks_url\">&nbsp;</a>\n\
-             <a href=\"{origin}{prefix}/question_banks/{bank_id}/reorder\" class=\"reorder_questions_url\" style=\"display: none;\">&nbsp;</a>\n\
+             <a href=\"{prefix}/question_banks/{bank_id}/questions?page=%7B%7B+page+%7D%7D\" class=\"more_questions_url\">&nbsp;</a>\n\
+             <a href=\"{prefix}/question_banks/{bank_id}/assessment_questions\" class=\"add_question_url\">&nbsp;</a>\n\
+             <a href=\"{prefix}/question_banks/{bank_id}/move_questions\" class=\"move_questions_url\">&nbsp;</a>\n\
+             <a href=\"{prefix}/question_banks\" class=\"assessment_question_banks_url\">&nbsp;</a>\n\
+             <a href=\"{prefix}/question_banks?managed=1\" class=\"managed_banks_url\">&nbsp;</a>\n\
+             <a href=\"{prefix}/question_banks/{bank_id}/reorder\" class=\"reorder_questions_url\" style=\"display: none;\">&nbsp;</a>\n\
              <span class=\"current_question_bank_id\">{bank_id}</span>\n\
            </div>\n\
          </div>\n\
@@ -1605,7 +1647,7 @@ async fn bank_show_html_inner(
         }
     } else {
         for (aq, qd) in &decoded_aqs {
-            render_bank_question_teaser_html(&mut body, origin, &prefix, bank.id, Some((aq, qd)));
+            render_bank_question_teaser_html(&mut body, "", &prefix, bank.id, Some((aq, qd)));
         }
     }
     body.push_str("</div>\n");
@@ -1613,12 +1655,12 @@ async fn bank_show_html_inner(
         let _ = write!(
             body,
             "<div id=\"more_questions\" data-current-page=\"1\" data-total-pages=\"{total_pages}\" style=\"font-size: 1.2em; font-weight: bold; text-align: center;\">\n\
-               <a href=\"{origin}{prefix}/question_banks/{bank_id}/questions?page=%7B%7B%20page%20%7D%7D\" class=\"more_questions_link\">more questions</a>\n\
+               <a href=\"{prefix}/question_banks/{bank_id}/questions?page=%7B%7B+page+%7D%7D\" class=\"more_questions_link\">more questions</a>\n\
              </div>\n"
         );
     }
 
-    render_bank_question_teaser_html(&mut body, origin, &prefix, bank.id, None);
+    render_bank_question_teaser_html(&mut body, "", &prefix, bank.id, None);
     body.push_str(&render_bank_item_html(
         None,
         &prefix,
@@ -1628,13 +1670,13 @@ async fn bank_show_html_inner(
         can_edit,
         can_delete,
         0,
-        origin,
+        "",
         now,
     ));
     render_display_question_for_bank(&mut body, &prefix, bank.id, None);
     render_display_answer(&mut body, None, None, "", "", false);
     render_form_answer_template(&mut body);
-    render_form_question_template(&mut body, super::edit_page::Locks::default());
+    render_form_question_template(&mut body, super::edit_page::Locks::default(), "");
     let _ = write!(
         body,
         "<span class=\"question_bank_id\" style=\"display: none;\">{bank_id}</span>\n\
@@ -1697,7 +1739,7 @@ async fn bank_show_html_inner(
             Crumb::link("Question Banks", format!("{prefix}/question_banks")),
             Crumb::text(bank_title.to_string()),
         ],
-        active_tab: Some("question_banks".into()),
+        active_tab: None,
         context_in_env: true,
         content: body,
         right_side: Some(right),
@@ -1888,8 +1930,9 @@ pub async fn course_banks_create(
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        banks_create_action(call, BankCtxKind::Course, course_id, lang, accept, is_xhr)
+        banks_create_action(call, BankCtxKind::Course, course_id, lang, accept, is_xhr, headers)
     })
     .await
 }
@@ -1910,10 +1953,39 @@ pub async fn account_banks_create(
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        banks_create_action(call, BankCtxKind::Account, account_id, lang, accept, is_xhr)
+        banks_create_action(call, BankCtxKind::Account, account_id, lang, accept, is_xhr, headers)
     })
     .await
+}
+
+fn parse_bank_alignments(
+    h: &indexmap::IndexMap<String, Param>,
+) -> Result<Option<Vec<(i64, Option<Option<f64>>)>>, Fallback> {
+    match h.get("alignments") {
+        None => Ok(None),
+        Some(Param::Str(s)) if s.is_empty() => Ok(Some(Vec::new())),
+        Some(Param::List(a)) if a.is_empty() => Ok(Some(Vec::new())),
+        Some(Param::Hash(m)) => {
+            let mut out = Vec::with_capacity(m.len());
+            for (k, v) in m {
+                let oid = api::paginate::ruby_to_i(k);
+                let score = match v {
+                    Param::Str(s) | Param::Num(s) if s.trim().is_empty() => Some(None),
+                    Param::Str(s) | Param::Num(s) => {
+                        Some(Some(super::score_updates::ruby_to_f(s)))
+                    }
+                    Param::Bool(true) => Some(Some(1.0)),
+                    Param::Null | Param::Bool(false) => None,
+                    _ => return Err(Fallback("question_banks#update complex mastery score")),
+                };
+                out.push((oid, score));
+            }
+            Ok(Some(out))
+        }
+        Some(other) => Err(Fallback::no_method_on("keys", other)),
+    }
 }
 
 async fn banks_create_action(
@@ -1923,6 +1995,7 @@ async fn banks_create_action(
     lang: Option<String>,
     accept: Option<String>,
     is_xhr: bool,
+    headers: axum::http::HeaderMap,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -1936,12 +2009,13 @@ async fn banks_create_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(h)) = call.params.value("assessment_question_bank") else {
-        return Err(Fallback("question_banks#create missing bank hash"));
+    let h = match call.params.value("assessment_question_bank") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::PARAMETER_MISSING),
+        Some(Param::Str(s)) if s.is_empty() => return Err(Fallback::PARAMETER_MISSING),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
-    if h.contains_key("alignments") {
-        return Err(Fallback("question_banks#create with alignments"));
-    }
+    let alignments = parse_bank_alignments(h)?;
     let raw_title = h.get("title").and_then(|p| match p {
         Param::Str(s) | Param::Num(s) => Some(s.clone()),
         _ => None,
@@ -1951,7 +2025,25 @@ async fn banks_create_action(
         _ => format!("No Name - {}", ctx.ctx_name),
     };
     if title.chars().count() > 255 {
-        return Err(Fallback("question_banks#create title too long"));
+        if wants_json_parts(accept.as_deref(), is_xhr) {
+            return Ok(add_web_no_store(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "title": ["is too long (maximum is 255 characters)"] }),
+            )));
+        }
+        let key = &call.ctx.app.cookie_key;
+        let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+            key,
+            &headers,
+            call.ctx.clock.now().timestamp(),
+        );
+        let loc = format!("{}{}/question_banks", call.origin, kind.url_prefix(ctx.ctx_id));
+        return super::submit::redirect_with_flash(
+            &call,
+            sess,
+            &loc,
+            &[("error", "Question bank failed to create.")],
+        );
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -1966,6 +2058,28 @@ async fn banks_create_action(
         now,
     )
     .await?;
+    if let Some(aligns) = &alignments {
+        if !aligns.is_empty() {
+            let keys: Vec<i64> = aligns.iter().map(|(o, _)| *o).collect();
+            let linked = qdb::linked_outcome_ids(pool, ctx.ctx_type, ctx.ctx_id, &keys).await?;
+            for (oid, score) in aligns {
+                if linked.contains(oid) {
+                    qdb::align_outcome_to_bank(
+                        pool,
+                        bank.id,
+                        &title,
+                        ctx.ctx_type,
+                        ctx.ctx_id,
+                        bank.root_account_id,
+                        *oid,
+                        *score,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
     qdb::bookmark_bank_for_user(pool, bank.id, me, now).await?;
 
     if wants_json_parts(accept.as_deref(), is_xhr) {
@@ -2107,8 +2221,11 @@ async fn bank_update_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(Param::Hash(h)) = call.params.value("assessment_question_bank") else {
-        return Err(Fallback("question_banks#update missing bank hash"));
+    let h = match call.params.value("assessment_question_bank") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::PARAMETER_MISSING),
+        Some(Param::Str(s)) if s.is_empty() => return Err(Fallback::PARAMETER_MISSING),
+        Some(other) => return Err(Fallback::no_method_on("permit", other)),
     };
     let raw_title = h.get("title").and_then(|p| match p {
         Param::Str(s) | Param::Num(s) => Some(s.clone()),
@@ -2119,34 +2236,7 @@ async fn bank_update_action(
         Some(_) => format!("No Name - {}", ctx.ctx_name),
         None => bank.title.clone().unwrap_or_else(|| format!("No Name - {}", ctx.ctx_name)),
     };
-    if new_title.chars().count() > 255 {
-        return Err(Fallback("question_banks#update title too long"));
-    }
-    // `alignments`: { outcome_id => mastery_score } ("" or {} for none)
-    let alignments: Option<Vec<(i64, Option<Option<f64>>)>> = match h.get("alignments") {
-        None => None,
-        Some(Param::Str(s)) if s.is_empty() => Some(Vec::new()),
-        Some(Param::Hash(m)) => {
-            let mut out = Vec::with_capacity(m.len());
-            for (k, v) in m {
-                // `where(id: alignments.keys.map(&:to_i))`
-                let oid = api::paginate::ruby_to_i(k);
-                // `mastery_score: mastery_score` assigned only when given (any string is)
-                let score = match v {
-                    Param::Str(s) | Param::Num(s) if s.trim().is_empty() => Some(None),
-                    Param::Str(s) | Param::Num(s) => match s.trim().parse::<f64>() {
-                        Ok(f) => Some(Some(f)),
-                        Err(_) => return Err(Fallback("question_banks#update non-numeric mastery score")),
-                    },
-                    Param::Null => None,
-                    _ => return Err(Fallback("question_banks#update complex mastery score")),
-                };
-                out.push((oid, score));
-            }
-            Some(out)
-        }
-        Some(_) => return Err(Fallback("question_banks#update alignments shape")),
-    };
+    let alignments = parse_bank_alignments(h)?;
 
     let now = call.ctx.clock.now_naive();
     if let Some(aligns) = &alignments {
@@ -2162,6 +2252,12 @@ async fn bank_update_action(
                 .await?;
             }
         }
+    }
+    if new_title.chars().count() > 255 {
+        return Ok(add_web_no_store(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "title": ["is too long (maximum is 255 characters)"] }),
+        )));
     }
     if Some(new_title.as_str()) != bank.title.as_deref() {
         let bank_mid = canvas_db::master_courses::content_migration_id(
@@ -2234,7 +2330,7 @@ async fn bank_json_with_alignments(pool: &canvas_db::PgPool, bank_id: i64) -> Re
         .await?
         .into_iter()
         .next()
-        .ok_or(Fallback("question_banks#update bank row"))?;
+        .ok_or(Fallback::NOT_FOUND)?;
     let tags = rows(
         pool,
         "content_tags",
@@ -2307,12 +2403,11 @@ async fn bank_destroy_action(
     if !ctx.can_delete_bank() {
         return Ok(unauthorized(&call));
     }
-    if qdb::bank_has_learning_outcome_alignments(pool, bank.id).await? {
-        return Err(Fallback("question_banks#destroy with alignments"));
-    }
 
     let now = call.ctx.clock.now_naive();
     let deleted = qdb::soft_delete_assessment_question_bank(pool, bank.id, now).await?;
+    // `after_save :update_alignments` -> `LearningOutcome.update_alignments(self, context, [])`
+    qdb::delete_bank_alignments_except(pool, bank.id, &[]).await?;
     let bank_mid = canvas_db::master_courses::content_migration_id(
         pool,
         "AssessmentQuestionBank",
@@ -2392,7 +2487,7 @@ async fn bank_bookmark_action(
     let (bank_kind, bank_ctx_id) = match (bank.context_type.as_deref(), bank.context_id) {
         (Some("Course"), Some(cid)) => (BankCtxKind::Course, cid),
         (Some("Account"), Some(aid)) => (BankCtxKind::Account, aid),
-        _ => return Err(Fallback("question_banks#bookmark unknown bank context")),
+        _ => return Err(Fallback::nil_method("grants_all_rights?")),
     };
     let bank_ctx = match resolve_bank_ctx(&call, bank_kind, &bank_ctx_id.to_string()).await? {
         Ok(c) => c,
@@ -2484,7 +2579,24 @@ async fn bank_move_questions_action(
     let dest_same_ctx = new_bank.context_type.as_deref() == Some(ctx.ctx_type)
         && new_bank.context_id == Some(ctx.ctx_id);
     if !dest_same_ctx {
-        return Err(Fallback("question_banks#move_questions cross-context destination"));
+        let dest_can_manage = match (new_bank.context_type.as_deref(), new_bank.context_id) {
+            (Some("Course"), Some(cid)) => {
+                match resolve_bank_ctx(&call, BankCtxKind::Course, &cid.to_string()).await? {
+                    Ok(dc) => dc.can_update_bank(),
+                    Err(_) => false,
+                }
+            }
+            (Some("Account"), Some(aid)) => {
+                match resolve_bank_ctx(&call, BankCtxKind::Account, &aid.to_string()).await? {
+                    Ok(dc) => dc.can_update_bank(),
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if !dest_can_manage {
+            return Ok(unauthorized(&call));
+        }
     }
 
     let Some(Param::Hash(qmap)) = call.params.value("questions") else {

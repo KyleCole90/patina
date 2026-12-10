@@ -20,7 +20,7 @@ use super::super::courses::{
 use super::common::{
     QuizJsonOpts, accepts_jsonapi, date_in_closed_grading_period, eval_course_perms,
     eval_quiz_rights, group_overrides_by_quiz, load_course_perm, load_observer_context, parse_id,
-    parse_iso8601_utc, quiz_visible_to_user, quizzes_tab_enabled, serialize_quiz_json,
+    quiz_visible_to_user, quizzes_tab_enabled, serialize_quiz_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -97,45 +97,72 @@ fn parse_date_only(s: &str) -> Option<chrono::NaiveDateTime> {
 }
 
 /// `CanvasTime.fancy_midnight`: a midnight time moves to 23:59:59.
-fn fancy_midnight(t: Option<chrono::NaiveDateTime>) -> Option<chrono::NaiveDateTime> {
-    t.map(|t| {
-        if t.time() == chrono::NaiveTime::MIN {
-            t.date().and_hms_opt(23, 59, 59).unwrap_or(t)
+fn fancy_midnight_in(
+    zone: &crate::routes::calendar::tz::CalTz,
+    t: Option<chrono::NaiveDateTime>,
+) -> Option<chrono::NaiveDateTime> {
+    t.map(|utc| {
+        let local = zone.utc_to_local(utc);
+        if local.time() == chrono::NaiveTime::MIN {
+            let fm = local.date().and_hms_opt(23, 59, 59).unwrap_or(local);
+            zone.local_to_utc(fm)
         } else {
-            t
+            utc
         }
     })
 }
 
-/// A date-only string for `due_at`/`lock_at`, which `Quiz#due_at=` and
-/// `#lock_at=` push to fancy midnight. Only read in a UTC `Time.zone`.
-fn date_only_param(p: &Param, utc: bool) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
-    let Some(s) = p.text().map(str::trim).filter(|s| !s.is_empty() && !s.contains(':')) else {
-        return Ok(None);
-    };
-    if !utc {
-        return Err(Fallback("quizzes_api update date-only in a non-UTC zone"));
-    }
-    parse_date_only(s)
-        .map(Some)
-        .ok_or(Fallback("quizzes_api update unparseable datetime"))
-}
-
-pub(super) fn parse_quiz_datetime(p: &Param, fallback_label: &'static str) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+/// `Quiz#due_at=` / `Quiz#lock_at=` (`Time.zone.parse(val)` + `fancy_midnight`
+/// when `val` has no `:`). Returns `(parsed_utc, was_date_only)`.
+pub(super) fn parse_quiz_due_or_lock_at(
+    p: &Param,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: chrono::NaiveDateTime,
+) -> Result<(Option<chrono::NaiveDateTime>, bool), Fallback> {
     match p {
-        Param::Null => Ok(None),
+        Param::Null => Ok((None, false)),
         _ => {
             let s = p.text().unwrap_or("").trim();
             if s.is_empty() {
-                return Ok(None);
+                return Ok((None, false));
             }
+            let parsed = crate::time_parse::zone_parse(zone, s, now)?;
             if !s.contains(':') {
-                return Err(Fallback(fallback_label));
+                Ok((fancy_midnight_in(zone, parsed), parsed.is_some()))
+            } else {
+                Ok((parsed, false))
             }
-            parse_iso8601_utc(s)
-                .map(Some)
-                .ok_or(Fallback(fallback_label))
         }
+    }
+}
+
+/// Standard ActiveRecord datetime cast (`unlock_at`, `show_correct_answers_at`,
+/// `hide_correct_answers_at`) in `zone`.
+pub(super) fn parse_quiz_datetime_in(
+    p: &Param,
+    zone: &crate::routes::calendar::tz::CalTz,
+    now: chrono::NaiveDateTime,
+) -> Option<chrono::NaiveDateTime> {
+    match p {
+        Param::Null => None,
+        _ => {
+            let s = p.text().unwrap_or("").trim();
+            if s.is_empty() {
+                None
+            } else {
+                crate::time_parse::ar_cast(zone, s, now)
+            }
+        }
+    }
+}
+
+fn parse_hide_results_hash(h: &indexmap::IndexMap<String, Param>) -> Option<&'static str> {
+    if h.get("last_attempt").and_then(Param::text) == Some("1") {
+        Some("until_after_last_attempt")
+    } else if h.get("never").and_then(Param::text) != Some("1") {
+        Some("always")
+    } else {
+        None
     }
 }
 
@@ -439,11 +466,9 @@ async fn create_action(
         return Ok(unauthorized(&call));
     }
 
-    if qdb::course_is_horizon(pool, course.id).await? {
-        return Err(Fallback("quizzes_api create horizon course"));
-    }
-
+    let is_horizon = qdb::course_is_horizon(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
 
     let empty_obj = indexmap::IndexMap::new();
@@ -459,28 +484,39 @@ async fn create_action(
     let obj = match qparam {
         Some(Param::Hash(h)) => h,
         None | Some(Param::Null) => &empty_obj,
-        _ => return Err(Fallback("quizzes_api create non-hash quiz param")),
+        _ => {
+            if has_gp && !cp.account_membership_allows {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                ));
+            }
+            // `update_api_quiz` returns nil; `@quiz.new_record?` -> `render json: @quiz.errors, status: :bad_request`
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({})));
+        }
     };
 
     let processed_description = match obj.get("description").and_then(Param::text) {
-        Some(s) => Some(incoming_description(&call, course.id, s, "quizzes_api create html description").await?),
+        Some(s) => Some(incoming_description(&call, course.id, s).await?),
         None => None,
     };
 
     // Parse due_at/lock_at/unlock_at/show_correct_answers_at/hide_correct_answers_at early
     // so SubmittablesGradingPeriodProtection runs BEFORE save (exact Rails order!).
-    let due_at = match obj.get("due_at") {
-        Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
-        None => None,
+    let (due_at, due_date_only) = match obj.get("due_at") {
+        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?,
+        None => (None, false),
     };
-    let lock_at = match obj.get("lock_at") {
-        Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
-        None => None,
+    let (mut lock_at, _) = match obj.get("lock_at") {
+        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?,
+        None => (None, false),
     };
-    let unlock_at = match obj.get("unlock_at") {
-        Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
-        None => None,
-    };
+    if due_date_only {
+        lock_at = fancy_midnight_in(&zone, lock_at);
+    }
+    let unlock_at = obj
+        .get("unlock_at")
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
 
     // Determine quiz_type (blank/null -> "assignment")
     let raw_quiz_type_opt = obj.get("quiz_type").and_then(|p| match p {
@@ -586,7 +622,15 @@ async fn create_action(
     if let Some(p) = obj.get("hide_results") {
         match p {
             Param::Null => hide_results = None,
-            Param::Hash(_) => return Err(Fallback("quizzes_api create hash hide_results")),
+            Param::Hash(h) => {
+                hide_results = match parse_hide_results_hash(h) {
+                    Some("until_after_last_attempt") if allowed_attempts > 1 => {
+                        Some("until_after_last_attempt".to_string())
+                    }
+                    Some("always") => Some("always".to_string()),
+                    _ => None,
+                };
+            }
             _ => {
                 let s = p.text().unwrap_or("");
                 if s.is_empty() {
@@ -622,18 +666,14 @@ async fn create_action(
     }
 
     let show_correct_answers_at = if show_correct_answers {
-        match obj.get("show_correct_answers_at") {
-            Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
-            None => None,
-        }
+        obj.get("show_correct_answers_at")
+            .and_then(|p| parse_quiz_datetime_in(p, &zone, now))
     } else {
         None
     };
     let hide_correct_answers_at = if show_correct_answers {
-        match obj.get("hide_correct_answers_at") {
-            Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
-            None => None,
-        }
+        obj.get("hide_correct_answers_at")
+            .and_then(|p| parse_quiz_datetime_in(p, &zone, now))
     } else {
         None
     };
@@ -672,11 +712,7 @@ async fn create_action(
     if let Some(p) = obj.get("scoring_policy") {
         if allowed_attempts > 1 {
             if let Some(s) = p.text() {
-                if matches!(s, "keep_highest" | "keep_latest" | "keep_average") {
-                    scoring_policy = s.to_string();
-                } else {
-                    return Err(Fallback("quizzes_api create invalid scoring_policy"));
-                }
+                scoring_policy = s.to_string();
             }
         }
     }
@@ -765,6 +801,17 @@ async fn create_action(
             if empty { None } else { param_bool_opt(p) }
         }
     });
+    if is_horizon && publish_requested == Some(true) {
+        return Ok(render_quiz_errors(
+            &call,
+            StatusCode::BAD_REQUEST,
+            &[(
+                "quiz_type",
+                "quiz_type",
+                "Published classic quizzes are not supported in Canvas Career courses.",
+            )],
+        ));
+    }
 
     let points_possible = if quiz_type == "survey" || quiz_type == "graded_survey" {
         if let Some(p) = obj.get("points_possible") {
@@ -1167,28 +1214,29 @@ async fn update_action(
     let obj = match qparams {
         Some(Param::Hash(h)) => h,
         None | Some(Param::Null) => &empty_obj,
-        _ => return Err(Fallback("quizzes_api update non-hash quiz param")),
+        _ => {
+            if quiz.is_graded() && has_gp && !cp.account_membership_allows {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                ));
+            }
+            &empty_obj
+        }
     };
 
     // Exact port of `SubmittablesGradingPeriodProtection#grading_periods_allow_submittable_update?`
     let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let old_due_at = quiz.due_at;
     let old_ov_only = quiz.only_visible_to_overrides;
-    let utc_zone = qdb::request_time_zone_is_utc(pool, me, call.ctx.domain_root_account.id).await?;
-    let due_date_only = match obj.get("due_at") {
-        Some(p) => date_only_param(p, utc_zone)?,
-        None => None,
+    let (proposed_due_at, due_date_only) = match obj.get("due_at") {
+        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?,
+        None => (old_due_at, false),
     };
-    let lock_date_only = match obj.get("lock_at") {
-        Some(p) => date_only_param(p, utc_zone)?,
+    let proposed_lock_at = match obj.get("lock_at") {
+        Some(p) => Some(parse_quiz_due_or_lock_at(p, &zone, now)?.0),
         None => None,
-    };
-    let proposed_due_at = if due_date_only.is_some() {
-        fancy_midnight(due_date_only)
-    } else if let Some(p) = obj.get("due_at") {
-        parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?
-    } else {
-        old_due_at
     };
     let proposed_ov_only = if let Some(p) = obj.get("only_visible_to_overrides") {
         param_bool_opt(p).unwrap_or(old_ov_only)
@@ -1228,29 +1276,10 @@ async fn update_action(
         }
     }
 
-    // Narrow fallbacks for side-effect-heavy operations:
-    // - `locked` param triggers module lock logic
-    // - `notify_of_update=true` on a published quiz triggers notifications
-    // - changing `quiz_type` across graded/ungraded boundary recomputes student scores / cleans submissions
-    if obj.contains_key("locked") {
-        return Err(Fallback("quizzes_api update locked field"));
-    }
-    if obj
-        .get("notify_of_update")
-        .and_then(param_bool_opt)
-        .unwrap_or(false)
-        && quiz.is_published()
-    {
-        return Err(Fallback("quizzes_api update notify_of_update"));
-    }
     let processed_description = match obj.get("description").and_then(Param::text) {
-        Some(s) => Some(incoming_description(&call, course.id, s, "quizzes_api update html description").await?),
+        Some(s) => Some(incoming_description(&call, course.id, s).await?),
         None => None,
     };
-    // If time_limit increases while students are taking the quiz, Rails updates open submissions' end_at.
-    if obj.contains_key("time_limit") && qdb::quiz_has_student_submissions(pool, quiz.id).await? {
-        return Err(Fallback("quizzes_api update time_limit with submissions"));
-    }
 
     let was_graded = quiz.is_graded();
     if let Some(p) = obj.get("quiz_type") {
@@ -1304,21 +1333,26 @@ async fn update_action(
     if obj.contains_key("due_at") {
         quiz.due_at = proposed_due_at;
     }
-    if let Some(p) = obj.get("lock_at") {
-        quiz.lock_at = match lock_date_only {
-            Some(d) => fancy_midnight(Some(d)),
-            None => parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?,
-        };
+    if let Some(l) = proposed_lock_at {
+        quiz.lock_at = l;
     }
-    if due_date_only.is_some() {
+    if due_date_only {
         // `Quiz#infer_times`
-        quiz.lock_at = fancy_midnight(quiz.lock_at);
+        quiz.lock_at = fancy_midnight_in(&zone, quiz.lock_at);
     }
     if let Some(p) = obj.get("unlock_at") {
-        quiz.unlock_at = match date_only_param(p, utc_zone)? {
-            Some(d) => Some(d),
-            None => parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?,
-        };
+        quiz.unlock_at = parse_quiz_datetime_in(p, &zone, now);
+    }
+    // `Quiz#locked=`
+    if let Some(p) = obj.get("locked") {
+        if param_bool_opt(p).unwrap_or(false) {
+            quiz.lock_at = Some(now);
+            if let Some(u) = quiz.unlock_at {
+                quiz.unlock_at = Some(u.min(now));
+            }
+        } else {
+            quiz.unlock_at = Some(now);
+        }
     }
     if let Some(p) = obj.get("assignment_group_id") {
         quiz.assignment_group_id = match p.text().and_then(|s| s.trim().parse::<i64>().ok()) {
@@ -1359,7 +1393,15 @@ async fn update_action(
     if let Some(p) = obj.get("hide_results") {
         match p {
             Param::Null => quiz.hide_results = None,
-            Param::Hash(_) => return Err(Fallback("quizzes_api update hash hide_results")),
+            Param::Hash(h) => {
+                quiz.hide_results = match parse_hide_results_hash(h) {
+                    Some("until_after_last_attempt") if eff_attempts > 1 => {
+                        Some("until_after_last_attempt".to_string())
+                    }
+                    Some("always") => Some("always".to_string()),
+                    _ => None,
+                };
+            }
             _ => {
                 let s = p.text().unwrap_or("");
                 if s.is_empty() {
@@ -1392,12 +1434,10 @@ async fn update_action(
     }
     if quiz.show_correct_answers {
         if let Some(p) = obj.get("show_correct_answers_at") {
-            quiz.show_correct_answers_at =
-                parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+            quiz.show_correct_answers_at = parse_quiz_datetime_in(p, &zone, now);
         }
         if let Some(p) = obj.get("hide_correct_answers_at") {
-            quiz.hide_correct_answers_at =
-                parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+            quiz.hide_correct_answers_at = parse_quiz_datetime_in(p, &zone, now);
         }
     }
     if let (Some(sa), Some(ha)) = (quiz.show_correct_answers_at, quiz.hide_correct_answers_at) {
@@ -1426,11 +1466,7 @@ async fn update_action(
     if let Some(p) = obj.get("scoring_policy") {
         if eff_attempts > 1 {
             if let Some(s) = p.text() {
-                if matches!(s, "keep_highest" | "keep_latest" | "keep_average") {
-                    quiz.scoring_policy = Some(s.to_string());
-                } else {
-                    return Err(Fallback("quizzes_api update invalid scoring_policy"));
-                }
+                quiz.scoring_policy = Some(s.to_string());
             }
         }
     }
@@ -1545,13 +1581,21 @@ async fn update_action(
                     }
                     quiz.workflow_state = "available".to_string();
                     quiz.published_at = Some(now);
-                    if has_entries && !qdb::request_time_zone_is_utc(pool, me, call.ctx.domain_root_account.id).await? {
-                        return Err(Fallback("quizzes_api update publish with questions in a non-UTC zone"));
+                    if qdb::course_is_horizon(pool, course.id).await? {
+                        return Ok(render_quiz_errors(
+                            &call,
+                            StatusCode::BAD_REQUEST,
+                            &[(
+                                "quiz_type",
+                                "quiz_type",
+                                "Published classic quizzes are not supported in Canvas Career courses.",
+                            )],
+                        ));
                     }
                     if has_entries {
                         // `generate_quiz_data_on_publish`
                         let (qdata, pts, qcount) =
-                            super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+                            super::classic_writes::build_quiz_data_for_publish_in(pool, &quiz, now, &zone).await?;
                         if !quiz.is_survey() {
                             quiz.points_possible = pts;
                         }
@@ -1978,13 +2022,41 @@ async fn reorder_action(
 }
 
 pub fn parse_reorder_items(call: &Call) -> Result<Vec<(String, i64)>, Fallback> {
-    let Some(Param::List(items)) = call.params.value("order") else {
-        return Err(Fallback("reorder missing order array"));
+    let items = match call.params.value("order") {
+        Some(Param::List(items)) => items,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("filter_map")),
+        Some(Param::Hash(h)) => {
+            if h.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of String into Integer".into(),
+            ));
+        }
+        Some(other) => {
+            return Err(Fallback::no_method_on("filter_map", other));
+        }
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Param::Hash(obj) = item else {
-            return Err(Fallback("reorder item not object"));
+        let obj = match item {
+            Param::Hash(obj) => obj,
+            Param::Null => return Err(Fallback::nil_method("[]")),
+            Param::Str(_) => continue,
+            Param::List(_) => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of String into Integer".into(),
+                ));
+            }
+            Param::Num(n) if !n.contains(['.', 'e', 'E']) => {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of String into Integer".into(),
+                ));
+            }
+            other => return Err(Fallback::no_method_on("[]", other)),
         };
         let kind = obj
             .get("type")
@@ -2168,14 +2240,8 @@ async fn description_associations(
 }
 
 /// `update_api_quiz`'s `process_incoming_html_content(description)`, then the
-/// model's `sanitize_field :description`. File and `$CANVAS_` links (which
-/// also need attachment associations on the versioned quiz) go to Rails.
-async fn incoming_description(call: &Call, course_id: i64, raw: &str, reason: &'static str) -> Result<String, Fallback> {
-    // (file links are kept: the save's `LinkedAttachmentHandler` associations
-    // come from `description_associations`)
-    if raw.contains("$CANVAS_") || raw.contains("/media_attachments") {
-        return Err(Fallback(reason));
-    }
+/// model's `sanitize_field :description`.
+async fn incoming_description(call: &Call, course_id: i64, raw: &str) -> Result<String, Fallback> {
     let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
     let clean = crate::user_content::sanitize(&processed)?;
     // the response renders it with `api_user_content`; a case that can't be

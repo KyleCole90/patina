@@ -705,28 +705,30 @@ async fn quizzes_new_action(
     }
 
     // `quiz.due_at = params[:due_at]`: `Time.zone.parse`, and a date alone
-    // becomes the end of that day (`infer_times`)
-    let pool0 = call.ctx.app.db.default_pool();
+    // becomes fancy midnight in the creator's zone (`infer_times`)
+    let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let due_at = match call.params.get("due_at").map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(raw) => {
-            if !qdb::request_time_zone_is_utc(pool0, me, call.ctx.domain_root_account.id).await? {
-                return Err(Fallback("quizzes#new due_at in a non-UTC zone"));
-            }
-            if raw.contains(':') {
-                super::quizzes_api::parse_quiz_datetime(&crate::api::Param::Str(raw.to_string()), "quizzes#new unparseable due_at")?
-            } else {
-                let d = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                    .map_err(|_| Fallback("quizzes#new unparseable due_at"))?;
-                d.and_hms_micro_opt(23, 59, 59, 999_999)
-            }
+            super::quizzes_api::parse_quiz_due_or_lock_at(
+                &crate::api::Param::Str(raw.to_string()),
+                &zone,
+                now,
+            )?
+            .0
         }
     };
     let assignment_group_id = match call.params.get("assignment_group_id").map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         // `quiz.assignment_group_id = params[..]`: ActiveModel's integer cast, `to_i`
         Some(raw) => match crate::api::paginate::ruby_to_i(raw) {
-            i64::MIN | i64::MAX => return Err(Fallback("quizzes#new assignment_group_id past i64")),
+            i64::MIN | i64::MAX => {
+                return Err(Fallback::raised(
+                    "ActiveModel::RangeError",
+                    format!("{raw} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+                ));
+            }
             n => Some(n),
         },
     };
@@ -739,7 +741,6 @@ async fn quizzes_new_action(
         .unwrap_or("Unnamed Quiz");
 
     let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
     let quiz_id =
         qdb::insert_draft_quiz(pool, course.id, course.root_account_id, title, due_at, assignment_group_id, now).await?;
 

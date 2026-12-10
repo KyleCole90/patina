@@ -40,7 +40,7 @@ struct ScoreParams {
 }
 
 /// Ruby `String#to_f` (leading float, `0.0` otherwise).
-fn ruby_to_f(s: &str) -> f64 {
+pub(super) fn ruby_to_f(s: &str) -> f64 {
     let t = s.trim_start();
     let mut end = 0;
     let b = t.as_bytes();
@@ -119,6 +119,7 @@ async fn load(
     raw_quiz_id: &str,
     raw_sub_id: &str,
     lang: Option<&str>,
+    allow_self: bool,
 ) -> Result<Result<Loaded, Response>, Fallback> {
     if let Some(resp) = require_user(call)? {
         return Ok(Err(resp));
@@ -136,17 +137,18 @@ async fn load(
     let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if raw_sub_id == "self" {
-        return Err(Fallback("quiz_submissions update self"));
-    }
-    let Some(sub_id) = parse_id(raw_sub_id)? else {
-        return Ok(Err(call.error(ApiError::NotFound)));
-    };
-    let Some(qs) = qdb::find_quiz_submission(pool, Some(quiz.id), sub_id, false).await?
-    else {
-        return Ok(Err(call.error(ApiError::NotFound)));
-    };
     let me = call.ctx.login.as_ref().map(|l| l.user.id).expect("require_user returned without a login");
+    let qs = if allow_self && raw_sub_id == "self" {
+        qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
+    } else {
+        let Some(sub_id) = parse_id(raw_sub_id)? else {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        };
+        qdb::find_quiz_submission(pool, Some(quiz.id), sub_id, false).await?
+    };
+    let Some(qs) = qs else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
     let mut perm = load_course_perm(call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
@@ -185,13 +187,17 @@ async fn update_web_action(
     raw_sub_id: String,
     lang: Option<String>,
 ) -> Outcome {
-    let l = match load(&call, &raw_course_id, &raw_quiz_id, &raw_sub_id, lang.as_deref()).await? {
+    let l = match load(&call, &raw_course_id, &raw_quiz_id, &raw_sub_id, lang.as_deref(), false).await? {
         Ok(l) => l,
         Err(resp) => return Ok(resp),
     };
     // `authorized_action(@submission, @current_user, :update_scores)`
     if !l.cp.manage_grades {
-        return Err(Fallback("quiz_submissions update unauthorized HTML"));
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+            "Course",
+            l.course.id,
+            Some("quizzes"),
+        )));
     }
     let pool = call.ctx.app.db.default_pool();
     let Some(student) = l.qs.user_id else {
@@ -225,7 +231,10 @@ async fn update_web_action(
         .filter(|s| !s.is_empty())
         .map(|s| ruby_to_f(s) as i64);
     if p.version_number.is_none() && !l.qs.is_completed() {
-        return Err(Fallback("quiz_submissions update incomplete submission"));
+        return Err(Fallback::raised(
+            "RuntimeError",
+            "Can't update submission scores unless it's completed".to_string(),
+        ));
     }
     let version = apply(&call, &l, &p).await?;
     // `params[:headless]` keeps SpeedGrader's frame headless; `url_for` sorts
@@ -301,20 +310,19 @@ async fn update_api_action(
     raw_sub_id: String,
     lang: Option<String>,
 ) -> Outcome {
-    let l = match load(&call, &raw_course_id, &raw_quiz_id, &raw_sub_id, lang.as_deref()).await? {
+    let l = match load(&call, &raw_course_id, &raw_quiz_id, &raw_sub_id, lang.as_deref(), true).await? {
         Ok(l) => l,
         Err(resp) => return Ok(resp),
     };
     let Some(Param::List(list)) = call.params.value("quiz_submissions") else {
         return Ok(reject(&call, StatusCode::BAD_REQUEST, "missing required key :quiz_submissions"));
     };
-    // Without a scores hash Rails renders the submission with no
-    // authorization check at all; leave that case to Rails rather than
-    // serve it from here.
-    let Some(Param::Hash(rp)) = list.first() else {
-        return Err(Fallback("quiz_submissions_api update without scores"));
+    let rp_opt = match list.first() {
+        None | Some(Param::Null) => None,
+        Some(Param::Hash(rp)) => Some(rp),
+        Some(other) => return Err(Fallback::no_method_on("[]", other)),
     };
-    {
+    if let Some(rp) = rp_opt {
         if !l.cp.manage_grades {
             return Ok(reject(
                 &call,
@@ -374,9 +382,10 @@ async fn update_api_action(
         }
     }
     let pool = call.ctx.app.db.default_pool();
-    let qs = qdb::find_quiz_submission(pool, Some(l.quiz.id), l.qs.id, false)
-        .await?
-        .ok_or_else(|| Fallback::after_write(Fallback("quiz submission vanished")))?;
+    let qs = match qdb::find_quiz_submission(pool, Some(l.quiz.id), l.qs.id, false).await? {
+        Some(qs) => qs,
+        None => return Ok(call.error(ApiError::NotFound)),
+    };
     let body = super::submissions_api::render_quiz_submissions_payload(
         &call, pool, &l.course, &l.quiz, &[qs], None, &l.cp, &l.rights,
     )
@@ -396,11 +405,11 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     let quiz = &l.quiz;
     let versions = qdb::quiz_submission_versions_raw(pool, qs.id).await?;
     let Some(current) = versions.last().map(|v| v.0) else {
-        return Err(Fallback("update_scores without versions"));
+        return Err(Fallback::nil_method("model"));
     };
     let number = p.version_number.unwrap_or(current);
     let Some((_, raw)) = versions.iter().find(|(n, _)| *n == number) else {
-        return Err(Fallback("update_scores unknown version"));
+        return Err(Fallback::nil_method("model"));
     };
     let mut ver = match crate::api::raised::yaml(raw)? {
         Yaml::Hash(e) => e,
@@ -410,8 +419,10 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
     if ver_attempt != qs.attempt.map(i64::from) || !qs.is_completed() {
         return Err(Fallback("update_scores older attempt"));
     }
-    let Some(Yaml::Array(data)) = hash_get(&ver, "submission_data").cloned() else {
-        return Err(Fallback("update_scores submission data"));
+    let data = match hash_get(&ver, "submission_data").cloned() {
+        Some(Yaml::Array(d)) => d,
+        None | Some(Yaml::Nil) => Vec::new(),
+        _ => return Err(Fallback("update_scores submission data")),
     };
     let user_id = qs.user_id.ok_or(Fallback("update_scores logged-out submission"))?;
     let for_assignment = match quiz.assignment_id {
@@ -451,7 +462,12 @@ async fn apply(call: &Call, l: &Loaded, p: &ScoreParams) -> Result<i64, Fallback
                     k => (k, v),
                 })
                 .collect::<Vec<_>>(),
-            _ => return Err(Fallback("update_scores answer in progress")),
+            _ => {
+                return Err(Fallback::raised(
+                    "RuntimeError",
+                    "Quizzes::QuizSubmission.update_scores called on a quiz that appears to be in progress".to_string(),
+                ));
+            }
         };
         let qid = yaml_i64(hash_get(&a, "question_id")).unwrap_or(0);
         if let Some(c) = p.comments.get(&qid) {

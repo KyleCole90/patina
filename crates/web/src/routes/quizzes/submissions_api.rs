@@ -498,9 +498,7 @@ pub(super) async fn render_quiz_submissions_payload(
             .collect();
         let mut out_subs: Vec<Value> = Vec::new();
         if !with_subs.is_empty() {
-            let Some(aid) = quiz.assignment_id else {
-                return Err(Fallback("quiz_submissions include submission without assignment"));
-            };
+            if let Some(aid) = quiz.assignment_id {
             let me = call.ctx.login.as_ref().map(|l| l.user.id);
             let sub_ids: Vec<i64> = with_subs.iter().filter_map(|qs| qs.submission_id).collect();
             let need = canvas_serializers::assignment::AssignmentNeed {
@@ -552,6 +550,7 @@ pub(super) async fn render_quiz_submissions_payload(
                 })
                 .await?
                 .map_err(Fallback::from)?;
+            }
         }
         root.insert("submissions".into(), Value::Array(out_subs));
     }
@@ -605,7 +604,7 @@ pub(super) async fn render_quiz_submissions_payload(
         let mut uids: Vec<i64> = Vec::new();
         for qs in subs {
             let Some(uid) = qs.user_id else {
-                return Err(Fallback("quiz_submissions include user nil user_id"));
+                continue;
             };
             if !uids.contains(&uid) {
                 uids.push(uid);
@@ -784,14 +783,6 @@ async fn submissions_index_action(
             }
         }
         if !pending.is_empty() {
-            // Pre-check render fallbacks before writing so `render_quiz_submissions_payload` can't fail after a write.
-            let includes = ruby_array(&call.params, "include").unwrap_or_default();
-            if includes.iter().any(|i| i == "submission") && quiz.assignment_id.is_none() {
-                return Err(Fallback("quiz_submissions include submission without assignment"));
-            }
-            if includes.iter().any(|i| i == "user") && subs.iter().any(|s| s.user_id.is_none()) {
-                return Err(Fallback("quiz_submissions include user nil user_id"));
-            }
             graded_any = true;
             for qs in pending {
                 super::submit::grade_outstanding(&call.ctx, &course, &quiz, qs, now).await?;
@@ -2124,15 +2115,30 @@ async fn submissions_create_action(
         None
     };
 
-    let sub_questions = if quiz.quiz_data.is_some() {
-        super::take_page::build_submission_questions_json(&quiz)?
+    let generated_qdata: Option<String> = if quiz.quiz_data.is_none()
+        && qdb::count_active_quiz_questions(pool, quiz.id).await? > 0
+    {
+        let zone = crate::time_parse::request_zone(&call.ctx).await?;
+        let (qdata, _, _) =
+            super::classic_writes::build_quiz_data_for_publish_in(pool, &quiz, now, &zone).await?;
+        Some(qdata)
     } else {
-        if qdb::count_active_quiz_questions(pool, quiz.id).await? > 0 {
-            return Err(Fallback("quiz_submissions create ungenerated quiz_data"));
-        }
+        None
+    };
+    let mut quiz_for_gen = quiz.clone();
+    if let Some(ref gd) = generated_qdata {
+        quiz_for_gen.quiz_data = Some(gd.clone());
+    }
+    let sub_questions = if quiz_for_gen.quiz_data.is_some() {
+        super::take_page::build_submission_questions_json(&quiz_for_gen)?
+    } else {
         Vec::new()
     };
-    let quiz_data_yaml = super::take_page::submission_quiz_data_yaml(&sub_questions, quiz.quiz_data.as_deref(), None);
+    let quiz_data_yaml = super::take_page::submission_quiz_data_yaml(
+        &sub_questions,
+        quiz_for_gen.quiz_data.as_deref(),
+        None,
+    );
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let extra_time = existing.as_ref().and_then(|s| s.extra_time).unwrap_or(0);
     let manually_unlocked = existing
@@ -2149,11 +2155,21 @@ async fn submissions_create_action(
     let token = random_hex_token();
 
     // `update_assignment_submission`: a quiz for an online_quiz assignment
-    // links the user's submission when it saves (found before any write)
+    // links the user's submission when it saves
     let link_submission = match quiz.assignment_id {
         Some(aid) => match canvas_db::media_services_rows::quiz_assignment_submission(pool, aid, me).await? {
-            Some((types, sub)) if types.as_deref() == Some("online_quiz") => {
-                Some(sub.ok_or(Fallback("quiz_submissions create find_or_create_submission"))?)
+            Some((types, Some(sub))) if types.as_deref() == Some("online_quiz") => Some(sub),
+            Some((types, None)) if types.as_deref() == Some("online_quiz") => {
+                let sid = canvas_db::submissions_rows::find_or_create_submission_minimal(
+                    pool,
+                    course.id,
+                    aid,
+                    me,
+                    course.root_account_id,
+                    now,
+                )
+                .await?;
+                Some(sid)
             }
             _ => None,
         },

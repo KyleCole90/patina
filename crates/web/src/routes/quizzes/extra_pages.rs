@@ -6,7 +6,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use canvas_db::page_env_store as penv;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
 use serde_json::{Map, Value, json};
@@ -130,11 +130,12 @@ async fn submission_files_create_action(
     }
 
     // Wrap in `{ "attachments": [ ... ] }` matching `api_attachment_preflight_json`.
-    let body_bytes = axum::body::to_bytes(outcome.response.into_body(), 1024 * 1024)
-        .await
-        .map_err(|_| Fallback::after_write(Fallback("quiz_submission_files read preflight body")))?;
-    let inner: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|_| Fallback::after_write(Fallback("quiz_submission_files parse preflight json")))?;
+    let Ok(body_bytes) = axum::body::to_bytes(outcome.response.into_body(), 1024 * 1024).await else {
+        return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
+    let Ok(inner) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
     Ok(call.json(json!({ "attachments": [inner] })))
 }
 
@@ -319,19 +320,43 @@ async fn quizzes_moderate_json_action(
     if !cp.manage_grades {
         return Ok(unauthorized(&call));
     }
-    if call.params.get("search_term").is_some_and(|s| !s.trim().is_empty())
-        || call.params.get("last_updated_at").is_some_and(|s| !s.trim().is_empty())
+    let limited_secs =
+        super::stats_reports_api::caller_limited_sections(pool, course.id, &cp, me).await?;
+    let mut students =
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+            .await?;
+    if let Some(term) = call
+        .params
+        .get("search_term")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return Err(Fallback("quizzes#moderate json filtered"));
+        let needle = term.to_lowercase();
+        let urows = canvas_db::serializer_rows::users(pool, &students).await?;
+        let keep: std::collections::HashSet<i64> = urows
+            .iter()
+            .filter(|u| {
+                u.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle))
+                    || u.sortable_name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle))
+                    || u.short_name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle))
+            })
+            .map(|u| u.id)
+            .collect();
+        students.retain(|id| keep.contains(id));
     }
-    let me_id = me.unwrap_or(0);
-    let mut vis = canvas_db::serializer_rows::visibilities(pool, course.id, me_id).await?;
-    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
-    if vis.iter().any(|v| v.1) {
-        return Err(Fallback("quizzes#moderate section-limited caller"));
-    }
-
-    let students = qdb::course_students_ordered_with_inactive(pool, course.id, None).await?;
+    let now = call.ctx.clock.now_naive();
+    let last_updated_at = match call
+        .params
+        .get("last_updated_at")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let zone = crate::time_parse::request_zone(&call.ctx).await?;
+            crate::time_parse::ar_cast(&zone, raw, now)
+        }
+        None => None,
+    };
     let page_num = call
         .params
         .get("page")
@@ -342,8 +367,10 @@ async fn quizzes_moderate_json_action(
     let total_students = students.len();
     let total_pages = total_students.max(1).div_ceil(50);
     let uids: Vec<i64> = students.into_iter().skip(offset).take(50).collect();
-    let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
-    let now = call.ctx.clock.now_naive();
+    let mut subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+    if let Some(cutoff) = last_updated_at {
+        subs.retain(|s| s.updated_at > cutoff);
+    }
     let mut out = Vec::with_capacity(subs.len());
     for sub in &subs {
         let mut obj = super::classic_writes::serialize_qs_extension_json(&quiz, sub, now)?;
@@ -382,9 +409,6 @@ async fn quizzes_moderate_html_inner(
 
     crate::api::format::segment(&raw_course_id)?;
     crate::api::format::segment(&raw_quiz_id)?;
-    if req.params.get("search_term").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quizzes#moderate search_term"));
-    }
     let Some(course_id) = find_active_course(&req, &raw_course_id, "quizzes#moderate non-numeric course_id").await? else {
         return Box::pin(course_not_found(&req, &headers, Before::Plain)).await;
     };
@@ -415,24 +439,50 @@ async fn quizzes_moderate_html_inner(
     if !cp.manage_grades {
         return quiz_unauthorized(&req, &shell, ctx, &headers, course_env.is_public.unwrap_or(false).then(|| course_env.name.clone().unwrap_or_default()), Map::new()).await;
     }
-    let mut vis = canvas_db::serializer_rows::visibilities(pool, course_id, me).await?;
-    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
-    if vis.iter().any(|v| v.1) {
-        return Err(Fallback("quizzes#moderate section-limited html"));
+    let limited_secs =
+        super::stats_reports_api::caller_limited_sections(pool, course_id, &cp, Some(me)).await?;
+    let mut uids =
+        qdb::course_students_ordered_with_inactive(pool, course_id, limited_secs.as_deref())
+            .await?;
+    let user_rows_all = canvas_db::serializer_rows::users(pool, &uids).await?;
+    if let Some(term) = req
+        .params
+        .get("search_term")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let needle = term.to_lowercase();
+        let keep: std::collections::HashSet<i64> = user_rows_all
+            .iter()
+            .filter(|u| {
+                u.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle))
+                    || u.sortable_name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle))
+                    || u.short_name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle))
+            })
+            .map(|u| u.id)
+            .collect();
+        uids.retain(|id| keep.contains(id));
     }
-
-    let uids = qdb::course_students_ordered_with_inactive(pool, course_id, None).await?;
     if uids.len() > 50 {
         return Err(Fallback("quizzes#moderate paginated html"));
     }
-    let user_rows = canvas_db::serializer_rows::users(pool, &uids).await?;
     let users_by_id: HashMap<i64, &canvas_db::serializer_rows::User> =
-        user_rows.iter().map(|u| (u.id, u)).collect();
-    let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+        user_rows_all.iter().map(|u| (u.id, u)).collect();
+    let mut subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+    let now = req.ctx.clock.now_naive();
+    if let Some(raw) = req
+        .params
+        .get("last_updated_at")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let zone = crate::time_parse::request_zone(&req.ctx).await?;
+        if let Some(cutoff) = crate::time_parse::ar_cast(&zone, raw, now) {
+            subs.retain(|s| s.updated_at > cutoff);
+        }
+    }
     let subs_by_uid: HashMap<i64, &qdb::QuizSubmissionRow> =
         subs.iter().filter_map(|s| s.user_id.map(|u| (u, s))).collect();
-
-    let now = req.ctx.clock.now_naive();
     let origin = &shell.base_url;
     let qid = quiz.id;
     let title = quiz.title.as_deref().unwrap_or("Unnamed Quiz");

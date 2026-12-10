@@ -2679,19 +2679,24 @@ pub fn psych_anchor_published_at(yaml: &str) -> String {
 
 /// `Time.zone.now` (a UTC zone) as Psych dumps an `ActiveSupport::TimeWithZone`.
 pub fn time_with_zone_utc(dt: NaiveDateTime) -> YamlValue {
-    let t = super::take_page::take_yaml_time(dt);
+    time_with_zone_in(&crate::routes::calendar::tz::CalTz::utc(), dt)
+}
+
+pub fn time_with_zone_in(zone: &crate::routes::calendar::tz::CalTz, dt: NaiveDateTime) -> YamlValue {
+    let utc_t = super::take_page::take_yaml_time(dt);
+    let local_t = super::take_page::take_yaml_time(zone.utc_to_local(dt));
     YamlValue::Object {
         class: "ActiveSupport::TimeWithZone".into(),
         ivars: vec![
-            (YamlValue::Str("utc".into()), t.clone()),
+            (YamlValue::Str("utc".into()), utc_t),
             (
                 YamlValue::Str("zone".into()),
                 YamlValue::Object {
                     class: "ActiveSupport::TimeZone".into(),
-                    ivars: vec![(YamlValue::Str("name".into()), YamlValue::Str("Etc/UTC".into()))],
+                    ivars: vec![(YamlValue::Str("name".into()), YamlValue::Str(zone.iana.clone()))],
                 },
             ),
-            (YamlValue::Str("time".into()), t),
+            (YamlValue::Str("time".into()), local_t),
         ],
     }
 }

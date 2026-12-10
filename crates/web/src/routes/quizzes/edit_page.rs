@@ -1604,7 +1604,7 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     // `QuestionType`, so no answer type and no entry type
     render_display_answer(out, None, None, "", "", false);
     render_form_answer_template(out);
-    render_form_question_template(out, a.locks);
+    render_form_question_template(out, a.locks, "200");
     render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf, a.locks, None);
     render_find_question_from_bank(out, cid, qid);
     render_move_question(out);
@@ -2201,7 +2201,7 @@ pub(super) fn render_display_question_for_bank(
         .unwrap_or_else(|| "blank".to_string());
     let url_id = question
         .map(|(id, _)| id.to_string())
-        .unwrap_or_else(|| "{{ id }}".to_string());
+        .unwrap_or_else(|| "%7B%7B%20id%20%7D%7D".to_string());
     let qtype = question
         .and_then(|(_, qd)| qd.get("question_type").and_then(Value::as_str))
         .unwrap_or("");
@@ -2277,14 +2277,39 @@ pub(super) fn render_display_question_for_bank(
                  <textarea disabled style=\"display: none;\" name=\"question_text\" class=\"textarea_question_text\">{}</textarea>\n\
                </div>\n\
                <div id=\"question_{q_id_str}_question_text\" class=\"question_text user_content\">{qtext}</div>\n\
+               {calc_holders}\
+               <div class=\"multiple_answer_sets_holder\" style=\"{answer_sets_style}\">\n\
+                 Show Answers for <select class=\"blank_id_select\">{blank_options}</select>\n\
+               </div>\n\
                <div class=\"answers\">\n",
         html_escape(qname),
         html_escape(raw_text_after),
         html_escape(raw_qtext),
+        calc_holders = calculated_holders(question.map(|(_, qd)| qd).filter(|_| qtype == "calculated_question")).unwrap_or_default(),
+        answer_sets_style = if matches!(qtype, "multiple_dropdowns_question" | "fill_in_multiple_blanks_question") {
+            ""
+        } else {
+            "display: none;"
+        },
+        blank_options = {
+            let mut seen: Vec<&str> = Vec::new();
+            for a in question
+                .and_then(|(_, qd)| qd.get("answers").and_then(Value::as_array))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(b) = a.get("blank_id").and_then(Value::as_str) {
+                    if !seen.contains(&b) {
+                        seen.push(b);
+                    }
+                }
+            }
+            seen.iter().map(|b| format!("<option value=\"{0}\">{0}</option>", html_escape(b))).collect::<String>()
+        },
     );
     if let Some((qid, qd)) = question {
         out.push_str("        <div class=\"answers_wrapper\">\n");
-        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
+        if let Some(arr) = qd.get("answers").and_then(Value::as_array).filter(|_| qtype != "calculated_question") {
             let is_matching = qtype == "matching_question";
             for ans in arr {
                 render_display_answer(out, Some(qid), Some(ans), ans_type, entry_type, is_matching);
@@ -2292,8 +2317,33 @@ pub(super) fn render_display_question_for_bank(
         }
         out.push_str("        </div>\n");
     }
+    out.push_str("      </div>\n      <div class=\"after_answers\"></div>\n    </div>\n");
+    let cc = question.and_then(|(_, qd)| qd.get("correct_comments").and_then(Value::as_str)).unwrap_or("");
+    let cc_html = question.and_then(|(_, qd)| qd.get("correct_comments_html").and_then(Value::as_str)).unwrap_or("");
+    let ic = question.and_then(|(_, qd)| qd.get("incorrect_comments").and_then(Value::as_str)).unwrap_or("");
+    let ic_html = question.and_then(|(_, qd)| qd.get("incorrect_comments_html").and_then(Value::as_str)).unwrap_or("");
+    let nc = question.and_then(|(_, qd)| qd.get("neutral_comments").and_then(Value::as_str)).unwrap_or("");
+    let nc_html = question.and_then(|(_, qd)| qd.get("neutral_comments_html").and_then(Value::as_str)).unwrap_or("");
+    let push_qcomment = |out: &mut String, cls: &str, title: &str, hdr_cls: &str, hdr: &str, txt_cls: &str, html_cls: &str, txt: &str, html: &str| {
+        let hide_box = if txt.is_empty() && html.is_empty() { " style='display:none;'" } else { " " };
+        let hide_txt = if !html.is_empty() { " style='display:none;'" } else { " " };
+        let _ = write!(
+            out,
+            "<div title=\"{title}\" class=\"quiz_comment {cls}\"{hide_box}>\n\
+               <div class=\"comment_top\"></div>\n\
+               <div class=\"{hdr_cls} comments_header\">{hdr}</div>\n\
+               <div class=\"question_comment_text {txt_cls}\"{hide_txt}>{}</div>\n\
+               <div class=\"question_comment_html {html_cls}\">{html}</div>\n\
+             </div>\n",
+            html_escape(txt)
+        );
+    };
+    out.push_str("    <div class=\"question_comments\">\n");
+    push_qcomment(out, "question_correct_comment", "Students will see this comment if they get the question correct", "correct_comments_header", "Correct answer comments", "correct_comments", "correct_comments_html", cc, cc_html);
+    push_qcomment(out, "question_incorrect_comment", "Students will see this comment if they get the question wrong", "incorrect_comments_header", "Wrong answer comments", "incorrect_comments", "incorrect_comments_html", ic, ic_html);
+    push_qcomment(out, "question_neutral_comment", "Students will see this comment once they&#39;ve answered the question", "neutral_comments_header", "General answer comments", "neutral_comments", "neutral_comments_html", nc, nc_html);
     out.push_str(
-        "      </div>\n      <div class=\"after_answers\"></div>\n    </div>\n\
+        "    </div>\n\
          <div class=\"bottom_links\">\n\
            <a href=\"#\" class=\"move_question_link\">move/copy question to another bank</a>\n\
          </div>\n\
@@ -2748,7 +2798,7 @@ pub(super) fn render_form_answer_template(out: &mut String) {
     );
 }
 
-pub(super) fn render_form_question_template(out: &mut String, locks: Locks) {
+pub(super) fn render_form_question_template(out: &mut String, locks: Locks, max_combinations: &str) {
     out.push_str(&
 r##"<form id="question_form_template" class="question_form" style="display: none;">
 <div class="question">
@@ -2877,7 +2927,7 @@ Students will see the question followed by a small text box to type their answer
       </div>
       <div class="equation_content variables_specified formulas_specified">
         <label class="screenreader-only" for="combinations_input">Possible combination count</label>
-        Offer <input id="combinations_input" type="text" class="combination_count combinations_option" style="width: 30px;"/> possible value combinations (max 200)
+        Offer <input id="combinations_input" type="text" class="combination_count combinations_option" style="width: 30px;"/> possible value combinations (max MAX_COMBINATIONS_MARK)
         <br/>
         <label class="screenreader-only" for="tolerance_input">Tolerance value</label>
         allow an error margin of +/- <input id="tolerance_input" type="text" placeholder="2.0 or 10%" class="float_value percentage combination_answer_tolerance" style="width: 30px;" value="0"/>
@@ -2949,7 +2999,9 @@ Students will see the question followed by a small text box to type their answer
   </div>
 </div>
 </form>
-"##.replace("READONLY_MARK", if locks.points { "readonly" } else { "" }),
+"##
+        .replace("READONLY_MARK", if locks.points { "readonly" } else { "" })
+        .replace("MAX_COMBINATIONS_MARK", max_combinations),
     );
 }
 

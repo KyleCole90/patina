@@ -77,8 +77,9 @@ pub async fn quizzes_take_get(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
+    let remote = crate::remote_ip::remote_ip(&headers, crate::remote_ip::peer(&req));
     page::serve(app, req, move |req| {
-        quizzes_take_get_inner(req, headers, course, id, None)
+        quizzes_take_get_inner(req, headers, course, id, None, remote)
     })
     .await
 }
@@ -89,8 +90,9 @@ pub async fn quizzes_take_question_get(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
+    let remote = crate::remote_ip::remote_ip(&headers, crate::remote_ip::peer(&req));
     page::serve(app, req, move |req| {
-        quizzes_take_get_inner(req, headers, course, id, Some(question_id))
+        quizzes_take_get_inner(req, headers, course, id, Some(question_id), remote)
     })
     .await
 }
@@ -492,6 +494,33 @@ pub fn compute_submission_end_at(
 // POST /courses/{course_id}/quizzes/{id}/take (`start_quiz!`)
 // ============================================================================
 
+async fn render_show_from_post(
+    call: Call,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    mode: super::show_page::ShowMode,
+) -> Outcome {
+    if call
+        .ctx
+        .session
+        .as_ref()
+        .is_some_and(|s| s.flash.is_some() || s.require_terms)
+    {
+        return Err(Fallback("quizzes#take POST page with session state"));
+    }
+    let (mut parts, ()) = axum::http::Request::post(uri)
+        .body(())
+        .expect("a parsed Uri builds a request")
+        .into_parts();
+    parts.headers = headers.clone();
+    let params = call.params;
+    let mut req = Req::from_parts(call.ctx, &parts);
+    req.params = params;
+    super::show_page::quizzes_show_inner(req, headers, raw_course_id, raw_quiz_id, mode).await
+}
+
 async fn quizzes_take_post_action(
     call: Call,
     headers: axum::http::HeaderMap,
@@ -524,68 +553,16 @@ async fn quizzes_take_post_action(
         None => None,
     };
     let Some(quiz) = quiz else {
-        return Err(Fallback("quizzes#take POST quiz not found"));
+        return render_show_from_post(
+            call,
+            uri,
+            headers,
+            raw_course_id,
+            raw_quiz_id,
+            super::show_page::ShowMode::Show,
+        )
+        .await;
     };
-    if quiz.workflow_state != "available" {
-        return Err(Fallback("quizzes#take POST quiz not available"));
-    }
-    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
-        if preview_param.is_none() && access_code.as_deref() != Some(code) {
-            // `render @quiz_eligibility.declined_reason_renders`: the show
-            // action's page with `access_code.html.erb`, as a page request
-            if call.ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.require_terms) {
-                return Err(Fallback("quizzes#take POST access code form with session state"));
-            }
-            let (mut parts, ()) = axum::http::Request::post(uri)
-                .body(())
-                .expect("a parsed Uri builds a request")
-                .into_parts();
-            parts.headers = headers.clone();
-            let params = call.params;
-            let mut req = Req::from_parts(call.ctx, &parts);
-            req.params = params;
-            return super::show_page::quizzes_show_inner(
-                req, headers, raw_course_id, raw_quiz_id, super::show_page::ShowMode::AccessCode,
-            )
-            .await;
-        }
-    }
-
-    // `QuizEligibility#invalid_ip?`: `quiz.ip_filter && !quiz.valid_ip?(request.remote_ip)`
-    if let Some(filter) = quiz.ip_filter.as_deref().filter(|s| !s.trim().is_empty()) {
-        let Some(ip) = remote_ip else {
-            return Err(Fallback("quizzes#take POST ip_filter without a peer address"));
-        };
-        let mut valid = false;
-        for f in filter.split(',') {
-            match crate::remote_ip::ip_filter_includes(f, ip) {
-                Some(true) => valid = true,
-                Some(false) => {}
-                // (`rescue IPAddr::InvalidAddressError` only covers what Ruby rejects)
-                None => return Err(Fallback("quizzes#take POST unparsed ip_filter")),
-            }
-        }
-        if !valid && preview_param.is_some() {
-            return Err(Fallback("quizzes#take POST preview with invalid ip"));
-        }
-        if !valid {
-            if call.ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.require_terms) {
-                return Err(Fallback("quizzes#take POST invalid ip with session state"));
-            }
-            let (mut parts, ()) = axum::http::Request::post(uri)
-                .body(())
-                .expect("a parsed Uri builds a request")
-                .into_parts();
-            parts.headers = headers.clone();
-            let params = call.params;
-            let mut req = Req::from_parts(call.ctx, &parts);
-            req.params = params;
-            return super::show_page::quizzes_show_inner(
-                req, headers, raw_course_id, raw_quiz_id, super::show_page::ShowMode::InvalidIp,
-            )
-            .await;
-        }
-    }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
@@ -598,63 +575,147 @@ async fn quizzes_take_post_action(
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
-    if !visible {
-        return Err(Fallback("quizzes#take POST not visible"));
-    }
-
-    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, call.ctx.clock.now_naive()).await?;
-    if !rights.read || !rights.submit {
-        return Err(Fallback("quizzes#take POST unauthorized"));
-    }
-
-    // `quiz.context_module_action(@current_user, :read)` (modules that can't lock it only)
     let now = call.ctx.clock.now_naive();
-    let module_tags =
-        super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
 
-    if let Some(preview) = preview_param {
-        if !rights.preview {
-            return Err(Fallback("quizzes#take POST preview or special param"));
+    if !rights.read || !visible {
+        return render_show_from_post(
+            call,
+            uri,
+            headers,
+            raw_course_id,
+            raw_quiz_id,
+            super::show_page::ShowMode::Show,
+        )
+        .await;
+    }
+
+    // `can_take_quiz?`: `return true if params[:preview] && can_preview?` runs BEFORE access_code / ip_filter
+    if let Some(preview) = preview_param.clone() {
+        if rights.preview && quiz.workflow_state != "deleted" {
+            let module_tags =
+                super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
+            super::module_action::run(
+                &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
+                super::module_action::Action::Read, None, now,
+            )
+            .await?;
+            return start_preview(&call, &headers, &course, &quiz, &preview, me).await;
         }
-        super::module_action::run(
-            &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
-            super::module_action::Action::Read, None, now,
+    }
+
+    if quiz.workflow_state != "available" || !rights.submit {
+        return render_show_from_post(
+            call,
+            uri,
+            headers,
+            raw_course_id,
+            raw_quiz_id,
+            super::show_page::ShowMode::Show,
+        )
+        .await;
+    }
+
+    let mut existing = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
+    let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
+        && super::common::feature_enabled(
+            &call,
+            ContextRef::Account(course.root_account_id),
+            "timer_without_autosubmission",
         )
         .await?;
-        return start_preview(&call, &headers, &course, &quiz, &preview, me).await;
-    }
-
-    let existing = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
-    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
-    let (_, eff_unlock_at, eff_lock_at) =
-        effective_dates_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
-
-    if quiz_is_date_locked(eff_unlock_at, eff_lock_at, existing.as_ref(), in_paced, now) {
-        return Err(Fallback("quizzes#take POST date locked"));
-    }
-
-    // Check if user has an inactive enrollment or concluded course
-    if !cp.read_as_admin && qdb::user_all_enrollments_inactive(pool, course.id, me).await? {
-        return Err(Fallback("quizzes#take POST inactive enrollment"));
-    }
-
-    // Check existing submission state
     if let Some(ref sub) = existing {
-        if sub.is_untaken() && sub.end_at.is_some_and(|e| e <= now) {
-            return Err(Fallback("quizzes#take POST overdue untaken submission"));
+        if super::common::submission_needs_grading_full(
+            pool,
+            course.id,
+            &quiz,
+            sub,
+            now,
+            timer_autosubmit_disabled,
+            false,
+            true,
+        )
+        .await?
+        {
+            let qsid = sub.id;
+            let to_grade = existing.take().unwrap();
+            // write-safety: grades; Rails' rerun finds it graded
+            super::submit::grade_outstanding(&call.ctx, &course, &quiz, to_grade, now).await?;
+            existing = qdb::find_quiz_submission(pool, Some(quiz.id), qsid, false).await?;
         }
-        // `can_take_quiz?` / `start_quiz!`: a completed submission retakes while attempts remain
+    }
+
+    // `can_take_quiz?`: `return false if @submission&.completed? && @submission.attempts_left == 0`
+    if let Some(ref sub) = existing {
         let allowed = quiz.allowed_attempts.unwrap_or(1);
         let attempts_left = if allowed < 0 {
             -1
         } else {
             (allowed - sub.attempt.unwrap_or(0) + sub.extra_attempts.unwrap_or(0)).max(0)
         };
-        if !sub.is_untaken() && !sub.is_settings_only() && !(sub.is_completed() && attempts_left != 0) {
-            return Err(Fallback("quizzes#take POST retake submission"));
+        if sub.is_completed() && attempts_left == 0 {
+            return render_show_from_post(
+                call,
+                uri,
+                headers,
+                raw_course_id,
+                raw_quiz_id,
+                super::show_page::ShowMode::Show,
+            )
+            .await;
         }
     }
+
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let (_, eff_unlock_at, eff_lock_at) =
+        effective_dates_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
+    if quiz_is_date_locked(eff_unlock_at, eff_lock_at, existing.as_ref(), in_paced, now)
+        || (!cp.read_as_admin && qdb::user_all_enrollments_inactive(pool, course.id, me).await?)
+    {
+        return render_show_from_post(
+            call,
+            uri,
+            headers,
+            raw_course_id,
+            raw_quiz_id,
+            super::show_page::ShowMode::Show,
+        )
+        .await;
+    }
+
+    // `QuizEligibility#need_access_code?` and `#invalid_ip?`
+    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
+        if access_code.as_deref() != Some(code) {
+            return render_show_from_post(
+                call,
+                uri,
+                headers,
+                raw_course_id,
+                raw_quiz_id,
+                super::show_page::ShowMode::AccessCode,
+            )
+            .await;
+        }
+    }
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let ip = super::common::quiz_client_ip(&call, &headers, remote_ip).await?;
+        if super::common::ip_denied(quiz.ip_filter.as_deref(), ip)? {
+            return render_show_from_post(
+                call,
+                uri,
+                headers,
+                raw_course_id,
+                raw_quiz_id,
+                super::show_page::ShowMode::InvalidIp,
+            )
+            .await;
+        }
+    }
+
+    // `quiz.context_module_action(@current_user, :read)` (modules that can't lock it only)
+    let module_tags =
+        super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
     let needs_new = existing.as_ref().is_none_or(|s| !s.is_untaken());
     let sub_questions = if needs_new { build_submission_questions_json(&quiz)? } else { Vec::new() };
     super::module_action::run(
@@ -752,6 +813,7 @@ async fn quizzes_take_get_inner(
     raw_course: String,
     raw_quiz: String,
     raw_question_id: Option<String>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Result<Response, Fallback> {
     crate::api::format::segment(&raw_course)?;
     crate::api::format::segment(&raw_quiz)?;
@@ -795,20 +857,7 @@ async fn quizzes_take_get_inner(
         return super::show_page::redirect_with_flash_error(&req, &headers, &loc, "That quiz has been deleted");
     }
     let unpublished = quiz.workflow_state != "available";
-    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quizzes#take restricted quiz"));
-    }
     let sess = Some(SessionHash::from_headers(&req.ctx.app.cookie_key, &headers, req.ctx.clock.now().timestamp()));
-    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty() && !unpublished) {
-        if !preview_param
-            && sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code)
-        {
-            return super::show_page::quizzes_show_inner(
-                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::AccessCode,
-            )
-            .await;
-        }
-    }
 
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -830,11 +879,15 @@ async fn quizzes_take_get_inner(
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
     if !visible {
-        return Err(Fallback("quizzes#take not visible"));
+        return super::show_page::quizzes_show_inner(
+            req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+        )
+        .await;
     }
 
+    let now = req.ctx.clock.now_naive();
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
-    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
     if !rights.read {
         let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
         // `take` is `quizzes#show`: `rce_js_env` and `set_download_submission_dialog_title` ran first
@@ -842,25 +895,62 @@ async fn quizzes_take_get_inner(
         env.insert("SUBMISSION_DOWNLOAD_DIALOG_TITLE".into(), json!("Download All Quiz File Upload Submissions"));
         return super::not_found::quiz_unauthorized(&req, &shell, ctx, &headers, public, env).await;
     }
-    if unpublished {
-        return Err(Fallback("quizzes#take quiz not available"));
-    }
-    if !rights.submit {
-        return Err(Fallback("quizzes#take unauthorized HTML"));
+
+    let previewing = preview_param && rights.preview;
+    if !previewing {
+        if unpublished || !rights.submit {
+            return super::show_page::quizzes_show_inner(
+                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+            )
+            .await;
+        }
+        if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
+            if sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code) {
+                return super::show_page::quizzes_show_inner(
+                    req, headers, raw_course, raw_quiz, super::show_page::ShowMode::AccessCode,
+                )
+                .await;
+            }
+        }
+        if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            let fenv_ip = FlagEnv {
+                pool,
+                registry: &req.ctx.app.flags,
+                site_admin_id: Some(shell.site_admin),
+                domain_root_account_id: Some(shell.root.id),
+                local: req.ctx.app.test_mode,
+            };
+            let sa_target = Target::existing(&fenv_ip, ContextRef::Account(shell.site_admin)).await?;
+            let use_xff = fenv_ip
+                .feature_enabled(&sa_target, "classic_quizzes_client_ip")
+                .await?;
+            let eff_ip = if use_xff {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            } else {
+                remote_ip
+            };
+            if super::common::ip_denied(quiz.ip_filter.as_deref(), eff_ip)? {
+                return super::show_page::quizzes_show_inner(
+                    req, headers, raw_course, raw_quiz, super::show_page::ShowMode::InvalidIp,
+                )
+                .await;
+            }
+        }
     }
 
     let module_tags = super::module_action::load_unlockable(
         pool,
         quiz.id,
         quiz.assignment_id,
-        req.ctx.clock.now_naive(),
+        now,
     )
     .await?;
 
-    let previewing = preview_param && rights.preview;
-    if preview_param && !previewing {
-        return Err(Fallback("quizzes#take special query param"));
-    }
     let found = if previewing {
         match sess.as_ref().and_then(super::common::temporary_user_code) {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code)
@@ -871,27 +961,27 @@ async fn quizzes_take_get_inner(
     } else {
         qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
     };
-    if previewing && found.is_none() {
-        return Err(Fallback("quizzes#take preview without a preview submission"));
-    }
     let sub = match found {
         Some(s) if s.is_untaken() || s.is_preview() => s,
-        _ if req_question_id.is_none() => {
-            return super::show_page::quizzes_show_inner(req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show).await;
+        _ => {
+            return super::show_page::quizzes_show_inner(
+                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+            )
+            .await;
         }
-        None => return Err(Fallback("quizzes#take no submission")),
-        Some(_) => return Err(Fallback("quizzes#take submission not untaken")),
     };
 
-    let now = req.ctx.clock.now_naive();
     let in_paced = qdb::course_enable_paces(pool, course_id).await?;
     let (eff_due_at, eff_unlock_at, eff_lock_at) =
         effective_dates_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
     if !previewing && quiz_is_date_locked(eff_unlock_at, eff_lock_at, Some(&sub), in_paced, now) {
-        return Err(Fallback("quizzes#take date locked"));
+        return super::show_page::quizzes_show_inner(
+            req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+        )
+        .await;
     }
 
-    // Check `needs_grading?(strict: true)` -> let Rails grade overdue submissions!
+    // Check `needs_grading?(strict: true)` -> grade overdue submission then render show
     let fenv = FlagEnv {
         pool,
         registry: &req.ctx.app.flags,
@@ -905,8 +995,25 @@ async fn quizzes_take_get_inner(
         .feature_enabled(&root_target, "timer_without_autosubmission")
         .await?;
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission && timer_autosubmit_flag;
-    if sub.end_at.is_some_and(|e| e <= now) && !timer_autosubmit_disabled {
-        return Err(Fallback("quizzes#take overdue submission needs grading"));
+    if !previewing
+        && super::common::submission_needs_grading_full(
+            pool,
+            course_id,
+            &quiz,
+            &sub,
+            now,
+            timer_autosubmit_disabled,
+            false,
+            true,
+        )
+        .await?
+    {
+        // write-safety: grades; Rails' rerun finds it graded
+        super::submit::grade_outstanding(&req.ctx, &course_row, &quiz, sub, now).await?;
+        return super::show_page::quizzes_show_inner(
+            req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show,
+        )
+        .await;
     }
 
     // `flash.now[:notice]` when `less_than_allotted_time?`

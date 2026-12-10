@@ -19,7 +19,7 @@ use canvas_db::quizzes_store::{
     self as qdb, AssignmentArRow, AssignmentGroupArRow, QuizGroupRow, QuizQuestionRow, QuizRow,
     QuizSubmissionRow,
 };
-use chrono::{NaiveDateTime, TimeDelta};
+use chrono::{NaiveDateTime, TimeDelta, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{
@@ -31,7 +31,7 @@ use super::common::{
     load_course_perm, load_observer_context, parse_id,
 };
 use super::index_page;
-use super::quizzes_api::{parse_quiz_datetime, valid_ip_filter};
+use super::quizzes_api::{parse_quiz_datetime_in, parse_quiz_due_or_lock_at, valid_ip_filter};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::redirect;
@@ -653,6 +653,15 @@ pub(super) async fn build_quiz_data_for_publish(
     quiz: &QuizRow,
     now: NaiveDateTime,
 ) -> Result<(String, Option<f64>, i32), Fallback> {
+    build_quiz_data_for_publish_in(pool, quiz, now, &crate::routes::calendar::tz::CalTz::utc()).await
+}
+
+pub(super) async fn build_quiz_data_for_publish_in(
+    pool: &canvas_db::PgPool,
+    quiz: &QuizRow,
+    now: NaiveDateTime,
+    zone: &crate::routes::calendar::tz::CalTz,
+) -> Result<(String, Option<f64>, i32), Fallback> {
     let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
     let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
 
@@ -719,7 +728,7 @@ pub(super) async fn build_quiz_data_for_publish(
             if let yaml::Value::Hash(kv) | yaml::Value::HashWithIndifferentAccess(kv) = e {
                 for (k, v) in kv.iter_mut() {
                     if matches!(k, yaml::Value::Str(x) if x == "published_at") {
-                        *v = super::common::time_with_zone_utc(now);
+                        *v = super::common::time_with_zone_in(zone, now);
                     }
                 }
             }
@@ -781,6 +790,8 @@ async fn classic_quizzes_create_action(
         return Err(Fallback("classic quizzes#create assignment_overrides"));
     }
 
+    let now = call.ctx.clock.now_naive();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let qhash = match call.params.value("quiz") {
         Some(Param::Hash(h)) => h,
         None => {
@@ -788,7 +799,10 @@ async fn classic_quizzes_create_action(
                 std::sync::OnceLock::new();
             EMPTY.get_or_init(indexmap::IndexMap::new)
         }
-        _ => return Err(Fallback("classic quizzes#create non-hash quiz param")),
+        _ => {
+            // `get_quiz_params` raises on non-hash -> `rescue => render json: @quiz.errors, status: :bad_request`
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({})));
+        }
     };
     if !is_empty_overrides_param(qhash.get("assignment_overrides")) {
         return Err(Fallback("classic quizzes#create nested assignment_overrides"));
@@ -801,7 +815,8 @@ async fn classic_quizzes_create_action(
     };
     let description = match param_str_opt(qhash, "description") {
         Some(d) => {
-            Some(crate::user_content::sanitize(&d)?)
+            let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(&call), &d).await?;
+            Some(crate::user_content::sanitize(&processed)?)
         }
         None => None,
     };
@@ -810,35 +825,45 @@ async fn classic_quizzes_create_action(
         Some(qt @ ("assignment" | "practice_quiz" | "survey" | "graded_survey")) => {
             qt.to_string()
         }
-        Some(_) => return Err(Fallback("classic quizzes#create unknown quiz_type")),
+        Some(_) => {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "invalid_quiz_type": ["Quiz type is not valid"] }),
+            ));
+        }
     };
     let due_at = match qhash.get("due_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable due_at")?,
+        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?.0,
         None => None,
     };
     let lock_at = match qhash.get("lock_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable lock_at")?,
+        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?.0,
         None => None,
     };
-    let unlock_at = match qhash.get("unlock_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable unlock_at")?,
-        None => None,
-    };
-    let show_correct_answers_at = match qhash.get("show_correct_answers_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable show_at")?,
-        None => None,
-    };
-    let hide_correct_answers_at = match qhash.get("hide_correct_answers_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable hide_at")?,
-        None => None,
-    };
+    let unlock_at = qhash
+        .get("unlock_at")
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
+    let show_correct_answers_at = qhash
+        .get("show_correct_answers_at")
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
+    let hide_correct_answers_at = qhash
+        .get("hide_correct_answers_at")
+        .and_then(|p| parse_quiz_datetime_in(p, &zone, now));
     let time_limit = match param_str_opt(qhash, "time_limit") {
         Some(s) if s.trim().is_empty() => None,
-        Some(s) => match s.trim().parse::<i32>() {
-            Ok(v) if v > 0 => Some(v),
-            Ok(0) => None,
-            _ => return Err(Fallback("classic quizzes#create invalid time_limit")),
-        },
+        Some(s) => {
+            let v = crate::api::paginate::ruby_to_i(&s);
+            if v > 0 && v <= i32::MAX as i64 {
+                Some(v as i32)
+            } else if v == 0 {
+                None
+            } else {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "invalid_time_limit": ["Time Limit is not valid"] }),
+                ));
+            }
+        }
         None => None,
     };
     let disable_timer_autosubmission = if time_limit.is_none() {
@@ -871,7 +896,10 @@ async fn classic_quizzes_create_action(
     let ip_filter = match param_str_opt(qhash, "ip_filter") {
         Some(s) if !s.trim().is_empty() => {
             if !valid_ip_filter(&s) {
-                return Err(Fallback("classic quizzes#create invalid ip_filter"));
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "invalid_ip_filter": ["IP filter is not valid"] }),
+                ));
             }
             Some(s)
         }
@@ -888,7 +916,6 @@ async fn classic_quizzes_create_action(
         None
     };
 
-    let now = call.ctx.clock.now_naive();
     let is_graded = matches!(quiz_type.as_str(), "assignment" | "graded_survey");
     let mut assignment_group_id: Option<i64> = None;
     let mut assignment_id: Option<i64> = None;
@@ -1402,6 +1429,28 @@ pub async fn classic_quizzes_put_item(
 
 /// The `rescue` in `QuizzesController#update`: `flash[:error] = "Quiz failed to
 /// update"` (this request's own flash is swept), then `render json: @quiz.errors`.
+fn update_failed_response(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    accept: Option<&str>,
+    is_xhr: bool,
+    course_id: i64,
+    quiz_id: i64,
+    errors_body: Value,
+) -> Result<Response, Fallback> {
+    if wants_json(accept, is_xhr) {
+        return Ok(update_failed_json(call, headers, errors_body, is_xhr));
+    }
+    let key = &call.ctx.app.cookie_key;
+    let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+        key,
+        headers,
+        call.ctx.clock.now().timestamp(),
+    );
+    let quiz_url = format!("{}/courses/{}/quizzes/{}", call.origin, course_id, quiz_id);
+    super::submit::redirect_with_flash(call, sess, &quiz_url, &[("error", "Quiz failed to update")])
+}
+
 fn update_failed_json(call: &Call, headers: &axum::http::HeaderMap, body: Value, is_xhr: bool) -> Response {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
     let mut res = add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, body), is_xhr);
@@ -1468,6 +1517,7 @@ async fn classic_quizzes_update_action(
         return Err(Fallback("classic quizzes#update overrides or suppress_assignment"));
     }
 
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let qhash = match call.params.value("quiz") {
         Some(Param::Hash(h)) => h,
         None => {
@@ -1475,7 +1525,17 @@ async fn classic_quizzes_update_action(
                 std::sync::OnceLock::new();
             EMPTY.get_or_init(indexmap::IndexMap::new)
         }
-        _ => return Err(Fallback("classic quizzes#update non-hash quiz param")),
+        _ => {
+            return update_failed_response(
+                &call,
+                &headers,
+                accept.as_deref(),
+                is_xhr,
+                course.id,
+                quiz.id,
+                json!({ "errors": {} }),
+            );
+        }
     };
     if qhash.contains_key("all_dates") {
         return Err(Fallback("classic quizzes#update all_dates"));
@@ -1518,10 +1578,15 @@ async fn classic_quizzes_update_action(
     // transaction; the rescue renders the quiz's (empty) errors
     if let (Some((batch, true)), Some(aid)) = (&ov_batch, quiz.assignment_id) {
         if !batch.sis_due_dates_ok(pool, aid).await? {
-            if wants_json(accept.as_deref(), is_xhr) {
-                return Ok(update_failed_json(&call, &headers, json!({ "errors": {} }), is_xhr));
-            }
-            return Err(Fallback("classic quizzes#update SIS override without due date html"));
+            return update_failed_response(
+                &call,
+                &headers,
+                accept.as_deref(),
+                is_xhr,
+                course.id,
+                quiz.id,
+                json!({ "errors": {} }),
+            );
         }
     }
     let ov_batch = ov_batch.map(|(b, _)| b);
@@ -1560,7 +1625,20 @@ async fn classic_quizzes_update_action(
                 qt.as_str(),
                 "assignment" | "practice_quiz" | "survey" | "graded_survey"
             ) {
-                return Err(Fallback("classic quizzes#update invalid quiz_type"));
+                let err = json!({ "errors": { "invalid_quiz_type": [{
+                    "attribute": "invalid_quiz_type",
+                    "message": "Quiz type is not valid",
+                    "type": "Quiz type is not valid",
+                }] } });
+                return update_failed_response(
+                    &call,
+                    &headers,
+                    accept.as_deref(),
+                    is_xhr,
+                    course.id,
+                    quiz.id,
+                    err,
+                );
             }
             Some(qt)
         }
@@ -1595,18 +1673,18 @@ async fn classic_quizzes_update_action(
     };
 
     let new_due_at = match qhash.get("due_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable due_at")?,
+        Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?.0,
         None => quiz.due_at,
     };
     let new_unlock_at = match qhash.get("unlock_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable unlock_at")?,
+        Some(p) => parse_quiz_datetime_in(p, &zone, now),
         None => quiz.unlock_at,
     };
     let new_lock_at = if param_str_opt(qhash, "do_lock_at").as_deref() == Some("false") {
         None
     } else {
         match qhash.get("lock_at") {
-            Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable lock_at")?,
+            Some(p) => parse_quiz_due_or_lock_at(p, &zone, now)?.0,
             None => quiz.lock_at,
         }
     };
@@ -1620,17 +1698,30 @@ async fn classic_quizzes_update_action(
             && due.is_some()
             && !(start.is_none_or(|s| due >= Some(s)) && end.is_none_or(|e| due <= Some(e)));
         if out_of_range && !qdb::assignment_has_any_overrides(pool, aid).await? {
-            if wants_json(accept.as_deref(), is_xhr) {
-                return Ok(update_failed_json(&call, &headers, json!({ "errors": {} }), is_xhr));
-            }
-            return Err(Fallback("classic quizzes#update due date outside availability html"));
+            return update_failed_response(
+                &call,
+                &headers,
+                accept.as_deref(),
+                is_xhr,
+                course.id,
+                quiz.id,
+                json!({ "errors": {} }),
+            );
         }
         // `AssignmentUtil.due_date_ok?` wants a due date for SIS-synced assignments
         if new_due_at.is_none()
             && new_post_to_sis
             && super::common::due_date_required_for_account(&call, course.account_id).await?
         {
-            return Err(Fallback("classic quizzes#update SIS assignment without due date"));
+            return update_failed_response(
+                &call,
+                &headers,
+                accept.as_deref(),
+                is_xhr,
+                course.id,
+                quiz.id,
+                json!({ "errors": {} }),
+            );
         }
     }
     // A changed due date on a graded quiz runs `assignment.do_notifications!`,
@@ -1644,16 +1735,29 @@ async fn classic_quizzes_update_action(
     }
 
     let new_show_at = match qhash.get("show_correct_answers_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable show_at")?,
+        Some(p) => parse_quiz_datetime_in(p, &zone, now),
         None => quiz.show_correct_answers_at,
     };
     let new_hide_at = match qhash.get("hide_correct_answers_at") {
-        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable hide_at")?,
+        Some(p) => parse_quiz_datetime_in(p, &zone, now),
         None => quiz.hide_correct_answers_at,
     };
     if let (Some(sa), Some(ha)) = (new_show_at, new_hide_at) {
         if ha <= sa {
-            return Err(Fallback("classic quizzes#update invalid show/hide date range"));
+            let err = json!({ "errors": { "show_correct_answers": [{
+                "attribute": "show_correct_answers",
+                "message": "bad_range",
+                "type": "bad_range",
+            }] } });
+            return update_failed_response(
+                &call,
+                &headers,
+                accept.as_deref(),
+                is_xhr,
+                course.id,
+                quiz.id,
+                err,
+            );
         }
     }
 
@@ -1666,18 +1770,20 @@ async fn classic_quizzes_update_action(
         Some(s) if s.trim().is_empty() => None,
         Some(s) => {
             if !valid_ip_filter(&s) {
-                // `@quiz.save!` raises before anything is written; the `rescue`
-                // answers `render json: @quiz.errors, status: :bad_request`
-                if wants_json(accept.as_deref(), is_xhr) {
-                    let err = json!({ "errors": { "invalid_ip_filter": [{
-                        "attribute": "invalid_ip_filter",
-                        "message": "IP filter is not valid",
-                        "type": "IP filter is not valid",
-                    }] } });
-                    return Ok(update_failed_json(&call, &headers, err, is_xhr));
-                }
-                // HTML sets `flash[:error]` and redirects to the quiz
-                return Err(Fallback("classic quizzes#update invalid ip_filter html"));
+                let err = json!({ "errors": { "invalid_ip_filter": [{
+                    "attribute": "invalid_ip_filter",
+                    "message": "IP filter is not valid",
+                    "type": "IP filter is not valid",
+                }] } });
+                return update_failed_response(
+                    &call,
+                    &headers,
+                    accept.as_deref(),
+                    is_xhr,
+                    course.id,
+                    quiz.id,
+                    err,
+                );
             }
             Some(s)
         }
@@ -1685,11 +1791,29 @@ async fn classic_quizzes_update_action(
     };
     let new_time_limit = match param_str_opt(qhash, "time_limit") {
         Some(s) if s.trim().is_empty() => None,
-        Some(s) => match s.trim().parse::<i32>() {
-            Ok(v) if v > 0 => Some(v),
-            Ok(0) => None,
-            _ => return Err(Fallback("classic quizzes#update invalid time_limit")),
-        },
+        Some(s) => {
+            let v = crate::api::paginate::ruby_to_i(&s);
+            if v > 0 && v <= i32::MAX as i64 {
+                Some(v as i32)
+            } else if v == 0 {
+                None
+            } else {
+                let err = json!({ "errors": { "invalid_time_limit": [{
+                    "attribute": "invalid_time_limit",
+                    "message": "Time Limit is not valid",
+                    "type": "Time Limit is not valid",
+                }] } });
+                return update_failed_response(
+                    &call,
+                    &headers,
+                    accept.as_deref(),
+                    is_xhr,
+                    course.id,
+                    quiz.id,
+                    err,
+                );
+            }
+        }
         None => quiz.time_limit,
     };
     let new_shuffle = param_bool_opt(qhash, "shuffle_answers").unwrap_or(quiz.shuffle_answers);
@@ -1697,10 +1821,10 @@ async fn classic_quizzes_update_action(
         param_bool_opt(qhash, "show_correct_answers").unwrap_or(quiz.show_correct_answers);
     let new_allowed_attempts = match param_str_opt(qhash, "allowed_attempts") {
         Some(s) if s.trim().is_empty() => Some(1),
-        Some(s) => match s.trim().parse::<i32>() {
-            Ok(v) if v >= -1 => Some(v),
-            _ => return Err(Fallback("classic quizzes#update invalid allowed_attempts")),
-        },
+        Some(s) => {
+            let v = crate::api::paginate::ruby_to_i(&s);
+            Some(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+        }
         None => quiz.allowed_attempts,
     };
     let eff_attempts = new_allowed_attempts.unwrap_or(1);
@@ -1840,13 +1964,13 @@ async fn classic_quizzes_update_action(
         ));
     }
 
-    // `Assignment#due_at=`'s `all_day_interpretation`, checked before the save
-    if due_changed && quiz.assignment_id.is_some() {
+    // `Assignment#due_at=`'s `all_day_interpretation`, in the course's zone
+    let course_tz = if due_changed && quiz.assignment_id.is_some() {
         let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
-        if tz.as_deref().is_some_and(|z| z != "UTC") {
-            return Err(Fallback("classic quizzes#update all_day in a non-UTC course"));
-        }
-    }
+        Some(crate::time_parse::course_zone(pool, tz.as_deref(), course.root_account_id).await?)
+    } else {
+        None
+    };
     // `with_versioning(enabled: auto_publish) { @quiz.save! }`
     let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     qdb::update_quiz_full_fields(
@@ -1935,12 +2059,16 @@ async fn classic_quizzes_update_action(
         // `Assignment#due_at=`: `all_day_interpretation` against the dates it had
         if due_changed {
             if let Some(a) = &asg_before {
-                let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(
-                    new_due_at,
-                    a.due_at,
-                    a.all_day,
-                    a.all_day_date,
-                );
+                let (all_day, all_day_date) = match new_due_at {
+                    Some(d) if Some(d) == a.due_at => (a.all_day, a.all_day_date),
+                    Some(d) => {
+                        let local = course_tz
+                            .as_ref()
+                            .map_or(d, |z| z.utc_to_local(d));
+                        (local.hour() == 23 && local.minute() == 59, Some(local.date()))
+                    }
+                    None => (false, None),
+                };
                 qdb::set_assignment_all_day(pool, aid, all_day, all_day_date).await?;
             }
         }
@@ -2070,19 +2198,18 @@ async fn classic_extensions_create_action(
     };
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
-    if !cp.manage_grades {
-        if !qdb::is_current_course_student(pool, course.id, student_id).await? {
-            return Err(Fallback("classic quiz extensions target visibility"));
-        }
-        return Ok(unauthorized(&call));
-    }
     let mut vis = canvas_db::serializer_rows::visibilities(pool, course.id, me).await?;
     vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
-    if vis.iter().any(|v| v.1) {
-        return Err(Fallback("classic quiz extensions section-limited caller"));
+    let limited_secs: Option<Vec<i64>> = if !vis.is_empty() && vis.iter().all(|v| v.1) {
+        Some(vis.iter().map(|v| v.0).collect())
+    } else {
+        None
+    };
+    if !qdb::user_visible_in_course(pool, course.id, student_id, limited_secs.as_deref()).await? {
+        return Ok(call.error(ApiError::NotFound));
     }
-    if !qdb::is_current_course_student(pool, course.id, student_id).await? {
-        return Err(Fallback("classic quiz extensions target not a current student"));
+    if !cp.manage_grades {
+        return Ok(unauthorized(&call));
     }
 
     let now = call.ctx.clock.now_naive();

@@ -709,8 +709,13 @@ async fn statistics_index_action(
                 Some(one) => vec![one],
                 None => call.params.list("section_ids"),
             };
-            let ids: Option<Vec<i64>> = raw.iter().map(|v| v.trim().parse().ok()).collect();
-            let ids = ids.ok_or(Fallback("quiz_statistics section_ids format"))?;
+            let ids: Vec<i64> = raw
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::api::paginate::ruby_to_i)
+                .collect();
             (!ids.is_empty()).then_some(ids)
         }
     };
@@ -831,11 +836,10 @@ async fn outstanding_index_action(
             now,
             timer_autosubmit_disabled,
         ));
-        let Some(uid) = qs.user_id else {
-            return Err(Fallback("outstanding_quiz_submissions nil user_id"));
-        };
-        if !uids.contains(&uid) {
-            uids.push(uid);
+        if let Some(uid) = qs.user_id {
+            if !uids.contains(&uid) {
+                uids.push(uid);
+            }
         }
     }
 
@@ -950,6 +954,51 @@ async fn outstanding_grade_action(
 // Quiz Submission Users (`quiz_submission_users#index`)
 // ============================================================================
 
+pub(super) async fn caller_limited_sections(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    cp: &super::common::CoursePerms,
+    me: Option<i64>,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    if !cp.user_has_been_admin {
+        return Ok(None);
+    }
+    let Some(uid) = me else {
+        return Ok(None);
+    };
+    let limits = qdb::user_admin_section_limits(pool, course_id, uid).await?;
+    if !limits.is_empty() && limits.iter().all(|(lim, _)| *lim) {
+        Ok(Some(limits.into_iter().filter_map(|(_, sid)| sid).collect()))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) async fn filter_students_for_differentiated_quiz(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    quiz: &QuizRow,
+    all_student_ids: Vec<i64>,
+) -> Result<Vec<i64>, Fallback> {
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
+        return Err(Fallback("quiz_submission_users module overrides"));
+    }
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&_> = all_ovs.iter().collect();
+    let sec_map = qdb::user_student_section_ids_multi(pool, course_id, &all_student_ids).await?;
+    let mut out = Vec::new();
+    for uid in all_student_ids {
+        let secs = sec_map.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+        if overrides_grant_visibility_to_user(uid, &q_ovs, &ov_students, secs)? {
+            out.push(uid);
+        }
+    }
+    Ok(out)
+}
+
 async fn submission_users_index_action(
     call: Call,
     raw_course_id: String,
@@ -981,20 +1030,7 @@ async fn submission_users_index_action(
     }
 
     // Respect limited section visibility for TAs/teachers with section restrictions.
-    let limited_secs: Option<Vec<i64>> = if cp.user_has_been_admin {
-        if let Some(uid) = me {
-            let limits = qdb::user_admin_section_limits(pool, course.id, uid).await?;
-            if !limits.is_empty() && limits.iter().all(|(lim, _)| *lim) {
-                Some(limits.into_iter().filter_map(|(_, sid)| sid).collect())
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let limited_secs = caller_limited_sections(pool, course.id, &cp, me).await?;
 
     let all_student_ids =
         qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
@@ -1002,24 +1038,7 @@ async fn submission_users_index_action(
 
     // Differentiated assignments filter (`able_to_see_quiz_in_course_with_da`)
     let visible_student_ids: Vec<i64> = if quiz.only_visible_to_overrides {
-        let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
-        let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
-        if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
-            return Err(Fallback("quiz_submission_users module overrides"));
-        }
-        let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
-        let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
-        let q_ovs: Vec<&_> = all_ovs.iter().collect();
-        let sec_map =
-            qdb::user_student_section_ids_multi(pool, course.id, &all_student_ids).await?;
-        let mut out = Vec::new();
-        for uid in all_student_ids {
-            let secs = sec_map.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
-            if overrides_grant_visibility_to_user(uid, &q_ovs, &ov_students, secs)? {
-                out.push(uid);
-            }
-        }
-        out
+        filter_students_for_differentiated_quiz(pool, course.id, &quiz, all_student_ids).await?
     } else {
         all_student_ids
     };
@@ -1258,7 +1277,7 @@ async fn managed_quiz_data_action(
         None => None,
     };
     let Some(quiz) = quiz else {
-        return Err(Fallback("managed_quiz_data quiz not found"));
+        return Ok(call.error(ApiError::NotFound));
     };
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
@@ -1266,18 +1285,15 @@ async fn managed_quiz_data_action(
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.grade && !rights.read_statistics {
-        return Err(Fallback("managed_quiz_data unauthorized"));
+        return Ok(unauthorized(&call));
     }
-    // `students_visible_to(include: :inactive)` for a section-limited caller,
-    // and the differentiated scope, stay in Rails
-    if cp.has_limited_section_visibility {
-        return Err(Fallback("managed_quiz_data section-limited caller"));
-    }
+    let limited_secs = caller_limited_sections(pool, course.id, &cp, me).await?;
+    let mut students =
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+            .await?;
     if quiz.only_visible_to_overrides {
-        return Err(Fallback("managed_quiz_data differentiated quiz"));
+        students = filter_students_for_differentiated_quiz(pool, course.id, &quiz, students).await?;
     }
-
-    let students = qdb::course_students_ordered_with_inactive(pool, course.id, None).await?;
     let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &students).await?;
     let sub_by_user: HashMap<i64, &qdb::QuizSubmissionRow> = subs
         .iter()
@@ -1458,12 +1474,15 @@ async fn submission_users_message_action(
     let text = |k: &str| conv.get(k).and_then(Param::text).map(str::to_string);
     let body = text("body");
     let subject = text("subject");
-    if cp.has_limited_section_visibility || quiz.only_visible_to_overrides {
-        return Err(Fallback("submission_users message scoped recipients"));
-    }
+    let limited_secs = caller_limited_sections(pool, course.id, &cp, me).await?;
     // `QuizUserFinder`: `students_visible_to(include: :inactive).order_by_sortable_name`,
     // split on a non-preview, non-settings-only quiz submission
-    let students = qdb::course_students_ordered_with_inactive(pool, course.id, None).await?;
+    let mut students =
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+            .await?;
+    if quiz.only_visible_to_overrides {
+        students = filter_students_for_differentiated_quiz(pool, course.id, &quiz, students).await?;
+    }
     let taken: std::collections::HashSet<i64> = qdb::list_quiz_submissions_for_users(pool, quiz.id, &students)
         .await?
         .into_iter()
