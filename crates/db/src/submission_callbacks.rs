@@ -51,20 +51,25 @@ async fn generate_all(
     let (data, suppress_assignment) = stream_data(pool, sub, leading, course_id).await?;
 
     // `generate_or_update`: regenerate the submission's item, or insert one
-    let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM public.stream_items WHERE asset_type = 'Submission' AND asset_id = $1")
+    let existing: Option<(i64, Option<String>, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT id, data, context_type, context_id FROM public.stream_items WHERE asset_type = 'Submission' AND asset_id = $1")
             .bind(sub.id)
             .fetch_optional(pool)
             .await?;
     let item_id = match existing {
-        Some(id) => {
-            sqlx::query("UPDATE public.stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
-                .bind(id)
-                .bind(&data)
-                .bind(course_id)
-                .bind(now)
-                .execute(pool)
-                .await?;
+        Some((id, old_data, old_ct, old_cid)) => {
+            if old_data.as_deref() != Some(data.as_str())
+                || old_ct.as_deref() != Some("Course")
+                || old_cid != Some(course_id)
+            {
+                sqlx::query("UPDATE public.stream_items SET data = $2, context_type = 'Course', context_id = $3, updated_at = $4 WHERE id = $1")
+                    .bind(id)
+                    .bind(&data)
+                    .bind(course_id)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+            }
             id
         }
         None => {

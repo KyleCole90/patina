@@ -2216,13 +2216,17 @@ async fn save_submission_with_callbacks(
         {
             sub.workflow_state = "graded".to_string();
         }
-        // `infer_review_needed?`: the quiz's latest submitted attempt awaits review
+        // `infer_review_needed?`: the quiz's latest submitted attempt or an
+        // LTI AGS result awaits review
         if sub.submission_type.as_deref() == Some("online_quiz") {
             if let Some(qs_id) = sub.quiz_submission_id {
                 if quiz_latest_attempt_pending_review(pool, qs_id).await? {
                     sub.workflow_state = "pending_review".to_string();
                 }
             }
+        }
+        if lti_result_needs_review(pool, sub.id).await? {
+            sub.workflow_state = "pending_review".to_string();
         }
     }
     if (sub.workflow_state != before.workflow_state && sub.workflow_state == "graded")
@@ -3358,6 +3362,20 @@ pub async fn save_quiz_submission_explicit_version(
 
 /// `quiz_submission.latest_submitted_attempt.pending_review?`: the submission
 /// itself when completed, otherwise its newest version.
+async fn lti_result_needs_review(pool: &PgPool, submission_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.lti_results
+             WHERE submission_id = $1
+               AND grading_progress = 'PendingManual'
+               AND activity_progress IN ('Submitted', 'Completed')
+         )",
+    )
+    .bind(submission_id)
+    .fetch_one(pool)
+    .await
+}
+
 async fn quiz_latest_attempt_pending_review(pool: &PgPool, qs_id: i64) -> Result<bool, sqlx::Error> {
     let state: Option<String> =
         sqlx::query_scalar("SELECT workflow_state FROM public.quiz_submissions WHERE id = $1")
@@ -4189,7 +4207,7 @@ async fn attachment_used_in_submission_history(
     Ok(false)
 }
 
-async fn get_or_create_submissions_folder(
+pub async fn get_or_create_submissions_folder(
     pool: &PgPool,
     context_type: &str,
     context_id: i64,
@@ -4232,8 +4250,8 @@ async fn get_or_create_submissions_folder(
         sqlx::query_scalar(
             "INSERT INTO public.folders
                 (name, full_name, context_type, context_id, parent_folder_id,
-                 submission_context_code, root_account_id, workflow_state, position, locked, created_at, updated_at)
-             VALUES ('Submissions', $1, $2, $3, $4, 'root', $5, 'visible', $6, FALSE, $7, $7)
+                 submission_context_code, root_account_id, workflow_state, position, created_at, updated_at)
+             VALUES ('Submissions', $1, $2, $3, $4, 'root', $5, 'visible', $6, $7, $7)
              RETURNING id",
         )
         .bind(&full_name)
@@ -4278,8 +4296,8 @@ async fn get_or_create_submissions_folder(
     sqlx::query_scalar(
         "INSERT INTO public.folders
             (name, full_name, context_type, context_id, parent_folder_id,
-             submission_context_code, root_account_id, workflow_state, position, locked, created_at, updated_at)
-         VALUES ($1, $2, 'User', $3, $4, $5, $6, 'visible', $7, FALSE, $8, $8)
+             submission_context_code, root_account_id, workflow_state, position, created_at, updated_at)
+         VALUES ($1, $2, 'User', $3, $4, $5, $6, 'visible', $7, $8, $8)
          RETURNING id",
     )
     .bind(&name)
@@ -5598,4 +5616,125 @@ pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Erro
         .bind(user_id)
         .fetch_one(pool)
         .await
+}
+
+/// `Lti::IMS::ScoresController#score_submission` when `preserve_score?`,
+/// `reset_score?`, or `prioritize_non_tool_grade? && submission_has_score?`:
+/// finds or creates the submission and, when `clear_score` is true, runs
+/// `submission.update(score: nil)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn ags_reset_or_save_submission(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    clear_score: bool,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<i64, GradeError> {
+    let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    let Some(course) = load_grading_course(pool, asg.context_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    let mut sub = find_or_create_submission_full(
+        pool,
+        asg.context_id,
+        asg.id,
+        user_id,
+        asg.root_account_id,
+        now,
+    )
+    .await?;
+    if clear_score {
+        let before = sub.clone();
+        let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+        let late_policy = load_late_policy(pool, course.id).await?;
+        sub.score = None;
+        let save_opts = SaveOpts {
+            regraded: false,
+            audit_grade_changes: false,
+            versioning: Versioning::Save,
+            graded_anonymously_set: false,
+            post_manually,
+            discussion_checkpoints_enabled,
+            ignore_unposted_anonymous: false,
+            suspend_delete_submission_drafts: false,
+            request_id,
+            loaded_version_leading: Some(&["assignment_id", "score", "workflow_state", "grade"]),
+            already_sent_to_stream: false,
+            suspend_assignment_callbacks: false,
+        };
+        save_submission_with_callbacks(
+            pool,
+            &course,
+            &asg,
+            &gs,
+            late_policy.as_ref(),
+            &before,
+            &mut sub,
+            &save_opts,
+            now,
+        )
+        .await?;
+    }
+    Ok(sub.id)
+}
+
+/// `Lti::IMS::ScoresController#update_or_create_result`'s trailing
+/// `submission&.save!` after `Lti::Result` is written (so `infer_review_needed?`
+/// can set `workflow_state = 'pending_review'`).
+#[allow(clippy::too_many_arguments)]
+pub async fn ags_resave_submission(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    loaded_version_leading: Option<&[&str]>,
+    already_sent_to_stream: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
+        return Ok(());
+    };
+    let Some(course) = load_grading_course(pool, asg.context_id).await? else {
+        return Ok(());
+    };
+    let Some(mut sub) = load_submission_any_state(pool, assignment_id, user_id).await? else {
+        return Ok(());
+    };
+    let before = sub.clone();
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let save_opts = SaveOpts {
+        regraded: false,
+        audit_grade_changes: false,
+        versioning: Versioning::Save,
+        graded_anonymously_set: false,
+        post_manually,
+        discussion_checkpoints_enabled,
+        ignore_unposted_anonymous: false,
+        suspend_delete_submission_drafts: false,
+        request_id,
+        loaded_version_leading,
+        already_sent_to_stream,
+        suspend_assignment_callbacks: false,
+    };
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &save_opts,
+        now,
+    )
+    .await?;
+    Ok(())
 }
