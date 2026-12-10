@@ -209,15 +209,6 @@ pub(crate) async fn preflight(req: &Req, shell: &Shell) -> Result<(), Fallback> 
         return Err(Fallback("mobile_device?"));
     }
     dashboard_env(shell)?;
-    let pool = req.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
-        return Err(Fallback("deferred_js_bundles"));
-    }
-    rce_auto_save_max_age_ms(pool).await?;
-    fonts(a)?;
-    for zone in [shell.time_zone.clone(), crate::i18n::bigeasy_locale(&shell.locale).to_string()] {
-        a.url_for(&format!("timezone/{zone}.js")).ok_or(Fallback("timezone js"))?;
-    }
     head_assets(req, shell, a)?;
     if shell.prefs.truthy("show_bouncing_channel_message") && req.params.get("embed") == Some("true") {
         return Err(Fallback("bouncing channel notice outside the layout"));
@@ -296,24 +287,51 @@ pub(crate) fn preflight_page_global_nav(shell: &Shell, page: &Page) -> Result<()
 }
 
 /// `ENV.CONTEXT_TIMEZONE`'s script, for a context shell that sets it.
-pub(crate) fn preflight_zone(zone: &str) -> Result<(), Fallback> {
-    let a = assets::get().map_err(Fallback)?;
-    a.url_for(&format!("timezone/{zone}.js")).ok_or(Fallback("timezone js"))?;
+pub(crate) fn preflight_zone(_zone: &str) -> Result<(), Fallback> {
+    let _ = assets::get().map_err(Fallback)?;
     Ok(())
 }
 
 async fn rce_auto_save_max_age_ms(pool: &canvas_db::PgPool) -> Result<i64, Fallback> {
     Ok(match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
-        Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
+        Some(v) => crate::api::paginate::ruby_to_i(&v),
         None => 86_400_000,
     })
 }
 
-fn fonts(a: &assets::Assets) -> Result<Vec<String>, Fallback> {
+fn defer_js_bundle(setting: &str, bundle: &str) -> bool {
+    if setting.is_empty() {
+        return false;
+    }
+    let items: Vec<&str> = setting.split(',').collect();
+    items.contains(&bundle)
+        || (items.contains(&"*") && !items.iter().any(|&s| s.strip_prefix('!') == Some(bundle)))
+}
+
+fn fonts(a: &assets::Assets) -> Vec<String> {
     ["Regular", "Bold", "Italic"]
         .iter()
-        .map(|w| a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2")).ok_or(Fallback("font")))
+        .map(|w| a.path_to_asset(&format!("fonts/lato/extended/Lato-{w}.woff2")))
         .collect()
+}
+
+/// `ActionView::Helpers::AssetTagHelper#favicon_link_tag` + `RevvedAssetUrls`.
+fn image_asset_href(a: &assets::Assets, source: &str) -> String {
+    if source.starts_with("//")
+        || source.split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        })
+    {
+        return source.to_string();
+    }
+    if source.starts_with('/') {
+        a.path_to_asset(source)
+    } else {
+        a.path_to_asset(&format!("images/{source}"))
+    }
 }
 
 /// The stylesheets and icons every layout links.
@@ -321,13 +339,20 @@ fn head_assets(req: &Req, shell: &Shell, a: &assets::Assets) -> Result<(String, 
     let variant = shell.css_variant(false);
     let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
     let common_css = a.css_url("common", &variant).map_err(Fallback)?;
-    if shell.brand.as_ref().is_some_and(|b| b.value("ic-brand-favicon").is_some() || b.value("ic-brand-apple-touch-icon").is_some()) {
-        return Err(Fallback("brand config favicon"));
-    }
-    let apple_touch_icon = a.url_for("images/apple-touch-icon.png").ok_or(Fallback("apple touch icon"))?;
-    let favicon = a
-        .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
-        .ok_or(Fallback("favicon"))?;
+    let apple_src = shell
+        .brand
+        .as_ref()
+        .and_then(|b| b.value("ic-brand-apple-touch-icon"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("apple-touch-icon.png");
+    let apple_touch_icon = image_asset_href(a, apple_src);
+    let fav_custom = shell
+        .brand
+        .as_ref()
+        .and_then(|b| b.value("ic-brand-favicon"))
+        .filter(|s| !s.trim().is_empty() && *s != "favicon.ico");
+    let fav_src = fav_custom.unwrap_or(if req.ctx.app.test_mode { "favicon-yellow.ico" } else { "favicon.ico" });
+    let favicon = image_asset_href(a, fav_src);
     Ok((fonts_css, common_css, apple_touch_icon, favicon))
 }
 
@@ -369,6 +394,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     // write-safety: `preflight`
     let rce_age = rce_auto_save_max_age_ms(pool).await?;
+    let deferred_js_setting = canvas_db::settings::get(pool, "deferred_js_bundles")
+        .await?
+        .unwrap_or_default();
     let key = req.ctx.app.encryption_keys.current();
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
     let immersive_reader = page.immersive_reader_page
@@ -391,8 +419,6 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let tours = shell.flag(Owner::Root, "product_tours");
     let hc = shell.flag(Owner::User, "high_contrast");
     let variant = shell.css_variant(false);
-    // write-safety: each use is annotated
-    let missing = |what| Fallback(what);
 
     super::rce::apply_rcs_test_host(req, shell, page.context.as_ref(), &mut page.env).await?;
     let user_context = page.context.is_none()
@@ -560,7 +586,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
             .collect()
     };
-    for (b, container) in action_bundles
+    for (b, raw_container) in action_bundles
         .into_iter()
         .chain((!page.no_headers).then_some(("navigation_header", "window.bundles")))
         .chain((top_nav && !minimal_layout).then_some(("top_navigation_tools", "window.bundles")))
@@ -571,6 +597,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             )
         }))
     {
+        let container = if raw_container == "window.deferredBundles"
+            || defer_js_bundle(&deferred_js_setting, b)
+        {
+            "window.deferredBundles"
+        } else {
+            "window.bundles"
+        };
         if !bundles.iter().any(|(name, c)| *name == b && *c == container) {
             bundles.push((b, container));
         }
@@ -586,14 +619,21 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
-    let foot_bundles: Vec<&str> =
+    let foot_bundles: Vec<(&str, &str)> =
         (tours && !page.no_headers && !minimal_layout && !bundles.iter().any(|(b, _)| *b == "nav_tourpoints"))
-            .then_some("nav_tourpoints")
+            .then_some((
+                "nav_tourpoints",
+                if defer_js_bundle(&deferred_js_setting, "nav_tourpoints") {
+                    "window.deferredBundles"
+                } else {
+                    "window.bundles"
+                },
+            ))
             .into_iter()
             .collect();
     let foot_preloads: Vec<String> = foot_bundles
         .iter()
-        .flat_map(|b| a.scripts_for(b))
+        .flat_map(|(b, _)| a.scripts_for(b))
         .filter(|p| !entries.contains(p) && !preloads.contains(p))
         .collect();
     let mut css = vec![];
@@ -611,25 +651,16 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         // write-safety: a bundle every build has
         css.push(a.css_url("disable_transitions", &variant).map_err(Fallback)?);
     }
-    // write-safety: `preflight`
-    let fonts = fonts(a)?;
-    let user_zone = a.url_for(&format!("timezone/{}.js", shell.time_zone))
-        // write-safety: `preflight`
-        .ok_or(missing("timezone js"))?;
+    let fonts = fonts(a);
+    let user_zone = a.path_to_asset(&format!("timezone/{}.js", shell.time_zone));
     let mut head_scripts = vec![shell.brand_url(a, "js", false)];
     if !js_env_off {
         head_scripts.push(user_zone);
         if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
-            head_scripts.push(
-                a.url_for(&format!("timezone/{ctx_tz}.js"))
-                    // write-safety: a course shell checked its zone (`preflight_zone`);
-                    // the other pages that set CONTEXT_TIMEZONE write nothing
-                    .ok_or(missing("timezone js"))?,
-            );
+            head_scripts.push(a.path_to_asset(&format!("timezone/{ctx_tz}.js")));
         }
         let bigeasy = crate::i18n::bigeasy_locale(&shell.locale);
-        // write-safety: `preflight`
-        head_scripts.push(a.url_for(&format!("timezone/{bigeasy}.js")).ok_or(missing("locale js"))?);
+        head_scripts.push(a.path_to_asset(&format!("timezone/{bigeasy}.js")));
         // `include_head_js`: the moment locale's chunks, unless English
         let moment = crate::i18n::moment_locale(&shell.locale);
         if moment != "en" {
@@ -841,7 +872,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 entries,
                 preloads,
                 bundles => bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
-                foot_bundles,
+                foot_bundles => foot_bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
                 foot_preloads,
                 prefetches => Tpl::from_safe_string(page.prefetches),
                 body_class => if bare {
@@ -1099,10 +1130,7 @@ pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::Con
         return Err(Fallback("brand account below the root"));
     }
     let pool = req.ctx.app.db.default_pool();
-    let rce_age = match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
-        Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
-        None => 86_400_000,
-    };
+    let rce_age = rce_auto_save_max_age_ms(pool).await?;
     let key = req.ctx.app.encryption_keys.current();
     let mut js_env = env::base(&Inputs {
         shell,

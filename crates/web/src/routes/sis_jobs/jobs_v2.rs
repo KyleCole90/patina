@@ -211,7 +211,7 @@ async fn grouped_info_action(call: Call, bucket_raw: String, group: GroupBy) -> 
         return Ok(res);
     }
     let Some(bucket) = Bucket::parse(&bucket_raw) else {
-        return Err(Fallback("jobs2 invalid bucket"));
+        return Err(Fallback::raised("UncaughtThrowError", "uncaught throw :abort".into()));
     };
     let scope = build_scope(&call, bucket).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -219,9 +219,10 @@ async fn grouped_info_action(call: Call, bucket_raw: String, group: GroupBy) -> 
     let Some(page) = Page::from_params(&call.params, total as usize) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("jobs2 page past i64"))?;
-    let rows = db::v2_grouped_info(pool, &scope, group, call.params.get("order"), page.per_page, offset).await?;
+    let rows = match i64::try_from((page.current - 1) * i128::from(page.per_page)) {
+        Ok(offset) => db::v2_grouped_info(pool, &scope, group, call.params.get("order"), page.per_page, offset).await?,
+        Err(_) => vec![],
+    };
 
     let statuses: HashMap<String, bool> =
         if matches!(group, GroupBy::Strand | GroupBy::Singleton) && matches!(bucket, Bucket::Queued | Bucket::Future) {
@@ -261,10 +262,7 @@ async fn list_action(call: Call, bucket: Bucket) -> Outcome {
     }
     let scope = build_scope(&call, bucket).await?;
     let non_empty = |k: &str| call.params.get(k).filter(|s| !s.trim().is_empty()).map(str::to_string);
-    let shard_id = match non_empty("shard_id") {
-        Some(s) => Some(s.parse::<i64>().map_err(|_| Fallback("jobs2 non-numeric shard_id"))?),
-        None => None,
-    };
+    let shard_id = non_empty("shard_id").map(|s| api::paginate::ruby_to_i(&s));
     let filter = V2ListFilter {
         tag: non_empty("tag"),
         strand: non_empty("strand"),
@@ -276,23 +274,23 @@ async fn list_action(call: Call, bucket: Bucket) -> Outcome {
     let Some(page) = Page::from_params(&call.params, total as usize) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("jobs2 page past i64"))?;
     let order = call.params.get("order");
     let now = call.ctx.clock.now_naive();
 
-    let body: Vec<Value> = if bucket == Bucket::Failed {
-        db::v2_list_failed_jobs(pool, &scope, &filter, order, page.per_page, offset)
-            .await?
-            .iter()
-            .map(|j| v2_failed_job_json(j, Some(bucket), now))
-            .collect()
-    } else {
-        db::v2_list_jobs(pool, &scope, &filter, order, page.per_page, offset)
+    let body: Vec<Value> = match i64::try_from((page.current - 1) * i128::from(page.per_page)) {
+        Ok(offset) if bucket == Bucket::Failed => {
+            db::v2_list_failed_jobs(pool, &scope, &filter, order, page.per_page, offset)
+                .await?
+                .iter()
+                .map(|j| v2_failed_job_json(j, Some(bucket), now))
+                .collect()
+        }
+        Ok(offset) => db::v2_list_jobs(pool, &scope, &filter, order, page.per_page, offset)
             .await?
             .iter()
             .map(|j| v2_active_job_json(j, Some(bucket), now))
-            .collect()
+            .collect(),
+        Err(_) => vec![],
     };
 
     let bucket_str = match bucket {
@@ -311,10 +309,10 @@ async fn search_action(call: Call, bucket_raw: String, group: GroupBy) -> Outcom
         return Ok(res);
     }
     let Some(bucket) = Bucket::parse(&bucket_raw) else {
-        return Err(Fallback("jobs2 invalid bucket"));
+        return Err(Fallback::raised("UncaughtThrowError", "uncaught throw :abort".into()));
     };
     let Some(term) = call.params.get("term").filter(|s| !s.trim().is_empty()) else {
-        return Err(Fallback("jobs2 ActionController::BadRequest"));
+        return Err(Fallback::raised("ActionController::BadRequest", "ActionController::BadRequest".into()));
     };
     let scope = build_scope(&call, bucket).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -367,7 +365,7 @@ async fn manage_action(call: Call) -> Outcome {
         .filter(|s| !s.trim().is_empty())
         .map(|s| api::paginate::ruby_to_i(s) as i32);
     if max_concurrent.is_none() && priority.is_none() {
-        return Err(Fallback("jobs2 manage with empty update args"));
+        return Err(Fallback::raised("ArgumentError", "Empty list of attributes to change".into()));
     }
     let pool = call.ctx.app.db.default_pool();
     match db::manage_strand(pool, strand, max_concurrent, priority).await? {
@@ -451,12 +449,13 @@ async fn throttle_check_action(call: Call) -> Outcome {
         return Ok(res);
     }
     let Some(term) = call.params.get("term").filter(|s| !s.trim().is_empty()) else {
-        return Err(Fallback("jobs2 ActionController::BadRequest"));
+        return Err(Fallback::raised("ActionController::BadRequest", "missing term".into()));
     };
-    let shard_id = match call.params.get("shard_id").filter(|s| !s.trim().is_empty()) {
-        Some(s) => Some(s.parse::<i64>().map_err(|_| Fallback("jobs2 non-numeric shard_id"))?),
-        None => None,
-    };
+    let shard_id = call
+        .params
+        .get("shard_id")
+        .filter(|s| !s.trim().is_empty())
+        .map(api::paginate::ruby_to_i);
     let pool = call.ctx.app.db.default_pool();
     let (matched_jobs, matched_tags) = db::throttle_check(pool, term, shard_id).await?;
     Ok(call.json(json!({
@@ -480,12 +479,13 @@ async fn throttle_action(call: Call) -> Outcome {
         return Ok(res);
     }
     let Some(term) = call.params.get("term").filter(|s| !s.trim().is_empty()) else {
-        return Err(Fallback("jobs2 ActionController::BadRequest"));
+        return Err(Fallback::raised("ActionController::BadRequest", "missing term".into()));
     };
-    let shard_id = match call.params.get("shard_id").filter(|s| !s.trim().is_empty()) {
-        Some(s) => Some(s.parse::<i64>().map_err(|_| Fallback("jobs2 non-numeric shard_id"))?),
-        None => None,
-    };
+    let shard_id = call
+        .params
+        .get("shard_id")
+        .filter(|s| !s.trim().is_empty())
+        .map(api::paginate::ruby_to_i);
     let max_concurrent = call
         .params
         .get("max_concurrent")

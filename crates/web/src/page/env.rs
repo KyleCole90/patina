@@ -283,7 +283,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("K5_SUBJECT_COURSE", json!(course.is_some_and(|c| c.k5_subject)));
     put(
         "LOCALE_TRANSLATION_FILE",
-        json!(a.url_for(&format!("javascripts/translations/{}.json", locales[0])).ok_or("no translation file")?),
+        json!(a.path_to_asset(&format!("javascripts/translations/{}.json", locales[0]))),
     );
     put("ACCOUNT_ID", json!(cx.map_or(s.root.id, |c| c.account_id)));
     let mut mac = Hmac::<Sha512>::new_from_slice(i.encryption_key.as_bytes()).expect("any key length");

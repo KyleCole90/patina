@@ -1617,15 +1617,19 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if account_id == shell.site_admin {
-        return Err(Fallback("sis_import on site_admin"));
-    }
-    let ctx = AccountShell::load(&req, &shell, account_id, &["import_sis", "manage_sis"]).await?;
+    let ctx = AccountShell::load_or_site_admin(&req, &shell, account_id, &["import_sis", "manage_sis"]).await?;
     if !ctx.can("import_sis") && !ctx.can("manage_sis") {
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     if !ctx.account.allow_sis_import || ctx.account.root_account_id.is_some_and(|r| r != 0) {
-        return Err(Fallback("sis_import redirect to settings"));
+        let mut res = crate::routes::auth::login_redirect::no_cache(redirect::found(&format!(
+            "{}/accounts/{account_id}/settings",
+            req.base_url()
+        )));
+        if let Ok(v) = axum::http::HeaderValue::from_str(&format!("frame-ancestors 'self' {};", shell.default_host)) {
+            res.headers_mut().insert("content-security-policy", v);
+        }
+        return Ok(res);
     }
     let pool = req.ctx.app.db.default_pool();
     let (current_batch, batches, is_account_user) = xdb::sis_import_state(pool, account_id, shell.user.id).await?;
@@ -1666,8 +1670,13 @@ async fn sis_import_page(mut req: Req, account_raw: String, headers: axum::http:
             &[("url", "/doc/api/file.sis_csv.html")],
         );
         let instr = render_inline_md_link(&instr_md);
+        let link_id = if account_id == shell.site_admin {
+            "site_admin".to_string()
+        } else {
+            account_id.to_string()
+        };
         c.push_str(&format!(
-            "    <div class=\"sis_messages\" style=\"display: none;\">\n      <div class=\"ui-state-error sis_error_message\" style=\"padding: 0.5em 1em\"></div>\n      <a href=\"/accounts/{account_id}/sis_import\">{try_again}</a>\n    </div>\n\n    <div class=\"form\" style=\"\">\n      <p class=\"instruction\">{instr}</p>\n      <div id=\"attachment_mount\"></div>\n    </div>\n"
+            "    <div class=\"sis_messages\" style=\"display: none;\">\n      <div class=\"ui-state-error sis_error_message\" style=\"padding: 0.5em 1em\"></div>\n      <a href=\"/accounts/{link_id}/sis_import\">{try_again}</a>\n    </div>\n\n    <div class=\"form\" style=\"\">\n      <p class=\"instruction\">{instr}</p>\n      <div id=\"attachment_mount\"></div>\n    </div>\n"
         ));
     }
     let started_msg = html_esc(&crate::i18n::t(
@@ -1717,7 +1726,7 @@ async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<
         .ok_or_else(|| Fallback::not_found_at(ErrorAt::default()))?;
     let pool = call.ctx.app.db.default_pool();
     let Some(account) = canvas_db::accounts_rows::find_account(pool, account_id).await? else {
-        return Err(Fallback("sis_import json missing account"));
+        return Err(Fallback::not_found_at(ErrorAt::default()));
     };
     let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(account_id)], ..GroupScope::default() };
     let mut perm = crate::routes::accounts::Perm::load(&call, &scope).await?;
@@ -1731,7 +1740,15 @@ async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<
         return Err(Fallback::unauthorized_at(ErrorAt::new("Account", account_id, None)));
     }
     if account.allow_sis_import != Some(true) || account.root_account_id != 0 {
-        return Err(Fallback("sis_import json redirect to settings"));
+        let mut res = crate::routes::auth::login_redirect::no_cache(redirect::found(&format!(
+            "{}/accounts/{account_id}/settings",
+            call.origin
+        )));
+        res.headers_mut().insert(
+            "content-security-policy",
+            axum::http::HeaderValue::from_static("frame-ancestors 'self' localhost;"),
+        );
+        return Ok(res);
     }
     let (current, _, _) = canvas_db::accounts_ext_rows::sis_import_state(pool, account_id, me).await?;
     let batch = match current {

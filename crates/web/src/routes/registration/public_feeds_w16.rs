@@ -118,6 +118,10 @@ async fn resolve_feed_ctx(
         let name = gm.group_name.ok_or(Fallback("public_feed group name"))?;
         return Ok(Ok(("Group", gm.group_id, gm.user_id, name)));
     }
+    let prefix = code.split('_').next().unwrap_or("");
+    if !matches!(prefix, "course" | "group" | "account" | "user") {
+        return Ok(Err(Problem::InvalidCode.into()));
+    }
     Err(Fallback("public_feed non-enrollment/membership feed_code"))
 }
 
@@ -199,21 +203,22 @@ async fn forums_feed_action(
         Err(r) => return Ok(Err(r)),
     };
     let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
+    let now = call.ctx.clock.now_naive();
+    let prefix = if ctx_type == "Course" {
+        format!("courses/{ctx_id}")
+    } else {
+        format!("groups/{ctx_id}")
+    };
+    let link = format!("{}/{prefix}/discussion_topics", call.origin);
     if !can_read || !can_read_forum {
-        return Err(Fallback("forums feed unauthorized"));
+        return render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &[], &zone).map(Ok);
     }
     let topics = fdb::context_feed_topics(pool, ctx_type, ctx_id, !is_admin).await?;
     if topics.iter().any(|t| t.is_section_specific == Some(true) || t.assignment_id.is_some()) {
         return Err(Fallback("forums feed section/assignment topic"));
     }
     let entries_rows = fdb::context_feed_entries(pool, ctx_type, ctx_id, None).await?;
-    let now = call.ctx.clock.now_naive();
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
-    let prefix = if ctx_type == "Course" {
-        format!("courses/{ctx_id}")
-    } else {
-        format!("groups/{ctx_id}")
-    };
     let mut items: Vec<AtomEntry> = Vec::new();
     for t in &topics {
         if t.lock_at.is_some_and(|d| now > d) || t.unlock_at.is_some_and(|d| d > now) {
@@ -259,7 +264,6 @@ async fn forums_feed_action(
     }
     items.sort_by_key(|it| it.updated);
     let _ = user_id;
-    let link = format!("{}/{prefix}/discussion_topics", call.origin);
     render_atom_xml(&format!("{ctx_name} Discussion Feed"), &link, None, now, &items, &zone).map(Ok)
 }
 
@@ -292,24 +296,41 @@ async fn topic_entries_feed_action(
     let Some(code) = feed_code.strip_suffix(".atom") else {
         return Err(Fallback("topic_entries feed non-atom format"));
     };
-    // `@context.discussion_topics.active.find(params[:discussion_topic_id])`
-    let Some(topic_id) = crate::api::find::find_id(&topic_raw)? else {
-        return Err(Fallback("topic_entries feed topic not found"));
-    };
     let zone = english_zone(&call, lang.as_deref()).await?;
     let pool = call.ctx.app.db.default_pool();
     let (ctx_type, ctx_id, user_id, _ctx_name) = match resolve_feed_ctx(pool, code).await? {
         Ok(c) => c,
         Err(r) => return Ok(Err(r)),
     };
-    let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
-    if !can_read || !can_read_forum {
-        return Err(Fallback("topic_entries feed unauthorized"));
-    }
+    // `@context.discussion_topics.active.find(params[:discussion_topic_id])` runs before `authorized_action`;
+    // `get_feed_context` sets `@current_user = @enrollment.user` so the 404 page renders as that user.
+    let not_found_err = || {
+        if call.ctx.login.as_ref().map(|l| l.user.id) == Some(user_id) {
+            Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(ctx_type, ctx_id, None))
+        } else {
+            Fallback("topic_entries feed topic not found")
+        }
+    };
+    let Some(topic_id) = crate::api::find::find_id(&topic_raw)? else {
+        return Err(not_found_err());
+    };
     let topics = fdb::context_feed_topics(pool, ctx_type, ctx_id, true).await?;
     let Some(t) = topics.into_iter().find(|t| t.id == topic_id) else {
-        return Err(Fallback("topic_entries feed topic not found"));
+        return Err(not_found_err());
     };
+    let (can_read, can_read_forum, is_admin) = feed_ctx_perms(&call, ctx_type, ctx_id, user_id).await?;
+    if !can_read || !can_read_forum {
+        // `render_unauthorized_action` on `.atom` format renders 401 text/plain "Unauthorized"
+        let mut res = (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "Unauthorized",
+        )
+            .into_response();
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        return Ok(Ok(res));
+    }
     if t.require_initial_post == Some(true) || t.is_section_specific == Some(true) || t.assignment_id.is_some() {
         return Err(Fallback("topic_entries feed gated topic"));
     }
@@ -407,10 +428,9 @@ async fn courses_feed_action(
     if ctx_type != "Course" {
         return Err(Fallback("courses feed non-course context"));
     }
-    let (can_read, _, is_admin) = feed_ctx_perms(&call, "Course", course_id, user_id).await?;
-    if !can_read {
-        return Err(Fallback("courses feed unauthorized"));
-    }
+    let (_can_read, _, is_admin) = feed_ctx_perms(&call, "Course", course_id, user_id).await?;
+    let now = call.ctx.clock.now_naive();
+    let link = format!("{}/courses/{course_id}", call.origin);
     let topics = fdb::context_feed_topics(pool, "Course", course_id, true).await?;
     if topics.iter().any(|t| t.is_section_specific == Some(true) || t.assignment_id.is_some()) {
         return Err(Fallback("courses feed section/assignment topic"));
@@ -420,7 +440,6 @@ async fn courses_feed_action(
     if fdb::course_has_non_topic_feed_items(pool, course_id, None).await? {
         return Err(Fallback("courses feed non-topic items"));
     }
-    let now = call.ctx.clock.now_naive();
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
     let mut items = Vec::new();
     for t in &topics {
@@ -445,7 +464,6 @@ async fn courses_feed_action(
     }
     items.sort_by_key(|it| it.updated);
     let _ = user_id;
-    let link = format!("{}/courses/{course_id}", call.origin);
     render_atom_xml(&format!("{course_name} Feed"), &link, None, now, &items, &zone).map(Ok)
 }
 
@@ -475,6 +493,10 @@ async fn users_feed_action(
         return Err(Fallback("users feed non-atom format"));
     };
     let Some(uuid) = code.strip_prefix("user_").filter(|u| !u.is_empty()) else {
+        let prefix = code.split('_').next().unwrap_or("");
+        if !matches!(prefix, "enrollment" | "group" | "course" | "account") {
+            return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
+        }
         return Err(Fallback("users feed non-user code"));
     };
     let zone = english_zone(&call, lang.as_deref()).await?;

@@ -37,6 +37,10 @@ async fn announcements_feed_action(
         return Err(Fallback("announcements feed format"));
     };
     let Some(uuid) = code.strip_prefix("enrollment_").filter(|u| !u.is_empty()) else {
+        let prefix = code.split('_').next().unwrap_or("");
+        if !matches!(prefix, "group" | "course" | "account" | "user") {
+            return Ok(Err(Problem::InvalidCode.into()));
+        }
         return Err(Fallback("announcements feed context type"));
     };
     crate::routes::courses::english(&call, lang.as_deref()).await?;
@@ -204,6 +208,10 @@ async fn groups_feed_action(
         };
         g
     } else {
+        let prefix = code.split('_').next().unwrap_or("");
+        if !matches!(prefix, "enrollment" | "course" | "account" | "user") {
+            return Ok(Err(Problem::InvalidCode.into()));
+        }
         return Err(Fallback("groups feed invalid context type"));
     };
 
@@ -389,6 +397,10 @@ async fn conversations_feed_action(
         return Err(Fallback("conversations feed format"));
     };
     let Some(uuid) = code.strip_prefix("user_").filter(|u| !u.is_empty()) else {
+        let prefix = code.split('_').next().unwrap_or("");
+        if !matches!(prefix, "enrollment" | "group" | "course" | "account") {
+            return Ok(Err(Refused { problem: Problem::InvalidCode, anonymous: true }));
+        }
         return Err(Fallback("conversations feed context type"));
     };
     crate::routes::courses::english(&call, lang.as_deref()).await?;

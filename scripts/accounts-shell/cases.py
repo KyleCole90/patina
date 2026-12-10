@@ -258,6 +258,9 @@ def w21_routes(s):
         Case("feed courses deleted enr", f"/feeds/courses/enrollment_{del_u}.atom", accept="application/atom+xml"),
         Case("feed forums bogus code", "/feeds/forums/bogus.atom", accept="application/atom+xml"),
         Case("feed users bogus code", "/feeds/users/bogus.atom", accept="application/atom+xml"),
+        Case("feed announcements bogus code", "/feeds/announcements/bogus.atom", accept="application/atom+xml"),
+        Case("feed groups bogus code", "/feeds/groups/bogus.atom", accept="application/atom+xml"),
+        Case("feed conversations bogus code", "/feeds/conversations/bogus.atom", accept="application/atom+xml"),
         # sis_import redirects & site_admin, web notifications ParameterMissing, sub_account show HTML errors
         Case("sis_import sub redirect html", f"/accounts/{sub}/sis_import", who="admin", accept=HTML),
         Case("sis_import sub redirect json", f"/accounts/{sub}/sis_import", who="admin", accept="application/json"),
@@ -294,7 +297,19 @@ def w21_sis(s):
     ]
 
 
+def w21_layout(s):
+    """Wave 21 Batch 3: deferred_js_bundles, rce_auto_save_max_age_ms, brand favicons."""
+    root = s["root"]
+    return [
+        Case("layout account admin", f"/accounts/{root}", who="admin", accept=HTML),
+        Case("layout sub_accounts admin", f"/accounts/{root}/sub_accounts", who="admin", accept=HTML),
+        Case("layout sis_import admin", f"/accounts/{root}/sis_import", who="admin", accept=HTML),
+        Case("layout rce_config api", "/api/v1/services/rce_config", who="teacher"),
+    ]
+
+
 SETS = {
     "shell": shell, "api": api, "reports": reports,
-    "w21_shell": w21_shell, "w21_csp": w21_csp, "w21_routes": w21_routes, "w21_sis": w21_sis,
+    "w21_shell": w21_shell, "w21_csp": w21_csp, "w21_routes": w21_routes,
+    "w21_sis": w21_sis, "w21_layout": w21_layout,
 }

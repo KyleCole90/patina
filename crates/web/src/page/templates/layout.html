@@ -313,7 +313,7 @@
 {%- if foot_bundles %}
 <script>
 //<![CDATA[
-{% for b in foot_bundles %}(window.bundles || (window.bundles = [])).push('{{ b }}');
+{% for b in foot_bundles %}({{ b.container }} || ({{ b.container }} = [])).push('{{ b.name }}');
 {% endfor %}//]]>
 </script>
 {%- endif %}

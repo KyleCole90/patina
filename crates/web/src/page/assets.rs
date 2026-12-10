@@ -101,6 +101,13 @@ impl Assets {
         self.rev.get(logical.trim_start_matches('/')).map(|p| format!("/dist/{p}"))
     }
 
+    /// `Canvas::Cdn::RevvedAssetUrls#path_to_asset`: the fingerprinted
+    /// `/dist/...` URL from `rev-manifest.json`, or `/<logical>` when absent.
+    pub fn path_to_asset(&self, logical: &str) -> String {
+        self.url_for(logical)
+            .unwrap_or_else(|| format!("/{}", logical.trim_start_matches('/')))
+    }
+
     /// `Registry::Webpack#scripts_for`.
     pub fn scripts_for(&self, bundle: &str) -> Vec<String> {
         match self.webpack.get(bundle).and_then(Value::as_str) {
@@ -196,5 +203,25 @@ mod tests {
     fn jwt_key_follows_the_merge_key() {
         let yml = "production: &default\n  jwt_encryption_keys:\n    - abc\ntest:\n  <<: *default\n";
         assert_eq!(jwt_key(yml).unwrap(), "abc");
+    }
+
+    #[test]
+    fn path_to_asset_falls_back_to_unfingerprinted_path() {
+        let mut rev = HashMap::new();
+        rev.insert("timezone/Etc/UTC.js".into(), "timezone/Etc/UTC-abc.js".into());
+        let a = Assets {
+            webpack_dir: "dist/webpack-dev",
+            webpack: Map::new(),
+            rev,
+            css: HashMap::new(),
+            handlebars_index: String::new(),
+            default_brand_md5: String::new(),
+            jwt_key: String::new(),
+            forwarding_rev: String::new(),
+        };
+        assert_eq!(a.path_to_asset("timezone/Etc/UTC.js"), "/dist/timezone/Etc/UTC-abc.js");
+        assert_eq!(a.path_to_asset("/timezone/Etc/UTC.js"), "/dist/timezone/Etc/UTC-abc.js");
+        assert_eq!(a.path_to_asset("timezone/Custom/Zone.js"), "/timezone/Custom/Zone.js");
+        assert_eq!(a.path_to_asset("/timezone/Custom/Zone.js"), "/timezone/Custom/Zone.js");
     }
 }

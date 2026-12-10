@@ -617,6 +617,7 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
     for line in TABLES.iter().flat_map(|t| t.lines().skip(1)) {
         let mut cols = line.split('\t');
         let (Some(m), Some(pat), Some(ca)) = (cols.next(), cols.next(), cols.next()) else { continue };
+        let pat = pat.strip_suffix("(.:format)").unwrap_or(pat);
         if m != method || pat.contains('(') {
             continue;
         }
@@ -628,8 +629,15 @@ pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
             if !ok {
                 break;
             }
-            if let Some(name) = p.strip_prefix(':') {
-                binds.push((name.to_string(), s.to_string()));
+            if let Some((prefix, name)) = p.split_once(':') {
+                if let Some(val) = s.strip_prefix(prefix) {
+                    if !prefix.is_empty() {
+                        literals += 1;
+                    }
+                    binds.push((name.to_string(), val.to_string()));
+                } else {
+                    ok = false;
+                }
             } else if p == s {
                 literals += 1;
             } else {
