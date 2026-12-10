@@ -367,14 +367,10 @@ impl PaceContext {
         Fallback::raised("NoMethodError", format!("undefined method 'course_paces' for an instance of {kind}"))
     }
 
-    /// `@context.course_paces.new`: an enrollment raises, or for a student
-    /// builds through the user without a course.
+    /// `@context.course_paces.new`: a non-student enrollment raises `NoMethodError`.
     pub(crate) fn course_paces(&self) -> Result<(), Fallback> {
         match self {
-            Self::Enrollment { kind, .. } if student_kind(kind) => {
-                Err(Fallback("create course_pace through a student enrollment"))
-            }
-            Self::Enrollment { kind, .. } => Err(self.no_course_paces(kind)),
+            Self::Enrollment { kind, .. } if !student_kind(kind) => Err(self.no_course_paces(kind)),
             _ => Ok(()),
         }
     }
@@ -383,10 +379,11 @@ impl PaceContext {
 /// `load_context` and `load_course`.
 pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result<(CourseRow, PaceContext), Response>, Fallback> {
     let given = |k: &str| call.params.value(k).filter(|v| !matches!(v, Param::Null | Param::Bool(false)));
-    let find = |v: &Param| -> Result<Option<i64>, Fallback> {
+    let find_scalar = |v: &Param| -> Result<Option<i64>, Fallback> {
         match v {
             Param::Str(s) | Param::Num(s) => crate::api::find::find_id(s),
-            _ => Err(Fallback("pace context id that isn't a scalar")),
+            Param::Bool(_) | Param::Hash(_) | Param::Null => Ok(None),
+            Param::List(_) => Ok(None),
         }
     };
     let pool = call.ctx.app.db.default_pool();
@@ -395,7 +392,23 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
         call.ctx.skip_context_enrollment();
     }
     let (course_id, ctx) = if let Some(v) = given("enrollment_id") {
-        let e = match find(v)? {
+        if let Param::List(list) = v {
+            // `Enrollment.find([...])`: returns Array if every id exists, else RecordNotFound
+            for item in list {
+                let found = match find_scalar(item)? {
+                    Some(id) => db::find_enrollment(pool, id).await?.is_some(),
+                    None => false,
+                };
+                if !found {
+                    return Ok(Err(call.error(ApiError::NotFound)));
+                }
+            }
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'enable_course_paces' for an instance of Array".to_string(),
+            ));
+        }
+        let e = match find_scalar(v)? {
             Some(id) => db::find_enrollment(pool, id).await?,
             None => None,
         };
@@ -403,7 +416,22 @@ pub(crate) async fn load_context(call: &Call, raw_course: &str) -> Result<Result
         crate::after_write::note_context(&e.kind, e.id);
         (e.course_id, PaceContext::Enrollment { kind: e.kind, user_id: e.user_id })
     } else if let Some(v) = given("course_section_id") {
-        let sec = match find(v)? {
+        if let Param::List(list) = v {
+            for item in list {
+                let found = match find_scalar(item)? {
+                    Some(id) => db::find_section(pool, id).await?.is_some(),
+                    None => false,
+                };
+                if !found {
+                    return Ok(Err(call.error(ApiError::NotFound)));
+                }
+            }
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'enable_course_paces' for an instance of Array".to_string(),
+            ));
+        }
+        let sec = match find_scalar(v)? {
             Some(id) => db::find_section(pool, id).await?,
             None => None,
         };
@@ -592,8 +620,51 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
     let desc = call.params.get("order") == Some("desc");
     let context_ids: Option<Vec<i64>> = match call.params.get("contexts").filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let parsed: Vec<i64> = serde_json::from_str(raw).map_err(|_| Fallback("contexts JSON parse"))?;
-            Some(parsed)
+            // `PaceContextsService`: `where("id in ( ? )", JSON.parse(params[:contexts]))`
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|e| Fallback::raised("JSON::ParserError", format!("unexpected token at '{raw}': {e}")))?;
+            let to_bigint = |v: &Value| -> Result<Option<i64>, Fallback> {
+                match v {
+                    Value::Null => Ok(None),
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            Ok(Some(i))
+                        } else {
+                            Err(Fallback::raised(
+                                "ActiveRecord::StatementInvalid",
+                                format!("PG::InvalidTextRepresentation: ERROR:  invalid input syntax for type bigint: \"{n}\""),
+                            ))
+                        }
+                    }
+                    Value::String(s) => match s.trim().parse::<i64>() {
+                        Ok(i) => Ok(Some(i)),
+                        Err(_) => Err(Fallback::raised(
+                            "ActiveRecord::StatementInvalid",
+                            format!("PG::InvalidTextRepresentation: ERROR:  invalid input syntax for type bigint: \"{s}\""),
+                        )),
+                    },
+                    Value::Bool(b) => Err(Fallback::raised(
+                        "ActiveRecord::StatementInvalid",
+                        format!("PG::DatatypeMismatch: ERROR:  operator does not exist: bigint = boolean ({b})"),
+                    )),
+                    Value::Array(_) => Err(Fallback::raised("TypeError", "can't quote Array".to_string())),
+                    Value::Object(_) => Err(Fallback::raised("TypeError", "can't quote Hash".to_string())),
+                }
+            };
+            let ids = match &val {
+                Value::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        if let Some(id) = to_bigint(item)? {
+                            out.push(id);
+                        }
+                    }
+                    out
+                }
+                Value::Object(_) => return Err(Fallback::raised("TypeError", "can't quote Array".to_string())),
+                other => to_bigint(other)?.into_iter().collect(),
+            };
+            Some(ids)
         }
         None => None,
     };
@@ -781,6 +852,7 @@ async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome 
         .ok_or(Fallback::NOT_FOUND)?;
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let pace_json = course_pace_json(
+        &call.ctx,
         pool,
         &model,
         &course,
@@ -932,6 +1004,7 @@ async fn new_action(call: Call, raw_course: String) -> Outcome {
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
     let pace_json = course_pace_json(
+        &call.ctx,
         pool,
         &pace_model,
         course,

@@ -2,17 +2,24 @@
 //! `CoursePacing::PaceContextsPresenter`, `CourseDateRange`, `BlackoutDate`,
 //! and `CalendarEvent` blackout dates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use canvas_core::yaml::Value as YamlVal;
+use canvas_db::modules_rows as mdb;
 use canvas_db::pacing_rows::{
     self as db, BlackoutDateRow, CalendarEventRow, ContentTagRow, ContextModuleRow, CoursePaceRow,
     CourseRow, EnrollmentRow, ProgressRow, SectionRow, TermRow,
 };
+use canvas_flags::Env as FlagEnv;
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
-use yaml_rust2::Yaml;
 
 use crate::api::Fallback;
+use crate::api::raised;
+use crate::policy_flags::PolicyFlags;
 use crate::routes::calendar::tz::CalTz;
 
 /// UTC whole-second ISO8601 format matching ActiveSupport `time_precision = 0`.
@@ -512,47 +519,217 @@ pub async fn pace_start_and_end_dates(
     Ok((start_dt, start_ctx, end_date_opt, end_ctx))
 }
 
-/// Decode `course_paces.assignments_weighting` (YAML array of `{resource_type, duration}`).
+/// Decode `course_paces.assignments_weighting` (`CoursePacePresenter#assignments_weighting`):
+/// `return {} unless course_pace.assignments_weighting.present?`
+/// `course_pace.assignments_weighting.to_h { |w| [w["resource_type"].to_sym, w["duration"]] }`.
 fn decode_assignments_weighting(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(json!({}));
     };
-    let docs = yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| Fallback("assignments_weighting yaml"))?;
-    let Some(doc) = docs.into_iter().next() else {
-        return Ok(json!({}));
+    let doc = raised::yaml(text)?;
+    let ruby_class = |v: &YamlVal| -> &'static str {
+        match v {
+            YamlVal::Nil => "nil",
+            YamlVal::Bool(true) => "true",
+            YamlVal::Bool(false) => "false",
+            YamlVal::Int(_) => "an instance of Integer",
+            YamlVal::Float(_) => "an instance of Float",
+            YamlVal::Str(_) | YamlVal::Binary(_) => "an instance of String",
+            YamlVal::Symbol(_) => "an instance of Symbol",
+            YamlVal::Array(_) => "an instance of Array",
+            YamlVal::Hash(_) => "an instance of Hash",
+            YamlVal::HashWithIndifferentAccess(_) => "an instance of ActiveSupport::HashWithIndifferentAccess",
+            YamlVal::Time(_) => "an instance of Time",
+            YamlVal::DateTime(_) => "an instance of DateTime",
+            YamlVal::Date(_) => "an instance of Date",
+            YamlVal::BigDecimal(_) => "an instance of BigDecimal",
+            YamlVal::Object { .. } => "an instance of Object",
+        }
     };
+    // `present?` is false for nil, false, empty string/array/hash
+    match &doc {
+        YamlVal::Nil | YamlVal::Bool(false) => return Ok(json!({})),
+        YamlVal::Str(s) if s.trim().is_empty() => return Ok(json!({})),
+        YamlVal::Array(a) if a.is_empty() => return Ok(json!({})),
+        YamlVal::Hash(h) | YamlVal::HashWithIndifferentAccess(h) if h.is_empty() => return Ok(json!({})),
+        _ => {}
+    }
     match doc {
-        Yaml::Null => Ok(json!({})),
-        Yaml::Array(items) => {
+        YamlVal::Array(items) => {
             let mut map = Map::new();
             for item in items {
-                let Yaml::Hash(h) = item else {
-                    return Err(Fallback("assignments_weighting item"));
+                let (entries, indifferent) = match &item {
+                    YamlVal::Hash(h) => (h.as_slice(), false),
+                    YamlVal::HashWithIndifferentAccess(h) => (h.as_slice(), true),
+                    YamlVal::Array(_) => {
+                        return Err(Fallback::raised(
+                            "TypeError",
+                            "no implicit conversion of String into Integer".to_string(),
+                        ));
+                    }
+                    other => {
+                        return Err(Fallback::raised(
+                            "NoMethodError",
+                            format!("undefined method '[]' for {}", ruby_class(other)),
+                        ));
+                    }
                 };
-                let get = |k: &str| {
-                    h.get(&Yaml::String(k.to_string()))
-                        .or_else(|| h.get(&Yaml::String(format!(":{k}"))))
+                let get = |k: &str| -> Option<&YamlVal> {
+                    entries.iter().rev().find_map(|(ek, ev)| match ek {
+                        YamlVal::Str(s) if s == k => Some(ev),
+                        YamlVal::Symbol(s) if indifferent && s == k => Some(ev),
+                        _ => None,
+                    })
                 };
-                let key = get("resource_type")
-                    .and_then(Yaml::as_str)
-                    .ok_or(Fallback("assignments_weighting resource_type"))?;
+                let key = match get("resource_type") {
+                    Some(YamlVal::Str(s)) | Some(YamlVal::Symbol(s)) => s.clone(),
+                    None | Some(YamlVal::Nil) => return Err(Fallback::nil_method("to_sym")),
+                    Some(other) => {
+                        return Err(Fallback::raised(
+                            "NoMethodError",
+                            format!("undefined method 'to_sym' for {}", ruby_class(other)),
+                        ));
+                    }
+                };
                 let val = match get("duration") {
-                    Some(Yaml::Integer(i)) => json!(i),
-                    Some(Yaml::Real(s)) => s.parse::<f64>().map(|f| json!(f)).unwrap_or(json!(s)),
-                    Some(Yaml::String(s)) => json!(s),
-                    Some(Yaml::Null) | None => Value::Null,
-                    _ => return Err(Fallback("assignments_weighting duration")),
+                    Some(v) => raised::yaml_json_utc(v)?,
+                    None => Value::Null,
                 };
-                map.insert(key.to_string(), val);
+                map.insert(key, val);
             }
             Ok(Value::Object(map))
         }
-        _ => Err(Fallback("assignments_weighting shape")),
+        YamlVal::Hash(_) | YamlVal::HashWithIndifferentAccess(_) => Err(Fallback::nil_method("to_sym")),
+        other => Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'to_h' for {}", ruby_class(&other)),
+        )),
     }
+}
+
+/// `CoursePacePresenter#unreleased_item_statuses`.
+async fn unreleased_item_statuses(
+    ctx: &crate::ctx::Ctx,
+    course: &CourseRow,
+    uid: i64,
+    bundle: &TagBundle,
+    now: NaiveDateTime,
+) -> Result<HashSet<i64>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let sa_id = crate::site_admin::id(ctx).await?;
+    // `DifferentiableAssignment.filter` -> `teacher_or_public_user?`
+    let gscope = GroupScope {
+        users: vec![UserId(uid)],
+        accounts: vec![AccountId(sa_id), AccountId(ctx.domain_root_account.id)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &gscope).await?;
+    let fenv = FlagEnv {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(sa_id),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&ctx.app.flags);
+    let is_teacher_or_not_enrolled = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let Some(c) = facts.courses.get(&CourseId(course.id)) else {
+                return true;
+            };
+            let enrolled = facts
+                .enrollments
+                .iter()
+                .any(|e| e.course == CourseId(course.id) && e.user == UserId(uid) && e.workflow_state != "deleted");
+            if !enrolled {
+                return true;
+            }
+            const RIGHTS: &[&str] = &[
+                "read_as_admin",
+                "manage_grades",
+                "manage_assignments_add",
+                "manage_assignments_edit",
+                "manage_assignments_delete",
+                "manage_course_content_add",
+                "manage_course_content_edit",
+                "manage_course_content_delete",
+            ];
+            RIGHTS.iter().any(|r| p.grants(c, Some(UserId(uid)), r))
+        })
+        .await?;
+    if is_teacher_or_not_enrolled {
+        return Ok(HashSet::new());
+    }
+    let user_ids = if mdb::course_user_has_been_observer(pool, course.id, uid).await? {
+        let obs = mdb::observed_student_ids(pool, course.id, uid).await?;
+        if obs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut v = vec![uid];
+        v.extend(obs);
+        v
+    } else {
+        vec![uid]
+    };
+
+    let mut asg_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut quiz_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut page_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut disc_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for tag in bundle.tags.values() {
+        let Some(cid) = tag.content_id else { continue };
+        match tag.content_type.as_deref() {
+            Some("Assignment") => asg_map.entry(cid).or_default().push(tag.id),
+            Some("Quizzes::Quiz") => quiz_map.entry(cid).or_default().push(tag.id),
+            Some("WikiPage") => page_map.entry(cid).or_default().push(tag.id),
+            Some("DiscussionTopic") => disc_map.entry(cid).or_default().push(tag.id),
+            _ => {}
+        }
+    }
+
+    let mut unreleased = HashSet::new();
+    let vis_asgs = if !asg_map.is_empty() || !disc_map.is_empty() {
+        mdb::visible_assignment_ids_for_students(pool, course.id, &user_ids).await?
+    } else {
+        HashSet::new()
+    };
+    for (aid, tag_ids) in &asg_map {
+        if !vis_asgs.contains(aid) {
+            unreleased.extend(tag_ids);
+        }
+    }
+    if !quiz_map.is_empty() {
+        let vis_quizzes = mdb::visible_quiz_ids_for_students(pool, course.id, &user_ids).await?;
+        for (qid, tag_ids) in &quiz_map {
+            if !vis_quizzes.contains(qid) {
+                unreleased.extend(tag_ids);
+            }
+        }
+    }
+    if !page_map.is_empty() {
+        let vis_pages = mdb::visible_wiki_page_ids_for_students(pool, course.id, &user_ids).await?;
+        for (pid, tag_ids) in &page_map {
+            if !vis_pages.contains(pid) {
+                unreleased.extend(tag_ids);
+            }
+        }
+    }
+    if !disc_map.is_empty() {
+        let vis_discs = mdb::visible_discussion_ids_for_students(pool, course.id, &user_ids, &vis_asgs).await?;
+        for (did, tag_ids) in &disc_map {
+            if !vis_discs.contains(did) {
+                unreleased.extend(tag_ids);
+            }
+        }
+    }
+    Ok(unreleased)
 }
 
 /// `CoursePacePresenter.new(pace).as_json`.
 pub async fn course_pace_json(
+    ctx: &crate::ctx::Ctx,
     pool: &canvas_db::PgPool,
     pace: &PaceModel,
     course: &CourseRow,
@@ -563,15 +740,21 @@ pub async fn course_pace_json(
     zones: &PaceZones,
     now: NaiveDateTime,
 ) -> Result<Value, Fallback> {
-    if mastery_paths_enabled && pace.user_id.is_some() {
-        return Err(Fallback("course_pace_pacing_with_mastery_paths"));
-    }
-
     let mut tag_ids: Vec<i64> = pace.items.iter().map(|i| i.module_item_id).collect();
     tag_ids.sort_unstable();
     tag_ids.dedup();
     let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
     let bundle = TagBundle::load(pool, tags).await?;
+
+    let unreleased_tags = if mastery_paths_enabled {
+        if let Some(uid) = pace.user_id {
+            unreleased_item_statuses(ctx, course, uid, &bundle, now).await?
+        } else {
+            HashSet::new()
+        }
+    } else {
+        HashSet::new()
+    };
 
     // Submission statuses (for student paces)
     let mut sub_statuses: HashMap<i64, &'static str> = HashMap::new();
@@ -592,19 +775,22 @@ pub async fn course_pace_json(
         }
     }
 
-    // Group items by context_module, preserving item order within each module
+    // Group items by context_module, preserving item order within each module.
+    // Persisted paces join `content_tags` (dropping missing tags); unsaved paces call `ppmi.module_item.context_module`.
     let mut grouped: Vec<(i64, Vec<&PaceItemModel>)> = Vec::new();
     let mut mod_idx: HashMap<i64, usize> = HashMap::new();
+    let persisted = pace.id.is_some();
     for item in &pace.items {
         let Some(tag) = bundle.tags.get(&item.module_item_id) else {
-            return Err(Fallback("missing content_tag for pace item"));
+            if persisted {
+                continue;
+            }
+            return Err(Fallback::nil_method("context_module"));
         };
-        let Some(cm_id) = tag.context_module_id else {
-            return Err(Fallback("content_tag without context_module"));
+        let Some(cm_id) = tag.context_module_id.filter(|id| bundle.modules.contains_key(id)) else {
+            // `group_by` groups under `nil`, then `modules_json` calls `context_module.id`
+            return Err(Fallback::nil_method("id"));
         };
-        if !bundle.modules.contains_key(&cm_id) {
-            return Err(Fallback("missing context_module"));
-        }
         if let Some(&idx) = mod_idx.get(&cm_id) {
             grouped[idx].1.push(item);
         } else {
@@ -623,6 +809,7 @@ pub async fn course_pace_json(
             let assignment_id = bundle.assignment_ids.get(&tag.id).copied();
             let pts = bundle.points_possible.get(&tag.id).copied().flatten();
             let submission_status = sub_statuses.get(&tag.id).copied().unwrap_or("");
+            let unreleased = if unreleased_tags.contains(&tag.id) { Value::Bool(true) } else { Value::Null };
             let mut item_obj = Map::new();
             item_obj.insert("id".into(), json!(ppmi.id));
             item_obj.insert("duration".into(), json!(ppmi.duration));
@@ -637,7 +824,7 @@ pub async fn course_pace_json(
             item_obj.insert("module_item_type".into(), json!(tag.content_type));
             item_obj.insert("published".into(), json!(tag.workflow_state == "active"));
             item_obj.insert("submission_status".into(), json!(submission_status));
-            item_obj.insert("unreleased".into(), Value::Null);
+            item_obj.insert("unreleased".into(), unreleased);
             items_json.push(Value::Object(item_obj));
         }
         let mut mod_obj = Map::new();
@@ -789,11 +976,8 @@ pub fn progress_json(p: &ProgressRow, origin: &str) -> Result<Value, Fallback> {
     let pending = matches!(p.workflow_state.as_str(), "queued" | "running" | "waiting_for_external_tool");
     let results = if !pending {
         if let Some(raw) = p.results.as_deref().filter(|s| !s.trim().is_empty()) {
-            let docs = yaml_rust2::YamlLoader::load_from_str(raw).map_err(|_| Fallback("progress results yaml"))?;
-            match docs.into_iter().next() {
-                None | Some(Yaml::Null) => None,
-                Some(y) => Some(yaml_to_json(&y)?),
-            }
+            let y = raised::yaml(raw)?;
+            if matches!(y, YamlVal::Nil) { None } else { Some(raised::yaml_json_utc(&y)?) }
         } else {
             None
         }
@@ -815,27 +999,4 @@ pub fn progress_json(p: &ProgressRow, origin: &str) -> Result<Value, Fallback> {
         results: p.results.clone(),
     };
     Ok(progress.json(results, origin))
-}
-
-fn yaml_to_json(y: &Yaml) -> Result<Value, Fallback> {
-    match y {
-        Yaml::Null => Ok(Value::Null),
-        Yaml::Boolean(b) => Ok(json!(b)),
-        Yaml::Integer(i) => Ok(json!(i)),
-        Yaml::Real(s) => s.parse::<f64>().map(|f| json!(f)).map_err(|_| Fallback("yaml float")),
-        Yaml::String(s) => Ok(json!(s)),
-        Yaml::Array(a) => a.iter().map(yaml_to_json).collect::<Result<Vec<_>, _>>().map(Value::Array),
-        Yaml::Hash(h) => {
-            let mut m = Map::new();
-            for (k, v) in h {
-                let Some(ks) = k.as_str() else {
-                    return Err(Fallback("non-string yaml key"));
-                };
-                let key = ks.strip_prefix(':').unwrap_or(ks).to_string();
-                m.insert(key, yaml_to_json(v)?);
-            }
-            Ok(Value::Object(m))
-        }
-        _ => Err(Fallback("unsupported yaml value")),
-    }
 }

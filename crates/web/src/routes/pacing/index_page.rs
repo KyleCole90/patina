@@ -3,8 +3,11 @@
 use std::collections::HashMap;
 
 use axum::response::Response;
+use canvas_db::assignments_store;
 use canvas_db::feature_flags::ContextRef;
+use canvas_db::gradebook_rows;
 use canvas_db::pacing_rows::{self as db, CoursePaceRow};
+use canvas_db::page_env_store as penv;
 use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
@@ -21,6 +24,8 @@ use super::presenter::{
 };
 use super::{GRANULAR_MANAGE_COURSE_CONTENT, resolve_load_and_run_progress};
 use crate::api::Fallback;
+use crate::page::env_helpers::{ConditionalReleaseOpts, insert_conditional_release_js_env};
+use crate::page::rce::{ToolContext, external_tools_display_hashes};
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
@@ -66,15 +71,15 @@ pub async fn course_pacing_page(
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
         .ok_or(Fallback::NOT_FOUND)?;
-    if db::course_has_grading_periods(pool, course_id, term.grading_period_group_id).await? {
-        return Err(Fallback("course has grading periods"));
-    }
+    let (gp_group, gp_rows) =
+        gradebook_rows::course_grading_periods(pool, course_id, course.enrollment_term_id).await?;
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let account_chain = penv::account_chain_settings(pool, course.account_id).await?;
 
     let chain = db::account_chain(pool, course.account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    if db::has_assignment_menu_or_post_grades_tools(pool, course_id, &account_ids).await? {
-        return Err(Fallback("assignment menu or post_grades LTI tool"));
-    }
 
     let fenv = FlagEnv {
         pool,
@@ -88,12 +93,8 @@ pub async fn course_pacing_page(
     let account_target = Target::existing(&fenv, ContextRef::Account(course.account_id))
         .await?;
 
-    // ConditionalRelease::Service.enabled_in_context?
-    if fenv.feature_enabled(&course_target, "conditional_release").await? {
-        return Err(Fallback("conditional_release enabled"));
-    }
-
     let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
+    let post_to_sis = post_grades_flag || assignments_store::has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
     let discussion_checkpoints = fenv.feature_enabled(&account_target, "discussion_checkpoints").await?;
     let peer_review_a2 = ctx.can("participate_as_student")
         && fenv.feature_enabled(&course_target, "assignments_2_student").await?;
@@ -178,7 +179,7 @@ pub async fn course_pacing_page(
             (cj, by_a)
         })
         .await?;
-    let mut course_json_obj = course_json_map.map_err(|u| Fallback(u.0))?;
+    let mut course_json_obj = course_json_map?;
     // In test mode, Rails sets Account.time_zone_attribute_defaults[:default_time_zone] = "UTC"
     if req.ctx.app.test_mode
         && course.time_zone.is_none()
@@ -212,6 +213,19 @@ pub async fn course_pacing_page(
     );
     let prefetches = build_prefetch_script("assignment_groups_url", &prefetch_url);
 
+    let tool_ctx = ToolContext::Course(course_id);
+    let can_right = |r: &str| ctx.try_can(r);
+    let assignment_menu_tools =
+        external_tools_display_hashes(pool, &shell.base_url, "assignment_menu", tool_ctx, &account_ids, &[], can_right).await?;
+    let assignment_index_menu_tools =
+        external_tools_display_hashes(pool, &shell.base_url, "assignment_index_menu", tool_ctx, &account_ids, &[], can_right).await?;
+    let assignment_group_menu_tools =
+        external_tools_display_hashes(pool, &shell.base_url, "assignment_group_menu", tool_ctx, &account_ids, &[], can_right).await?;
+    let discussion_topic_menu_tools =
+        external_tools_display_hashes(pool, &shell.base_url, "discussion_topic_menu", tool_ctx, &account_ids, &[], can_right).await?;
+    let quiz_menu_tools =
+        external_tools_display_hashes(pool, &shell.base_url, "quiz_menu", tool_ctx, &account_ids, &[], can_right).await?;
+
     let date_range = CourseDateRange::compute(&course, &term).to_json();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id.to_string()));
@@ -227,15 +241,15 @@ pub async fn course_pacing_page(
             "course_student_submissions_url": format!("{}/api/v1/courses/{course_id}/students/submissions", shell.base_url),
         }),
     );
-    env.insert("POST_TO_SIS".into(), json!(post_grades_flag));
+    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("PERMISSIONS".into(), Value::Object(permissions));
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(!gp_rows.is_empty()));
     env.insert("VALID_DATE_RANGE".into(), date_range.clone());
-    env.insert("assignment_menu_tools".into(), json!([]));
-    env.insert("assignment_index_menu_tools".into(), json!([]));
-    env.insert("assignment_group_menu_tools".into(), json!([]));
-    env.insert("discussion_topic_menu_tools".into(), json!([]));
-    env.insert("quiz_menu_tools".into(), json!([]));
+    env.insert("assignment_menu_tools".into(), Value::Array(assignment_menu_tools));
+    env.insert("assignment_index_menu_tools".into(), Value::Array(assignment_index_menu_tools));
+    env.insert("assignment_group_menu_tools".into(), Value::Array(assignment_group_menu_tools));
+    env.insert("discussion_topic_menu_tools".into(), Value::Array(discussion_topic_menu_tools));
+    env.insert("quiz_menu_tools".into(), Value::Array(quiz_menu_tools));
     env.insert("current_user_has_been_observer_in_this_course".into(), json!(has_been_observer));
     env.insert("observed_student_ids".into(), json!(observed_student_ids));
     env.insert(
@@ -243,6 +257,33 @@ pub async fn course_pacing_page(
         json!(course.group_weighting_scheme.as_deref() == Some("percent")),
     );
     env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(discussion_checkpoints));
+
+    let can_read_or_manage_assignments = ctx.can("read")
+        || ctx.can("manage_assignments_add")
+        || ctx.can("manage_assignments_edit")
+        || ctx.can("manage_assignments_delete");
+    insert_conditional_release_js_env(
+        &mut env,
+        pool,
+        &course_env,
+        &account_chain,
+        true,
+        &ConditionalReleaseOpts { include_active_rules: true, can_read_or_manage_assignments },
+    )
+    .await?;
+    if !gp_rows.is_empty() {
+        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+            pool,
+            &fenv,
+            &shell,
+            &ctx,
+            gp_group.as_ref(),
+            &gp_rows,
+            now,
+        )
+        .await?;
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
 
     // 4. Load blackout dates, calendar event blackout dates, enrollments, sections, paces_publishing
     let blackout_dates: Vec<Value> = db::course_blackout_dates(pool, course_id)
@@ -261,9 +302,6 @@ pub async fn course_pacing_page(
     let raw_enrollments = db::index_student_enrollments(pool, course_id).await?;
     let mut enrollments_map = Map::new();
     for e in &raw_enrollments {
-        if e.avatar_image_url.is_some() {
-            return Err(Fallback("student avatar_image_url"));
-        }
         let mut obj = Map::new();
         obj.insert("id".into(), json!(e.id));
         obj.insert("user_id".into(), json!(e.user_id));
@@ -272,7 +310,7 @@ pub async fn course_pacing_page(
         obj.insert("full_name".into(), json!(e.user_name));
         obj.insert("sortable_name".into(), json!(e.user_sortable_name));
         obj.insert("start_at".into(), fmt_opt_time(e.start_at));
-        obj.insert("avatar_url".into(), Value::Null);
+        obj.insert("avatar_url".into(), json!(e.avatar_image_url));
         enrollments_map.insert(e.id.to_string(), Value::Object(obj));
     }
 
@@ -290,6 +328,7 @@ pub async fn course_pacing_page(
 
     let zones = PaceZones::load(&req.ctx, &course).await?;
     let pace_json = course_pace_json(
+        &req.ctx,
         pool,
         &pace_model,
         &course,

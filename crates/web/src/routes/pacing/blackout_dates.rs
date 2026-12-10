@@ -9,7 +9,7 @@ use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde_json::{Map, Value, json};
 
 use super::presenter::blackout_date_json;
@@ -101,8 +101,8 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
                 Ok(i) => i,
                 Err(res) => return Ok(res),
             };
-            let start = input.start_date.unwrap_or(None);
-            let end = input.end_date.unwrap_or(None);
+            let start = input.start_date.as_ref().and_then(|o| o.as_ref());
+            let end = input.end_date.as_ref().and_then(|o| o.as_ref());
             let title = input.event_title.unwrap_or(None);
             let errors = validate(start, end, title.as_deref())?;
             if !errors.is_empty() {
@@ -114,27 +114,32 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
                 unreachable!("validate rejects a missing start, end or title");
             };
+            let s = require_pg_date("start_date", s)?;
+            let e = require_pg_date("end_date", e)?;
             let created = db::insert(pool, context.kind, context.id, s, e, &t, context.root_account_id, now).await?;
             let mut res = call.json(json!({ "blackout_date": blackout_date_json(&created) }));
             *res.status_mut() = StatusCode::CREATED;
             Ok(res)
         }
+        // write-safety-reset: Action::Create and Action::Update are separate match arms
         Action::Update => {
-            let input = match permitted(&call).map_err(Fallback::after_write)? {
+            let input = match permitted(&call)? {
                 Ok(i) => i,
                 Err(res) => return Ok(res),
             };
             let old = row.unwrap();
-            let start = input.start_date.unwrap_or(Some(old.start_date));
-            let end = input.end_date.unwrap_or(Some(old.end_date));
+            let start = input.start_date.clone().unwrap_or(Some(DateVal::Date(old.start_date)));
+            let end = input.end_date.clone().unwrap_or(Some(DateVal::Date(old.end_date)));
             let title = input.event_title.clone().unwrap_or(Some(old.event_title.clone()));
-            let errors = validate(start, end, title.as_deref()).map_err(Fallback::after_write)?;
+            let errors = validate(start.as_ref(), end.as_ref(), title.as_deref())?;
             if !errors.is_empty() {
                 return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!(full_messages(&errors)))));
             }
             let (Some(s), Some(e), Some(t)) = (start, end, title) else {
                 unreachable!("validate rejects a missing start, end or title");
             };
+            let s = require_pg_date("start_date", &s)?;
+            let e = require_pg_date("end_date", &e)?;
             let saved = if (s, e, t.as_str()) == (old.start_date, old.end_date, old.event_title.as_str()) {
                 old
             } else {
@@ -149,24 +154,74 @@ pub(crate) async fn run(call: Call, kind: Kind, raw_context: String, raw_id: Opt
     }
 }
 
+/// `ActiveModel::Type::Date#cast` leaves a JSON number uncast; PG then rejects
+/// it on INSERT/UPDATE with `PG::DatatypeMismatch`.
+#[derive(Clone, Debug)]
+pub(super) enum DateVal {
+    Date(NaiveDate),
+    Num { val: f64, is_float: bool },
+}
+
+pub(super) fn require_pg_date(col: &str, v: &DateVal) -> Result<NaiveDate, Fallback> {
+    match v {
+        DateVal::Date(d) => Ok(*d),
+        DateVal::Num { is_float, .. } => Err(Fallback::raised(
+            "ActiveRecord::StatementInvalid",
+            format!(
+                "PG::DatatypeMismatch: ERROR:  column \"{col}\" is of type date but expression is of type {}",
+                if *is_float { "numeric" } else { "integer" }
+            ),
+        )),
+    }
+}
+
+/// Ruby `Float#to_s` / `Integer#to_s` for a JSON number string.
+fn ruby_num_to_s(n: &str) -> String {
+    if n.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return n.to_string();
+    }
+    let Ok(f) = n.parse::<f64>() else {
+        return n.to_string();
+    };
+    if f.is_finite() && (f.abs() >= 1e15 || (f != 0.0 && f.abs() < 1e-4)) {
+        // Ruby prints scientific notation with explicit sign and two-digit exponent (e.g. `1.0e+20`)
+        let s = format!("{f:e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let mant = if mant.contains('.') { mant.to_string() } else { format!("{mant}.0") };
+            let (sign, digits) = if let Some(d) = exp.strip_prefix('-') { ('-', d) } else { ('+', exp.strip_prefix('+').unwrap_or(exp)) };
+            let digits = if digits.len() == 1 { format!("0{digits}") } else { digits.to_string() };
+            return format!("{mant}e{sign}{digits}");
+        }
+    }
+    let s = f.to_string();
+    if !s.contains('.') && !s.contains('e') {
+        format!("{s}.0")
+    } else {
+        s
+    }
+}
+
 /// `permit(:start_date, :end_date, :event_title)` on one hash, each
 /// attribute cast. Outer `None`: not given (or dropped, as a list or hash
 /// is); inner `None`: given as nil, or cast to nil.
 pub(super) struct Input {
-    pub(super) start_date: Option<Option<NaiveDate>>,
-    pub(super) end_date: Option<Option<NaiveDate>>,
+    pub(super) start_date: Option<Option<DateVal>>,
+    pub(super) end_date: Option<Option<DateVal>>,
     pub(super) event_title: Option<Option<String>>,
 }
 
 pub(super) fn cast_attrs(h: &Param) -> Result<Input, Fallback> {
     let given = |k: &str| h.get(k).filter(|v| !matches!(v, Param::List(_) | Param::Hash(_)));
-    // `ActiveModel::Type::Date`: a string parses; anything else is nil
-    let date = |k: &str| -> Result<Option<Option<NaiveDate>>, Fallback> {
+    // `ActiveModel::Type::Date`: a string parses; a number stays uncast; bool/null is nil
+    let date = |k: &str| -> Result<Option<Option<DateVal>>, Fallback> {
         Ok(match given(k) {
             None => None,
-            Some(Param::Str(s)) => Some(cast_date(s)?),
-            // the Integer stays uncast and the INSERT raises PG::DatatypeMismatch
-            Some(Param::Num(_)) => return Err(Fallback("blackout date as a number")),
+            Some(Param::Str(s)) => Some(cast_date(s)?.map(DateVal::Date)),
+            Some(Param::Num(n)) => {
+                let is_float = n.contains(['.', 'e', 'E']);
+                let val = n.parse::<f64>().unwrap_or(0.0);
+                Some(Some(DateVal::Num { val, is_float }))
+            }
             Some(_) => Some(None),
         })
     };
@@ -175,8 +230,8 @@ pub(super) fn cast_attrs(h: &Param) -> Result<Input, Fallback> {
         Some(Param::Null) => Some(None),
         Some(Param::Str(s)) => Some(Some(s.clone())),
         Some(Param::Bool(b)) => Some(Some(if *b { "t" } else { "f" }.to_string())),
-        Some(Param::Num(n)) if n.bytes().all(|b| b.is_ascii_digit() || b == b'-') => Some(Some(n.clone())),
-        Some(_) => return Err(Fallback("blackout date event_title as a float")),
+        Some(Param::Num(n)) => Some(Some(ruby_num_to_s(n))),
+        Some(_) => None,
     };
     Ok(Input { start_date: date("start_date")?, end_date: date("end_date")?, event_title })
 }
@@ -200,8 +255,8 @@ fn cast_date(s: &str) -> Result<Option<NaiveDate>, Fallback> {
 
 /// `BlackoutDate`'s validations, in declaration order.
 pub(super) fn validate(
-    start: Option<NaiveDate>,
-    end: Option<NaiveDate>,
+    start: Option<&DateVal>,
+    end: Option<&DateVal>,
     title: Option<&str>,
 ) -> Result<Vec<RecordError<'static>>, Fallback> {
     let mut errors: Vec<RecordError<'static>> = Vec::new();
@@ -222,8 +277,28 @@ pub(super) fn validate(
     }
     match (start, end) {
         // `end_date&.< start_date`
-        (None, Some(_)) => return Err(Fallback::raised("ArgumentError", "comparison of Date with nil failed".to_string())),
-        (Some(s), Some(e)) if e < s => {
+        (None, Some(DateVal::Date(_))) => {
+            return Err(Fallback::raised("ArgumentError", "comparison of Date with nil failed".to_string()));
+        }
+        (None, Some(DateVal::Num { is_float, .. })) => {
+            let cls = if *is_float { "Float" } else { "Integer" };
+            return Err(Fallback::raised("ArgumentError", format!("comparison of {cls} with nil failed")));
+        }
+        (Some(DateVal::Date(s)), Some(DateVal::Date(e))) if e < s => {
+            errors.push(("end_date", "can't be before start date", "can't be before start date"));
+        }
+        (Some(DateVal::Num { val: s, .. }), Some(DateVal::Date(e))) => {
+            // Ruby `Date#<` against Numeric compares Julian day number
+            let jd = (i64::from(e.num_days_from_ce()) + 1_721_425) as f64;
+            if jd < *s {
+                errors.push(("end_date", "can't be before start date", "can't be before start date"));
+            }
+        }
+        (Some(DateVal::Date(_)), Some(DateVal::Num { is_float, .. })) => {
+            let cls = if *is_float { "Float" } else { "Integer" };
+            return Err(Fallback::raised("ArgumentError", format!("comparison of {cls} with Date failed")));
+        }
+        (Some(DateVal::Num { val: s, .. }), Some(DateVal::Num { val: e, .. })) if e < s => {
             errors.push(("end_date", "can't be before start date", "can't be before start date"));
         }
         _ => {}

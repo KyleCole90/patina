@@ -602,6 +602,113 @@ pub async fn course_paces_not_deleted(pool: &PgPool, course_id: i64) -> Result<V
     .await
 }
 
+/// `course.course_paces.not_deleted.find_by(course_section_id:)` or `find_by(user_id:)`.
+/// Exact Rails SQL (no `ORDER BY`, `LIMIT 1`).
+pub async fn find_pace_in_context(
+    pool: &PgPool,
+    course_id: i64,
+    section_id: Option<i64>,
+    user_id: Option<i64>,
+) -> Result<Option<CoursePaceRow>, sqlx::Error> {
+    if let Some(sid) = section_id {
+        sqlx::query_as(
+            "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                    exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                    time_to_complete_calendar_days
+             FROM public.course_paces
+             WHERE course_id = $1 AND workflow_state <> 'deleted' AND course_section_id = $2
+             LIMIT 1",
+        )
+        .bind(course_id)
+        .bind(sid)
+        .fetch_optional(pool)
+        .await
+    } else if let Some(uid) = user_id {
+        sqlx::query_as(
+            "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                    exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                    time_to_complete_calendar_days
+             FROM public.course_paces
+             WHERE course_id = $1 AND workflow_state <> 'deleted' AND user_id = $2
+             LIMIT 1",
+        )
+        .bind(course_id)
+        .bind(uid)
+        .fetch_optional(pool)
+        .await
+    } else {
+        Ok(None)
+    }
+}
+
+/// `course.course_paces.primary[.published].take`. Exact Rails SQL (no `ORDER BY`, `LIMIT 1`).
+pub async fn find_primary_pace(
+    pool: &PgPool,
+    course_id: i64,
+    published: bool,
+) -> Result<Option<CoursePaceRow>, sqlx::Error> {
+    let sql = if published {
+        "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                time_to_complete_calendar_days
+         FROM public.course_paces
+         WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
+           AND course_section_id IS NULL AND user_id IS NULL
+         LIMIT 1"
+    } else {
+        "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                time_to_complete_calendar_days
+         FROM public.course_paces
+         WHERE course_id = $1 AND workflow_state <> 'deleted'
+           AND course_section_id IS NULL AND user_id IS NULL
+         LIMIT 1"
+    };
+    sqlx::query_as(sql).bind(course_id).fetch_optional(pool).await
+}
+
+/// `section.course_paces.not_deleted.take` or `student_enrollment.course_paces.not_deleted.take`.
+/// Exact Rails SQL (no `ORDER BY`, `LIMIT 1`).
+pub async fn find_context_pace_not_deleted(
+    pool: &PgPool,
+    section_id: Option<i64>,
+    user_id: Option<i64>,
+) -> Result<Option<CoursePaceRow>, sqlx::Error> {
+    if let Some(sid) = section_id {
+        sqlx::query_as(
+            "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                    exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                    time_to_complete_calendar_days
+             FROM public.course_paces
+             WHERE course_section_id = $1 AND workflow_state <> 'deleted'
+             LIMIT 1",
+        )
+        .bind(sid)
+        .fetch_optional(pool)
+        .await
+    } else if let Some(uid) = user_id {
+        sqlx::query_as(
+            "SELECT id, course_id, course_section_id, user_id, workflow_state, end_date,
+                    exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+                    root_account_id, migration_id, selected_days_to_skip, assignments_weighting,
+                    time_to_complete_calendar_days
+             FROM public.course_paces
+             WHERE user_id = $1 AND workflow_state <> 'deleted'
+             LIMIT 1",
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await
+    } else {
+        Ok(None)
+    }
+}
+
 /// `section.course_paces.not_deleted` or the student's `user.course_paces.not_deleted`
 /// (every course), in `ctid` order: the order Rails' unordered `take` reads.
 pub async fn context_paces_not_deleted(
@@ -635,6 +742,15 @@ pub async fn pace_module_items_stored_order(pool: &PgPool, pace_id: i64) -> Resu
     .bind(pace_id)
     .fetch_all(pool)
     .await
+}
+
+/// `@pace.user.enrollments.find_by(course_id: @pace.course)` (no `ORDER BY`, `LIMIT 1`).
+pub async fn find_user_enrollment_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.enrollments WHERE user_id = $1 AND course_id = $2 LIMIT 1")
+        .bind(user_id)
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
 }
 
 /// The ids of `user.enrollments.where(course_id:)` (every state and type).
@@ -1161,6 +1277,39 @@ pub async fn create_course_pace(
     }
     tx.commit().await?;
     Ok(row)
+}
+
+/// Insert a `course_paces` row with `root_account_id = NULL` so Postgres raises
+/// its exact `NotNullViolation` (including `DETAIL: Failing row contains ...`).
+pub async fn create_course_pace_null_root(
+    pool: &PgPool,
+    pace: &PaceWriteInput,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO public.course_paces
+           (course_id, course_section_id, user_id, workflow_state, end_date,
+            exclude_weekends, hard_end_dates, created_at, updated_at, published_at,
+            root_account_id, selected_days_to_skip, assignments_weighting,
+            time_to_complete_calendar_days)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, NULL, NULL, $9, $10, $11)",
+    )
+    .bind(pace.course_id)
+    .bind(pace.course_section_id)
+    .bind(pace.user_id)
+    .bind(&pace.workflow_state)
+    .bind(pace.end_date)
+    .bind(pace.exclude_weekends)
+    .bind(pace.hard_end_dates)
+    .bind(now)
+    .bind(&pace.selected_days_to_skip)
+    .bind(&pace.assignments_weighting)
+    .bind(pace.time_to_complete_calendar_days)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Update a `course_paces` row and its `course_pace_module_items` in one transaction.

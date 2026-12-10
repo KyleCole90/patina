@@ -74,15 +74,13 @@ pub(super) async fn student_bulk_pace_edit_view(call: Call, raw_course: String) 
     if let Some(v) = present("filter_section") {
         q.sections = Some(match v {
             Param::List(l) => l.iter().filter_map(where_int).collect(),
-            Param::Hash(_) => return Err(Fallback("filter_section as a hash")),
+            // `where(course_section_id: params[:filter_section])` binds `= NULL` -> 0 rows
+            Param::Hash(_) => Vec::new(),
             v => where_int(v).into_iter().collect(),
         });
     }
     if let Some(v) = present("search_term") {
-        let Some(t) = v.text() else {
-            return Err(Fallback("search_term that isn't a scalar"));
-        };
-        q.search = Some(t.to_string());
+        q.search = Some(param_to_ruby_s(v));
     }
     q.not_users = db::active_individual_pace_user_ids(pool, course.id).await?;
 
@@ -142,4 +140,31 @@ pub(super) async fn student_bulk_pace_edit_view(call: Call, raw_course: String) 
 
 fn section_json(s: &db::SectionRow) -> Value {
     json!({ "id": s.id.to_string(), "course_id": s.course_id.to_string(), "name": s.name })
+}
+
+/// Ruby `String` interpolation (`"#{param}"`) for a query/body param.
+fn param_to_ruby_s(p: &Param) -> String {
+    fn inspect_val(p: &Param) -> String {
+        match p {
+            Param::Null => "nil".into(),
+            Param::Bool(b) => if *b { "true" } else { "false" }.into(),
+            Param::Num(n) => n.clone(),
+            Param::Str(s) => format!("{s:?}"),
+            Param::List(l) => {
+                let parts: Vec<String> = l.iter().map(inspect_val).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Param::Hash(h) => {
+                let parts: Vec<String> = h.iter().map(|(k, v)| format!("{k:?} => {}", inspect_val(v))).collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+        }
+    }
+    match p {
+        Param::Null => String::new(),
+        Param::Str(s) => s.clone(),
+        Param::Num(n) => n.clone(),
+        Param::Bool(b) => if *b { "true" } else { "false" }.into(),
+        Param::List(_) | Param::Hash(_) => inspect_val(p),
+    }
 }

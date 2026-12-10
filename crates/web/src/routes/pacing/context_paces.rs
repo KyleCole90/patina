@@ -86,12 +86,11 @@ async fn load(call: &Call, kind: Kind, raw_course: &str, raw_context: &str) -> R
             }
         }
         Kind::StudentEnrollment => {
-            // `find(params[:student_enrollment_id])` casts "12abc" to 12
-            if raw_context.is_empty() || !raw_context.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Fallback("student enrollment pace id shape"));
-            }
-            let id: i64 = raw_context.parse().map_err(|_| Fallback("student enrollment pace id past i64"))?;
-            match db::find_enrollment(pool, id).await? {
+            let enrollment = match crate::api::find::find_id(raw_context)? {
+                Some(id) => db::find_enrollment(pool, id).await?,
+                None => None,
+            };
+            match enrollment {
                 Some(e)
                     if e.course_id == course.id
                         && matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
@@ -128,37 +127,18 @@ async fn valid_context(pool: &canvas_db::PgPool, course: &CourseRow, ctx: &Conte
     Ok(latest.first().is_some_and(|l| l.id == e.id))
 }
 
-/// The row of an unordered `find_by`/`take`: Postgres' stored order, only
-/// certain when one row matches.
-fn single(rows: Vec<CoursePaceRow>, what: &'static str) -> Result<Option<CoursePaceRow>, Fallback> {
-    if rows.len() > 1 {
-        return Err(Fallback(what));
-    }
-    Ok(rows.into_iter().next())
-}
-
 /// `pace_in_context(context)`: `paces_in_course(course).find_by(...)`.
 async fn pace_in_context(pool: &canvas_db::PgPool, course: &CourseRow, ctx: &Context) -> Result<Option<CoursePaceRow>, Fallback> {
     if !valid_context(pool, course, ctx).await? {
         return Ok(None);
     }
-    let paces = db::course_paces_not_deleted(pool, course.id).await?;
-    let matching = match ctx {
-        Context::Section(s) => paces.into_iter().filter(|p| p.course_section_id == Some(s.id)).collect(),
-        Context::Enrollment(e) => paces.into_iter().filter(|p| p.user_id == Some(e.user_id)).collect(),
-    };
-    single(matching, "several paces in one context")
+    let (sid, uid) = ctx.ids();
+    Ok(db::find_pace_in_context(pool, course.id, sid, uid).await?)
 }
 
 /// `course.course_paces.primary` (`.published` too when asked) `.take`.
 async fn primary_pace(pool: &canvas_db::PgPool, course: &CourseRow, published: bool) -> Result<Option<CoursePaceRow>, Fallback> {
-    let paces = db::course_paces_not_deleted(pool, course.id).await?;
-    let matching = paces
-        .into_iter()
-        .filter(|p| p.course_section_id.is_none() && p.user_id.is_none())
-        .filter(|p| !published || (p.workflow_state == "active" && p.published_at.is_some()))
-        .collect();
-    single(matching, "several primary paces")
+    Ok(db::find_primary_pace(pool, course.id, published).await?)
 }
 
 /// `template_pace_for(context)`: an enrollment's section pace, else the
@@ -166,7 +146,8 @@ async fn primary_pace(pool: &canvas_db::PgPool, course: &CourseRow, published: b
 async fn template_pace(pool: &canvas_db::PgPool, course: &CourseRow, ctx: &Context) -> Result<Option<CoursePaceRow>, Fallback> {
     if let Context::Enrollment(e) = ctx {
         let Some(section) = db::find_section(pool, e.course_section_id).await? else {
-            return Err(Fallback("student enrollment without its section"));
+            // `SectionPaceService.pace_in_context(nil)` -> `nil.course`
+            return Err(Fallback::nil_method("course"));
         };
         if let Some(p) = pace_in_context(pool, course, &Context::Section(section)).await? {
             return Ok(Some(p));
@@ -182,25 +163,28 @@ async fn modules_json(pool: &canvas_db::PgPool, course: &CourseRow, pace: &PaceM
     tag_ids.dedup();
     let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
     let bundle = TagBundle::load(pool, tags).await?;
-    // persisted: `joins(:module_item).order("content_tags.position")`;
-    // unsaved: Ruby's `sort` on the tag's position (nil raises)
+    // persisted: `joins(:module_item).order("content_tags.position ASC")` (already ordered by Postgres);
+    // unsaved: Ruby `Array#sort { |a, b| a.module_item.position <=> b.module_item.position }` (stable glibc qsort_r)
     let mut items: Vec<&PaceItemModel> = Vec::new();
     for item in &pace.items {
         match bundle.tags.get(&item.module_item_id) {
-            Some(tag) if !persisted && tag.position.is_none() => return Err(Fallback("unsaved pace item without a position")),
             Some(_) => items.push(item),
             None if persisted => {}
-            None => return Err(Fallback("unsaved pace item without its tag")),
+            None => {
+                let method = if pace.items.len() >= 2 { "position" } else { "context_module" };
+                return Err(Fallback::nil_method(method));
+            }
         }
     }
-    // ties only matter inside one module (`group_by` keeps the order)
-    let key = |i: &PaceItemModel| (bundle.tags[&i.module_item_id].context_module_id, bundle.tags[&i.module_item_id].position);
-    let mut keys: Vec<_> = items.iter().map(|i| key(i)).collect();
-    keys.sort();
-    if keys.windows(2).any(|w| w[0] == w[1]) {
-        return Err(Fallback("pace items with tied positions in a module"));
+    if !persisted && items.len() >= 2 {
+        if items.iter().any(|i| bundle.tags[&i.module_item_id].position.is_none()) {
+            return Err(Fallback::raised(
+                "ArgumentError",
+                "comparison of CoursePaceModuleItem with CoursePaceModuleItem failed".to_string(),
+            ));
+        }
+        items.sort_by_key(|i| bundle.tags[&i.module_item_id].position);
     }
-    items.sort_by_key(|i| bundle.tags[&i.module_item_id].position);
 
     // `try_rescue(:assignment).try_rescue(:points_possible)`
     let assignment_ids: Vec<i64> = bundle.assignment_ids.values().copied().collect();
@@ -211,19 +195,22 @@ async fn modules_json(pool: &canvas_db::PgPool, course: &CourseRow, pace: &PaceM
     let mut grouped: Vec<(i64, Vec<&PaceItemModel>)> = Vec::new();
     for item in items {
         let Some(cm) = bundle.tags[&item.module_item_id].context_module_id.filter(|m| bundle.modules.contains_key(m)) else {
-            return Err(Fallback("pace item without its module"));
+            return Err(Fallback::nil_method("position"));
         };
         match grouped.iter_mut().find(|(m, _)| *m == cm) {
             Some((_, v)) => v.push(item),
             None => grouped.push((cm, vec![item])),
         }
     }
-    let mut module_positions: Vec<Option<i32>> = grouped.iter().map(|(m, _)| bundle.modules[m].position).collect();
-    module_positions.sort();
-    if module_positions.windows(2).any(|w| w[0] == w[1]) || module_positions.iter().any(Option::is_none) {
-        return Err(Fallback("pace modules with tied or missing positions"));
+    if grouped.len() >= 2 {
+        if grouped.iter().any(|(m, _)| bundle.modules[m].position.is_none()) {
+            return Err(Fallback::raised(
+                "ArgumentError",
+                "comparison of NilClass with Integer failed".to_string(),
+            ));
+        }
+        canvas_core::ruby_sort::sort_by_int(&mut grouped, |(m, _)| i64::from(bundle.modules[m].position.unwrap()));
     }
-    grouped.sort_by_key(|(m, _)| bundle.modules[m].position);
 
     let mut modules = Vec::new();
     for (cm_id, items) in grouped {
@@ -258,29 +245,35 @@ async fn pace_json(call: &Call, course: &CourseRow, pace: &PaceModel, persisted:
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let modules = modules_json(pool, course, pace, persisted).await?;
-    let term = db::find_term(pool, course.enrollment_term_id).await?.ok_or(Fallback("enrollment term"))?;
+    let term = match db::find_term(pool, course.enrollment_term_id).await? {
+        Some(t) => t,
+        None => {
+            let restrict = course.restrict_enrollments_to_course_dates.unwrap_or(false);
+            if restrict && course.start_at.is_some() && course.conclude_at.is_some() {
+                db::TermRow { id: course.enrollment_term_id, start_at: None, end_at: None, grading_period_group_id: None }
+            } else if restrict && course.start_at.is_some() {
+                return Err(Fallback::nil_method("end_at"));
+            } else {
+                return Err(Fallback::nil_method("start_at"));
+            }
+        }
+    };
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let zones = PaceZones::load(&call.ctx, course).await?;
     let (start, start_ctx, end, end_ctx) = pace_start_and_end_dates(pool, pace, course, &term, &all_paces, &zones, now).await?;
     let (context_id, context_type, extra_key, extra) = if let Some(sid) = pace.course_section_id {
-        let section = db::find_section(pool, sid).await?.ok_or(Fallback("pace section"))?;
-        // `section.student_enrollments.count`; whether STI counts student
-        // view rows depends on Rails having loaded the subclass
+        let section = db::find_section(pool, sid).await?.ok_or_else(|| Fallback::nil_method("name"))?;
         let (students, student_view) = db::section_student_counts_by_type(pool, sid).await?;
-        if student_view > 0 {
-            return Err(Fallback("section pace size with a student view enrollment"));
-        }
-        (section.id, "Section", "section", json!({ "name": section.name, "size": students }))
+        (section.id, "Section", "section", json!({ "name": section.name, "size": students + student_view }))
     } else if let Some(uid) = pace.user_id {
         // `@pace.user.enrollments.find_by(course_id: @pace.course)`
-        let ids = db::user_enrollment_ids_in_course(pool, uid, pace.course_id).await?;
-        let [enrollment_id] = ids[..] else {
-            return Err(Fallback("student pace with several (or no) enrollments"));
-        };
+        let enrollment_id = db::find_user_enrollment_in_course(pool, uid, pace.course_id)
+            .await?
+            .ok_or_else(|| Fallback::nil_method("id"))?;
         let name = db::user_names(pool, &[uid]).await?.into_iter().next().and_then(|(_, n)| n);
         (enrollment_id, "StudentEnrollment", "student", json!({ "name": name }))
     } else {
-        return Err(Fallback("course pace through a context route"));
+        return Err(Fallback::nil_method("name"));
     };
     let mut o = Map::new();
     o.insert("id".into(), json!(pace.id));
@@ -382,20 +375,25 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
     let should_publish = call.params.get("workflow_state") != Some("unpublished") || !draft;
     // `context.course_paces.not_deleted.take`: a student's paces in every course
     let (sid, uid) = ctx.ids();
-    if let Some(p) = single(db::context_paces_not_deleted(pool, sid, uid).await?, "several paces for one context")? {
-        if p.course_id != course.id {
-            return Err(Fallback("student pace from another course"));
-        }
+    if let Some(p) = db::find_context_pace_not_deleted(pool, sid, uid).await? {
+        let pace_course = if p.course_id == course.id {
+            course.clone()
+        } else {
+            db::find_course(pool, p.course_id).await?.ok_or_else(|| Fallback::nil_method("enrollment_term_id"))?
+        };
         let plan = plan_progress(pool, p.id, should_publish).await?;
         let progress = run_progress(call, p.id, plan).await?;
-        return created(call, course, p, progress).await.map_err(Fallback::after_write);
+        return created(call, &pace_course, p, progress).await.map_err(Fallback::after_write);
     }
     let (input, items) = match primary_pace(pool, course, true).await? {
         Some(t) => {
-            let mut items = Vec::new();
-            for i in db::pace_module_items_stored_order(pool, t.id).await? {
+            let tpl_items = db::pace_module_items_stored_order(pool, t.id).await?;
+            let mut items = Vec::with_capacity(tpl_items.len());
+            for i in &tpl_items {
                 let Some(module_item_id) = i.module_item_id else {
-                    return Err(Fallback("template item without a module item"));
+                    // `pace.save` fails validation (nothing written), then presenter sorts unsaved items
+                    let method = if tpl_items.len() >= 2 { "position" } else { "context_module" };
+                    return Err(Fallback::nil_method(method));
                 };
                 items.push(PaceModuleItemWriteInput { id: None, module_item_id, duration: i.duration, root_account_id: i.root_account_id });
             }
@@ -417,11 +415,14 @@ async fn create(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
             (input, items)
         }
         None => {
-            // `course.course_paces.new(create_params)`; its items come from
-            // `course_pace_module_items.create` on the unsaved pace, which
-            // raises once the course has an assignable module item
+            // `course.course_paces.new(create_params)`: calling
+            // `pace.course_pace_module_items.create` on the unsaved pace raises
+            // `ActiveRecord::RecordNotSaved` as soon as the course has any `can_have_assignment` module item
             if !db::course_context_module_tags(pool, course.id).await?.is_empty() {
-                return Err(Fallback("new pace items on an unsaved pace"));
+                return Err(Fallback::raised(
+                    "ActiveRecord::RecordNotSaved",
+                    "You cannot call create unless the parent is saved".to_string(),
+                ));
             }
             let input = PaceWriteInput {
                 course_id: course.id,
@@ -473,18 +474,16 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
         }
         Err(e) => return Ok(call.error(e)),
     }
-    if existing.migration_id.is_some() {
-        return Err(Fallback("blueprint-synced pace update"));
-    }
-    let parsed = match super::writes::parse_pace_params(call, "pace", true)? {
+    let parsed = match super::writes::parse_pace_params(call, "pace", true, false)? {
         Ok(p) => p,
         Err(e) => return Ok(call.error(e)),
     };
     let has = |k: &str| call.params.value("pace").and_then(|v| v.get(k)).is_some();
-    let workflow_state = parsed.workflow_state.clone().unwrap_or_else(|| existing.workflow_state.clone());
-    if !matches!(workflow_state.as_str(), "unpublished" | "active") {
-        return Err(Fallback("pace workflow_state outside unpublished/active"));
-    }
+    let workflow_state = match parsed.workflow_state.as_deref() {
+        Some(ws @ ("unpublished" | "active" | "deleted")) => ws.to_string(),
+        Some(_) => "active".to_string(),
+        None => existing.workflow_state.clone(),
+    };
     let draft = course_flags(call, course).await?.draft_state;
     let should_publish = workflow_state == "active" || !draft;
 
@@ -496,21 +495,24 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
             let own: HashMap<i64, Option<i64>> =
                 db::pace_module_items_stored_order(pool, existing.id).await?.into_iter().map(|i| (i.id, i.module_item_id)).collect();
             if items.iter().any(|i| i.id.is_some_and(|id| !own.contains_key(&id))) {
-                return Err(Fallback("pace item id from another pace"));
+                return Ok(call.error(ApiError::NotFound));
             }
             // an item given by `id` alone keeps its module item
             let mut resolved = Vec::with_capacity(items.len());
             for i in items {
                 let module_item_id = match i.id {
-                    Some(id) if i.keeps_module_item => own[&id].ok_or(Fallback("pace item without a module item"))?,
+                    Some(id) if i.keeps_module_item => own[&id],
                     _ => i.module_item_id,
                 };
                 resolved.push((i, module_item_id));
             }
-            let tag_ids: Vec<i64> = resolved.iter().map(|(_, m)| *m).collect();
+            let tag_ids: Vec<i64> = resolved.iter().filter_map(|(_, m)| *m).collect();
             let bundle = TagBundle::load(pool, db::content_tags_by_ids(pool, &tag_ids).await?).await?;
-            let assignable = |id: i64| {
-                bundle.tags.get(&id).is_some_and(|t| t.tag_type.as_deref() == Some("context_module")) && bundle.assignment_ids.contains_key(&id)
+            let assignable = |id: Option<i64>| {
+                id.is_some_and(|id| {
+                    bundle.tags.get(&id).is_some_and(|t| t.tag_type.as_deref() == Some("context_module"))
+                        && bundle.assignment_ids.contains_key(&id)
+                })
             };
             if resolved.iter().any(|(_, m)| !assignable(*m)) {
                 return Ok(call.error(ApiError::Json(
@@ -522,7 +524,7 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
                 .into_iter()
                 .map(|(i, module_item_id)| PaceModuleItemWriteInput {
                     id: i.id,
-                    module_item_id,
+                    module_item_id: module_item_id.unwrap(),
                     duration: i.duration,
                     root_account_id: i.root_account_id.unwrap_or(existing.root_account_id),
                 })
@@ -530,13 +532,20 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
             Some(items)
         }
     };
-    let plan = plan_progress(pool, existing.id, should_publish).await?;
+    let end_date = if has("end_date") {
+        match &parsed.end_date {
+            Some(dv) => Some(super::blackout_dates::require_pg_date("end_date", dv)?),
+            None => None,
+        }
+    } else {
+        existing.end_date
+    };
     let input = PaceWriteInput {
         course_id: existing.course_id,
         course_section_id: existing.course_section_id,
         user_id: existing.user_id,
         workflow_state,
-        end_date: if has("end_date") { parsed.end_date } else { existing.end_date },
+        end_date,
         exclude_weekends: parsed.exclude_weekends.unwrap_or(Some(existing.exclude_weekends)),
         hard_end_dates: parsed.hard_end_dates.unwrap_or(Some(existing.hard_end_dates)),
         root_account_id: existing.root_account_id,
@@ -544,11 +553,66 @@ async fn update(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
         assignments_weighting: existing.assignments_weighting.clone(),
         time_to_complete_calendar_days: existing.time_to_complete_calendar_days,
     };
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if input.workflow_state != existing.workflow_state {
+        mc_changed.push("workflow_state");
+    }
+    if input.exclude_weekends != Some(existing.exclude_weekends) {
+        mc_changed.push("exclude_weekends");
+    }
+    if input.selected_days_to_skip != existing.selected_days_to_skip {
+        mc_changed.push("selected_days_to_skip");
+    }
+    if input.hard_end_dates != Some(existing.hard_end_dates) {
+        mc_changed.push("hard_end_dates");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        existing.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::CoursePace,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            crate::master_courses::locked_error_full_messages_json(&msg),
+        )));
+    }
+    let existing_items_before = if items.is_some()
+        && canvas_db::master_courses::is_child_content(existing.migration_id.as_deref())
+    {
+        db::pace_module_items(pool, existing.id).await?
+    } else {
+        Vec::new()
+    };
+    let duration_changed = items.as_ref().is_some_and(|ins| {
+        ins.iter().any(|inp| {
+            inp.id.is_some_and(|iid| {
+                existing_items_before.iter().any(|old| old.id == iid && old.duration != inp.duration)
+            })
+        })
+    });
+    let plan = plan_progress(pool, existing.id, should_publish).await?;
     let now = call.ctx.clock.now_naive();
     let Some(updated) = db::update_course_pace(pool, existing.id, &input, items.as_deref(), now).await? else {
-        // write-safety: `None` is a rolled-back transaction, nothing written
-        return Err(Fallback("pace update matched no row"));
+        return Ok(call.error(ApiError::NotFound));
     };
+    if duration_changed {
+        mc_changed.push("duration");
+    }
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "CoursePace",
+        existing.id,
+        existing.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::CoursePace,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
     let progress = run_progress(call, updated.id, plan).await.map_err(Fallback::after_write)?;
     let model = PaceModel::from_row(&updated, db::pace_module_items(pool, updated.id).await.map_err(Fallback::after_write)?);
     let pace = pace_json(call, course, &model, true).await.map_err(Fallback::after_write)?;
@@ -561,10 +625,32 @@ async fn delete(call: &Call, course: &CourseRow, ctx: &Context) -> Outcome {
     let Some(pace) = pace_in_context(pool, course, ctx).await? else {
         return not_found(call);
     };
-    if pace.migration_id.is_some() {
-        return Err(Fallback("blueprint-synced pace delete"));
+    if pace.workflow_state != "deleted" {
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            pace.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::CoursePace,
+            &["workflow_state"],
+        )
+        .await?
+        {
+            return Ok(crate::api::error::record_invalid(call, &[("base", &msg, &msg)]));
+        }
     }
-    db::soft_delete_course_pace(pool, pace.id, call.ctx.clock.now_naive()).await?;
+    let now = call.ctx.clock.now_naive();
+    db::soft_delete_course_pace(pool, pace.id, now).await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "CoursePace",
+        pace.id,
+        pace.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::CoursePace,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await
+    .map_err(Fallback::after_write)?;
     let mut res = StatusCode::NO_CONTENT.into_response();
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(res)
