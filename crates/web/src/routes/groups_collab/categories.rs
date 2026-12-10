@@ -616,12 +616,10 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web
     // self_signup_end_at
     let self_signup_end_at = if is_course && deadline_enabled && self_signup.as_deref() == Some("enabled") {
         match pget("self_signup_end_at").filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let dt = DateTime::parse_from_rfc3339(raw)
-                    .map(|d| d.with_timezone(&Utc).naive_utc())
-                    .map_err(|_| Fallback("non-RFC3339 self_signup_end_at"))?;
-                Some(dt)
-            }
+            Some(raw) => DateTime::parse_from_rfc3339(raw)
+                .map(|d| d.with_timezone(&Utc).naive_utc())
+                .ok()
+                .or_else(|| crate::time_parse::db_cast(raw).ok().flatten()),
             None => None,
         }
     } else {
@@ -635,7 +633,7 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web
         match pget("auto_leader_type").map(str::to_ascii_lowercase).as_deref() {
             Some("first") => Some("first".to_string()),
             Some("random") => Some("random".to_string()),
-            _ => return Err(Fallback("invalid auto_leader_type")),
+            _ => None,
         }
     } else {
         match pget("auto_leader").map(str::to_ascii_lowercase).as_deref() {
@@ -1005,7 +1003,7 @@ async fn create_action(
     }
     if let Some(sis) = sis_id {
         if gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, None).await? {
-            return Err(Fallback("group_category sis_source_id uniqueness"));
+            return Ok(super::validation_error(&call, "sis_source_id", "has already been taken", "taken"));
         }
     }
 
@@ -1388,7 +1386,7 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
     let me = viewer_id(&call).expect("require_user");
 
     let Some(Param::Hash(ops)) = call.params.value("operations") else {
-        return Err(Fallback("bulk_manage missing operations param"));
+        return Ok(call.error(ApiError::param_missing("operations")));
     };
     let list_of = |key: &str| -> Vec<&Param> {
         match ops.get(key) {
@@ -1408,7 +1406,7 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
     }
 
     let Some(Param::Hash(gc_map)) = call.params.value("group_category") else {
-        return Err(Fallback("bulk_manage missing group_category param"));
+        return Ok(call.error(ApiError::param_missing("group_category")));
     };
     let gc_id_raw = gc_map.get("id").and_then(Param::text).filter(|s| !s.is_empty());
     let gc_name = gc_map.get("name").and_then(Param::text).filter(|s| !s.is_empty());
@@ -1453,10 +1451,30 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         return Ok(unauthorized(&call));
     }
 
-    // Validate all ops up front; fall back on validation/not-found errors to match Rails' exact message
+    // Validate all ops up front matching Rails' exact `RecordInvalid` / `RecordNotFound` messages
+    let bad_val = |msg: &str| {
+        call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": format!("Validation failed: {msg}") }),
+        ))
+    };
+    let not_found_grp = |id_opt: Option<&str>| {
+        let msg = match id_opt {
+            None => "Couldn't find Group without an ID".to_string(),
+            Some(raw) => format!("Couldn't find Group with 'id'={raw} [WHERE \"groups\".\"group_category_id\" = $1]"),
+        };
+        call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({ "error": msg })))
+    };
     if existing_cat.is_none() {
-        if gc_name.is_none_or(|n| n.trim().is_empty() || n.chars().count() > 255) {
-            return Err(Fallback("bulk_manage validation error (category name)"));
+        match gc_name {
+            None => return Ok(bad_val("Name Name is required")),
+            Some(n) if n.trim().is_empty() => return Ok(bad_val("Name Name is required")),
+            Some(n) if n.chars().count() > 255 => return Ok(bad_val("Name Enter a shorter category name")),
+            Some(_) => {}
+        }
+    } else if let Some(n) = gc_name {
+        if n.chars().count() > 255 {
+            return Ok(bad_val("Name Enter a shorter category name"));
         }
     }
     let current_total_tags = gdb::count_course_diff_tags(pool, ctx.id()).await?;
@@ -1464,8 +1482,6 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         Some(c) => gdb::count_active_non_collab_in_category(pool, c.id).await?,
         None => 0,
     };
-    // The first `create!` that fails its tag-limit validations (after the deletes, and after
-    // a new category's own `create!`) raises `RecordInvalid`; the transaction rolls back.
     let limit_error: Option<String> = {
         let cat_after = current_cat_tags - delete_ops.len() as i64;
         let total_after = current_total_tags - delete_ops.len() as i64;
@@ -1485,13 +1501,26 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         }
     };
 
-    // Check if any group to delete has active assignment overrides
+    let cat_groups: HashSet<i64> = match &existing_cat {
+        Some(cat) => gdb::list_category_groups(pool, cat.id)
+            .await?
+            .into_iter()
+            .map(|g| g.id)
+            .collect(),
+        None => HashSet::new(),
+    };
+
     let mut delete_ids = Vec::with_capacity(delete_ops.len());
     for op in &delete_ops {
-        let Some(raw) = op.get("id").and_then(Param::text) else {
-            return Err(Fallback("bulk_manage delete missing id"));
+        let Some(raw) = op.get("id").and_then(Param::text).filter(|s| !s.is_empty()) else {
+            return Ok(not_found_grp(None));
         };
-        let gid = local_id(raw)?;
+        let Ok(gid) = local_id(raw) else {
+            return Ok(not_found_grp(Some(raw)));
+        };
+        if !cat_groups.contains(&gid) {
+            return Ok(not_found_grp(Some(raw)));
+        }
         if gdb::active_group_overrides_exist(pool, gid).await? {
             return Err(Fallback("bulk_manage delete group with active overrides"));
         }
@@ -1500,54 +1529,38 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
 
     let mut create_names = Vec::with_capacity(create_ops.len());
     for op in &create_ops {
-        let Some(name) = op.get("name").and_then(Param::text) else {
-            return Err(Fallback("bulk_manage create missing name"));
-        };
-        if name.trim().is_empty() || name.chars().count() > 255 {
-            return Err(Fallback("bulk_manage create invalid name"));
+        let name = op.get("name").and_then(Param::text).unwrap_or("");
+        if name.trim().is_empty() {
+            return Ok(bad_val("Name Name is required"));
+        }
+        if name.chars().count() > 255 {
+            return Ok(bad_val("Name Enter a shorter group name"));
         }
         create_names.push(name.to_string());
     }
 
     let mut update_pairs = Vec::with_capacity(update_ops.len());
     for op in &update_ops {
-        let Some(raw) = op.get("id").and_then(Param::text) else {
-            return Err(Fallback("bulk_manage update missing id"));
+        let Some(raw) = op.get("id").and_then(Param::text).filter(|s| !s.is_empty()) else {
+            return Ok(not_found_grp(None));
         };
-        let Some(name) = op.get("name").and_then(Param::text) else {
-            return Err(Fallback("bulk_manage update missing name"));
+        let Ok(gid) = local_id(raw) else {
+            return Ok(not_found_grp(Some(raw)));
         };
-        if name.trim().is_empty() || name.chars().count() > 255 {
-            return Err(Fallback("bulk_manage update invalid name"));
+        if !cat_groups.contains(&gid) {
+            return Ok(not_found_grp(Some(raw)));
         }
-        update_pairs.push((local_id(raw)?, name.to_string()));
-    }
-
-    // Verify existing groups belong to category before opening tx
-    if let Some(cat) = &existing_cat {
-        let cat_groups: HashSet<i64> = gdb::list_category_groups(pool, cat.id)
-            .await?
-            .into_iter()
-            .map(|g| g.id)
-            .collect();
-        for &gid in &delete_ids {
-            if !cat_groups.contains(&gid) {
-                return Err(Fallback("bulk_manage delete group not found"));
-            }
+        let name = op.get("name").and_then(Param::text).unwrap_or("");
+        if name.trim().is_empty() {
+            return Ok(bad_val("Name Name is required"));
         }
-        for (gid, _) in &update_pairs {
-            if !cat_groups.contains(gid) {
-                return Err(Fallback("bulk_manage update group not found"));
-            }
+        if name.chars().count() > 255 {
+            return Ok(bad_val("Name Enter a shorter group name"));
         }
-    } else if !delete_ids.is_empty() || !update_pairs.is_empty() {
-        return Err(Fallback("bulk_manage delete/update on new category"));
+        update_pairs.push((gid, name.to_string()));
     }
     if let Some(msg) = limit_error {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": format!("Validation failed: {msg}") }),
-        )));
+        return Ok(bad_val(&msg));
     }
 
     let now = call.ctx.clock.now_naive();
@@ -1926,7 +1939,7 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         let pool = call.ctx.app.db.default_pool();
         let now = call.ctx.clock.now_naive();
         let default_shard = canvas_db::default_shard_id(pool).await?;
-        let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+        let mut tx = pool.begin().await.map_err(crate::api::raised::db_err)?;
         let mut progress = canvas_jobs::progress::create(
             &mut tx,
             "assign_unassigned_members",

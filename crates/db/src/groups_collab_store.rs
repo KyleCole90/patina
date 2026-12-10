@@ -4146,3 +4146,487 @@ pub async fn touch_category_groups(conn: &mut PgConnection, category_id: i64, no
         .await
         .map(|r| r.rows_affected())
 }
+
+/// Active (`workflow_state = 'accepted'`) member user ids of a group among `user_ids`.
+pub async fn group_active_member_ids(pool: &PgPool, group_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.group_memberships \
+         WHERE group_id = $1 AND workflow_state = 'accepted' AND user_id = ANY($2)",
+    )
+    .bind(group_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#available? && !Course#concluded?` for `Group#context_available?`.
+pub async fn course_available_and_not_concluded(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Error> {
+    let row: Option<(String, Option<NaiveDateTime>, Option<bool>, Option<NaiveDateTime>)> = sqlx::query_as(
+        "SELECT c.workflow_state, c.conclude_at, c.restrict_enrollments_to_course_dates, t.end_at \
+         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id \
+         WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((state, conclude_at, restrict, term_end)) = row else {
+        return Ok(false);
+    };
+    if state != "available" {
+        return Ok(false);
+    }
+    let end = if restrict.unwrap_or(false) { conclude_at } else { term_end };
+    Ok(!end.is_some_and(|e| e < now))
+}
+
+/// Columns to insert a new `collaborations` row.
+pub struct NewCollaboration<'a> {
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub collaboration_type: &'a str,
+    pub class_name: &'a str,
+    pub user_id: i64,
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub context_code: &'a str,
+    pub uuid: &'a str,
+    pub root_account_id: i64,
+    pub now: NaiveDateTime,
+}
+
+/// Insert a `collaborations` row and touch its context.
+pub async fn insert_collaboration(conn: &mut PgConnection, c: &NewCollaboration<'_>) -> Result<i64, Error> {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.collaborations \
+         (title, description, url, collaboration_type, type, user_id, context_type, context_id, \
+          context_code, uuid, workflow_state, root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11, $12, $12) \
+         RETURNING id",
+    )
+    .bind(c.title)
+    .bind(c.description)
+    .bind(c.url)
+    .bind(c.collaboration_type)
+    .bind(c.class_name)
+    .bind(c.user_id)
+    .bind(c.context_type)
+    .bind(c.context_id)
+    .bind(c.context_code)
+    .bind(c.uuid)
+    .bind(c.root_account_id)
+    .bind(c.now)
+    .fetch_one(&mut *conn)
+    .await?;
+    let sql = match c.context_type {
+        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+    };
+    sqlx::query(sql).bind(c.context_id).bind(c.now).execute(&mut *conn).await?;
+    Ok(id)
+}
+
+/// Update `url` (from `generate_document`) and `updated_at`, touching context.
+pub async fn update_collaboration_url(
+    conn: &mut PgConnection,
+    collab_id: i64,
+    url: &str,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.collaborations SET url = $2, updated_at = $3 WHERE id = $1")
+        .bind(collab_id)
+        .bind(url)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    let sql = match context_type {
+        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+    };
+    sqlx::query(sql).bind(context_id).bind(now).execute(conn).await.map(drop)
+}
+
+/// `StreamItem.generate_all(collaboration, [user_id])`: one item + instance + user touch.
+pub async fn insert_collaboration_stream_item(
+    conn: &mut PgConnection,
+    collab_id: i64,
+    context_type: &str,
+    context_id: i64,
+    data: &str,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let item: i64 = sqlx::query_scalar(
+        "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
+         VALUES ($1, $2, $2, $3, $4, 'Collaboration', $5) RETURNING id",
+    )
+    .bind(data)
+    .bind(now)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(collab_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances (user_id, stream_item_id, hidden, workflow_state, context_type, context_id) \
+         VALUES ($1, $2, false, NULL, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(item)
+    .bind(context_type)
+    .bind(context_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// Insert a user `collaborators` row, returning its id.
+pub async fn insert_collaborator_user(
+    conn: &mut PgConnection,
+    collab_id: i64,
+    user_id: i64,
+    authorized_service_user_id: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.collaborators (collaboration_id, user_id, authorized_service_user_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $4) RETURNING id",
+    )
+    .bind(collab_id)
+    .bind(user_id)
+    .bind(authorized_service_user_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+/// Insert a group `collaborators` row, returning its id.
+pub async fn insert_collaborator_group(
+    conn: &mut PgConnection,
+    collab_id: i64,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.collaborators (collaboration_id, group_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $3) RETURNING id",
+    )
+    .bind(collab_id)
+    .bind(group_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+/// `context.potential_collaborators.where(id: users)` user ids for a course.
+pub async fn course_potential_collaborator_ids_in(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM public.users u \
+         JOIN public.enrollments e ON e.user_id = u.id \
+         WHERE e.course_id = $1 AND e.workflow_state IN ('active', 'invited') \
+           AND e.type <> 'ObserverEnrollment' \
+           AND u.workflow_state <> 'deleted' AND u.id = ANY($2) \
+         ORDER BY u.id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `context.potential_collaborators.where(id: users)` user ids for a group.
+pub async fn group_potential_collaborator_ids_in(
+    pool: &PgPool,
+    group_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM public.users u \
+         JOIN public.group_memberships gm ON gm.user_id = u.id \
+         WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+           AND u.workflow_state <> 'deleted' AND u.id = ANY($2) \
+         ORDER BY u.id",
+    )
+    .bind(group_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active groups in a course matching `group_ids`.
+pub async fn course_groups_in(pool: &PgPool, course_id: i64, group_ids: &[i64]) -> Result<Vec<i64>, Error> {
+    if group_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.groups \
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND id = ANY($2) \
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `User#gmail` approximation: google.com / google_drive / google_docs service address, else primary email.
+pub async fn user_gmail(pool: &PgPool, user_id: i64) -> Result<Option<String>, Error> {
+    let svc: Option<String> = sqlx::query_scalar(
+        "SELECT cc.path FROM public.user_services us \
+         JOIN public.communication_channels cc ON cc.user_id = us.user_id AND cc.path_type = 'email' AND lower(cc.path) = lower(us.service_user_id) \
+         WHERE us.user_id = $1 AND us.service_domain = 'google.com' AND cc.workflow_state <> 'deleted' \
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    if svc.is_some() {
+        return Ok(svc);
+    }
+    for service in ["google_drive", "google_docs"] {
+        let addr: Option<String> = sqlx::query_scalar(
+            "SELECT service_user_name FROM public.user_services \
+             WHERE user_id = $1 AND service = $2 AND workflow_state <> 'deleted' LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(service)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(a) = addr {
+            if !a.is_empty() {
+                return Ok(Some(a));
+            }
+        }
+    }
+    sqlx::query_scalar(
+        "SELECT path FROM public.communication_channels \
+         WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'deleted' \
+         ORDER BY position NULLS LAST, id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Course#short_name` (`course_code` if non-blank, else `name`) or `Group#name`.
+pub async fn context_short_name(pool: &PgPool, context_type: &str, context_id: i64) -> Result<String, Error> {
+    let s: Option<String> = match context_type {
+        "Course" => {
+            sqlx::query_scalar(
+                "SELECT COALESCE(NULLIF(BTRIM(course_code), ''), name, '') FROM public.courses WHERE id = $1",
+            )
+            .bind(context_id)
+            .fetch_optional(pool)
+            .await?
+        }
+        _ => {
+            sqlx::query_scalar("SELECT COALESCE(name, '') FROM public.groups WHERE id = $1")
+                .bind(context_id)
+                .fetch_optional(pool)
+                .await?
+        }
+    };
+    Ok(s.unwrap_or_default())
+}
+
+/// Active `collaborators.user_id` rows for `collaborator_ids` JSON method.
+pub async fn collaborator_user_ids(pool: &PgPool, collab_id: i64) -> Result<Vec<Option<i64>>, Error> {
+    sqlx::query_scalar("SELECT user_id FROM public.collaborators WHERE collaboration_id = $1 ORDER BY id")
+        .bind(collab_id)
+        .fetch_all(pool)
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// MicrosoftSync::Group (`microsoft_sync_groups`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct MicrosoftSyncGroupRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub workflow_state: String,
+    pub last_synced_at: Option<NaiveDateTime>,
+    pub last_manually_synced_at: Option<NaiveDateTime>,
+    pub last_error: Option<String>,
+    pub root_account_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub ms_group_id: Option<String>,
+    pub last_error_report_id: Option<i64>,
+    pub debug_info: Option<String>,
+}
+
+const MS_SYNC_GROUP_COLS: &str = "id, course_id, workflow_state, last_synced_at, \
+    last_manually_synced_at, last_error, root_account_id, created_at, updated_at, \
+    ms_group_id, last_error_report_id, debug_info";
+
+pub async fn find_microsoft_sync_group(
+    pool: &PgPool,
+    course_id: i64,
+    include_deleted: bool,
+) -> Result<Option<MicrosoftSyncGroupRow>, Error> {
+    let sql = if include_deleted {
+        format!("SELECT {MS_SYNC_GROUP_COLS} FROM public.microsoft_sync_groups WHERE course_id = $1 LIMIT 1")
+    } else {
+        format!(
+            "SELECT {MS_SYNC_GROUP_COLS} FROM public.microsoft_sync_groups \
+             WHERE course_id = $1 AND workflow_state <> 'deleted' LIMIT 1"
+        )
+    };
+    sqlx::query_as(&sql).bind(course_id).fetch_optional(pool).await
+}
+
+pub async fn create_microsoft_sync_group(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<MicrosoftSyncGroupRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.microsoft_sync_groups \
+         (course_id, workflow_state, root_account_id, created_at, updated_at) \
+         VALUES ($1, 'pending', $2, $3, $3) \
+         RETURNING {MS_SYNC_GROUP_COLS}"
+    ))
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn restore_microsoft_sync_group(
+    pool: &PgPool,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<MicrosoftSyncGroupRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.microsoft_sync_groups \
+         SET workflow_state = 'pending', job_state = E'---\\n:restored: true\\n', \
+             last_error = NULL, updated_at = $2 \
+         WHERE id = $1 \
+         RETURNING {MS_SYNC_GROUP_COLS}"
+    ))
+    .bind(id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn soft_delete_microsoft_sync_group(
+    pool: &PgPool,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.microsoft_sync_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `update_unless_deleted(workflow_state: :manually_scheduled, last_manually_synced_at: now)`
+/// Uses `update_all` semantics (does not touch `updated_at`).
+pub async fn mark_microsoft_sync_manual_scheduled(
+    conn: &mut PgConnection,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Error> {
+    let rows = sqlx::query(
+        "UPDATE public.microsoft_sync_groups \
+         SET workflow_state = 'manually_scheduled', last_manually_synced_at = $2 \
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(rows > 0)
+}
+
+/// Distinct users in `course.enrollments.microsoft_sync_relevant` (capped at `limit`).
+pub async fn count_microsoft_sync_relevant_users(
+    pool: &PgPool,
+    course_id: i64,
+    owner_only: bool,
+    limit: i64,
+) -> Result<i64, Error> {
+    let sql = if owner_only {
+        "SELECT COUNT(*) FROM ( \
+           SELECT DISTINCT user_id FROM public.enrollments \
+           WHERE course_id = $1 \
+             AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive', 'invited') \
+             AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+           LIMIT $2 \
+         ) t"
+    } else {
+        "SELECT COUNT(*) FROM ( \
+           SELECT DISTINCT user_id FROM public.enrollments \
+           WHERE course_id = $1 \
+             AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive', 'invited') \
+             AND type <> 'StudentViewEnrollment' \
+           LIMIT $2 \
+         ) t"
+    };
+    sqlx::query_scalar(sql)
+        .bind(course_id)
+        .bind(limit)
+        .fetch_one(pool)
+        .await
+}
+
+/// `Account.site_admin.account_users_for(@current_user).present?`
+pub async fn is_site_admin_account_user(
+    pool: &PgPool,
+    site_admin_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.account_users \
+           WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active' \
+         )",
+    )
+    .bind(site_admin_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Read `accounts.settings` YAML for a given account id.
+pub async fn account_settings_yaml(pool: &PgPool, account_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}

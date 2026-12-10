@@ -916,14 +916,9 @@ async fn create_action(
     };
 
     // Validations matching `app/models/group.rb`
-    let mut errors: Map<String, Value> = Map::new();
-    let mut add_err = |field: &str, msg: &str| {
-        errors
-            .entry(field.to_string())
-            .or_insert_with(|| Value::Array(vec![]))
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type": msg, "message": msg}));
+    let mut errors: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
+    let mut add_err = |field: &'static str, msg: &'static str| {
+        errors.push((field, msg, msg));
     };
 
     if name_val.trim().is_empty() {
@@ -957,7 +952,7 @@ async fn create_action(
         }
     }
     if !errors.is_empty() {
-        return Err(Fallback("group create validation errors"));
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, crate::api::error::record_errors(&errors)));
     }
     if sis_taken {
         return Ok(super::validation_error(&call, "sis_source_id", "has already been taken", "taken"));
@@ -1202,9 +1197,6 @@ async fn update_action(
         });
     }
     let is_web = web_mode.is_some();
-    if is_web && !call.params.has("group") {
-        return Err(Fallback("web group update missing group param"));
-    }
     if is_web && call.params.get("group[group_category_id]").is_some_and(|s| !s.is_empty()) {
         return Err(Fallback("web group update with group_category_id"));
     }
@@ -1218,6 +1210,13 @@ async fn update_action(
             return Ok(res);
         }
     };
+    if is_web && !call.params.has("group") {
+        let at = ErrorAt {
+            ctx: error_ctx,
+            ..ErrorAt::default()
+        };
+        return Err(Fallback::parameter_missing_at(at));
+    }
     let pget = |k: &str| -> Option<&str> {
         if is_web {
             call.params.get(&format!("group[{k}]"))
@@ -1327,7 +1326,7 @@ async fn update_action(
             )));
         }
         if gdb::group_sis_id_exists(pool, group.root_account_id, sis, Some(group.id)).await? {
-            return Err(Fallback("group update sis_source_id uniqueness"));
+            return Ok(super::validation_error(&call, "sis_source_id", "has already been taken", "taken"));
         }
         Some(Some(sis))
     } else {
@@ -1336,8 +1335,16 @@ async fn update_action(
 
     let name_update = pget("name");
     if let Some(n) = name_update {
-        if n.trim().is_empty() || n.chars().count() > 255 {
-            return Err(Fallback("group update name validation error"));
+        if n.trim().is_empty() {
+            return Ok(super::validation_error(&call, "name", "Name is required", "Name is required"));
+        }
+        if n.chars().count() > 255 {
+            return Ok(super::validation_error(
+                &call,
+                "name",
+                "Enter a shorter group name",
+                "Enter a shorter group name",
+            ));
         }
     }
 
@@ -1363,7 +1370,12 @@ async fn update_action(
             ));
         }
         if group.non_collaborative && want {
-            return Err(Fallback("non-collaborative group cannot be public"));
+            return Ok(super::validation_error(
+                &call,
+                "base",
+                "Non-collaborative groups must be private",
+                "Non-collaborative groups must be private",
+            ));
         }
         Some(want)
     } else {
@@ -1371,7 +1383,12 @@ async fn update_action(
     };
 
     if group.non_collaborative && matches!(leader_update, Some(Some(_))) {
-        return Err(Fallback("non-collaborative group cannot have leader"));
+        return Ok(super::validation_error(
+            &call,
+            "base",
+            "Non-collaborative groups cannot have a leader",
+            "Non-collaborative groups cannot have a leader",
+        ));
     }
 
     let max_membership_update = if phas("max_membership") {
@@ -1380,7 +1397,12 @@ async fn update_action(
             Some(s) => {
                 let n = api::paginate::ruby_to_i(s) as i32;
                 if n <= 1 {
-                    return Err(Fallback("group update max_membership <= 1"));
+                    return Ok(super::validation_error(
+                        &call,
+                        "max_membership",
+                        "Must be greater than 1",
+                        "Must be greater than 1",
+                    ));
                 }
                 Some(Some(n))
             }
@@ -1720,7 +1742,7 @@ async fn web_add_user_action(
         .params
         .get("user_id")
         .filter(|s| !s.is_empty())
-        .ok_or(Fallback("web group add_user missing user_id"))?;
+        .ok_or_else(|| Fallback::not_found_at(ErrorAt::new("Group", group.id, None)))?;
     let target_uid = local_id(raw_uid)?;
     let pool = call.ctx.app.db.default_pool();
 
@@ -1825,8 +1847,7 @@ async fn web_remove_user_action(
     let target_uid = local_id(&raw_uid)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(mem) = gdb::find_group_membership_by_user(pool, group.id, target_uid).await? else {
-        // Rails calls `nil.destroy` -> 500
-        return Err(Fallback("web group remove_user membership not found"));
+        return Err(Fallback::raised("NoMethodError", "undefined method 'destroy' for nil".into()));
     };
     let deleted = super::memberships::remove_membership(pool, &group, &mem, call.ctx.clock.now_naive()).await?;
     Ok(finish_web_resp(call.json(group_membership_as_json(&deleted)), xhr))

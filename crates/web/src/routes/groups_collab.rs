@@ -15,6 +15,7 @@ pub(crate) mod conf_writes;
 mod groups;
 mod inflect;
 mod memberships;
+mod microsoft_sync;
 pub(crate) mod pages;
 mod web_extra;
 
@@ -373,7 +374,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/groups/{group_id}/collaborations/",
-            ported(get(collab_conf_html::group_collaborations_html)),
+            ported(get(collab_conf_html::group_collaborations_html).post(collab_writes::create)),
         )
         .route(
             "/groups/{group_id}/collaborations/{id}",
@@ -451,6 +452,7 @@ pub fn routes() -> Router<AppState> {
             "/groups/{group_id}/conferences/{conference_id}/recording",
             ported(get(conf_extra::group_recording).delete(conf_extra::group_delete_recording)),
         )
+        .merge(microsoft_sync::routes())
 }
 
 pub(crate) const GRANULAR_MANAGE_GROUPS: &[&str] = &[

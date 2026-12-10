@@ -10,10 +10,12 @@ use canvas_policy::ids::UserId;
 use serde_json::{Map, Value, json};
 
 use super::collab_conf::check_collaborations_configured;
+use super::collab_conf_html::yaml_get_str_pub;
 use super::{ContextObj, Outcome, api_prologue, find_course, find_group, local_id, proxy_with_reason, viewer_id};
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
 use crate::routes::courses::{Perm, accept_language, unauthorized};
+use canvas_core::yaml::{self, RubyValue};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -32,12 +34,389 @@ fn wants_json(req: &Request) -> bool {
             .is_some_and(|a| a.contains("application/json"))
 }
 
-/// `collaborations#create`: `verify_authenticity_token` runs before anything
-/// else, so a request whose CSRF token doesn't match gets Rails' `AUT`
-/// answer from the shared filter. A create itself (Google Docs, Etherpad,
-/// LTI content items) goes to Rails.
-pub async fn create(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, |_call| async move { Err(Fallback("collaborations create")) }).await
+/// `CollaborationsController#create`: creates an EtherPad collaboration
+/// (including author collaborator, `StreamItem`, `update_members`, and
+/// `Collaboration Invitation` notifications).
+pub async fn create(State(app): State<AppState>, Path(raw_ctx): Path<String>, req: Request) -> Response {
+    let kind = if req.uri().path().starts_with("/groups/") {
+        Kind::Group
+    } else {
+        Kind::Course
+    };
+    let html = !wants_json(&req);
+    let headers = req.headers().clone();
+    let xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve_json(app, req, move |call| async move {
+        let logged_in = call.ctx.login.is_some();
+        let res = create_action(call, kind, raw_ctx, html, xhr, headers).await?;
+        if logged_in {
+            Ok(crate::routes::auth::login_redirect::cache_buster(xhr, res))
+        } else {
+            Ok(res)
+        }
+    })
+    .await
+}
+
+fn collab_param_ids(call: &Call, key: &str) -> Result<Vec<i64>, Fallback> {
+    let mut out = Vec::new();
+    let collect = |v: &crate::api::Param, out: &mut Vec<i64>| -> Result<(), Fallback> {
+        match v {
+            crate::api::Param::List(items) => {
+                for item in items {
+                    if let Some(s) = item.text() {
+                        if let Ok(id) = s.trim().parse::<i64>() {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            crate::api::Param::Hash(map) => {
+                for val in map.values() {
+                    if let Some(s) = val.text() {
+                        if let Ok(id) = s.trim().parse::<i64>() {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            crate::api::Param::Null => {}
+            other => {
+                if let Some(s) = other.text() {
+                    if let Ok(id) = s.trim().parse::<i64>() {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(v) = call.params.value(key) {
+        collect(v, &mut out)?;
+    }
+    if let Some(v) = call.params.value(&format!("{key}[]")) {
+        collect(v, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn collab_stream_yaml(
+    id: i64,
+    collab_type: &str,
+    class_name: &str,
+    user_id: i64,
+    context_id: i64,
+    context_type: &str,
+    uuid: &str,
+    description: Option<&str>,
+    title: &str,
+    context_code: &str,
+    root_account_id: i64,
+    context_short_name: &str,
+    user_short_name: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> String {
+    let s = |v: &str| RubyValue::Str(v.to_string());
+    let opt = |v: Option<&str>| v.map_or(RubyValue::Nil, |v| RubyValue::Str(v.to_string()));
+    let time = canvas_jobs::ruby::naive_utc_to_yaml_time(now);
+    let zone = RubyValue::Object {
+        class: "ActiveSupport::TimeZone".into(),
+        ivars: vec![(s("name"), s("Etc/UTC"))],
+    };
+    let created = RubyValue::Object {
+        class: "ActiveSupport::TimeWithZone".into(),
+        ivars: vec![
+            (s("utc"), RubyValue::Anchor(1, Box::new(RubyValue::Time(time)))),
+            (s("zone"), RubyValue::Anchor(2, Box::new(zone))),
+            (s("time"), RubyValue::Time(time)),
+        ],
+    };
+    let updated = RubyValue::Object {
+        class: "ActiveSupport::TimeWithZone".into(),
+        ivars: vec![
+            (s("utc"), RubyValue::Alias(1)),
+            (s("zone"), RubyValue::Alias(2)),
+            (s("time"), RubyValue::Time(time)),
+        ],
+    };
+    let entries = vec![
+        ("id", RubyValue::Int(id)),
+        ("collaboration_type", s(collab_type)),
+        ("document_id", RubyValue::Nil),
+        ("user_id", RubyValue::Int(user_id)),
+        ("context_id", RubyValue::Int(context_id)),
+        ("context_type", s(context_type)),
+        ("url", RubyValue::Nil),
+        ("uuid", s(uuid)),
+        ("data", RubyValue::Nil),
+        ("created_at", created),
+        ("updated_at", updated),
+        ("description", opt(description)),
+        ("title", s(title)),
+        ("workflow_state", s("active")),
+        ("deleted_at", RubyValue::Nil),
+        ("context_code", s(context_code)),
+        ("type", s(class_name)),
+        ("resource_link_lookup_uuid", RubyValue::Nil),
+        ("root_account_id", RubyValue::Int(root_account_id)),
+        ("users", RubyValue::Array(vec![])),
+        ("context_short_name", s(context_short_name)),
+        ("user_short_name", opt(user_short_name)),
+    ];
+    yaml::encode_ruby(&RubyValue::Hash(entries.into_iter().map(|(k, v)| (s(k), v)).collect()))
+}
+
+async fn create_action(
+    call: Call,
+    kind: Kind,
+    raw_ctx: String,
+    html: bool,
+    xhr: bool,
+    headers: axum::http::HeaderMap,
+) -> Outcome {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if call.params.has("contentItems") || call.params.has("become_user_id") {
+        return Err(Fallback("collaborations create contentItems"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call);
+
+    // 1. `require_context`
+    let (ctx_type, ctx_id, account_id, root_account_id, ctx_obj) = match kind {
+        Kind::Course => {
+            let c = match find_course(&call, &raw_ctx).await? {
+                Ok(c) => c,
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
+            };
+            ("Course", c.id, c.account_id, c.root_account_id, Some(ContextObj::Course(c)))
+        }
+        Kind::Group => {
+            let g = match find_group(&call, &raw_ctx).await? {
+                Ok(g) => g,
+                Err(_) => return Err(Fallback::not_found_at(ErrorAt::default())),
+            };
+            let ra = g.root_account_id;
+            ("Group", g.id, g.account_id, ra, None)
+        }
+    };
+    let ctx_path = match kind {
+        Kind::Course => format!("/courses/{ctx_id}"),
+        Kind::Group => format!("/groups/{ctx_id}"),
+    };
+
+    // 2. `require_collaborations_configured`
+    if !check_collaborations_configured(&call, ctx_type, ctx_id, account_id).await? {
+        return super::before::collaborations_not_configured(&call, &ctx_path).await;
+    }
+
+    // 3. `reject_student_view_student`
+    if let Some(uid) = me {
+        if gdb::user_has_student_view_enrollment(pool, uid).await? {
+            if html {
+                return Err(Fallback::unauthorized_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
+            }
+            return crate::routes::modules::web_unauthorized(&call, true);
+        }
+    }
+
+    // 4. `authorized_action`: `:create` + `:create_collaborations`
+    let Some(me) = me else {
+        if html && !xhr {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
+        return crate::routes::modules::web_unauthorized(&call, true);
+    };
+    let can_create = match &ctx_obj {
+        Some(c) => {
+            let mut perm = Perm::load(&call, &c.scope(Some(me))).await?;
+            perm.ask(|p| c.grants(p, Some(UserId(me)), "create_collaborations")).await?
+        }
+        None => {
+            let scope = GroupScope { users: vec![UserId(me)], groups: vec![ctx_id], ..Default::default() };
+            let mut perm = Perm::load(&call, &scope).await?;
+            perm.ask(|p| {
+                p.facts
+                    .group_facts
+                    .groups
+                    .get(&ctx_id)
+                    .is_some_and(|pg| p.grants(pg, Some(UserId(me)), "create_collaborations"))
+            })
+            .await?
+        }
+    };
+    if !can_create {
+        if html && !xhr {
+            return Err(Fallback::unauthorized_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
+        }
+        return crate::routes::modules::web_unauthorized(&call, true);
+    }
+
+    // 5. `params.require(:collaboration)`
+    let has_collab = matches!(call.params.value("collaboration"), Some(crate::api::Param::Hash(m)) if !m.is_empty())
+        || call.params.value("collaboration[collaboration_type]").is_some()
+        || call.params.value("collaboration[title]").is_some()
+        || call.params.value("collaboration[description]").is_some()
+        || call.params.value("collaboration[url]").is_some();
+    if !has_collab {
+        return Err(Fallback::parameter_missing_at(ErrorAt::new(ctx_type, ctx_id, Some("collaborations"))));
+    }
+    let field = |name: &str| -> Result<Option<String>, Fallback> {
+        match call.params.value(&format!("collaboration[{name}]")) {
+            None => Ok(None),
+            Some(crate::api::Param::Null) => Ok(Some(String::new())),
+            Some(p) => p.text().map(|t| Some(t.to_string())).ok_or(Fallback("collaboration param shape")),
+        }
+    };
+    let collab_type = field("collaboration_type")?.unwrap_or_default();
+    let title = field("title")?.unwrap_or_default();
+    let description = field("description")?;
+
+    // 6. `Collaboration.typed_collaboration_instance`
+    let plugins = gdb::enabled_collab_plugins(pool).await?;
+    let mut matched_etherpad: Option<String> = None;
+    let mut matched_gdocs = false;
+    for p in &plugins {
+        if p.name == "etherpad" && collab_type == "EtherPad" {
+            matched_etherpad = Some(yaml_get_str_pub(p.settings.as_deref(), "domain").unwrap_or_default());
+        } else if p.name == "google_drive" && collab_type == "Google Docs" {
+            matched_gdocs = true;
+        }
+    }
+    if matched_gdocs {
+        return Err(Fallback("collaborations create Google Docs"));
+    }
+    let Some(domain) = matched_etherpad else {
+        let mut res = StatusCode::BAD_REQUEST.into_response();
+        res.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/html"),
+        );
+        return Ok(res);
+    };
+
+    // 7. Model validations (`title` presence + max 255, `description` max 512KB)
+    let mut errs: Vec<(&str, &str, &str)> = Vec::new();
+    if title.trim().is_empty() {
+        errs.push(("title", "can't be blank", "blank"));
+    } else if title.chars().count() > 255 {
+        errs.push(("title", "is too long (maximum is 255 characters)", "too_long"));
+    }
+    if description.as_deref().is_some_and(|d| d.chars().count() > 512 * 1024) {
+        errs.push(("description", "is too long (maximum is 524288 characters)", "too_long"));
+    }
+    if !errs.is_empty() {
+        if html {
+            let loc = format!("{}{ctx_path}/collaborations", call.origin);
+            return super::before::flash_redirect_with(
+                &call.ctx.app.cookie_key,
+                call.ctx.clock.now().timestamp(),
+                &headers,
+                &loc,
+                "error",
+                "Collaboration creation failed",
+                false,
+            );
+        }
+        let body = crate::api::error::record_errors(&errs);
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, body));
+    }
+
+    // 8. Members & notification check before writing
+    let raw_user_ids = collab_param_ids(&call, "user")?;
+    let raw_group_ids = collab_param_ids(&call, "group")?;
+    let mut invited_users = match kind {
+        Kind::Course => gdb::course_potential_collaborator_ids_in(pool, ctx_id, &raw_user_ids).await?,
+        Kind::Group => gdb::group_potential_collaborator_ids_in(pool, ctx_id, &raw_user_ids).await?,
+    };
+    invited_users.retain(|u| *u != me);
+    let invited_groups = match kind {
+        Kind::Course => gdb::course_groups_in(pool, ctx_id, &raw_group_ids).await?,
+        Kind::Group => Vec::new(),
+    };
+    if (!invited_users.is_empty() || !invited_groups.is_empty())
+        && gdb::notification_exists(pool, "Collaboration Invitation").await?
+    {
+        return Err(Fallback("collaborations create invitation notification"));
+    }
+
+    // 9. Preload metadata before first write
+    let author_gmail = gdb::user_gmail(pool, me).await?;
+    let mut invited_gmails = Vec::with_capacity(invited_users.len());
+    for uid in &invited_users {
+        invited_gmails.push((*uid, gdb::user_gmail(pool, *uid).await?));
+    }
+    let context_short = gdb::context_short_name(pool, ctx_type, ctx_id).await?;
+    let user_short = gdb::user_short_name(pool, me).await?;
+
+    let now = call.ctx.clock.now_naive();
+    let uuid = super::conf_writes::securish_uuid();
+    let doc_url = format!("http://{domain}/i-{uuid}");
+    let context_code = format!("{}_{ctx_id}", ctx_type.to_ascii_lowercase());
+
+    let mut tx = pool.begin().await?;
+    let collab_id = gdb::insert_collaboration(
+        &mut *tx,
+        &gdb::NewCollaboration {
+            title: &title,
+            description: description.as_deref(),
+            url: None,
+            collaboration_type: "EtherPad",
+            class_name: "EtherpadCollaboration",
+            user_id: me,
+            context_type: ctx_type,
+            context_id: ctx_id,
+            context_code: &context_code,
+            uuid: &uuid,
+            root_account_id,
+            now,
+        },
+    )
+    .await?;
+    gdb::insert_collaborator_user(&mut *tx, collab_id, me, author_gmail.as_deref(), now).await?;
+    let stream_data = collab_stream_yaml(
+        collab_id,
+        "EtherPad",
+        "EtherpadCollaboration",
+        me,
+        ctx_id,
+        ctx_type,
+        &uuid,
+        description.as_deref(),
+        &title,
+        &context_code,
+        root_account_id,
+        &context_short,
+        user_short.as_deref(),
+        now,
+    );
+    gdb::insert_collaboration_stream_item(&mut *tx, collab_id, ctx_type, ctx_id, &stream_data, me, now).await?;
+    gdb::update_collaboration_url(&mut *tx, collab_id, &doc_url, ctx_type, ctx_id, now).await?;
+    for (uid, gmail) in &invited_gmails {
+        gdb::insert_collaborator_user(&mut *tx, collab_id, *uid, gmail.as_deref(), now).await?;
+    }
+    for gid in &invited_groups {
+        gdb::insert_collaborator_group(&mut *tx, collab_id, *gid, now).await?;
+    }
+    tx.commit().await?;
+
+    if html {
+        return Ok(crate::redirect::found(&doc_url));
+    }
+    let collab = gdb::find_context_collaboration(pool, ctx_type, ctx_id, collab_id)
+        .await?
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let member_ids: Vec<String> = gdb::collaborator_user_ids(pool, collab_id)
+        .await?
+        .into_iter()
+        .map(|o| o.map_or_else(String::new, |id| id.to_string()))
+        .collect();
+    let obj = collaboration_create_json(&collab, &member_ids.join(","));
+    Ok(call.json(json!({ "collaboration": obj })))
 }
 
 pub async fn course_destroy(
@@ -235,6 +614,37 @@ async fn destroy_action(
 fn data_json(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(raw) = raw else { return Ok(Value::Null) };
     crate::api::raised::yaml_as_json(&crate::api::raised::yaml(raw)?)
+}
+
+/// `Collaboration#as_json(methods: [:collaborator_ids], permissions: ...)` on
+/// a freshly created collaboration: columns in PostgreSQL table order, followed
+/// by `collaborator_ids` and `permissions`.
+fn collaboration_create_json(c: &CollaborationFullRow, collaborator_ids: &str) -> Value {
+    let t = |v: Option<chrono::NaiveDateTime>| canvas_serializers::time(v);
+    let mut m = Map::new();
+    m.insert("id".into(), json!(c.id));
+    m.insert("collaboration_type".into(), json!(c.collaboration_type));
+    m.insert("document_id".into(), json!(c.document_id));
+    m.insert("user_id".into(), json!(c.user_id));
+    m.insert("context_id".into(), json!(c.context_id));
+    m.insert("context_type".into(), json!(c.context_type));
+    m.insert("url".into(), json!(c.url));
+    m.insert("data".into(), Value::Null);
+    m.insert("created_at".into(), t(Some(c.created_at)));
+    m.insert("updated_at".into(), t(Some(c.updated_at)));
+    m.insert("description".into(), json!(c.description));
+    m.insert("title".into(), json!(c.title));
+    m.insert("workflow_state".into(), json!(c.workflow_state));
+    m.insert("deleted_at".into(), t(c.deleted_at));
+    m.insert("context_code".into(), json!(c.context_code));
+    m.insert("resource_link_lookup_uuid".into(), json!(c.resource_link_lookup_uuid));
+    m.insert("root_account_id".into(), json!(c.root_account_id));
+    m.insert("collaborator_ids".into(), json!(collaborator_ids));
+    m.insert(
+        "permissions".into(),
+        json!({ "read": true, "create": true, "update": true, "delete": true }),
+    );
+    Value::Object(m)
 }
 
 /// `Collaboration#as_json` (every column except `serialization_excludes` `uuid` and the STI `type`).

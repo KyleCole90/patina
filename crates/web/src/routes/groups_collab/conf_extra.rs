@@ -938,7 +938,11 @@ pub async fn group_update(
 async fn serve_update(app: AppState, req: Request, kind: CtxKind, ctx: String, id: String) -> Response {
     let json_req = wants_json(&req);
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, kind, ctx, id, lang, json_req)).await
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .is_some_and(|v| v == "XMLHttpRequest");
+    api::serve_json(app, req, move |call| update_action(call, kind, ctx, id, lang, json_req, xhr)).await
 }
 
 async fn update_action(
@@ -948,6 +952,7 @@ async fn update_action(
     raw_id: String,
     lang: Option<String>,
     json_req: bool,
+    xhr: bool,
 ) -> Outcome {
     if !json_req && call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
@@ -993,10 +998,11 @@ async fn update_action(
     {
         return Err(Fallback("conference update dates or lti_settings"));
     }
+    let mut val_errs: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
     let title = match call.params.get("web_conference[title]") {
         Some(t) => {
             if t.chars().count() > 255 {
-                return Err(Fallback("conference update title too long"));
+                val_errs.push(("title", "is too long (maximum is 255 characters)", "too_long"));
             }
             if t.trim().is_empty() {
                 if kind == CtxKind::Course { "Course Web Conference".to_string() } else { "Group Web Conference".to_string() }
@@ -1013,7 +1019,7 @@ async fn update_action(
         Some(p) => {
             let s = p.text().ok_or(Fallback("description shape"))?;
             if s.len() > 64 * 1024 {
-                return Err(Fallback("description too long"));
+                val_errs.push(("description", "is too long (maximum is 65535 characters)", "too_long"));
             }
             Some(s.to_string())
         }
@@ -1024,15 +1030,28 @@ async fn update_action(
         Some(Param::Null) => None,
         Some(p) => match p.text().map(str::trim) {
             Some("") | None => None,
-            Some(s) => {
-                let d: f64 = s.parse().map_err(|_| Fallback("duration validation"))?;
-                if !d.is_finite() || d < 0.0 || d > 99_999_999.0 {
-                    return Err(Fallback("duration validation"));
+            Some(s) => match s.parse::<f64>() {
+                Ok(d) if d.is_finite() && d <= 99_999_999.0 => Some(d),
+                Ok(d) if d.is_finite() => {
+                    val_errs.push(("duration", "must be less than or equal to 99,999,999", "less_than_or_equal_to"));
+                    None
                 }
-                Some(d)
-            }
+                _ => {
+                    val_errs.push(("duration", "is not a number", "not_a_number"));
+                    None
+                }
+            },
         },
     };
+    if !val_errs.is_empty() {
+        let res = call.enc.render(StatusCode::BAD_REQUEST, crate::api::error::record_errors(&val_errs));
+        let res = if !call.ctx.api {
+            crate::routes::auth::login_redirect::cache_buster(xhr, res)
+        } else {
+            res
+        };
+        return Ok(res);
+    }
     let given_us: Option<Vec<(String, Option<String>)>> = match call.params.value("web_conference[user_settings]") {
         None => None,
         Some(Param::Hash(h)) => {
@@ -1094,15 +1113,29 @@ async fn update_action(
         }
     };
     let to_invite: Vec<i64> = eligible.into_iter().filter(|u| !existing_invitees.contains(u)).collect();
-    if !to_invite.is_empty() && gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        if let Some((_, plan)) =
-            crate::notifications::plan(pool, "Web Conference Invitation", &to_invite, root_account_id).await?
-        {
-            if !plan.deliveries.is_empty() {
-                return Err(Fallback("conference update invitation notification"));
-            }
+    let invitation = if !to_invite.is_empty() {
+        let avail = match kind {
+            CtxKind::Course => canvas_db::notify_store::course_available(pool, ctx_id).await?,
+            CtxKind::Group => match gdb::find_active_group(pool, ctx_id).await? {
+                Some(grp) if grp.context_type == "Course" => {
+                    gdb::course_available_and_not_concluded(pool, grp.context_id, now).await?
+                }
+                _ => true,
+            },
+        };
+        if avail {
+            let active = match kind {
+                CtxKind::Course => gdb::course_active_member_ids(pool, ctx_id, &to_invite).await?,
+                CtxKind::Group => gdb::group_active_member_ids(pool, ctx_id, &to_invite).await?,
+            };
+            let users: Vec<i64> = to_invite.iter().copied().filter(|u| active.contains(u)).collect();
+            crate::notifications::plan(pool, "Web Conference Invitation", &users, root_account_id).await?
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let user_id = conf.user_id.or(Some(me));
     let mut tx = pool.begin().await?;
     edb::update_conference_row(
@@ -1124,6 +1157,19 @@ async fn update_action(
         gdb::upsert_conference_participant(&mut tx, conf.id, *uid, "invitee", root_account_id, now).await?;
     }
     tx.commit().await?;
+    if let Some((n, plan)) = invitation {
+        let tbl = match kind {
+            CtxKind::Course => "courses",
+            CtxKind::Group => "groups",
+        };
+        let ctx_name = canvas_db::notify_store::names(pool, tbl, &[ctx_id]).await?.pop().unwrap_or_default();
+        let base = crate::notifications::base_url(&call.ctx);
+        let r_inv = super::conf_writes::render_conference_invitation(&base, &kind.path(ctx_id), &ctx_name, &title);
+        let rendered = vec![r_inv; plan.deliveries.len()];
+        canvas_db::notify_store::write(pool, &n, &plan, "WebConference", conf.id, Some(root_account_id), &rendered, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
 
     if json_req {
         let updated = edb::find_conference_full(pool, kind.type_name(), ctx_id, conf.id)

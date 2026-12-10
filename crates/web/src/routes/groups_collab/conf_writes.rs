@@ -381,23 +381,31 @@ async fn create_action(
             Kind::Group => "Group Web Conference".to_string(),
         },
     };
+    let mut val_errs: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
     if title.chars().count() > 255 {
-        return Err(Fallback("web_conference validation error"));
+        val_errs.push(("title", "is too long (maximum is 255 characters)", "too_long"));
     }
     let description = param_text(&call, "web_conference[description]")?.map(str::to_string);
     if description.as_ref().is_some_and(|d| d.len() > 64 * 1024) {
-        return Err(Fallback("web_conference validation error"));
+        val_errs.push(("description", "is too long (maximum is 65535 characters)", "too_long"));
     }
     let duration = match param_text(&call, "web_conference[duration]")? {
         None | Some("") => None,
-        Some(raw) => {
-            let d: f64 = raw.trim().parse().map_err(|_| Fallback("web_conference validation error"))?;
-            if !(0.0..=MAX_DURATION).contains(&d) {
-                return Err(Fallback("web_conference validation error"));
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(d) if d.is_finite() && d <= MAX_DURATION => Some(d),
+            Ok(d) if d.is_finite() => {
+                val_errs.push(("duration", "must be less than or equal to 99,999,999", "less_than_or_equal_to"));
+                None
             }
-            Some(d)
-        }
+            _ => {
+                val_errs.push(("duration", "is not a number", "not_a_number"));
+                None
+            }
+        },
     };
+    if !val_errs.is_empty() {
+        return Ok(call.enc.render(axum::http::StatusCode::BAD_REQUEST, crate::api::error::record_errors(&val_errs)));
+    }
     // `long_running?` makes `:resume` ask the plugin whether the meeting is
     // active: for BigBlueButton, `isMeetingRunning` with the conference's key,
     // which is nil until it starts. The request doesn't depend on the writes,
@@ -480,6 +488,7 @@ async fn create_action(
     // the context is available
     let new_participants: Vec<i64> =
         std::iter::once(me).chain(invitees.iter().copied().filter(|u| *u != me)).collect();
+    let now_for_avail = call.ctx.clock.now_naive();
     let invitation = match ctx.kind {
         Kind::Course if canvas_db::notify_store::course_available(pool, ctx.id).await? => {
             let active = gdb::course_active_member_ids(pool, ctx.id, &new_participants).await?;
@@ -488,10 +497,17 @@ async fn create_action(
         }
         Kind::Course => None,
         Kind::Group => {
-            if gdb::notification_exists(pool, "Web Conference Invitation").await? {
-                return Err(Fallback("group web_conference invitation notification"));
+            let avail = match ctx.course_id {
+                Some(cid) => gdb::course_available_and_not_concluded(pool, cid, now_for_avail).await?,
+                None => true,
+            };
+            if avail {
+                let active = gdb::group_active_member_ids(pool, ctx.id, &new_participants).await?;
+                let users: Vec<i64> = new_participants.iter().copied().filter(|u| active.contains(u)).collect();
+                crate::notifications::plan(pool, "Web Conference Invitation", &users, ctx.root_account_id).await?
+            } else {
+                None
             }
-            None
         }
     };
     // `infer_conference_details`: `end_at ||= start_at + duration.minutes`
@@ -571,9 +587,13 @@ async fn create_action(
     tx.commit().await?;
 
     if let Some((n, plan)) = invitation {
-        let course_name = canvas_db::notify_store::names(pool, "courses", &[ctx.id]).await?.pop().unwrap_or_default();
+        let tbl = match ctx.kind {
+            Kind::Course => "courses",
+            Kind::Group => "groups",
+        };
+        let ctx_name = canvas_db::notify_store::names(pool, tbl, &[ctx.id]).await?.pop().unwrap_or_default();
         let base = crate::notifications::base_url(&call.ctx);
-        let r = crate::notifications::web_conference_invitation(&base, ctx.id, &course_name, &title);
+        let r = render_conference_invitation(&base, &ctx.path(), &ctx_name, &title);
         let rendered = vec![r; plan.deliveries.len()];
         canvas_db::notify_store::write(pool, &n, &plan, "WebConference", conf_id, Some(ctx.root_account_id), &rendered, now)
             .await?;
@@ -786,7 +806,7 @@ async fn conference_json(
 }
 
 /// `CanvasSlug.generate_securish_uuid`: 40 characters of `[A-Za-z0-9]`.
-fn securish_uuid() -> String {
+pub(super) fn securish_uuid() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut bytes = [0u8; 40];
     let _ = getrandom::fill(&mut bytes);
@@ -1343,4 +1363,31 @@ pub(crate) async fn sync_event_conference(
         canvas_db::notify_store::write(pool, &n, &plan, "WebConference", conf_id, Some(root), &rendered, now).await?;
     }
     Ok(invitees)
+}
+
+/// `web_conference_invitation.email.erb` and `.email.html.erb` for a course or group conference.
+pub(super) fn render_conference_invitation(
+    base: &str,
+    ctx_path: &str,
+    ctx_name: &str,
+    title: &str,
+) -> canvas_db::notify_store::Rendered {
+    let link = format!("{base}{ctx_path}/conferences");
+    let body = format!(
+        "\nYou've been invited to participate in a web conference, {title} for {ctx_name}.\n\nYou can see the details here: {link}\n\n\n\n\n\n\n________________________________________\n\nYou received this email because you are participating in one or more classes using Canvas.  To change or turn off email notifications, visit:\n{base}/profile/communication\n\n"
+    );
+    let sentence = format!("You've been invited to participate in a web conference, {title} for {ctx_name}.");
+    let inner = format!("\n<p>{}</p>\n", crate::redirect::html_escape(&sentence));
+    let footer = format!(
+        "<a href=\"{}\">\n    Click here to see the details\n  </a>",
+        crate::redirect::html_escape(&link)
+    );
+    canvas_db::notify_store::Rendered {
+        subject: format!("Web Conference Invitation: {ctx_name}"),
+        body,
+        html_body: crate::notifications::layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(ctx_name.to_string()),
+        reply_to_name: None,
+    }
 }

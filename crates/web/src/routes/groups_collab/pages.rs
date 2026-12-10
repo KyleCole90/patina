@@ -785,8 +785,35 @@ async fn group_show_page(
 
     if join || leave {
         // write-safety: join_or_leave answers every request it wrote for
-        if let Some(res) = join_or_leave(&req, &shell, &headers, gid, join, leave, ctx.can("read")).await? {
-            return Ok(res);
+        match join_or_leave(&req, &shell, &headers, gid, join, leave, ctx.can("read")).await? {
+            JoinOutcome::Done(res) => return Ok(res),
+            JoinOutcome::Pending => {
+                let l = shell.locale.as_str();
+                let title = crate::i18n::t(l, "groups.membership_pending.group_join_request", "Group Join Request", &[]);
+                let info = crate::i18n::t(
+                    l,
+                    "groups.membership_pending.group_join_request_info",
+                    "This group has received your request to join.  You'll be notified once they accept or reject your request.",
+                    &[],
+                );
+                let content = format!(
+                    "<div style=\"width: 400px; margin: 10px auto;\">\n  <h2>{}</h2>\n  {}\n</div>",
+                    esc(&title),
+                    esc(&info)
+                );
+                let p = ctx.page(Page {
+                    title: Some(title),
+                    active_tab: None,
+                    instui_topnav: true,
+                    js_env_from_view: true,
+                    content,
+                    ..Page::default()
+                });
+                return page::render(&req, &shell, p)
+                    .await
+                    .map_err(|_| Fallback::AFTER_WRITE);
+            }
+            JoinOutcome::Continue => {}
         }
     }
 
@@ -1328,6 +1355,17 @@ pub(crate) async fn render_unauthorized_no_context_in_tab(
     unauthorized_page_inner(req, shell, headers, Box::new(|p| p), None, active_tab, false, false).await
 }
 
+/// [`render_unauthorized_no_context`] with a custom `wrap` closure (e.g.
+/// eportfolio pages that set RCE `env` and `legacy_math` without a `@context`).
+pub(crate) async fn render_unauthorized_no_context_wrap(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    wrap: Box<dyn FnOnce(Page) -> Page + Send + '_>,
+) -> Result<Response, Fallback> {
+    unauthorized_page_inner(req, shell, headers, wrap, None, None, false, false).await
+}
+
 /// [`render_unauthorized_no_context`] with `@unauthorized_message` set
 /// (`reject_student_view_student`'s message, say).
 pub(crate) async fn render_unauthorized_message(
@@ -1636,6 +1674,12 @@ fn upcoming_events_html(
 /// `groups#show` with `params[:join]` or `params[:leave]`, before
 /// `authorized_action(:read)`. `None` when neither applies (no right, or no
 /// membership to leave) and the page renders as usual.
+enum JoinOutcome {
+    Continue,
+    Done(Response),
+    Pending,
+}
+
 async fn join_or_leave(
     req: &Req,
     shell: &Shell,
@@ -1644,7 +1688,7 @@ async fn join_or_leave(
     join: bool,
     leave: bool,
     can_read: bool,
-) -> Result<Option<Response>, Fallback> {
+) -> Result<JoinOutcome, Fallback> {
     use canvas_policy::enrollment_facts::GroupScope;
     use canvas_policy::ids::UserId;
     let pool = req.ctx.app.db.default_pool();
@@ -1682,25 +1726,25 @@ async fn join_or_leave(
                     // `course_groups_url(@group.context)`
                     let to = format!("{}/courses/{}/groups", shell.base_url, group.context_id);
                     let msg = crate::i18n::t(l, "groups.errors.group_full", "The group is full.", &[]);
-                    return redirect_with_flash(req, headers, &to, "error", &msg).map(Some);
+                    return redirect_with_flash(req, headers, &to, "error", &msg).map(JoinOutcome::Done);
                 }
             }
         }
         // `request_user` adds a "requested" membership; `auto_join` accepts
         // it outside communities, and a member can read. A pending request
-        // renders `membership_pending`, decided before any write.
+        // renders `membership_pending`.
         let existing = gdb::find_group_membership_by_user(pool, gid, me).await?;
         let accepted = role != Some("communities") || existing.as_ref().is_some_and(|m| m.workflow_state == "accepted");
-        if !accepted && !can_read {
-            return Err(Fallback("groups#show membership_pending page"));
-        }
         match super::memberships::add_user(&call, &group, &mut perm, me, Some("requested")).await? {
             Ok(_) => {}
-            Err(res) => return Ok(Some(res)),
+            Err(res) => return Ok(JoinOutcome::Done(res)),
+        }
+        if !accepted && !can_read {
+            return Ok(JoinOutcome::Pending);
         }
         let msg = crate::i18n::t(l, "groups.notices.welcome", "Welcome to the group %{group_name}!", &[("group_name", &name)]);
         return redirect_with_flash(req, headers, &groups_url(&group.context_type), "notice", &msg)
-            .map(Some)
+            .map(JoinOutcome::Done)
             .map_err(|_| Fallback::AFTER_WRITE);
     }
     if leave
@@ -1715,10 +1759,10 @@ async fn join_or_leave(
             &[("group_name", &name)],
         );
         return redirect_with_flash(req, headers, &groups_url(&group.context_type), "notice", &msg)
-            .map(Some)
+            .map(JoinOutcome::Done)
             .map_err(|_| Fallback::AFTER_WRITE);
     }
-    Ok(None)
+    Ok(JoinOutcome::Continue)
 }
 
 /// The context `shared/_dashboard_messages` lists conference notices for,
@@ -1774,34 +1818,75 @@ pub(crate) async fn conference_notices_html(req: &Req, shell: &Shell, at: &Notic
     if current.is_empty() || !at.can_read {
         return Ok(String::new());
     }
-    if shell.locale != "en" || !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
-        return Err(Fallback("conference notices in a locale or time zone"));
-    }
+    let l = shell.locale.as_str();
+    let zone = shell.zone()?;
     let ids: Vec<i64> = current.iter().map(|c| c.id).collect();
     let parts = gdb::list_conference_participants(pool, &ids).await?;
     let prefix = if group { format!("/groups/{}", at.id) } else { format!("/courses/{}", at.id) };
+    let inv_lbl = esc(&crate::i18n::t(l, "global_message_icons.invitation", "invitation", &[]));
+    let close_lbl = esc(&crate::i18n::t(l, "conferences.show.buttons.close", "End it now", &[]));
+    let join_lbl = esc(&crate::i18n::t(l, "conferences.show.buttons.join", "Join it now", &[]));
     let mut out = String::new();
     for c in current {
-        let title = crate::i18n::mt_value(c.title.as_deref().unwrap_or(""))
-            .ok_or(Fallback("conference notice markdown title"))?;
-        let Some(started) = c.started_at else {
-            return Err(Fallback("active conference notice without started_at"));
+        let raw_title = c.title.as_deref().unwrap_or("");
+        let title = if raw_title.is_empty() {
+            String::new()
+        } else {
+            crate::i18n::mt_value(raw_title).ok_or(Fallback("conference notice markdown title"))?
         };
-        let attendees = parts.iter().filter(|p| p.web_conference_id == c.id && p.participation_type.as_deref() == Some("attendee")).count();
-        let count = if attendees == 1 { "1 participant".to_string() } else { format!("{attendees} participants") };
-        let time = if started.minute() == 0 { started.format("%-l%P") } else { started.format("%-l:%M%P") }.to_string();
+        let started_str = match c.started_at {
+            Some(started) => {
+                let local = zone.utc_to_local(started);
+                if local.minute() == 0 {
+                    local.format("%-l%P").to_string()
+                } else {
+                    local.format("%-l:%M%P").to_string()
+                }
+            }
+            None => String::new(),
+        };
+        let attendees = parts
+            .iter()
+            .filter(|p| p.web_conference_id == c.id && p.participation_type.as_deref() == Some("attendee"))
+            .count();
+        let count_str = crate::i18n::t_count(
+            l,
+            "users.current_conference.participant_count",
+            "1 participant",
+            "%{count} participants",
+            attendees as i64,
+            &[],
+        );
         let url = format!("{prefix}/conferences/{}", c.id);
+        let msg = if l == "en" {
+            format!(
+                "You have been invited to join <strong><a href=\"{url}\">{title}</a></strong>. It started at {} and has {}.",
+                started_str.trim(),
+                esc(&count_str),
+            )
+        } else {
+            crate::i18n::mt(
+                l,
+                "users.current_conference.current_conference_text",
+                "You have been invited to join **[%{conference}](%{link_to_conference})**. It started at %{started_at} and has %{participant_count}.",
+                &[
+                    ("conference", raw_title),
+                    ("link_to_conference", &url),
+                    ("started_at", started_str.trim()),
+                    ("participant_count", &count_str),
+                ],
+            )
+        };
         // `can :close`: the initiator, or anyone who may delete, with `create_conferences`
         let close = if at.create && (c.user_id == me || at.delete) {
             format!(
-                "        <a href=\"{url}/close\" class=\"btn btn-small close_conference_link\">\n          End it now\n        </a>\n"
+                "        <a href=\"{url}/close\" class=\"btn btn-small close_conference_link\">\n          {close_lbl}\n        </a>\n"
             )
         } else {
             String::new()
         };
         out.push_str(&format!(
-            "<div class=\"ic-notification conference\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-invitation\"></i>\n    <span class=\"screenreader-only\">\n      invitation\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message notification_message\">\n      You have been invited to join <strong><a href=\"{url}\">{title}</a></strong>. It started at {} and has {count}.\n    </div>\n    <div class=\"ic-notification__actions\">\n{close}      <a target=\"_blank\" href=\"{url}/join\" class=\"Button Button--small Button--primary join_conference_link\">\n        Join it now\n      </a>\n    </div>\n  </div>\n</div>\n",
-            time.trim()
+            "<div class=\"ic-notification conference\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-invitation\"></i>\n    <span class=\"screenreader-only\">\n      {inv_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message notification_message\">\n      {msg}\n    </div>\n    <div class=\"ic-notification__actions\">\n{close}      <a target=\"_blank\" href=\"{url}/join\" class=\"Button Button--small Button--primary join_conference_link\">\n        {join_lbl}\n      </a>\n    </div>\n  </div>\n</div>\n"
         ));
     }
     Ok(out)
