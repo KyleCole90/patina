@@ -1603,6 +1603,157 @@ pub fn associable_links(html: &str) -> Result<Vec<(Option<String>, i64)>, Unsupp
     Ok(out)
 }
 
+fn ruby_to_i(s: &str) -> i64 {
+    let trimmed = s.trim_start();
+    let mut chars = trimmed.chars().peekable();
+    let mut num = String::new();
+    if let Some(&sign) = chars.peek()
+        && (sign == '+' || sign == '-')
+    {
+        num.push(sign);
+        chars.next();
+    }
+    for ch in chars {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            break;
+        }
+    }
+    num.parse::<i64>().unwrap_or(0)
+}
+
+/// Infallible HTML fragment parse for `DiscussionEntryType#message` mention
+/// rewriting (`Nokogiri::HTML::DocumentFragment.parse`).
+fn parse_fragment_lenient(html: &str) -> Frag {
+    let context_name = QualName::new(None, Namespace::from(HTML_NS), LocalName::from("body"));
+    let opts = html5ever::ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rc = parse_fragment(RcDom::default(), opts, context_name, vec![], false).one(html);
+    let mut frag = Frag {
+        nodes: vec![FNode {
+            kind: FKind::Element {
+                name: "body".into(),
+                attrs: vec![],
+                html: true,
+            },
+            children: vec![],
+        }],
+        root: 0,
+    };
+    let Some(html_el) = rc
+        .document
+        .children
+        .borrow()
+        .iter()
+        .find(|c| matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "html"))
+        .cloned()
+    else {
+        return frag;
+    };
+    let mut stack = vec![(html_el, 0usize, 0usize)];
+    while let Some((handle, id, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        let kids = match &handle.data {
+            NodeData::Element { template_contents, .. } => match &*template_contents.borrow() {
+                Some(contents) => contents.children.borrow().clone(),
+                None => handle.children.borrow().clone(),
+            },
+            _ => handle.children.borrow().clone(),
+        };
+        for kid in kids {
+            let kind = match &kid.data {
+                NodeData::Element { name, attrs, .. } => {
+                    let is_html = matches!(&*name.ns, "" | HTML_NS);
+                    let pairs = attrs
+                        .borrow()
+                        .iter()
+                        .map(|a| {
+                            let prefix = match &*a.name.ns {
+                                "" => "",
+                                "http://www.w3.org/1999/xlink" => "xlink:",
+                                "http://www.w3.org/XML/1998/namespace" => "xml:",
+                                "http://www.w3.org/2000/xmlns/" if &*a.name.local != "xmlns" => "xmlns:",
+                                _ => "",
+                            };
+                            (format!("{prefix}{}", a.name.local), a.value.to_string())
+                        })
+                        .collect();
+                    FKind::Element {
+                        name: name.local.to_string(),
+                        attrs: pairs,
+                        html: is_html,
+                    }
+                }
+                NodeData::Text { contents } => FKind::Text(contents.borrow().to_string()),
+                NodeData::Comment { contents } => FKind::Comment(contents.to_string()),
+                _ => continue,
+            };
+            let kid_id = frag.nodes.len();
+            frag.nodes.push(FNode { kind, children: vec![] });
+            frag.nodes[id].children.push(kid_id);
+            stack.push((kid, kid_id, depth + 1));
+        }
+    }
+    frag
+}
+
+/// `doc.css("span[data-mention]").pluck("data-mention").map(&:to_i)`.
+pub fn extract_discussion_mention_ids(html: &str) -> Vec<i64> {
+    let frag = parse_fragment_lenient(html);
+    let mut ids = Vec::new();
+    for node in &frag.nodes {
+        if let FKind::Element { name, attrs, .. } = &node.kind
+            && name == "span"
+            && let Some((_, val)) = attrs.iter().find(|(k, _)| k == "data-mention")
+        {
+            ids.push(ruby_to_i(val));
+        }
+    }
+    ids
+}
+
+/// `DiscussionEntryType#message`: for each `span[data-mention]`, find the
+/// user by `span["data-mention"].to_i`, and if present replace the first
+/// direct text child starting with `@` with `@<user.name>`, then serialize
+/// with `doc.to_html`.
+pub fn rewrite_discussion_mentions<'a, F>(html: &str, mut lookup: F) -> String
+where
+    F: FnMut(i64) -> Option<&'a str>,
+{
+    let mut frag = parse_fragment_lenient(html);
+    let mut updates: Vec<(usize, String)> = Vec::new();
+    for node in &frag.nodes {
+        if let FKind::Element { name, attrs, .. } = &node.kind
+            && name == "span"
+            && let Some((_, val)) = attrs.iter().find(|(k, _)| k == "data-mention")
+        {
+            let uid = ruby_to_i(val);
+            if let Some(user_name) = lookup(uid) {
+                for &child_id in &node.children {
+                    if let FKind::Text(ref t) = frag.nodes[child_id].kind
+                        && t.starts_with('@')
+                    {
+                        updates.push((child_id, format!("@{user_name}")));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (child_id, new_text) in updates {
+        frag.nodes[child_id].kind = FKind::Text(new_text);
+    }
+    frag.to_html()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,5 +1945,23 @@ mod endpoint_tests {
             escape_user_content(eq, "localhost:3000", None, None).unwrap(),
             r#"<p><img class="equation_image" alt="x+1" src="/equation_images/x"><span>keep</span></p>"#
         );
+    }
+
+    #[test]
+    fn discussion_mentions_extract_and_rewrite() {
+        let html = r#"<p>Hi <span data-mention="42">@Old Name</span> and <span data-mention="99px">@Ghost</span> and <span data-mention="bad">@Zero</span></p>"#;
+        assert_eq!(extract_discussion_mention_ids(html), vec![42, 99, 0]);
+        let out = rewrite_discussion_mentions(html, |id| match id {
+            42 => Some("Alice <Prof> & Co"),
+            _ => None,
+        });
+        assert_eq!(
+            out,
+            r#"<p>Hi <span data-mention="42">@Alice &lt;Prof&gt; &amp; Co</span> and <span data-mention="99px">@Ghost</span> and <span data-mention="bad">@Zero</span></p>"#
+        );
+        // Non-at text child left intact; only first direct @-text child updated.
+        let nested = r#"<span data-mention="7"><b>@Inner</b>@First</span>"#;
+        let out2 = rewrite_discussion_mentions(nested, |id| (id == 7).then_some("Bob"));
+        assert_eq!(out2, r#"<span data-mention="7"><b>@Inner</b>@Bob</span>"#);
     }
 }
