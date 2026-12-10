@@ -725,6 +725,8 @@ pub struct GradebookStudentEnrollmentRow {
     pub user_name: Option<String>,
     pub section_id: i64,
     pub section_name: String,
+    pub enrollment_type: String,
+    pub limit_privileges_to_course_section: bool,
     pub workflow_state: String,
     pub unposted_current_score: Option<f64>,
     pub unposted_final_score: Option<f64>,
@@ -741,6 +743,8 @@ pub async fn gradebook_student_enrollments(
                 u.name AS user_name,
                 cs.id AS section_id,
                 cs.name AS section_name,
+                e.type AS enrollment_type,
+                COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section,
                 e.workflow_state,
                 sc.unposted_current_score,
                 sc.unposted_final_score
@@ -1647,6 +1651,10 @@ pub struct AssignmentGroupScoreRow {
     pub current_score: Option<f64>,
     pub override_score: Option<f64>,
     pub final_score: Option<f64>,
+    pub course_section_id: i64,
+    pub enrollment_type: String,
+    pub user_id: i64,
+    pub limit_privileges_to_course_section: bool,
 }
 
 pub async fn assignment_group_scores_for_course(
@@ -1662,7 +1670,11 @@ pub async fn assignment_group_scores_for_course(
         "SELECT sc.assignment_group_id,
                 sc.current_score,
                 sc.override_score,
-                sc.final_score
+                sc.final_score,
+                COALESCE(e.course_section_id, 0) AS course_section_id,
+                e.type AS enrollment_type,
+                e.user_id,
+                COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section
          FROM scores sc
          INNER JOIN enrollments e ON e.id = sc.enrollment_id
          WHERE sc.assignment_group_id = ANY($1)
@@ -2003,6 +2015,64 @@ pub async fn enrollment_term_ids_for_group(
     .bind(group_id)
     .fetch_all(pool)
     .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct UserCourseOverrideScoreRow {
+    pub course_section_id: i64,
+    pub enrollment_type: String,
+    pub limit_privileges_to_course_section: bool,
+    pub override_score: Option<f64>,
+}
+
+pub async fn user_course_override_score_rows_for_period(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    grading_period_id: Option<i64>,
+) -> Result<Vec<UserCourseOverrideScoreRow>, sqlx::Error> {
+    if let Some(gpid) = grading_period_id {
+        sqlx::query_as(
+            "SELECT COALESCE(e.course_section_id, 0) AS course_section_id,
+                    e.type AS enrollment_type,
+                    COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section,
+                    sc.override_score
+             FROM enrollments e
+             LEFT JOIN scores sc
+               ON sc.enrollment_id = e.id
+              AND sc.grading_period_id = $3
+              AND sc.workflow_state = 'active'
+             WHERE e.course_id = $1
+               AND e.user_id = $2
+               AND e.workflow_state <> 'deleted'
+             ORDER BY e.id ASC",
+        )
+        .bind(course_id)
+        .bind(user_id)
+        .bind(gpid)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT COALESCE(e.course_section_id, 0) AS course_section_id,
+                    e.type AS enrollment_type,
+                    COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section,
+                    sc.override_score
+             FROM enrollments e
+             LEFT JOIN scores sc
+               ON sc.enrollment_id = e.id
+              AND sc.course_score = true
+              AND sc.workflow_state = 'active'
+             WHERE e.course_id = $1
+               AND e.user_id = $2
+               AND e.workflow_state <> 'deleted'
+             ORDER BY e.id ASC",
+        )
+        .bind(course_id)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+    }
 }
 
 pub async fn user_course_override_scores_for_period(
