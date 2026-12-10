@@ -145,6 +145,9 @@ async fn index_action(call: Call, is_api: bool) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
+    // `before_action :set_site_admin_context, only: [:index]`
+    let sa_id = crate::site_admin::id(&call.ctx).await?;
+    crate::after_write::note_context("Account", sa_id);
     let flavor = call
         .params
         .get("flavor")
@@ -163,7 +166,7 @@ async fn index_action(call: Call, is_api: bool) -> Outcome {
             let current_only = match flavor {
                 "current" => true,
                 "all" => false,
-                _ => return Err(Fallback("jobs#index invalid tags flavor")),
+                other => return Err(Fallback::raised("ArgumentError", format!("invalid flavor: {other}"))),
             };
             let rows = db::tag_counts(pool, current_only, now, POPULAR_TAG_COUNTS).await?;
             let list: Vec<Value> = rows
@@ -174,7 +177,12 @@ async fn index_action(call: Call, is_api: bool) -> Outcome {
         }
         Some("jobs") => {
             let limit = match call.params.get("limit").filter(|s| !s.is_empty()) {
-                Some(s) => s.parse::<i64>().map_err(|_| Fallback("jobs#index non-numeric limit"))?,
+                Some(s) => s.trim().parse::<i64>().map_err(|_| {
+                    Fallback::raised(
+                        "ArgumentError",
+                        format!("invalid value for Integer(): {}", crate::api::error_report::ruby_str(s)),
+                    )
+                })?,
                 None => DEFAULT_LIMIT,
             };
             let offset = call
@@ -215,11 +223,22 @@ async fn index_action(call: Call, is_api: bool) -> Outcome {
                         (vec![], 0)
                     }
                 }
-                _ => return Err(Fallback("jobs#index invalid flavor")),
+                other => {
+                    if q.is_some() {
+                        return Err(Fallback::raised(
+                            "ArgumentError",
+                            format!("invalid flavor: {}", crate::api::error_report::ruby_str(other)),
+                        ));
+                    }
+                    (vec![], 0)
+                }
             };
             Ok(call.json(json!({ "jobs": jobs, "total": total })))
         }
-        _ => Err(Fallback("jobs#index unknown only param")),
+        _ => Ok(call.error(ApiError::Json(
+            axum::http::StatusCode::NOT_ACCEPTABLE,
+            json!({ "errors": [{ "message": "An error occurred.", "error_code": "not_acceptable" }] }),
+        ))),
     }
 }
 
@@ -252,11 +271,12 @@ async fn batch_update_action(call: Call, is_api: bool) -> Outcome {
     if let Some(res) = require_site_admin_permission(&call, "manage_jobs").await? {
         return Ok(res);
     }
-    let action = match call.params.get("update_action") {
-        Some("hold") => BulkAction::Hold,
-        Some("unhold") => BulkAction::Unhold,
-        Some("destroy") => BulkAction::Destroy,
-        _ => return Err(Fallback("jobs#batch_update invalid update_action")),
+    let action_name = call.params.get("update_action").unwrap_or("");
+    let action = match action_name {
+        "hold" => Some(BulkAction::Hold),
+        "unhold" => Some(BulkAction::Unhold),
+        "destroy" => Some(BulkAction::Destroy),
+        _ => None,
     };
     let flavor_param = call.params.get("flavor").filter(|s| !s.trim().is_empty());
     let raw_ids = ruby_array(&call.params, "job_ids").unwrap_or_default();
@@ -267,19 +287,28 @@ async fn batch_update_action(call: Call, is_api: bool) -> Outcome {
 
     let count = if !non_empty_ids.is_empty() {
         let failed = flavor_param == Some("failed");
-        if failed && action != BulkAction::Destroy {
-            return Err(Fallback("jobs#batch_update non-destroy on failed jobs"));
+        if failed && matches!(action, Some(BulkAction::Hold | BulkAction::Unhold)) {
+            return Err(Fallback::raised("RuntimeError", format!("Can't {action_name} failed jobs")));
         }
+        let Some(action) = action else {
+            return Ok(call.json(json!({ "status": "OK", "count": 0 })));
+        };
         // `where(id: params[:job_ids])`
         let ids: Vec<i64> = non_empty_ids.iter().filter_map(|s| crate::api::find::where_id(s)).collect();
         db::bulk_update(pool, action, BulkTarget::Ids { ids: &ids, failed }, now).await?
     } else if let Some(fl) = flavor_param {
         let Some(f) = parse_v1_flavor(fl) else {
-            return Err(Fallback("jobs#batch_update invalid flavor"));
+            return Err(Fallback::raised(
+                "ArgumentError",
+                format!("invalid flavor: {}", crate::api::error_report::ruby_str(fl)),
+            ));
         };
-        if f == V1Flavor::Failed && action != BulkAction::Destroy {
-            return Err(Fallback("jobs#batch_update non-destroy on failed jobs"));
+        if f == V1Flavor::Failed && matches!(action, Some(BulkAction::Hold | BulkAction::Unhold)) {
+            return Err(Fallback::raised("RuntimeError", format!("Can't {action_name} failed jobs")));
         }
+        let Some(action) = action else {
+            return Ok(call.json(json!({ "status": "OK", "count": 0 })));
+        };
         let q = call.params.get("q");
         db::bulk_update(pool, action, BulkTarget::Flavor { flavor: f, query: q }, now).await?
     } else {
@@ -421,7 +450,19 @@ pub async fn index_page(mut req: Req) -> Result<Response, Fallback> {
     // `set_site_admin_context`; `require_site_admin_with_permission(:view_jobs)`
     let ctx = AccountShell::load_site_admin(&req, &shell, &["manage_jobs"]).await?;
     if !ctx.can("view_jobs") {
-        return Err(Fallback("jobs#index unauthorized"));
+        let msg = crate::i18n::t(
+            &shell.locale,
+            "application.errors.permission_denied",
+            "You don't have permission to access that page",
+            &[],
+        );
+        return crate::routes::auth::session_cookie::flash_redirect(
+            &req.ctx,
+            &format!("{}/", req.base_url()),
+            "error",
+            &msg,
+            false,
+        );
     }
     let manage = ctx.can("manage_jobs");
     let flavor = req.params.get("flavor").filter(|f| !f.is_empty()).unwrap_or("current").to_string();

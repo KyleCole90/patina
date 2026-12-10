@@ -601,6 +601,38 @@ pub async fn create_sub_account(
     .await
 }
 
+pub async fn update_sub_account(
+    pool: &PgPool,
+    id: i64,
+    name: Option<&str>,
+    default_storage_quota: Option<i64>,
+    default_user_storage_quota: Option<i64>,
+    default_group_storage_quota: Option<i64>,
+    stuck_sis_fields: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.accounts
+         SET name = $2,
+             default_storage_quota = $3,
+             default_user_storage_quota = $4,
+             default_group_storage_quota = $5,
+             stuck_sis_fields = $6,
+             updated_at = $7
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(default_storage_quota)
+    .bind(default_user_storage_quota)
+    .bind(default_group_storage_quota)
+    .bind(stuck_sis_fields)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn sub_account_has_active_courses(
     pool: &PgPool,
     account_id: i64,

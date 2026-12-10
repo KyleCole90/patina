@@ -186,14 +186,11 @@ async fn sub_account_show_action(call: Call, raw_account: String, raw_id: String
     if call.ctx.login.is_none() {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    if !json {
-        return Err(Fallback("sub_accounts#show HTML error page"));
-    }
 
     english(&call, lang.as_deref()).await?;
     let account = match resolve_account(&call, &raw_account).await? {
         Ok(a) => a,
-        Err(res) => return Ok(res),
+        Err(res) => return if json { Ok(res) } else { Err(Fallback::NOT_FOUND) },
     };
     english_account(&call, account.id).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -209,21 +206,44 @@ async fn sub_account_show_action(call: Call, raw_account: String, raw_id: String
         .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings"))
         .await?;
     if !can_manage {
-        return Ok(unauthorized(&call));
+        return if json {
+            Ok(unauthorized(&call))
+        } else {
+            Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                page_no_cache: true,
+                ..crate::page::error_pages::ErrorAt::new("Account", account.id, None)
+            }))
+        };
     }
     // `subaccount_or_self(params[:id])`: `to_i`, then `find_child`
     let sub_id = crate::api::paginate::ruby_to_i(strip_json(&raw_id));
     if sub_id != account.id {
         let chain = adb::account_chain(pool, sub_id).await?;
         if chain.is_empty() || !chain.iter().any(|a| a.id == account.id) {
-            return Ok(call.error(ApiError::NotFound));
+            return if json {
+                Ok(call.error(ApiError::NotFound))
+            } else {
+                Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
+                    "Account",
+                    account.id,
+                    None,
+                )))
+            };
         }
     }
     let one = |a: &adb::AccountCounts| {
         json!({ "account": { "id": a.id, "name": a.name, "course_count": a.course_count, "sub_account_count": a.sub_account_count } })
     };
     let Some(row) = adb::account_counts(pool, sub_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        return if json {
+            Ok(call.error(ApiError::NotFound))
+        } else {
+            Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
+                "Account",
+                account.id,
+                None,
+            )))
+        };
     };
     let subs: Vec<Value> = adb::sub_account_counts(pool, sub_id).await?.iter().map(one).collect();
     let mut out = one(&row);
@@ -241,6 +261,181 @@ pub async fn destroy_sub_account_web(
         destroy_sub_account_action(call, account_id, id, lang)
     })
     .await
+}
+
+pub async fn update_sub_account_web(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let json = req.uri().path().ends_with(".json")
+        || (xhr
+            && req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.starts_with("application/json")));
+    api::serve_json(app, req, move |call| async move {
+        let res = update_sub_account_action(call, account_id, id, json, lang).await?;
+        Ok(crate::routes::auth::login_redirect::cache_buster_after_action(xhr, res))
+    })
+    .await
+}
+
+async fn update_sub_account_action(
+    call: Call,
+    raw_account: String,
+    raw_id: String,
+    json_req: bool,
+    lang: Option<String>,
+) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback::LOGIN_REQUIRED);
+    }
+    english(&call, lang.as_deref()).await?;
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => {
+            return if json_req { Ok(res) } else { Err(Fallback::NOT_FOUND) };
+        }
+    };
+    english_account(&call, account.id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings"))
+        .await?;
+    if !can_manage {
+        return if json_req {
+            Ok(unauthorized(&call))
+        } else {
+            Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+                page_no_cache: true,
+                ..crate::page::error_pages::ErrorAt::new("Account", account.id, None)
+            }))
+        };
+    }
+
+    let clean_id = strip_json(&raw_id);
+    let sub_id = crate::api::paginate::ruby_to_i(clean_id);
+    let sub = if sub_id == account.id {
+        account.clone()
+    } else {
+        let chain = adb::account_chain(pool, sub_id).await?;
+        if chain.is_empty() || !chain.iter().any(|a| a.id == account.id) {
+            return if json_req {
+                Ok(call.error(ApiError::NotFound))
+            } else {
+                Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new(
+                    "Account",
+                    account.id,
+                    None,
+                )))
+            };
+        }
+        chain.into_iter().next().unwrap()
+    };
+
+    // `params[:account].delete(:parent_account_id)`
+    let Some(account_param) = call.params.value("account") else {
+        return Err(Fallback::nil_method("delete"));
+    };
+    let Param::Hash(am) = account_param else {
+        return match account_param {
+            Param::Null => Err(Fallback::nil_method("delete")),
+            _ => Err(Fallback("sub_accounts#update non-hash account param")),
+        };
+    };
+
+    let new_name = match am.get("name") {
+        None => sub.name.clone(),
+        Some(Param::Null) => None,
+        Some(p) => Some(param_to_ruby_str(p)),
+    };
+    let parse_quota_mb = |key: &str, cur: Option<i64>| -> Option<i64> {
+        match am.get(key) {
+            None => cur,
+            Some(Param::Null) => None,
+            Some(p) => {
+                let s = param_to_ruby_str(p);
+                let n = crate::api::paginate::ruby_to_i(&s);
+                if n > 0 { Some(n.saturating_mul(MB)) } else { None }
+            }
+        }
+    };
+    let new_dq = parse_quota_mb("default_storage_quota_mb", sub.default_storage_quota);
+    let new_uq = parse_quota_mb("default_user_storage_quota_mb", sub.default_user_storage_quota);
+    let new_gq = parse_quota_mb("default_group_storage_quota_mb", sub.default_group_storage_quota);
+
+    if let Some(ref n) = new_name {
+        if n.chars().count() > 255 {
+            return Ok(status_json(
+                &call,
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "name": [{
+                        "attribute": "name",
+                        "type": "too_long",
+                        "message": "is too long (maximum is 255 characters)"
+                    }]
+                }),
+            ));
+        }
+    }
+
+    let changed = new_name != sub.name
+        || new_dq != sub.default_storage_quota
+        || new_uq != sub.default_user_storage_quota
+        || new_gq != sub.default_group_storage_quota;
+    if changed {
+        let now = call.ctx.clock.now_naive();
+        let new_stuck = if new_name != sub.name {
+            let mut set: BTreeSet<String> = sub
+                .stuck_sis_fields
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            set.insert("name".to_string());
+            Some(set.into_iter().collect::<Vec<_>>().join(","))
+        } else {
+            sub.stuck_sis_fields.clone()
+        };
+        adb::update_sub_account(pool, sub.id, new_name.as_deref(), new_dq, new_uq, new_gq, new_stuck.as_deref(), now)
+            .await?;
+        let dq_changed = new_dq != sub.default_storage_quota;
+        let gq_changed = new_gq != sub.default_group_storage_quota;
+        if dq_changed || gq_changed {
+            crate::routes::accounts::web_update::invalidate_inherited_caches(
+                pool,
+                sub.id,
+                dq_changed,
+                gq_changed,
+                &[],
+                &[],
+                now,
+            )
+            .await
+            .map_err(Fallback::after_write)?;
+        }
+    }
+
+    let mut list = render_accounts_list(&call, &[sub.id], &[], false).await?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
 }
 
 // ============================================================================

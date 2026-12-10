@@ -681,8 +681,9 @@ fn set_course_csp_disabled(settings_yaml: Option<&str>, disabled: bool) -> Resul
 
 fn parse_yaml_hash_pairs(raw: Option<&str>) -> Result<Vec<(YVal, YVal)>, Fallback> {
     match raw {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
-            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => Ok(h),
+        Some(s) if !s.trim().is_empty() => match crate::api::raised::yaml(s)? {
+            YVal::Hash(h) | YVal::HashWithIndifferentAccess(h) => Ok(h),
+            YVal::Nil => Ok(Vec::new()),
             _ => Err(Fallback("unparseable settings yaml")),
         },
         _ => Ok(Vec::new()),

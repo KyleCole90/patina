@@ -2062,7 +2062,7 @@ const INHERITABLE_SETTINGS: &[&str] = &[
 /// `setup_cache_invalidation` and `invalidate_caches_if_changed`: the
 /// changed quota columns, then each inheritable setting that changed,
 /// go to `Account.invalidate_inherited_caches` as a singleton job.
-async fn invalidate_inherited_caches(
+pub(super) async fn invalidate_inherited_caches(
     pool: &canvas_db::PgPool,
     account_id: i64,
     storage_quota_changed: bool,

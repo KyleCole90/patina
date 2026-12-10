@@ -86,7 +86,7 @@ async fn context_grants_any(
     match context_type {
         "Account" => {
             if !perm.facts.accounts.contains_key(&AccountId(context_id)) {
-                return Err(Fallback("progress missing account context"));
+                return Err(nil_context());
             }
             perm.ask(|p| {
                 let a = p.account(AccountId(context_id));
@@ -96,7 +96,7 @@ async fn context_grants_any(
         }
         "Course" => {
             if !perm.facts.courses.contains_key(&CourseId(context_id)) {
-                return Err(Fallback("progress missing course context"));
+                return Err(nil_context());
             }
             perm.ask(|p| {
                 let c = &p.facts.courses[&CourseId(context_id)];
@@ -106,7 +106,7 @@ async fn context_grants_any(
         }
         "User" => {
             if !perm.facts.users.contains_key(&UserId(context_id)) {
-                return Err(Fallback("progress missing user context"));
+                return Err(nil_context());
             }
             perm.ask(|p| {
                 let u = &p.facts.users[&UserId(context_id)];
@@ -145,7 +145,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
             };
             let mut perm = Perm::load(call, &scope).await?;
             if !perm.facts.group_facts.groups.contains_key(&context_id) {
-                return Err(Fallback("progress missing Group context"));
+                return Err(nil_context());
             }
             perm.ask(|p| p.grants(&p.facts.group_facts.groups[&context_id], me, "read"))
                 .await
@@ -170,7 +170,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
             )
             .await?;
             if !perm.facts.coursework.assignments.contains_key(&context_id) {
-                return Err(Fallback("progress missing Assignment policy row"));
+                return Err(nil_context());
             }
             perm.ask(|p| p.grants(&p.facts.coursework.assignments[&context_id], me, "read"))
                 .await
@@ -196,7 +196,7 @@ async fn can_read_progress_context(call: &Call, context_type: &str, context_id: 
             )
             .await?;
             if !perm.facts.coursework.submissions.contains_key(&context_id) {
-                return Err(Fallback("progress missing Submission policy row"));
+                return Err(nil_context());
             }
             perm.ask(|p| p.grants(&p.facts.coursework.submissions[&context_id], me, "read"))
                 .await
@@ -299,10 +299,9 @@ async fn show_action(call: Call, raw_id: String) -> Outcome {
 
     let results = if !progress.pending() {
         match progress.results.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(raw) => match yaml::decode(raw) {
-                Ok(YVal::Nil) => None,
-                Ok(v) => Some(crate::api::raised::yaml_json_utc(&v)?),
-                Err(_) => return Err(Fallback("progress results yaml")),
+            Some(raw) => match crate::api::raised::yaml(raw)? {
+                YVal::Nil => None,
+                v => Some(crate::api::raised::yaml_json_utc(&v)?),
             },
             None => None,
         }

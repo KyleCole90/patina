@@ -29,38 +29,14 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/career/user_experiences",
             ported(post(create_user_experience).delete(destroy_user_experience)),
         )
-        .route("/api/v1/plugins/{id}", ported(get(plugin_api).put(plugin_api)))
-        .route("/plugins", ported(get(plugins_index)))
-}
-
-/// `PluginsController`'s `require_setting_site_admin` on the API.
-async fn plugin_api(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, |call| async move {
-        if let Some(res) = crate::routes::sis_jobs::require_site_admin_permission(&call, "manage_site_settings").await? {
-            return Ok(res);
-        }
-        Err(Fallback("plugins API for a site admin"))
-    })
-    .await
-}
-
-/// `PluginsController#index` up to `require_setting_site_admin`: anyone
-/// else logged in is sent home with the permission flash.
-async fn plugins_index(State(app): State<AppState>, req: Request) -> Response {
-    crate::page::serve(app, req, |mut req| async move {
-        if req.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
-            return Err(Fallback::LOGIN_REQUIRED);
-        }
-        req.ctx.localized = true;
-        let shell = crate::page::Shell::load(&req).await?;
-        let admin = crate::page::AccountShell::load_site_admin(&req, &shell, &["manage_site_settings"]).await?;
-        if admin.can("manage_site_settings") {
-            return Err(Fallback("plugins index for a site admin"));
-        }
-        let msg = crate::i18n::t(&shell.locale, "application.errors.permission_denied", "You don't have permission to access that page", &[]);
-        crate::routes::auth::session_cookie::flash_redirect(&req.ctx, &format!("{}/", req.base_url()), "error", &msg, false)
-    })
-    .await
+        .route(
+            "/api/v1/plugins/{id}",
+            ported(
+                get(crate::routes::registration::plugins::api_show)
+                    .put(crate::routes::registration::plugins::api_update),
+            ),
+        )
+        .route("/plugins", ported(get(crate::routes::registration::plugins::index)))
 }
 
 /// `AdaChatPopupController#show`: `not_found` unless the root account has

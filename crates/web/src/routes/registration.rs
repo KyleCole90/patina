@@ -25,7 +25,8 @@ use crate::redirect::html_escape;
 mod feeds;
 mod password_reset;
 mod public_feeds_w16;
-mod plugins;
+pub(super) mod plugins;
+mod plugins_registry;
 mod public;
 
 pub fn routes() -> Router<AppState> {
@@ -43,7 +44,10 @@ pub fn routes() -> Router<AppState> {
         .route("/feeds/users/{feed_code}", ported(get(public_feeds_w16::users_feed)))
         .route("/feeds/groups/{feed_code}", ported(get(feeds::groups_feed)))
         .route("/feeds/conversations/{feed_code}", ported(get(feeds::conversations_feed)))
-        .route("/plugins/{id}", ported(get(plugins::show)))
+        .route(
+            "/plugins/{id}",
+            ported(get(plugins::show).put(plugins::update).patch(plugins::update)),
+        )
 }
 
 /// What `confirm` decided before its `register` branch, for the one case

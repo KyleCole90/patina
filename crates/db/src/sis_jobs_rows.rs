@@ -1762,3 +1762,79 @@ pub async fn active_override_students(
     .fetch_all(pool)
     .await
 }
+
+// ---------------------------------------------------------------------------
+// DisablePostToSisApiController
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradingPeriodDates {
+    pub id: i64,
+    pub start_date: NaiveDateTime,
+    pub end_date: NaiveDateTime,
+}
+
+/// `GradingPeriod.for(course, inherit: true).find_by(id: gp_id)`:
+/// uses the course's own active grading periods if any exist; otherwise inherits
+/// active grading periods from the course's enrollment term.
+pub async fn find_grading_period_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    gp_id: i64,
+) -> Result<Option<GradingPeriodDates>, sqlx::Error> {
+    let course_gps: Vec<GradingPeriodDates> = sqlx::query_as(
+        "SELECT gp.id, gp.start_date, gp.end_date \
+         FROM public.grading_periods gp \
+         JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id \
+         WHERE gpg.course_id = $1 AND gp.workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    if !course_gps.is_empty() {
+        return Ok(course_gps.into_iter().find(|gp| gp.id == gp_id));
+    }
+    sqlx::query_as(
+        "SELECT gp.id, gp.start_date, gp.end_date \
+         FROM public.grading_periods gp \
+         JOIN public.enrollment_terms et ON et.grading_period_group_id = gp.grading_period_group_id \
+         JOIN public.courses c ON c.enrollment_term_id = et.id \
+         WHERE c.id = $1 AND gp.workflow_state = 'active' AND gp.id = $2 \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(gp_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Assignment.published.for_course(course)[.where("due_at BETWEEN ? AND ? OR due_at IS NULL", ...)].where(post_to_sis: true).update_all(post_to_sis: false)`.
+pub async fn disable_post_to_sis_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    dates: Option<(NaiveDateTime, NaiveDateTime)>,
+) -> Result<u64, sqlx::Error> {
+    let res = if let Some((start, end)) = dates {
+        sqlx::query(
+            "UPDATE public.assignments SET post_to_sis = false \
+             WHERE context_type = 'Course' AND context_id = $1 \
+               AND workflow_state = 'published' AND post_to_sis = true \
+               AND (due_at BETWEEN $2 AND $3 OR due_at IS NULL)",
+        )
+        .bind(course_id)
+        .bind(start)
+        .bind(end)
+        .execute(pool)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE public.assignments SET post_to_sis = false \
+             WHERE context_type = 'Course' AND context_id = $1 \
+               AND workflow_state = 'published' AND post_to_sis = true",
+        )
+        .bind(course_id)
+        .execute(pool)
+        .await?
+    };
+    Ok(res.rows_affected())
+}

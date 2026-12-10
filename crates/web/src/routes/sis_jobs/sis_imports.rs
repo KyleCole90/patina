@@ -815,10 +815,9 @@ fn decode_optional_yaml(raw: Option<&str>) -> Result<Option<YVal>, Fallback> {
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
-    match yaml::decode(text) {
-        Ok(YVal::Nil) => Ok(None),
-        Ok(v) => Ok(Some(v)),
-        Err(_) => Err(Fallback("sis_batch yaml decode")),
+    match crate::api::raised::yaml(text)? {
+        YVal::Nil => Ok(None),
+        v => Ok(Some(v)),
     }
 }
 
@@ -1087,19 +1086,22 @@ async fn index_action(call: Call, account_id: String) -> Outcome {
     let Some(page) = Page::from_params(&call.params, 0) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("sis_imports page past i64"))?;
     let pool = call.ctx.app.db.default_pool();
-    let batches = db::list_sis_batches(
-        pool,
-        account.id,
-        created_since,
-        created_before,
-        states.as_deref(),
-        page.per_page,
-        offset,
-    )
-    .await?;
+    let batches = match i64::try_from((page.current - 1) * i128::from(page.per_page)) {
+        Ok(offset) => {
+            db::list_sis_batches(
+                pool,
+                account.id,
+                created_since,
+                created_before,
+                states.as_deref(),
+                page.per_page,
+                offset,
+            )
+            .await?
+        }
+        Err(_) => vec![],
+    };
     let has_next = batches.len() as i64 == page.per_page;
     let body = serialize_batches(&call, account.id, &batches).await?;
     let path = format!("/api/v1/accounts/{}/sis_imports", account.id);
@@ -1286,9 +1288,10 @@ async fn errors_index_action(call: Call, account_id: String, batch_id_raw: Optio
     let Some(page) = Page::from_params(&call.params, total as usize) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("sis_import_errors page past i64"))?;
-    let rows = db::list_sis_batch_errors(pool, account.id, batch_id, failure_only, page.per_page, offset).await?;
+    let rows = match i64::try_from((page.current - 1) * i128::from(page.per_page)) {
+        Ok(offset) => db::list_sis_batch_errors(pool, account.id, batch_id, failure_only, page.per_page, offset).await?,
+        Err(_) => vec![],
+    };
     let body: Vec<Value> = rows
         .into_iter()
         .map(|e| {

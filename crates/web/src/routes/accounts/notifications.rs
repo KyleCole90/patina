@@ -331,7 +331,11 @@ async fn create_inner(
         Ok(Param::Hash(h)) => h,
         Ok(p) => return Err(super::no_permit(p, "non-hash account_notification param")),
         Err(e) if is_api => return Ok(call.error(e)),
-        Err(_) => return Err(Fallback("web params.require(:account_notification)")),
+        Err(_) => {
+            return Err(Fallback::parameter_missing_at(
+                crate::page::error_pages::ErrorAt::new("Account", account.id, None),
+            ));
+        }
     };
 
     let subject = an_map.get("subject").and_then(Param::text).unwrap_or("").to_string();
@@ -497,7 +501,11 @@ async fn update_inner(
         Ok(Param::Hash(h)) => h,
         Ok(p) => return Err(super::no_permit(p, "non-hash account_notification param")),
         Err(e) if is_api => return Ok(call.error(e)),
-        Err(_) => return Err(Fallback("web params.require(:account_notification)")),
+        Err(_) => {
+            return Err(Fallback::parameter_missing_at(
+                crate::page::error_pages::ErrorAt::new("Account", account.id, None),
+            ));
+        }
     };
 
     let now = call.ctx.clock.now_naive();
@@ -1471,8 +1479,9 @@ async fn save_closed_notification_ids(
 ) -> Result<(), Fallback> {
     let raw = edb::user_preferences_yaml(pool, user_id).await?;
     let mut pairs: Vec<(YVal, YVal)> = match raw {
-        Some(s) if !s.trim().is_empty() => match yaml::decode(&s) {
-            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
+        Some(s) if !s.trim().is_empty() => match crate::api::raised::yaml(&s)? {
+            YVal::Hash(h) | YVal::HashWithIndifferentAccess(h) => h,
+            YVal::Nil => Vec::new(),
             _ => return Err(Fallback("unparseable user preferences yaml")),
         },
         _ => Vec::new(),

@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap};
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::Response;
-use axum::routing::get;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
 use canvas_core::yaml;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::sis_jobs_rows::{
@@ -37,6 +37,68 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sis/accounts/{account_id}/assignments.json", ported(get(account_assignments)))
         .route("/api/sis/courses/{course_id}/assignments", ported(get(course_assignments)))
         .route("/api/sis/courses/{course_id}/assignments.json", ported(get(course_assignments)))
+        .route(
+            "/api/sis/courses/{course_id}/disable_post_to_sis",
+            ported(put(disable_post_to_sis)),
+        )
+        .route(
+            "/api/sis/courses/{course_id}/disable_post_to_sis.json",
+            ported(put(disable_post_to_sis)),
+        )
+}
+
+async fn disable_post_to_sis(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_req = req.uri().path().ends_with(".json");
+    api::serve_json(app, req, move |call| disable_post_to_sis_action(call, course_id, json_req)).await
+}
+
+async fn disable_post_to_sis_action(call: Call, raw_course_id: String, json_req: bool) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_sis_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_edit = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_assignments_edit"))
+        .await?;
+    if !can_edit {
+        let ct = if json_req { "application/json" } else { "text/html" };
+        return Ok((StatusCode::UNAUTHORIZED, [(axum::http::header::CONTENT_TYPE, ct)]).into_response());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let dates = if let Some(raw_gp) = call.params.get("grading_period_id").filter(|s| !s.trim().is_empty()) {
+        let gp = match crate::api::find::where_id(raw_gp) {
+            Some(gp_id) => db::find_grading_period_for_course(pool, course.id, gp_id).await?,
+            None => None,
+        };
+        let Some(gp) = gp else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "code": "not_found",
+                    "error": "The Grading Period cannot be found"
+                }),
+            )));
+        };
+        Some((gp.start_date, gp.end_date))
+    } else {
+        None
+    };
+    db::disable_post_to_sis_assignments(pool, course.id, dates).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn account_assignments(
@@ -134,10 +196,9 @@ fn decode_integration_data(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(Value::Object(Map::new()));
     };
-    match yaml::decode(text) {
-        Ok(yaml::Value::Nil) => Ok(Value::Object(Map::new())),
-        Ok(v) => yaml_to_json(&v),
-        Err(_) => Err(Fallback("sis_assignment integration_data yaml")),
+    match crate::api::raised::yaml(text)? {
+        yaml::Value::Nil => Ok(Value::Object(Map::new())),
+        v => yaml_to_json(&v),
     }
 }
 
@@ -281,9 +342,10 @@ async fn sis_assignments_action(call: Call, kind: ContextKind) -> Outcome {
     let Some(page) = Page::from_params(&call.params, total as usize) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
-        .map_err(|_| Fallback("sis_assignments page past i64"))?;
-    let assignments = db::list_sis_assignments(pool, &course_ids, page.per_page, offset).await?;
+    let assignments = match i64::try_from((page.current - 1) * i128::from(page.per_page)) {
+        Ok(offset) => db::list_sis_assignments(pool, &course_ids, page.per_page, offset).await?,
+        Err(_) => vec![],
+    };
 
     // Batch-preload associations
     let group_ids: Vec<i64> = assignments

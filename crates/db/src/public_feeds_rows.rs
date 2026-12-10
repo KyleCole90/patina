@@ -66,6 +66,65 @@ pub async fn plugin_setting_row(
         .await
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct PluginSettingFullRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub settings: Option<String>,
+    pub disabled: Option<bool>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn plugin_setting_full(
+    pool: &PgPool,
+    name: &str,
+) -> Result<Option<PluginSettingFullRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, settings, disabled, created_at, updated_at
+         FROM public.plugin_settings WHERE name = $1 LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn upsert_plugin_setting(
+    pool: &PgPool,
+    existing_id: Option<i64>,
+    name: &str,
+    settings: Option<&str>,
+    disabled: bool,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = existing_id {
+        sqlx::query(
+            "UPDATE public.plugin_settings
+             SET settings = $2, disabled = $3, updated_at = $4
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(settings)
+        .bind(disabled)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        Ok(id)
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO public.plugin_settings (name, settings, disabled, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $4)
+             RETURNING id",
+        )
+        .bind(name)
+        .bind(settings)
+        .bind(disabled)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+    }
+}
+
 /// Whether `media_objects#create_media_object` would find an existing
 /// object or attachment for this media id (the port only creates new ones),
 /// or the user's media folder holds attachments (`handle_duplicates`, positions).
