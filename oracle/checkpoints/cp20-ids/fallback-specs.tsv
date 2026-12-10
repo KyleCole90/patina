@@ -1,0 +1,5 @@
+9	observer picker outside a course	spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb
+1	process_incoming_html_content rewrite	spec/selenium/wiki/wiki_pages_media_spec.rb
+1	attachment preview_url (canvadoc)	spec/selenium/rcs/rce_next_spec.rb
+1	api_user_content HTML rewrite	spec/apis/v1/quizzes/quiz_submission_questions_api_spec.rb
+1	graphql: document outside the ported fields	spec/selenium/assignments_v2/student_comment_spec.rb
