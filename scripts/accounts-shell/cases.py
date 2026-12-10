@@ -159,4 +159,122 @@ def reports(s):
     return out
 
 
-SETS = {"shell": shell, "api": api, "reports": reports}
+def w21_shell(s):
+    """Wave 21 Batch 1: observer picker outside/inside course, 404/500 formats."""
+    c, asg, topic, root = s["course"], s["asg"], s["topic"], s["root"]
+    obs, stu1, stu2 = s["observer_id"], s["student_id"], s["student2_id"]
+    ck1 = {"Cookie": f"k5_observed_user_for_{obs}={stu1}"}
+    ck2 = {"Cookie": f"k5_observed_user_for_{obs}={stu2}"}
+    out = [
+        # Observer inside a course (cp20-rust 9 hits: assignments, grades, discussions)
+        Case("observer course grades cookie1", f"/courses/{c}/grades", who="observer", accept=HTML, headers=ck1),
+        Case("observer course grades cookie2", f"/courses/{c}/grades", who="observer", accept=HTML, headers=ck2),
+        Case("observer course grades no cookie", f"/courses/{c}/grades", who="observer", accept=HTML),
+        Case("observer course asg cookie1", f"/courses/{c}/assignments/{asg}", who="observer", accept=HTML, headers=ck1),
+        Case("observer course asg cookie2", f"/courses/{c}/assignments/{asg}", who="observer", accept=HTML, headers=ck2),
+        Case("observer course topic cookie1", f"/courses/{c}/discussion_topics/{topic}", who="observer", accept=HTML, headers=ck1),
+        Case("observer course topic cookie2", f"/courses/{c}/discussion_topics/{topic}", who="observer", accept=HTML, headers=ck2),
+        # Observer outside a course (deletes cookie1 because stu1 is first; keeps cookie2 and applies K5 nav + classic font)
+        Case("observer profile cookie1", "/profile/settings", who="observer", accept=HTML, headers=ck1),
+        Case("observer profile cookie2", "/profile/settings", who="observer", accept=HTML, headers=ck2),
+        Case("observer profile no cookie", "/profile/settings", who="observer", accept=HTML),
+        Case("observer calendar cookie1", "/calendar", who="observer", accept=HTML, headers=ck1),
+        Case("observer calendar cookie2", "/calendar", who="observer", accept=HTML, headers=ck2),
+        # 404 page format (cp20-proxied: non-XHR Accept: application/json and text/plain)
+        Case("404 non-xhr json accept", f"/accounts/{root}/grading_schemes/999999/archive", who="admin", method="POST", accept="application/json"),
+        Case("404 text/plain accept", f"/accounts/{root}/grading_schemes/999999/archive", who="admin", method="POST", accept="text/plain"),
+        Case("404 xhr json", f"/accounts/{root}/grading_schemes/999999/archive", who="admin", method="POST", accept="application/json", headers={"X-Requested-With": "XMLHttpRequest"}),
+        Case("404 html accept", f"/accounts/{root}/grading_schemes/999999/archive", who="admin", method="POST", accept=HTML),
+    ]
+    return out
+
+
+def w21_csp(s):
+    """Wave 21 Batch 1: javascript_csp enabled and enforced on root account."""
+    c, g, root = s["course"], s["group"], s["root"]
+    return [
+        Case("csp root dashboard teacher", "/", who="teacher", accept=HTML),
+        Case("csp root dashboard student", "/", who="student", accept=HTML),
+        Case("csp course home teacher", f"/courses/{c}", who="teacher", accept=HTML),
+        Case("csp account page admin", f"/accounts/{root}", who="admin", accept=HTML),
+        Case("csp profile teacher", "/profile/settings", who="teacher", accept=HTML, write=True),
+        Case("csp group student", "/groups/{g}".format(g=g), who="student", accept=HTML, write=True),
+        Case("csp login anonymous", "/login/canvas", accept=HTML),
+    ]
+
+
+def w21_routes(s):
+    """Wave 21 Batches 2-4: in-context 500s, sub_accounts#update, disable_post_to_sis, plugins, feeds."""
+    c, c2, root, sub = s["course"], s["course2"], s["root"], s["sub"]
+    gp, term_gp, topic = s["gp"], s["term_gp"], s["topic"]
+    act_u, del_u = s["active_enr_uuid"], s["deleted_enr_uuid"]
+    out = [
+        # In-context HTML/JSON/text 500s
+        Case("500 account alert html", f"/accounts/{root}/alerts", who="admin", method="POST", accept=HTML, form={"alert": "x"}, write=True),
+        Case("500 account alert json accept", f"/accounts/{root}/alerts", who="admin", method="POST", accept="application/json", form={"alert": "x"}, write=True),
+        Case("500 account alert text accept", f"/accounts/{root}/alerts", who="admin", method="POST", accept="text/plain", form={"alert": "x"}, write=True),
+        Case("500 account alert xhr", f"/accounts/{root}/alerts", who="admin", method="POST", accept="application/json", headers={"X-Requested-With": "XMLHttpRequest"}, form={"alert": "x"}, write=True),
+        Case("500 course alert html", f"/courses/{c}/alerts", who="teacher", method="POST", accept=HTML, form={"alert": "x"}, write=True),
+        Case("500 course alert text accept", f"/courses/{c}/alerts", who="teacher", method="POST", accept="text/plain", form={"alert": "x"}, write=True),
+        # sub_accounts#update
+        Case("sub_account update name put", f"/accounts/{root}/sub_accounts/{sub}", who="admin", method="PUT", json_body={"account": {"name": "Renamed Sub"}}, write=True),
+        Case("sub_account update name patch", f"/accounts/{root}/sub_accounts/{sub}", who="admin", method="PATCH", json_body={"account": {"name": "Patched Sub", "parent_account_id": 9999}}, write=True),
+        Case("sub_account update blank name", f"/accounts/{root}/sub_accounts/{sub}", who="admin", method="PUT", json_body={"account": {"name": ""}}, write=True),
+        Case("sub_account update quota", f"/accounts/{root}/sub_accounts/{sub}", who="admin", method="PUT", json_body={"account": {"default_storage_quota_mb": 250, "default_group_storage_quota_mb": 80}}, write=True),
+        Case("sub_account update missing", f"/accounts/{root}/sub_accounts/999999", who="admin", method="PUT", json_body={"account": {"name": "X"}}, write=True),
+        Case("sub_account update no account key", f"/accounts/{root}/sub_accounts/{sub}", who="admin", method="PUT", json_body={}, write=True),
+        Case("sub_account update unauth student", f"/accounts/{root}/sub_accounts/{sub}", who="student", method="PUT", json_body={"account": {"name": "X"}}, write=True),
+        Case("sub_account update logged out", f"/accounts/{root}/sub_accounts/{sub}", method="PUT", json_body={"account": {"name": "X"}}, write=True),
+        # disable_post_to_sis
+        Case("disable_post_to_sis all", f"/api/sis/courses/{c}/disable_post_to_sis", who="teacher", method="PUT", write=True),
+        Case("disable_post_to_sis course gp", f"/api/sis/courses/{c}/disable_post_to_sis", who="teacher", method="PUT", form={"grading_period_id": str(gp)}, write=True),
+        Case("disable_post_to_sis term gp", f"/api/sis/courses/{c2}/disable_post_to_sis", who="teacher", method="PUT", form={"grading_period_id": str(term_gp)}, write=True),
+        Case("disable_post_to_sis bad gp", f"/api/sis/courses/{c}/disable_post_to_sis", who="teacher", method="PUT", form={"grading_period_id": "99999"}, write=True),
+        Case("disable_post_to_sis unauth student", f"/api/sis/courses/{c}/disable_post_to_sis", who="student", method="PUT", write=True),
+        Case("disable_post_to_sis logged out", f"/api/sis/courses/{c}/disable_post_to_sis", method="PUT", write=True),
+        Case("disable_post_to_sis missing course", "/api/sis/courses/999999/disable_post_to_sis", who="teacher", method="PUT", write=True),
+        # plugins
+        Case("plugins index admin", "/plugins", who="admin", accept=HTML),
+        Case("plugins index student", "/plugins", who="student", accept=HTML),
+        Case("plugins index logged out", "/plugins", accept=HTML),
+        Case("plugins show api canvadocs admin", "/api/v1/plugins/canvadocs", who="admin"),
+        Case("plugins show api unknown admin", "/api/v1/plugins/nope_plugin", who="admin"),
+        Case("plugins show api student", "/api/v1/plugins/canvadocs", who="student"),
+        Case("plugins show api logged out", "/api/v1/plugins/canvadocs"),
+        Case("plugins show html canvadocs admin", "/plugins/canvadocs", who="admin", accept=HTML),
+        Case("plugins show html unknown admin", "/plugins/nope_plugin", who="admin", accept=HTML),
+        Case("plugins show html student", "/plugins/canvadocs", who="student", accept=HTML),
+        Case("plugins update api canvadocs", "/api/v1/plugins/canvadocs", who="admin", method="PUT", json_body={"plugin_setting": {"disabled": False}, "settings": {"api_key": "k1", "base_url": "https://example.com"}}, write=True),
+        Case("plugins update api unknown", "/api/v1/plugins/nope_plugin", who="admin", method="PUT", json_body={"plugin_setting": {"disabled": False}}, write=True),
+        Case("plugins update api student", "/api/v1/plugins/canvadocs", who="student", method="PUT", json_body={"plugin_setting": {"disabled": False}}, write=True),
+        Case("plugins update html canvadocs put", "/plugins/canvadocs", who="admin", method="PUT", accept=HTML, form={"plugin_setting[disabled]": "1"}, write=True),
+        Case("plugins update html canvadocs patch", "/plugins/canvadocs", who="admin", method="PATCH", accept=HTML, form={"plugin_setting[disabled]": "0", "settings[api_key]": "k2", "settings[base_url]": "https://example.org"}, write=True),
+        Case("plugins update html unknown", "/plugins/nope_plugin", who="admin", method="PUT", accept=HTML, form={"plugin_setting[disabled]": "1"}, write=True),
+        Case("plugins update html student", "/plugins/canvadocs", who="student", method="PUT", accept=HTML, form={"plugin_setting[disabled]": "1"}, write=True),
+        # feeds 401/404
+        Case("feed topics deleted enr 401", f"/feeds/topics/{topic}/enrollment_{del_u}.atom", accept="application/atom+xml"),
+        Case("feed topics missing topic 404", f"/feeds/topics/999999/enrollment_{act_u}.atom", accept="application/atom+xml"),
+        Case("feed forums deleted enr", f"/feeds/forums/enrollment_{del_u}.atom", accept="application/atom+xml"),
+        Case("feed courses deleted enr", f"/feeds/courses/enrollment_{del_u}.atom", accept="application/atom+xml"),
+    ]
+    return out
+
+
+def w21_sis(s):
+    """Wave 21: jobs_v1, jobs_v2, sis_imports huge page."""
+    root = s["root"]
+    return [
+        Case("jobs_v1 invalid flavor", "/api/v1/jobs?flavor=bogus", who="admin"),
+        Case("jobs_v1 unknown only", "/api/v1/jobs?only=bogus", who="admin"),
+        Case("jobs_v1 unauth html", "/jobs_v1", who="student", accept=HTML),
+        Case("jobs_v2 invalid bucket", "/api/v1/jobs2/bogus", who="admin"),
+        Case("jobs_v2 non-numeric shard_id", "/api/v1/jobs2/running?shard_id=abc", who="admin"),
+        Case("jobs_v2 huge page", "/api/v1/jobs2/running?page=99999999999999999999", who="admin"),
+        Case("sis_imports huge page", f"/api/v1/accounts/{root}/sis_imports?page=99999999999999999999&per_page=50", who="admin"),
+    ]
+
+
+SETS = {
+    "shell": shell, "api": api, "reports": reports,
+    "w21_shell": w21_shell, "w21_csp": w21_csp, "w21_routes": w21_routes, "w21_sis": w21_sis,
+}

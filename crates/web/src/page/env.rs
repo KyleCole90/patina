@@ -43,6 +43,8 @@ pub struct ContextEnv {
     pub group: Option<GroupEnv>,
     /// `current_context`, for a user who can read the context.
     pub current_context: Option<Value>,
+    /// `csp_enforced?` for this context (`None` when not enforced).
+    pub csp: Option<super::csp::Policy>,
 }
 
 pub struct GroupEnv {
@@ -272,7 +274,11 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("MOMENT_LOCALE", json!(crate::i18n::moment_locale(&s.locale)));
     put("rce_auto_save_max_age_ms", json!(i.rce_auto_save_max_age_ms));
     put("K5_USER", json!(s.k5_user));
-    put("USE_CLASSIC_FONT", json!(course.map_or(s.k5_classic_font, |c| c.use_classic_font_in_k5)));
+    let classic_font = match course {
+        Some(c) => c.use_classic_font_in_k5,
+        None => s.outside_course_observer.as_ref().map_or(s.k5_classic_font, |o| o.k5_classic_font),
+    };
+    put("USE_CLASSIC_FONT", json!(classic_font));
     put("K5_HOMEROOM_COURSE", json!(course.is_some_and(|c| c.k5_homeroom)));
     put("K5_SUBJECT_COURSE", json!(course.is_some_and(|c| c.k5_subject)));
     put(

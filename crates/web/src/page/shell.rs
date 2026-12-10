@@ -105,6 +105,22 @@ pub struct Shell {
     pub user_nav_tools: Vec<super::nav::ToolTab>,
     /// `User#get_preference(:visited_tabs)` (`ENV.current_user_visited_tabs`).
     pub visited_tabs: Option<Vec<String>>,
+    /// Effect of `use_classic_font?` calling `observed_users(@current_user, session)`
+    /// on a non-course page for an observer whose action didn't already run it.
+    pub outside_course_observer: Option<OutsideCourseObserver>,
+    /// `csp_enforced?` on `brand_config_account` (used when the page has no context).
+    pub root_csp: Option<super::csp::Policy>,
+}
+
+/// What `use_classic_font?` computes outside a course for an observer.
+pub struct OutsideCourseObserver {
+    /// `k5_user?` after `@selected_observed_user` is set (for `_new_nav_header`).
+    pub k5_user: bool,
+    /// `use_classic_font?` (`ENV.USE_CLASSIC_FONT`).
+    pub k5_classic_font: bool,
+    /// `k5_observed_user_for_<me>` cookie to delete if `selected == users.first`
+    /// and the cookie was sent by the client.
+    pub clear_cookie_name: Option<String>,
 }
 
 /// One entry of `external_tools/_global_nav_menu_items`, its strings
@@ -388,7 +404,7 @@ impl Shell {
     /// Like [`Shell::load_k5`] for course pages that add `ENV.csp`
     /// themselves ([`super::csp::course_policy`]).
     pub async fn load_k5_csp(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, Allow { csp: true, ..Allow::default() }).await
+        Self::load_k5(req).await
     }
 
     /// Like [`Shell::load`] for a `borderless_lti` page.
@@ -546,11 +562,6 @@ impl Shell {
             flags[&(Owner::User, "high_contrast")],
         )
         .await?;
-        // `csp_enforced?` adds `ENV.csp`; [`super::csp`] works it out for
-        // the pages that opt in
-        if flags[&(Owner::Root, "javascript_csp")] && !allow.csp {
-            return Err(Fallback("javascript_csp"));
-        }
         if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
             return Err(Fallback("nav_menu_links"));
         }
@@ -695,7 +706,14 @@ impl Shell {
             global_nav_user_tools: None,
             user_nav_tools: vec![],
             visited_tabs,
+            outside_course_observer: None,
+            root_csp: None,
         };
+        if shell.flag(Owner::Root, "javascript_csp") {
+            let brand_acc = resolve_brand_account(pool, me, shell.root.id).await?;
+            let chain = super::csp::chain_ids(pool, brand_acc).await?;
+            shell.root_csp = super::csp::account_policy(pool, &shell, &chain, true).await?;
+        }
         let candidates = global_nav_tools(req, &shell).await?;
         shell.global_nav_needs_root_context = candidates.iter().any(|(_, r)| r.is_some());
         let (granted, user_granted) = if shell.global_nav_needs_root_context {
@@ -710,20 +728,11 @@ impl Shell {
         }
         shell.user_nav_tools = user_nav_tools(req, &shell).await?;
         let roles = shell.roles();
-        // `use_classic_font?` (`ENV.USE_CLASSIC_FONT` outside a course) runs
-        // `observed_users` for an observer: it picks `@selected_observed_user`,
-        // which later `k5_user?` calls read, and deletes the picker cookie.
-        // Neither shows without K-5 accounts or that cookie.
-        if !allow_observer_links
-            && roles.contains(&"observer")
-            && (req.ctx.observed_user_cookie || !Self::load_k5_account_lists(pool).await?.0.is_empty())
-        {
-            return Err(Fallback("observer picker outside a course"));
-        }
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
             shell
-                .selected_observed_user_id(pool, observed_course_id, cookie_hdr)
+                .selected_observed_user_and_clear(pool, observed_course_id, cookie_hdr)
                 .await?
+                .0
         } else {
             None
         };
@@ -742,6 +751,39 @@ impl Shell {
                 shell.k5_disabled_user = k5;
             } else {
                 (shell.k5_user, shell.k5_classic_font) = (k5, classic);
+            }
+        }
+        // `use_classic_font?` (`ENV.USE_CLASSIC_FONT` outside a course) runs
+        // `observed_users(@current_user, session)` for an observer: it sets
+        // `@selected_observed_user` (read by `use_classic_font?` and later
+        // `k5_user?` in `_new_nav_header`) and deletes the picker cookie when
+        // `@selected_observed_user == users.first`. Compute it here before any
+        // handler writes so `layout::render` can apply it only outside a course.
+        if !allow_observer_links && roles.contains(&"observer") {
+            let cookie_name = format!("k5_observed_user_for_{me}");
+            let obs_hdr = req.ctx.observed_user_cookie_header.as_deref();
+            let has_cookie = obs_hdr.is_some_and(|hdr| {
+                hdr.split(';').any(|p| p.trim().split_once('=').is_some_and(|(k, _)| k.trim() == cookie_name))
+            });
+            let k5_lists = Self::load_k5_account_lists(pool).await?;
+            if has_cookie || !k5_lists.0.is_empty() {
+                let (sel_id, clear_cookie_name) = shell
+                    .selected_observed_user_and_clear(pool, None, obs_hdr)
+                    .await?;
+                let (obs_k5, obs_classic) = if let Some(oid) = sel_id.filter(|&oid| oid != me) {
+                    if k5_lists.0.is_empty() {
+                        (false, false)
+                    } else {
+                        shell.k5_state_observed(pool, oid).await?
+                    }
+                } else {
+                    (shell.k5_user, shell.k5_classic_font)
+                };
+                shell.outside_course_observer = Some(OutsideCourseObserver {
+                    k5_user: obs_k5,
+                    k5_classic_font: obs_classic,
+                    clear_cookie_name,
+                });
             }
         }
         super::layout::preflight(req, &shell).await?;
@@ -807,9 +849,6 @@ impl Shell {
         for &name in USER_FLAGS {
             flags.insert((Owner::User, name), false);
         }
-        if flags[&(Owner::Root, "javascript_csp")] {
-            return Err(Fallback("javascript_csp"));
-        }
         if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
             return Err(Fallback("nav_menu_links"));
         }
@@ -834,7 +873,7 @@ impl Shell {
         let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
         let brand_preview = session_brand.is_some();
         let brand = super::brand::resolve(pool, root.id, session_brand.as_ref().map(|m| m.as_deref()), false).await?;
-        let shell = Shell {
+        let mut shell = Shell {
             user,
             email: None,
             prefs: Settings::parse(None),
@@ -876,7 +915,13 @@ impl Shell {
             global_nav_user_tools: None,
             user_nav_tools: vec![],
             visited_tabs: None,
+            outside_course_observer: None,
+            root_csp: None,
         };
+        if shell.flag(Owner::Root, "javascript_csp") {
+            let root_id = shell.root.id;
+            shell.root_csp = super::csp::account_policy(pool, &shell, &[root_id], true).await?;
+        }
         super::layout::preflight(req, &shell).await?;
         Ok(shell)
     }
@@ -940,12 +985,12 @@ impl Shell {
         Ok((k5_user, classic))
     }
 
-    async fn selected_observed_user_id(
+    async fn selected_observed_user_and_clear(
         &self,
         pool: &canvas_db::PgPool,
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
-    ) -> Result<Option<i64>, Fallback> {
+    ) -> Result<(Option<i64>, Option<String>), Fallback> {
         let me = self.user.id;
         let (has_own, mut obs_rows) = match course_id {
             Some(cid) => canvas_db::k5_rows::observed_users_for_course(pool, me, cid).await?,
@@ -977,10 +1022,12 @@ impl Shell {
                 (k.trim() == cookie_name).then_some(v.trim())
             })
         });
-        Ok(cookie_val
+        let selected = cookie_val
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|id| uids.contains(id))
-            .or_else(|| uids.first().copied()))
+            .or_else(|| uids.first().copied());
+        let clear = (cookie_val.is_some() && selected == uids.first().copied()).then_some(cookie_name);
+        Ok((selected, clear))
     }
 
     /// Whether a page with a course or account context lists
@@ -1510,8 +1557,6 @@ struct Allow {
     root_services: bool,
     /// `course_nicknames` rows in `user_preference_values`.
     course_nicknames: bool,
-    /// The root's `javascript_csp` (the page adds `ENV.csp` itself).
-    csp: bool,
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.

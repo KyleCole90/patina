@@ -50,6 +50,8 @@ pub struct Ctx {
     pub(crate) unsupported_browser_dismissed: bool,
     /// A `k5_observed_user_for_<id>` cookie (the observer picker) is set.
     pub(crate) observed_user_cookie: bool,
+    /// `k5_observed_user_for_<id>=<val>` cookie pairs joined with `"; "`, when any are sent.
+    pub(crate) observed_user_cookie_header: Option<String>,
     /// The page handler renders its own strings in the page's locale
     /// (through [`crate::i18n`]), so [`crate::page::Shell`] may load in a
     /// locale other than `en`. Set before the shell loads; any other page
@@ -543,6 +545,18 @@ impl Ctx {
                 .filter_map(|v| v.to_str().ok())
                 .flat_map(|v| v.split(';'))
                 .any(|pair| pair.trim().starts_with("k5_observed_user_for_")),
+            observed_user_cookie_header: {
+                let pairs: Vec<&str> = parts
+                    .headers
+                    .get_all(header::COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(';'))
+                    .map(str::trim)
+                    .filter(|pair| pair.starts_with("k5_observed_user_for_"))
+                    .collect();
+                (!pairs.is_empty()).then(|| pairs.join("; "))
+            },
             native_app: parts
                 .headers
                 .get(axum::http::header::USER_AGENT)

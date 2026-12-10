@@ -190,6 +190,9 @@ pub struct Page {
     /// `@js_env`, so `_head` omits its cookie consent script and `_foot` its
     /// `Object.assign(ENV, ...)`.
     pub js_env_from_view: bool,
+    /// `render_rescue_action` sets `request.format = :html` before rendering,
+    /// even when the incoming request was non-HTML.
+    pub force_html_format: bool,
     /// The template clears `@content_for_*` (`404_message`, `500_message`,
     /// `AUT_message`), dropping `<link rel="preload">` for the locale JSON
     /// while keeping the controller's `js_env` and cookie consent script.

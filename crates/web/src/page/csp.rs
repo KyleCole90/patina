@@ -12,6 +12,7 @@ use crate::api::Fallback;
 /// `ENV.csp` (`csp_iframe_attribute`) and the `Content-Security-Policy`
 /// prefix `add_csp_for_root` sets at render, before `set_response_headers`
 /// appends `frame-ancestors`.
+#[derive(Clone)]
 pub struct Policy {
     pub env: String,
     pub header: String,
@@ -55,14 +56,39 @@ pub async fn course_policy_with_flag(
     chain: &[i64],
     root_flag: bool,
 ) -> Result<Option<Policy>, Fallback> {
+    build_policy(pool, shell, chain, Some(course_id), root_flag).await
+}
+
+/// For an account (or `brand_config_account` outside a course) whose chain
+/// (root first) is `chain`: `None` unless CSP is enforced there.
+pub async fn account_policy(
+    pool: &PgPool,
+    shell: &Shell,
+    chain: &[i64],
+    root_flag: bool,
+) -> Result<Option<Policy>, Fallback> {
+    build_policy(pool, shell, chain, None, root_flag).await
+}
+
+async fn build_policy(
+    pool: &PgPool,
+    shell: &Shell,
+    chain: &[i64],
+    course_id: Option<i64>,
+    root_flag: bool,
+) -> Result<Option<Policy>, Fallback> {
     if !root_flag {
         return Ok(None);
     }
     let AccountCsp { enabled, account: csp_account, locked } = account_csp(pool, chain).await?;
-    let course_settings = canvas_db::nav_tabs::settings_yaml(pool, "courses", course_id).await?;
-    let csp_disabled = Settings::parse(course_settings.as_deref()).truthy("csp_disabled");
-    // `Course#csp_enabled?`: `account.csp_enabled? && (csp_locked? || !csp_disabled?)`
-    if !(enabled && (locked || !csp_disabled)) {
+    if let Some(cid) = course_id {
+        let course_settings = canvas_db::nav_tabs::settings_yaml(pool, "courses", cid).await?;
+        let csp_disabled = Settings::parse(course_settings.as_deref()).truthy("csp_disabled");
+        // `Course#csp_enabled?`: `account.csp_enabled? && (csp_locked? || !csp_disabled?)`
+        if !(enabled && (locked || !csp_disabled)) {
+            return Ok(None);
+        }
+    } else if !enabled {
         return Ok(None);
     }
     let csp_account = csp_account.ok_or(Fallback("csp account"))? % 10_000_000_000_000;
@@ -73,8 +99,13 @@ pub async fn course_policy_with_flag(
     if let Some(list) = canvas_db::settings::get(pool, "csp.global_whitelist").await? {
         base.extend(list.split(',').map(|d| d.trim().to_string()).filter(|d| !d.is_empty()));
     }
-    let mut tools = vec![shell.default_host.clone()];
-    // the account's (`Lti::ContextToolFinder.all_tools_for(course.account)`,
+    let default_host = if shell.default_host.is_empty() {
+        shell.host.clone()
+    } else {
+        shell.default_host.clone()
+    };
+    let mut tools = vec![default_host.clone()];
+    // the account's (`Lti::ContextToolFinder.all_tools_for(account)`,
     // whose 1.3 tools also pass `filter_by_unavailable_context_controls` under
     // the root's `lti_registrations_next`), then the course's own
     let accounts = canvas_db::nav_tabs::csp_tools(pool, "Account", chain).await?;
@@ -93,12 +124,14 @@ pub async fn course_policy_with_flag(
         .into_iter()
         .filter(|t| t.1 == "1.1" || available.as_ref().is_none_or(|d| d.contains(&t.0)))
         .collect();
-    rows.extend(canvas_db::nav_tabs::csp_tools(pool, "Course", &[course_id]).await?);
+    if let Some(cid) = course_id {
+        rows.extend(canvas_db::nav_tabs::csp_tools(pool, "Course", &[cid]).await?);
+    }
     for (_, _, domain, url) in rows {
         tools.extend(tool_domains(domain.as_deref(), url.as_deref()));
     }
     // `csp_files_domains`: canvadocs and inst-fs are off in test
-    let files = vec![shell.default_host.clone()];
+    let files = vec![default_host];
     let list = |with_tools: bool| {
         let mut d: Vec<String> = base.iter().cloned().chain(files.iter().cloned()).collect();
         if with_tools {

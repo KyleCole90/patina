@@ -503,13 +503,17 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         }
         js_env.insert("notices".into(), notices);
     }
-    if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
-        js_env.insert("active_context_tab".into(), json!(page.active_tab));
-    }
-    let csp_header = page.csp.take().map(|csp| {
+    let csp = page.csp.take().or_else(|| match &page.context {
+        Some(c) => c.csp.clone(),
+        None => shell.root_csp.clone(),
+    });
+    let csp_header = csp.map(|csp| {
         js_env.insert("csp".into(), json!(csp.env));
         csp.header
     });
+    if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
+        js_env.insert("active_context_tab".into(), json!(page.active_tab));
+    }
     let mut js_env = Value::Object(js_env);
     // a dotted key names a nested value (`DISCUSSION_TOPIC.ATTRIBUTES.x`)
     let raw: Vec<(&str, Value)> = page
@@ -519,7 +523,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .collect();
     env::stringify_ids(&mut js_env);
     // `js_env` returns `{}` for a non-HTML format
-    let js_env_off = !req.html_format;
+    let js_env_off = !req.html_format && !page.force_html_format;
     if js_env_off {
         let n = page.context_crumbs.min(page.crumbs.len());
         page.crumbs.drain(..n);
@@ -895,7 +899,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 user_short_name => shell.user.short_name(),
                 adminable => shell.adminable(),
                 has_groups => shell.has_groups,
-                k5_user => shell.k5_user,
+                k5_user => if course.is_none() && !js_env_off {
+                    shell.outside_course_observer.as_ref().map_or(shell.k5_user, |o| o.k5_user)
+                } else {
+                    shell.k5_user
+                },
                 anonymous => shell.anonymous,
                 masquerade => shell.acting_as().map(|m| context! {
                     real_user_id => m.real_user_id,
@@ -955,6 +963,16 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     set(h, "content-security-policy", &format!("{csp_header}frame-ancestors 'self' {};", shell.default_host));
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());
     h.append(header::SET_COOKIE, HeaderValue::from_str(&crate::session::csrf_set_cookie(&masked)).expect("cookie"));
+    // `observed_users` inside `use_classic_font?` deletes the picker cookie
+    // when `@selected_observed_user == users.first` outside a course.
+    if course.is_none() && !js_env_off {
+        if let Some(name) = shell.outside_course_observer.as_ref().and_then(|o| o.clear_cookie_name.as_deref()) {
+            let val = format!("{name}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT");
+            if let Ok(hv) = HeaderValue::from_str(&val) {
+                h.append(header::SET_COOKIE, hv);
+            }
+        }
+    }
     Ok(res)
 }
 

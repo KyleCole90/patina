@@ -195,16 +195,15 @@ async fn raised_page(
     let crate::after_write::PageRaise { class, message, meta_headers, team, .. } = raise;
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    if h("accept").is_some_and(|a| a.starts_with("text/plain")) {
-        return crate::proxy::forward_parts(&app, parts, Body::from(body), "exception page for format text").await;
-    }
+    let is_text = h("accept").is_some_and(|a| a.starts_with("text/plain"))
+        || parts.uri.path().ends_with(".txt");
     let parts2 = parts.clone();
     let request_parameters =
         crate::api::error_report::inspect_body(h("content-type").as_deref(), &body).unwrap_or_else(|| "{}".into());
     crate::page::serve_exception_page(app, parts, body, move |mut req| async move {
         // a registered path extension (`.atom`) decides the format before Accept
         let json_request = !req.html_format || request_format(&req).is_some_and(|f| !f.is_empty() && f != "html");
-        if xhr {
+        if xhr || is_text {
             // `render_xhr_exception`: the report's id in a JSON body
             let routed = crate::api::error_report::route_path_parameters(&parts2);
             let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
@@ -363,20 +362,19 @@ pub async fn render_not_found(
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
-    let mut res = if xhr {
+    let is_text = hv(header::ACCEPT).is_some_and(|a| a.starts_with("text/plain"))
+        || req.path.ends_with(".txt");
+    let mut res = if xhr || is_text {
         crate::api::Encoding::default().render(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" }),
         )
     } else {
-        let accept = hv(header::ACCEPT).unwrap_or("*/*");
-        if !(accept.contains("text/html") || accept.starts_with("*/*")) {
-            return Err(Fallback("404 page format"));
-        }
         // `404_message.html.erb` calls `send_broken_content!`, which reads the referer
         if hv(header::REFERER).is_some() {
             return Err(Fallback("404 page with a referer"));
         }
+        let non_html = !req.html_format || request_format(req).is_some_and(|f| !f.is_empty() && f != "html");
         let loaded;
         let shell = match shell {
             Some(s) => s,
@@ -399,13 +397,18 @@ pub async fn render_not_found(
                 "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{}</h1>\n</div>\n</div>\n",
                 crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]))
             ),
+            js_env_from_view: non_html,
+            force_html_format: non_html,
             ..Default::default()
         };
         if let Some(layout) = nf.layout {
             p = layout(p);
         }
-        // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
-        p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
+        // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken`
+        // runs before `request.format = :html`, so non-HTML requests skip it.
+        if !non_html {
+            p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
+        }
         // `clear_crumbs`
         p.crumbs.clear();
         p.crumb_ids.clear();

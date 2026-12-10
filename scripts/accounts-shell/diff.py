@@ -17,7 +17,7 @@ SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
 HEADERS = [
     "content-type", "location", "cache-control", "link", "pragma",
-    "content-disposition", "www-authenticate",
+    "content-disposition", "www-authenticate", "content-security-policy",
     "access-control-allow-origin", "access-control-allow-credentials",
     "access-control-allow-methods", "access-control-allow-headers",
 ]
@@ -114,7 +114,14 @@ def send(base, s, c):
         r = opener.open(urllib.request.Request(base + c.path, data=data, headers=h, method=c.method), timeout=120)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode("utf-8", "replace")
+    hdrs = {k.lower(): v for k, v in r.headers.items()}
+    obs_cookies = sorted(
+        v for v in (r.headers.get_all("Set-Cookie") or [])
+        if v.startswith("k5_observed_user_for_")
+    )
+    if obs_cookies:
+        hdrs["x-obs-cookies"] = "; ".join(obs_cookies)
+    return r.status, hdrs, r.read().decode("utf-8", "replace")
 
 def norm_jwt_match(m):
     tok = m.group(1)
@@ -209,7 +216,7 @@ def compare(name, a, b, a2=None):
     probs = []
     if a[0] != b[0]:
         probs.append(f"status {a[0]} vs {b[0]}")
-    for h in HEADERS:
+    for h in HEADERS + ["x-obs-cookies"]:
         va, vb = a[1].get(h), b[1].get(h)
         if h == "location":
             va, vb = norm(va), norm(vb)

@@ -481,6 +481,18 @@ impl CourseShell {
         let large_roster = super::env_helpers::course_large_roster(course.settings.as_deref(), &chain_rows);
         // `global_navigation_granted_permissions` on this `@context`
         let global_nav_tools = shell.global_nav_for(|p| <canvas_policy::facts::Course as canvas_policy::Model>::right(p).is_some_and(|r| rights[r]));
+        let csp_flag = if course.root_account_id == shell.root.id {
+            shell.flag(Owner::Root, "javascript_csp")
+        } else {
+            flags.get(root, "javascript_csp").await?
+        };
+        let csp = if csp_flag {
+            let mut root_first = account_chain.clone();
+            root_first.reverse();
+            super::csp::course_policy_with_flag(pool, shell, id, &root_first, true).await?
+        } else {
+            None
+        };
         let env = ContextEnv {
             global_nav_tools: Some(global_nav_tools),
             asset_string: format!("course_{id}"),
@@ -513,6 +525,7 @@ impl CourseShell {
             current_context: (can("read") || can("read_as_admin")).then(|| {
                 json!({ "id": id, "name": name, "type": "Course", "url": format!("{}/courses/{id}", shell.base_url) })
             }),
+            csp,
         };
         let k5_nick = if k5_enabled {
             match settings.str("alt_name").filter(|s| !s.is_empty()) {
@@ -841,6 +854,18 @@ impl AccountShell {
         crumb_ids.push(None);
         // `global_navigation_granted_permissions` on this `@context`
         let global_nav_tools = shell.global_nav_for(|p| <canvas_policy::facts::Account as canvas_policy::Model>::right(p).is_some_and(|r| rights[r]));
+        let csp_flag = if root == shell.root.id {
+            shell.flag(Owner::Root, "javascript_csp")
+        } else {
+            flags.get(rootc, "javascript_csp").await?
+        };
+        let csp = if csp_flag {
+            let mut root_first = account_chain.clone();
+            root_first.reverse();
+            super::csp::account_policy(pool, shell, &root_first, true).await?
+        } else {
+            None
+        };
         let env = ContextEnv {
             global_nav_tools: Some(global_nav_tools),
             asset_string: format!("account_{id}"),
@@ -861,6 +886,7 @@ impl AccountShell {
             current_context: (can("read") || can("read_as_admin")).then(|| {
                 json!({ "id": id, "name": name, "type": "Account", "url": format!("{}/accounts/{param}", shell.base_url) })
             }),
+            csp,
         };
         let editor_buttons = if shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "editor_button")) {
             let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, id).await?;
@@ -1178,6 +1204,22 @@ impl GroupShell {
 
         // `global_navigation_granted_permissions` on this `@context`
         let global_nav_tools = shell.global_nav_for(|p| <canvas_policy::enrollment_facts::Group as canvas_policy::Model>::right(p).is_some_and(|r| rights[r]));
+        let csp = if group.context_type == "Course" {
+            let csp_flag = if group.root_account_id == shell.root.id {
+                shell.flag(Owner::Root, "javascript_csp")
+            } else {
+                flags.get(ContextRef::Account(group.root_account_id), "javascript_csp").await?
+            };
+            if csp_flag {
+                let mut root_first = account_chain.clone();
+                root_first.reverse();
+                super::csp::course_policy_with_flag(pool, shell, group.context_id, &root_first, true).await?
+            } else {
+                None
+            }
+        } else {
+            shell.root_csp.clone()
+        };
         let env = ContextEnv {
             global_nav_tools: Some(global_nav_tools),
             asset_string: format!("group_{id}"),
@@ -1200,6 +1242,7 @@ impl GroupShell {
                     "url": format!("{}/groups/{id}", shell.base_url),
                 })
             }),
+            csp,
         };
 
         Ok(GroupShell {
