@@ -253,9 +253,8 @@ pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::reque
     } else {
         // `destroy_session`: `@pseudonym_session.destroy` forgets a
         // remember-me cookie too
-        if super::session_cookie::has_remember_me_cookie(&parts.headers) {
-            return Err(Fallback("check_pending_otp with remember me"));
-        }
+        // write-safety: runs only on the Ok(302 /login) path after all fallbacks
+        let clear_remember = super::login::destroy_remember_me_cookie(pool, &parts.headers, ctx.session_writes.as_ref()).await;
         if let Some(slot) = &ctx.session_writes {
             slot.clear();
         }
@@ -265,6 +264,9 @@ pub(crate) async fn pending_otp(ctx: &crate::ctx::Ctx, parts: &axum::http::reque
         let sid = session.ensure_session_id();
         let now = ctx.clock.now().timestamp();
         res.headers_mut().append(header::SET_COOKIE, session.to_set_cookie(&ctx.app.cookie_key, now));
+        if let Some(c) = clear_remember {
+            res.headers_mut().append(header::SET_COOKIE, c);
+        }
         if let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>() {
             rc.replace_session_id(&sid);
         }

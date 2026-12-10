@@ -393,7 +393,7 @@ async fn login_new_action(
         && !ctx
             .session
             .as_ref()
-            .is_some_and(|s| s.unported_page_state)
+            .is_some_and(|s| s.used_remember_me_token)
     {
         let key = &ctx.app.cookie_key;
         let now_ts = ctx.clock.now().timestamp();
@@ -410,9 +410,6 @@ async fn login_new_action(
     let now_ts = ctx.clock.now().timestamp();
     // `invalidate_session` reset a void session: a fresh one is written
     let (mut sess, mut sess_dirty) = if ctx.voided_session {
-        if super::session_cookie::has_remember_me_cookie(&parts.headers) {
-            return Err(Fallback("voided session with remember me"));
-        }
         (SessionHash::default(), true)
     } else {
         (SessionHash::from_headers_with_expiry(cookie_key, &parts.headers, now_ts, ctx.session_expire_after), false)
@@ -552,7 +549,18 @@ async fn login_new_action(
     {
         rc.forget_session_id();
     }
-    cache_busted_redirect(&ctx, &url, cookie)
+    let mut res = cache_busted_redirect(&ctx, &url, cookie)?;
+    if ctx.voided_session
+        && let Some(c) = destroy_remember_me_cookie(
+            ctx.app.db.default_pool(),
+            &parts.headers,
+            ctx.session_writes.as_ref(),
+        )
+        .await
+    {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    Ok(res)
 }
 
 /// A login redirect as Rails sends it: the cache buster's `no-store`, the
@@ -955,14 +963,16 @@ async fn canvas_create_action(
     } else {
         None
     };
-    let remote_ip = header_str(&parts.headers, "x-forwarded-for")
-        .and_then(|v| v.split(',').next())
-        .map(str::trim);
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
 
     db::record_pseudonym_successful_login(
         pool,
         &ps,
-        remote_ip,
+        remote_ip.as_deref(),
         new_persistence.as_deref(),
         rehash.as_ref().map(|(c, s)| (c.as_str(), s.as_str())),
         now,
@@ -1030,6 +1040,9 @@ async fn canvas_create_action(
     sess.set_str("pseudonym_credentials", &ps.persistence_token);
     sess.set_i64("pseudonym_credentials_id", ps.id);
     sess.set_i64("login_aac", login_aac_id);
+    let is_xhr = header_str(&parts.headers, "x-requested-with")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let user_gid = crate::session_sync::global_base(pool).await.ok().map(|b| b + user.id);
     if pending_otp {
         // `successful_login` stops here: the next page is the OTP prompt
         sess.set("pending_otp", SessionVal::Bool(true));
@@ -1038,8 +1051,16 @@ async fn canvas_create_action(
         let mut res = if is_json {
             api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, json!({ "otp_required": true }))
         } else {
-            redirect::found(&format!("{origin}/login/otp"))
+            let mut r = redirect::found(&format!("{origin}/login/otp"));
+            if !is_xhr {
+                r.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+                r.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+            }
+            r
         };
+        if let Some(gid) = user_gid {
+            res.headers_mut().insert("x-canvas-user-id", axum::http::HeaderValue::from(gid));
+        }
         if let Some(c) = remember_cookie.as_deref().and_then(|c| c.parse().ok()) {
             res.headers_mut().append(header::SET_COOKIE, c);
         }
@@ -1086,8 +1107,16 @@ async fn canvas_create_action(
         let body = login_success_json(&ps, user.uuid.as_deref(), &redirect_target);
         api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, body)
     } else {
-        redirect::found(&redirect_target)
+        let mut r = redirect::found(&redirect_target);
+        if !is_xhr {
+            r.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            r.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        }
+        r
     };
+    if let Some(gid) = user_gid {
+        res.headers_mut().insert("x-canvas-user-id", axum::http::HeaderValue::from(gid));
+    }
     if let Some(c) = remember_cookie.as_deref().and_then(|c| c.parse().ok()) {
         res.headers_mut().append(header::SET_COOKIE, c);
     }
@@ -1337,10 +1366,12 @@ async fn logout_destroy_action(
             return Err(Fallback("CSRF token on logout"));
         }
     }
-    // `PseudonymSession#destroy_cookie` also destroys the remember-me
-    // SessionPersistenceToken and deletes its cookie
-    if super::session_cookie::has_remember_me_cookie(&parts.headers) {
-        return Err(Fallback("logout with a remember-me cookie"));
+    if ctx.login.is_none() {
+        // `before_action :require_user` halts before `destroy`
+        let mut res = redirect::found(&format!("{origin}/login"));
+        res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+        res.extensions_mut().insert(crate::session_sync::Filters::Halted);
+        return Ok(res);
     }
     let cookie_key = &ctx.app.cookie_key;
     let pool = ctx.app.db.default_pool();
@@ -1354,15 +1385,40 @@ async fn logout_destroy_action(
         ctx.session_expire_after,
     );
 
-    // Check if logged in via external IdP with SLO redirect
+    // `Login::Shared#logout_current_user_for_idp`: compute IdP logout redirect.
+    let mut redirect_url: Option<String> = None;
     if let Some(aac_id) = incoming.get_i64("login_aac")
         && let Some(ap) = db::find_auth_provider_by_id_any(pool, aac_id)
             .await
             .map_err(crate::api::raised::db_err)?
-        && ap.auth_type.as_deref() != Some("canvas")
-        && ap.log_out_url.as_deref().is_some_and(|u| !u.is_empty())
     {
-        return Err(Fallback("IdP SLO logout redirect"));
+        match ap.auth_type.as_deref() {
+            Some("canvas") | Some("ldap") => {
+                let root_row = db::find_account(pool, ctx.domain_root_account.id)
+                    .await
+                    .map_err(crate::api::raised::db_err)?;
+                let has_discovery = auth_discovery_url(
+                    root_row.as_ref().and_then(|a| a.settings.as_deref()),
+                )?
+                .is_some_and(|u| u.as_deref().is_none_or(|s| !s.is_empty()));
+                if !has_discovery {
+                    let suffix = if ap.auth_type.as_deref() == Some("ldap") {
+                        "/login/ldap"
+                    } else {
+                        "/login/canvas"
+                    };
+                    redirect_url = Some(format!("{origin}{suffix}"));
+                }
+            }
+            Some("saml") | Some("cas") | Some("openid_connect") | Some("delegated") => {
+                return Err(Fallback("IdP SLO logout redirect"));
+            }
+            _ => {
+                if ap.log_out_url.as_deref().is_some_and(|u| !u.is_empty()) {
+                    return Err(Fallback("IdP SLO logout redirect"));
+                }
+            }
+        }
     }
 
     if let Some(ref login) = ctx.login {
@@ -1387,23 +1443,77 @@ async fn logout_destroy_action(
         }
     }
 
-    // Reset session + set flash[:logged_out] = true
+    // `PseudonymSession#destroy_cookie`: destroy the remember-me
+    // `SessionPersistenceToken` and clear the browser cookie
+    let clear_remember = destroy_remember_me_cookie(pool, &parts.headers, ctx.session_writes.as_ref()).await;
+
+    // Reset session + set flash[:logged_out] = true iff redirect.nil?
     let mut out_sess = SessionHash::default();
-    let flash = marshal_hash(vec![
-        ("discard", SessionVal::Array(Vec::new())),
-        (
-            "flashes",
-            marshal_hash(vec![("logged_out", SessionVal::Bool(true))]),
-        ),
-    ]);
-    out_sess.set("flash", flash);
+    if redirect_url.is_none() {
+        let flash = marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            (
+                "flashes",
+                marshal_hash(vec![("logged_out", SessionVal::Bool(true))]),
+            ),
+        ]);
+        out_sess.set("flash", flash);
+    }
     let sess_cookie = out_sess.to_set_cookie(cookie_key, now_ts);
     let (_, csrf_cookie) = fresh_csrf_cookie();
 
-    let mut res = redirect::found(&format!("{origin}/login"));
+    let target = redirect_url.unwrap_or_else(|| format!("{origin}/login"));
+    let mut res = redirect::found(&target);
+    let is_xhr = header_str(&parts.headers, "x-requested-with")
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    if !is_xhr {
+        res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        res.headers_mut().insert(header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+    }
     res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+    if let Some(c) = clear_remember {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
     res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
     Ok(res)
+}
+
+/// `PseudonymSession#destroy_cookie`: deletes the `SessionPersistenceToken`
+/// row named by the `pseudonym_credentials` cookie (or freshly rotated by
+/// `persist_by_cookie` on this request) and returns the cookie-clearing
+/// `Set-Cookie` header when the cookie was present.
+pub(super) async fn destroy_remember_me_cookie(
+    pool: &canvas_db::PgPool,
+    headers: &HeaderMap,
+    slot: Option<&crate::session_sync::UserIdSlot>,
+) -> Option<axum::http::HeaderValue> {
+    let rotated = slot.and_then(|s| s.take_remember());
+    let has_cookie = super::session_cookie::has_remember_me_cookie(headers);
+    if let Some(rem) = rotated {
+        let _ = canvas_db::auth_remember::delete_session_persistence_token(pool, rem.new_token_id).await;
+    } else if let Some(raw) = super::session_cookie::cookie_raw(headers, "pseudonym_credentials")
+        && let Some(decoded) = canvas_core::cookie::rack_unescape(&raw)
+    {
+        let mut split = decoded.split("::");
+        if let (Some(tid_str), Some(pt), Some(uuid)) = (split.next(), split.next(), split.next())
+            && !tid_str.is_empty()
+            && !pt.is_empty()
+            && !uuid.is_empty()
+            && let Ok(token_id) = tid_str.parse::<i64>()
+            && let Ok(Some(row)) = canvas_db::auth_remember::find_token_with_pseudonym(pool, token_id).await
+            && row.persistence_token == pt
+            && bcrypt::verify(format!("{}{}", row.token_salt, uuid), &row.crypted_token).unwrap_or(false)
+        {
+            let _ = canvas_db::auth_remember::delete_session_persistence_token(pool, row.id).await;
+        }
+    }
+    if has_cookie {
+        Some(axum::http::HeaderValue::from_static(
+            "pseudonym_credentials=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        ))
+    } else {
+        None
+    }
 }
 
 async fn logout_landing_action(

@@ -39,6 +39,16 @@ use crate::session;
 #[derive(Clone, Default)]
 pub(crate) struct UserIdSlot(Arc<Mutex<Seen>>);
 
+/// State left by `PseudonymSession#persist_by_cookie` when a remember-me
+/// `pseudonym_credentials` cookie logged the user in and rotated its token.
+#[derive(Clone, Debug)]
+pub(crate) struct RememberSession {
+    pub persistence_token: String,
+    pub pseudonym_id: i64,
+    pub new_token_id: i64,
+    pub set_cookie: Option<String>,
+}
+
 #[derive(Default)]
 struct Seen {
     store: Option<i64>,
@@ -49,6 +59,8 @@ struct Seen {
     /// The unmasked token `masked_authenticity_token` re-sets the
     /// `_csrf_token` cookie with.
     csrf: Option<canvas_core::csrf::Raw>,
+    /// Remember-me login rotated in `Ctx::build` (`persist_by_cookie`).
+    remember: Option<RememberSession>,
 }
 
 impl UserIdSlot {
@@ -73,10 +85,32 @@ impl UserIdSlot {
         }
     }
 
+    pub(crate) fn set_remember(&self, r: RememberSession) {
+        if let Ok(mut g) = self.0.lock() {
+            g.remember = Some(r);
+        }
+    }
+
+    pub(crate) fn remember_snapshot(&self) -> Option<RememberSession> {
+        self.0.lock().ok().and_then(|g| g.remember.clone())
+    }
+
+    pub(crate) fn take_remember(&self) -> Option<RememberSession> {
+        self.0.lock().ok().and_then(|mut g| g.remember.take())
+    }
+
+    pub(crate) fn store_snapshot(&self) -> Option<i64> {
+        self.0.lock().ok().and_then(|g| g.store)
+    }
+
     /// Writes the session keys this request changed into `entries` (and
     /// forgets them, so the session is written once). True when any changed.
     pub(crate) fn apply(&self, entries: &mut Vec<(Value, Value)>) -> bool {
-        let (store, browser) = self.0.lock().map(|mut g| (g.store.take(), g.browser.take())).unwrap_or_default();
+        let (store, browser, remember) = self
+            .0
+            .lock()
+            .map(|mut g| (g.store.take(), g.browser.take(), g.remember.take()))
+            .unwrap_or_default();
         let mut changed = false;
         let mut set = |k: &str, v: Value| {
             let k = text(k);
@@ -86,6 +120,11 @@ impl UserIdSlot {
             }
             changed = true;
         };
+        if let Some(r) = remember {
+            set("pseudonym_credentials", text(&r.persistence_token));
+            set("pseudonym_credentials_id", Value::int(r.pseudonym_id));
+            set("used_remember_me_token", Value::Bool(true));
+        }
         if let Some(gid) = store {
             set("user_id", Value::int(gid));
         }
@@ -230,8 +269,22 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             h.insert("x-canvas-real-user-id", HeaderValue::from(real));
         }
     }
+    // `PseudonymSession#save_cookie` from `persist_by_cookie` (unless the
+    // handler already set or deleted `pseudonym_credentials`, e.g. logout)
+    if let Some(cookie) = seen.remember.as_ref().and_then(|r| r.set_cookie.as_deref())
+        && !res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.as_bytes().starts_with(b"pseudonym_credentials="))
+        && let Ok(v) = HeaderValue::from_str(cookie)
+    {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    let has_remember = seen.remember.is_some();
     let key = &app.cookie_key;
-    let pending = UserIdSlot(Arc::new(Mutex::new(Seen { store: seen.store, browser: seen.browser, ..Seen::default() })));
+    let pending = UserIdSlot(Arc::new(Mutex::new(Seen {
+        store: seen.store,
+        browser: seen.browser,
+        remember: seen.remember,
+        ..Seen::default()
+    })));
     let now = clock.now().timestamp();
     let edit = |entries: &mut Vec<(Value, Value)>| {
         let mut changed = false;
@@ -260,13 +313,13 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         }
         return res;
     }
-    if seen.store.is_none() && seen.browser.is_none() && !discard_flash {
+    if seen.store.is_none() && seen.browser.is_none() && !has_remember && !discard_flash {
         return res;
     }
     let cookie = match raw {
         Some(raw) => session::rewritten(key, &raw, now, &edit),
         // a new session: the store's id, then what the request wrote
-        None if seen.browser.is_some() => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
+        None if seen.browser.is_some() || has_remember => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
             let mut entries = vec![(text("session_id"), text(&sid))];
             pending.apply(&mut entries);
             session::fresh(key, now, entries)

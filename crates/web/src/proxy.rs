@@ -62,7 +62,114 @@ pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) 
         return Box::pin(crate::page::error_pages::rescue(app, parts, body, why)).await;
     }
     tracing::info!(fallback = why, method = %parts.method, path = parts.uri.path());
-    send(&app.upstream, Request::from_parts(parts, body)).await
+    // If `Ctx::build` already consumed and rotated a remember-me cookie before
+    // this fallback, hand Rails the established session cookie (and strip the
+    // consumed `pseudonym_credentials` cookie) so `persist_by_session` logs the
+    // user in without trying to reuse the deleted token.
+    let remember_handover = parts
+        .extensions
+        .get::<crate::session_sync::UserIdSlot>()
+        .and_then(|slot| {
+            let rem = slot.remember_snapshot()?;
+            let store = slot.store_snapshot();
+            Some((rem, store))
+        });
+    let mut parts = parts;
+    let mut handover_session_set_cookie: Option<String> = None;
+    let mut handover_remember_set_cookie: Option<String> = None;
+    if let Some((rem, store)) = remember_handover {
+        let clock = crate::ctx::request_clock(app, &parts.headers);
+        let now = clock.now().timestamp();
+        let existing_raw = parts
+            .headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .find_map(|c| c.trim().strip_prefix(crate::session::COOKIE)?.strip_prefix('=').map(str::to_string));
+        let mut entries = existing_raw
+            .as_deref()
+            .and_then(|r| crate::session::entries(&app.cookie_key, r))
+            .unwrap_or_else(|| {
+                let sid = parts
+                    .extensions
+                    .get::<crate::request_context::RequestContext>()
+                    .and_then(|rc| rc.session_id())
+                    .unwrap_or_else(|| {
+                        let mut b = [0u8; 16];
+                        let _ = getrandom::fill(&mut b);
+                        b.iter().map(|x| format!("{x:02x}")).collect()
+                    });
+                vec![(
+                    canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
+                        bytes: b"session_id".to_vec(),
+                        encoding: canvas_core::marshal::Encoding::Utf8,
+                    })),
+                    canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
+                        bytes: sid.into_bytes(),
+                        encoding: canvas_core::marshal::Encoding::Utf8,
+                    })),
+                )]
+            });
+        let text = |s: &str| {
+            canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
+                bytes: s.as_bytes().to_vec(),
+                encoding: canvas_core::marshal::Encoding::Utf8,
+            }))
+        };
+        let mut upsert = |k: &str, v: canvas_core::marshal::Value| {
+            let tk = text(k);
+            match entries.iter_mut().find(|(ek, _)| *ek == tk) {
+                Some((_, old)) => *old = v,
+                None => entries.push((tk, v)),
+            }
+        };
+        upsert("pseudonym_credentials", text(&rem.persistence_token));
+        upsert("pseudonym_credentials_id", canvas_core::marshal::Value::int(rem.pseudonym_id));
+        upsert("used_remember_me_token", canvas_core::marshal::Value::Bool(true));
+        if let Some(gid) = store {
+            upsert("user_id", canvas_core::marshal::Value::int(gid));
+        }
+        if let Some(sealed) = crate::session::seal_value(&app.cookie_key, now, entries) {
+            let mut pairs: Vec<String> = parts
+                .headers
+                .get_all(header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(';'))
+                .map(str::trim)
+                .filter(|p| {
+                    !p.is_empty()
+                        && !p.starts_with("pseudonym_credentials=")
+                        && !p.starts_with(&format!("{}=", crate::session::COOKIE))
+                })
+                .map(str::to_string)
+                .collect();
+            pairs.push(format!("{}={sealed}", crate::session::COOKIE));
+            parts.headers.remove(header::COOKIE);
+            if let Ok(v) = axum::http::HeaderValue::from_str(&pairs.join("; ")) {
+                parts.headers.insert(header::COOKIE, v);
+            }
+            handover_session_set_cookie = Some(crate::session::set_cookie(&sealed));
+        }
+        handover_remember_set_cookie = rem.set_cookie;
+    }
+    let mut res = send(&app.upstream, Request::from_parts(parts, body)).await;
+    if let Some(c) = handover_remember_set_cookie
+        && !res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.as_bytes().starts_with(b"pseudonym_credentials="))
+        && let Ok(v) = axum::http::HeaderValue::from_str(&c)
+    {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if let Some(c) = handover_session_set_cookie {
+        let prefix = format!("{}=", crate::session::COOKIE);
+        if !res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|s| s.starts_with(&prefix)))
+            && let Ok(v) = axum::http::HeaderValue::from_str(&c)
+        {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    res
 }
 
 async fn send(upstream: &Upstream, mut req: Request) -> Response {

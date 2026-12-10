@@ -149,7 +149,7 @@ pub fn log_session_id_cookie(sid: &str) -> String {
     format!("log_session_id={sid}; path=/{secure}; httponly")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     /// When the store last wrote the cookie (`session_refreshed_at`).
     pub refreshed_at: i64,
@@ -257,14 +257,18 @@ pub fn entries(key: &CookieKey, raw_cookie: &str) -> Option<Vec<(Value, Value)>>
     Some(hash.entries.clone())
 }
 
-/// The `Set-Cookie` value for a new session holding `entries`, sealed the
-/// way [`rewritten`] seals one.
-pub fn fresh(key: &CookieKey, now: i64, entries: Vec<(Value, Value)>) -> Option<String> {
+/// The sealed cookie value (without `Set-Cookie` attributes) for `entries`.
+pub fn seal_value(key: &CookieKey, now: i64, entries: Vec<(Value, Value)>) -> Option<String> {
     let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
     let mut iv = [0u8; 16];
     getrandom::fill(&mut iv).ok()?;
-    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
-    Some(set_cookie(&sealed))
+    Some(key.seal(&plain, iv, u32::try_from(now).ok()?))
+}
+
+/// The `Set-Cookie` value for a new session holding `entries`, sealed the
+/// way [`rewritten`] seals one.
+pub fn fresh(key: &CookieKey, now: i64, entries: Vec<(Value, Value)>) -> Option<String> {
+    seal_value(key, now, entries).map(|sealed| set_cookie(&sealed))
 }
 
 /// `ApplicationController#flash_notices` keys.

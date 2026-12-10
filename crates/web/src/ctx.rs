@@ -364,10 +364,16 @@ impl Ctx {
         .await;
         // authlogic's `persist_by_cookie`: with no session login, a
         // remember-me `pseudonym_credentials` cookie logs in and rotates its
-        // SessionPersistenceToken, which stays with Rails
+        // SessionPersistenceToken
         let login = match login {
-            Ok(None) if cookie(&parts.headers, "pseudonym_credentials").is_some_and(|v| !v.is_empty()) => {
-                Err(CtxError::Unsupported("remember-me cookie login"))
+            Ok(None)
+                if test.pseudonym.is_none()
+                    && cookie(&parts.headers, "pseudonym_credentials").is_some_and(|v| !v.is_empty()) =>
+            {
+                // write-safety: `proxy::forward_parts` hands Rails the established
+                // `_normandy_session` cookie (and strips `pseudonym_credentials`)
+                // if a downstream handler falls back after token rotation
+                persist_by_cookie(app, &clock, &domain_root_account, parts, &mut session, &request).await
             }
             other => other,
         };
@@ -573,6 +579,153 @@ impl Ctx {
             session_cookie: raw_session_cookie.map(str::to_string),
             request_context: rc.cloned(),
         })
+    }
+}
+
+/// `PseudonymSession#persist_by_cookie`: validates the one-time
+/// `pseudonym_credentials` cookie (`<token_id>::<persistence_token>::<uuid>`),
+/// deletes the used `SessionPersistenceToken`, updates magic login columns,
+/// mints a replacement token and records it in `UserIdSlot` so `session_sync`
+/// (or `proxy::forward_parts` on a fallback) persists the session and cookie.
+// write-safety: `proxy::forward_parts` forwards the established `_normandy_session`
+// and strips the consumed `pseudonym_credentials` cookie on any downstream fallback
+async fn persist_by_cookie(
+    app: &crate::App,
+    clock: &Clock,
+    root: &Account,
+    parts: &Parts,
+    session: &mut Option<Session>,
+    request: &auth::Request<'_>,
+) -> Result<Option<Login>, CtxError> {
+    let pool = app.db.default_pool();
+    let slot = parts.extensions.get::<crate::session_sync::UserIdSlot>();
+    // If an earlier `Ctx::build` in this same request already rotated the
+    // remember-me token, reuse its result without rotating a second time.
+    if let Some(rem) = slot.and_then(|s| s.remember_snapshot()) {
+        let Some(ps) = canvas_db::pseudonyms::find(pool, rem.pseudonym_id).await? else {
+            return Ok(None);
+        };
+        let Some(user) = canvas_db::users::find(pool, ps.user_id).await? else {
+            return Ok(None);
+        };
+        apply_remember_to_session(session, ps.id, &rem.persistence_token, clock.now().timestamp());
+        let login = Some(Login {
+            user,
+            pseudonym: Some(ps),
+            source: Source::Session,
+            real: None,
+        });
+        return auth::finish_session_login(app, clock, root, session.as_ref(), request, login).await;
+    }
+    let Some(raw) = cookie(&parts.headers, "pseudonym_credentials").and_then(rack_unescape) else {
+        return Ok(None);
+    };
+    let mut split = raw.split("::");
+    let (Some(tid_str), Some(pt), Some(uuid)) = (split.next(), split.next(), split.next()) else {
+        return Ok(None);
+    };
+    if tid_str.is_empty() || pt.is_empty() || uuid.is_empty() {
+        return Ok(None);
+    }
+    let Ok(token_id) = tid_str.parse::<i64>() else {
+        return Ok(None);
+    };
+    let Some(row) = canvas_db::auth_remember::find_token_with_pseudonym(pool, token_id).await? else {
+        return Ok(None);
+    };
+    if row.persistence_token != pt
+        || !bcrypt::verify(format!("{}{}", row.token_salt, uuid), &row.crypted_token).unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    // `token.use!`: always consume a valid token, even if the pseudonym is no longer active
+    canvas_db::auth_remember::delete_session_persistence_token(pool, row.id).await?;
+    if row.workflow_state != "active" {
+        return Ok(None);
+    }
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer).map(|ip| ip.to_string());
+    let now_dt = clock.now();
+    let now = now_dt.naive_utc();
+    let update_lra = row
+        .last_request_at
+        .is_none_or(|t| now.signed_duration_since(t) >= chrono::Duration::minutes(10));
+    canvas_db::auth_remember::record_remember_me_login(
+        pool,
+        row.pseudonym_id,
+        row.current_login_at,
+        row.current_login_ip.as_deref(),
+        remote_ip.as_deref(),
+        update_lra,
+        now,
+    )
+    .await?;
+    let salt = crate::routes::auth::crypto::random_hex(8);
+    let token = crate::routes::auth::crypto::random_hex(32);
+    let crypted = bcrypt::hash_with_result(format!("{salt}{token}"), 10)
+        .map_err(|_| CtxError::Unsupported("bcrypt hash"))?
+        .format_for_version(bcrypt::Version::TwoA);
+    let new_token_id =
+        canvas_db::auth_remember::insert_session_persistence_token(pool, row.pseudonym_id, &crypted, &salt, now)
+            .await?;
+    let is_https = parts
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    let set_cookie = is_https.then(|| {
+        let value = format!("{new_token_id}::{}::{token}", row.persistence_token);
+        let expires = (now_dt + chrono::Duration::weeks(2)).format("%a, %d %b %Y %H:%M:%S GMT");
+        let enc: String = form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        format!("pseudonym_credentials={enc}; path=/; expires={expires}; secure; httponly")
+    });
+    if let Some(slot) = slot {
+        slot.set_remember(crate::session_sync::RememberSession {
+            persistence_token: row.persistence_token.clone(),
+            pseudonym_id: row.pseudonym_id,
+            new_token_id,
+            set_cookie,
+        });
+    }
+    apply_remember_to_session(session, row.pseudonym_id, &row.persistence_token, now_dt.timestamp());
+    let Some(ps) = canvas_db::pseudonyms::find(pool, row.pseudonym_id).await? else {
+        return Ok(None);
+    };
+    let Some(user) = canvas_db::users::find(pool, ps.user_id).await? else {
+        return Ok(None);
+    };
+    let login = Some(Login {
+        user,
+        pseudonym: Some(ps),
+        source: Source::Session,
+        real: None,
+    });
+    auth::finish_session_login(app, clock, root, session.as_ref(), request, login).await
+}
+
+fn apply_remember_to_session(
+    session: &mut Option<Session>,
+    pseudonym_id: i64,
+    persistence_token: &str,
+    refreshed_at: i64,
+) {
+    let creds = Some((canvas_core::id::GlobalId(pseudonym_id), persistence_token.to_string()));
+    match session {
+        Some(s) => {
+            s.credentials = creds;
+            s.used_remember_me_token = true;
+        }
+        None => {
+            *session = Some(Session {
+                refreshed_at,
+                credentials: creds,
+                used_remember_me_token: true,
+                ..Session::default()
+            });
+        }
     }
 }
 

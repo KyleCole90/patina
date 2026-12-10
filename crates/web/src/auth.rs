@@ -129,6 +129,19 @@ pub async fn load_user(
         },
         None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
     };
+    finish_session_login(app, clock, root, session, req, login).await
+}
+
+/// Applies `user.unavailable?` and masquerading (`as_user_id` /
+/// `session[:become_user_id]`) after a session or remember-me login.
+pub(crate) async fn finish_session_login(
+    app: &App,
+    clock: &Clock,
+    root: &Account,
+    session: Option<&Session>,
+    req: &Request<'_>,
+    mut login: Option<Login>,
+) -> Result<Option<Login>, CtxError> {
     if login.as_ref().is_some_and(|l| l.user.unavailable()) {
         login = None;
     }

@@ -283,7 +283,7 @@ pub async fn update_user_last_logged_out(
     user_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE public.users SET last_logged_out = $2, updated_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE public.users SET last_logged_out = $2 WHERE id = $1")
         .bind(user_id)
         .bind(now)
         .execute(pool)
