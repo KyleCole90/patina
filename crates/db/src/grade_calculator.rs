@@ -67,6 +67,20 @@ fn dec_to_f64(d: i128) -> f64 {
     if d < 0 { -v } else { v }
 }
 
+/// `BigDecimal#to_s("F")` (which `ActiveSupport::JSON` uses for `BigDecimal`):
+/// always includes at least one fractional digit (`"0.0"`, `"10.0"`, `"8.5"`).
+pub fn dec_to_bigdecimal_string(d: i128) -> String {
+    let digits = format!("{:0>width$}", d.unsigned_abs(), width = DEC_DIGITS + 1);
+    let (int, frac) = digits.split_at(digits.len() - DEC_DIGITS);
+    let frac = frac.trim_end_matches('0');
+    let frac = if frac.is_empty() { "0" } else { frac };
+    if d < 0 {
+        format!("-{int}.{frac}")
+    } else {
+        format!("{int}.{frac}")
+    }
+}
+
 /// `LatePolicy#points_deducted` (`app/models/late_policy.rb:41`).
 pub fn late_policy_points_deducted(
     late_submission_deduction_enabled: bool,
@@ -213,6 +227,7 @@ struct SubmissionCalcRow {
     user_id: i64,
     assignment_id: i64,
     score: Option<f64>,
+    student_entered_score: Option<f64>,
     excused: Option<bool>,
     workflow_state: String,
     posted_at: Option<NaiveDateTime>,
@@ -275,7 +290,11 @@ struct GroupSum {
     id: i64,
     score: f64,
     possible: f64,
+    score_dec: i128,
+    possible_dec: i128,
+    kept_empty: bool,
     weight: f64,
+    raw_weight: Option<f64>,
     grade: Option<f64>,
     dropped: Vec<i64>,
 }
@@ -284,6 +303,8 @@ struct GroupSum {
 struct TotalScore {
     grade: Option<f64>,
     total: Option<f64>,
+    /// `Some(p)` only for unweighted courses when `possible > 0`.
+    possible: Option<f64>,
     /// `None` for a total from weighted grading periods, which Rails builds
     /// without a `:dropped` key (stored as `null`)
     dropped: Option<Vec<i64>>,
@@ -487,21 +508,194 @@ impl Default for RecomputeOptions {
     }
 }
 
-/// Entry point mirroring `GradeCalculator.recompute_final_score(user_ids, course_id, **opts)`.
-pub async fn recompute_final_score(
+/// Options for [`compute_scores`] (`GradeCalculator.new(user_ids, course, **opts).compute_scores`).
+#[derive(Clone, Debug, Default)]
+pub struct ComputeScoresOptions {
+    pub use_what_if_scores: bool,
+    pub ignore_unposted_anonymous: bool,
+    pub deprioritize_nonactive_section_overrides: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComputedTotal {
+    pub grade: Option<f64>,
+    pub total: Option<f64>,
+    pub possible: Option<f64>,
+    pub dropped: Option<Vec<i64>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComputedGroupSum {
+    pub id: i64,
+    pub score_decimal: String,
+    pub possible_decimal: String,
+    pub kept_empty: bool,
+    pub weight: Option<f64>,
+    pub grade: Option<f64>,
+    pub dropped: Vec<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserComputedGrades {
+    pub current: ComputedTotal,
+    pub current_groups: Vec<ComputedGroupSum>,
+    pub r#final: ComputedTotal,
+    pub final_groups: Vec<ComputedGroupSum>,
+}
+
+impl From<TotalScore> for ComputedTotal {
+    fn from(t: TotalScore) -> Self {
+        Self {
+            grade: t.grade,
+            total: t.total,
+            possible: t.possible,
+            dropped: t.dropped,
+        }
+    }
+}
+
+impl From<GroupSum> for ComputedGroupSum {
+    fn from(g: GroupSum) -> Self {
+        Self {
+            id: g.id,
+            score_decimal: dec_to_bigdecimal_string(g.score_dec),
+            possible_decimal: dec_to_bigdecimal_string(g.possible_dec),
+            kept_empty: g.kept_empty,
+            weight: g.raw_weight,
+            grade: g.grade,
+            dropped: g.dropped,
+        }
+    }
+}
+
+/// Entry point mirroring `GradeCalculator.new(user_ids, course, **opts).compute_scores`.
+/// Does not write to `scores` or `score_metadata`.
+pub async fn compute_scores(
     pool: &PgPool,
     user_ids: &[i64],
     course_id: i64,
     now: NaiveDateTime,
-    opts: RecomputeOptions,
-) -> Result<(), sqlx::Error> {
-    let mut uids: Vec<i64> = user_ids.to_vec();
-    uids.sort_unstable();
-    uids.dedup();
+    opts: ComputeScoresOptions,
+) -> Result<Vec<UserComputedGrades>, sqlx::Error> {
+    let mut uids: Vec<i64> = Vec::with_capacity(user_ids.len());
+    for &u in user_ids {
+        if !uids.contains(&u) {
+            uids.push(u);
+        }
+    }
     if uids.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
 
+    let Some(shared) = load_shared_data(
+        pool,
+        course_id,
+        now,
+        opts.ignore_unposted_anonymous,
+        opts.deprioritize_nonactive_section_overrides,
+        false,
+    )
+    .await?
+    else {
+        return Ok(vec![]);
+    };
+
+    let mut out = Vec::new();
+    for chunk in uids.chunks(100) {
+        let Some(batch) = load_batch_data(pool, &shared, chunk).await? else {
+            continue;
+        };
+        let mut enrollments_by_user: HashMap<i64, Vec<&EnrollmentCalcRow>> = HashMap::new();
+        for e in &batch.enrollments {
+            enrollments_by_user.entry(e.user_id).or_default().push(e);
+        }
+        let mut subs_by_user: HashMap<i64, HashMap<i64, &SubmissionCalcRow>> = HashMap::new();
+        for s in &batch.submissions {
+            subs_by_user
+                .entry(s.user_id)
+                .or_default()
+                .insert(s.assignment_id, s);
+        }
+
+        let weighted_periods = !shared.periods.is_empty() && shared.periods[0].weighted_group;
+        let gp_scores_by_enrollment = if weighted_periods {
+            load_gp_scores_by_enrollment(pool, &batch.enrollments, &shared.periods).await?
+        } else {
+            HashMap::new()
+        };
+        let gp_weights: HashMap<i64, f64> = shared
+            .periods
+            .iter()
+            .map(|p| (p.id, p.weight.unwrap_or(0.0)))
+            .collect();
+        let percent = shared.course.group_weighting_scheme.as_deref() == Some("percent");
+
+        for &uid in batch.user_ids {
+            let Some(user_enrollments) = enrollments_by_user.get(&uid) else {
+                continue;
+            };
+            if user_enrollments.is_empty() {
+                continue;
+            }
+            let all_completed = user_enrollments
+                .iter()
+                .all(|e| e.workflow_state == "completed");
+            let user_subs = subs_by_user.get(&uid);
+
+            let cg = create_group_sums(
+                &shared,
+                &batch,
+                uid,
+                user_subs,
+                all_completed,
+                None,
+                true,
+                true,
+                opts.use_what_if_scores,
+            );
+            let fg = create_group_sums(
+                &shared,
+                &batch,
+                uid,
+                user_subs,
+                all_completed,
+                None,
+                true,
+                false,
+                opts.use_what_if_scores,
+            );
+            let (curr_total, fin_total) = if weighted_periods {
+                let first_eid = user_enrollments[0].id;
+                let scores = gp_scores_by_enrollment
+                    .get(&first_eid)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                calculate_total_from_weighted_grading_periods(scores, &gp_weights)
+            } else {
+                (
+                    calculate_total_from_group_scores(&cg, percent),
+                    calculate_total_from_group_scores(&fg, percent),
+                )
+            };
+            out.push(UserComputedGrades {
+                current: curr_total.into(),
+                current_groups: cg.into_iter().map(Into::into).collect(),
+                r#final: fin_total.into(),
+                final_groups: fg.into_iter().map(Into::into).collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+async fn load_shared_data(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+    ignore_unposted_anonymous: bool,
+    deprioritize_nonactive_section_overrides: bool,
+    score_statistics: bool,
+) -> Result<Option<SharedData>, sqlx::Error> {
     let Some(course): Option<CourseCalcRow> = sqlx::query_as(
         "SELECT id, root_account_id, enrollment_term_id, group_weighting_scheme
          FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted'",
@@ -510,14 +704,14 @@ pub async fn recompute_final_score(
     .fetch_optional(pool)
     .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
 
     let groups: Vec<AssignmentGroupCalcRow> = sqlx::query_as(
         "SELECT id, group_weight, rules
          FROM public.assignment_groups
          WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'
-         ORDER BY id ASC",
+         ORDER BY position ASC NULLS LAST, name COLLATE public.\"und-u-kn-true\" ASC NULLS LAST, id ASC",
     )
     .bind(course_id)
     .fetch_all(pool)
@@ -543,7 +737,7 @@ pub async fn recompute_final_score(
     .fetch_all(pool)
     .await?;
 
-    if opts.ignore_unposted_anonymous && !assignments.is_empty() {
+    if ignore_unposted_anonymous && !assignments.is_empty() {
         let anon_ids: Vec<i64> = assignments
             .iter()
             .filter(|a| a.anonymous_grading)
@@ -575,64 +769,128 @@ pub async fn recompute_final_score(
 
     let periods = load_grading_periods(pool, &course).await?;
 
-    let shared = SharedData {
+    Ok(Some(SharedData {
         course,
         groups,
         group_rules,
         assignments,
         periods,
         now,
-        deprioritize_nonactive_section_overrides: opts.deprioritize_nonactive_section_overrides,
-        score_statistics: opts.score_statistics,
+        deprioritize_nonactive_section_overrides,
+        score_statistics,
+    }))
+}
+
+async fn load_batch_data<'a>(
+    pool: &PgPool,
+    shared: &SharedData,
+    chunk: &'a [i64],
+) -> Result<Option<BatchData<'a>>, sqlx::Error> {
+    let enrollments: Vec<EnrollmentCalcRow> = sqlx::query_as(
+        "SELECT id, user_id, workflow_state
+         FROM public.enrollments
+         WHERE course_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(shared.course.id)
+    .bind(chunk)
+    .fetch_all(pool)
+    .await?;
+
+    if enrollments.is_empty() {
+        return Ok(None);
+    }
+
+    let assignment_ids: Vec<i64> = shared.assignments.iter().map(|a| a.id).collect();
+    let submissions: Vec<SubmissionCalcRow> = if assignment_ids.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_as(
+            "SELECT id, user_id, assignment_id, score, student_entered_score, excused, workflow_state, posted_at
+             FROM public.submissions
+             WHERE user_id = ANY($1) AND assignment_id = ANY($2)
+               AND workflow_state <> 'deleted'",
+        )
+        .bind(chunk)
+        .bind(&assignment_ids)
+        .fetch_all(pool)
+        .await?
+    };
+
+    let edd = load_effective_due_dates(
+        pool,
+        shared.course.id,
+        &assignment_ids,
+        chunk,
+        shared.now,
+        shared.deprioritize_nonactive_section_overrides,
+    )
+    .await?;
+
+    Ok(Some(BatchData {
+        user_ids: chunk,
+        enrollments,
+        submissions,
+        edd,
+    }))
+}
+
+async fn load_gp_scores_by_enrollment(
+    pool: &PgPool,
+    enrollments: &[EnrollmentCalcRow],
+    periods: &[GradingPeriodCalcRow],
+) -> Result<HashMap<i64, Vec<PeriodScoreRow>>, sqlx::Error> {
+    let eids: Vec<i64> = enrollments.iter().map(|e| e.id).collect();
+    let gp_ids: Vec<i64> = periods.iter().map(|p| p.id).collect();
+    let rows: Vec<PeriodScoreRow> = sqlx::query_as(
+        "SELECT enrollment_id, grading_period_id, current_score, final_score
+         FROM public.scores
+         WHERE workflow_state = 'active'
+           AND enrollment_id = ANY($1)
+           AND grading_period_id = ANY($2)",
+    )
+    .bind(&eids)
+    .bind(&gp_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut m: HashMap<i64, Vec<PeriodScoreRow>> = HashMap::new();
+    for r in rows {
+        m.entry(r.enrollment_id).or_default().push(r);
+    }
+    Ok(m)
+}
+
+/// Entry point mirroring `GradeCalculator.recompute_final_score(user_ids, course_id, **opts)`.
+pub async fn recompute_final_score(
+    pool: &PgPool,
+    user_ids: &[i64],
+    course_id: i64,
+    now: NaiveDateTime,
+    opts: RecomputeOptions,
+) -> Result<(), sqlx::Error> {
+    let mut uids: Vec<i64> = user_ids.to_vec();
+    uids.sort_unstable();
+    uids.dedup();
+    if uids.is_empty() {
+        return Ok(());
+    }
+
+    let Some(shared) = load_shared_data(
+        pool,
+        course_id,
+        now,
+        opts.ignore_unposted_anonymous,
+        opts.deprioritize_nonactive_section_overrides,
+        opts.score_statistics,
+    )
+    .await?
+    else {
+        return Ok(());
     };
 
     for chunk in uids.chunks(100) {
-        let enrollments: Vec<EnrollmentCalcRow> = sqlx::query_as(
-            "SELECT id, user_id, workflow_state
-             FROM public.enrollments
-             WHERE course_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'
-             ORDER BY id ASC",
-        )
-        .bind(course_id)
-        .bind(chunk)
-        .fetch_all(pool)
-        .await?;
-
-        if enrollments.is_empty() {
+        let Some(batch) = load_batch_data(pool, &shared, chunk).await? else {
             continue;
-        }
-
-        let assignment_ids: Vec<i64> = shared.assignments.iter().map(|a| a.id).collect();
-        let submissions: Vec<SubmissionCalcRow> = if assignment_ids.is_empty() {
-            vec![]
-        } else {
-            sqlx::query_as(
-                "SELECT id, user_id, assignment_id, score, excused, workflow_state, posted_at
-                 FROM public.submissions
-                 WHERE user_id = ANY($1) AND assignment_id = ANY($2)
-                   AND workflow_state <> 'deleted'",
-            )
-            .bind(chunk)
-            .bind(&assignment_ids)
-            .fetch_all(pool)
-            .await?
-        };
-
-        let edd = load_effective_due_dates(
-            pool,
-            course_id,
-            &assignment_ids,
-            chunk,
-            now,
-            shared.deprioritize_nonactive_section_overrides,
-        )
-        .await?;
-
-        let batch = BatchData {
-            user_ids: chunk,
-            enrollments,
-            submissions,
-            edd,
         };
 
         let gp = opts
@@ -995,24 +1253,7 @@ fn compute_and_save_branch<'a>(
             && shared.periods[0].weighted_group;
 
         let gp_scores_by_enrollment: HashMap<i64, Vec<PeriodScoreRow>> = if weighted_periods {
-            let eids: Vec<i64> = batch.enrollments.iter().map(|e| e.id).collect();
-            let gp_ids: Vec<i64> = shared.periods.iter().map(|p| p.id).collect();
-            let rows: Vec<PeriodScoreRow> = sqlx::query_as(
-                "SELECT enrollment_id, grading_period_id, current_score, final_score
-                 FROM public.scores
-                 WHERE workflow_state = 'active'
-                   AND enrollment_id = ANY($1)
-                   AND grading_period_id = ANY($2)",
-            )
-            .bind(&eids)
-            .bind(&gp_ids)
-            .fetch_all(pool)
-            .await?;
-            let mut m: HashMap<i64, Vec<PeriodScoreRow>> = HashMap::new();
-            for r in rows {
-                m.entry(r.enrollment_id).or_default().push(r);
-            }
-            m
+            load_gp_scores_by_enrollment(pool, &batch.enrollments, &shared.periods).await?
         } else {
             HashMap::new()
         };
@@ -1049,6 +1290,7 @@ fn compute_and_save_branch<'a>(
                 grading_period.map(|g| g.id),
                 ignore_muted,
                 true,
+                false,
             );
             let fg = create_group_sums(
                 shared,
@@ -1058,6 +1300,7 @@ fn compute_and_save_branch<'a>(
                 all_completed,
                 grading_period.map(|g| g.id),
                 ignore_muted,
+                false,
                 false,
             );
 
@@ -1125,6 +1368,7 @@ fn create_group_sums(
     grading_period_id: Option<i64>,
     ignore_muted: bool,
     ignore_ungraded: bool,
+    use_what_if_scores: bool,
 ) -> Vec<GroupSum> {
     let mut assignments_by_group: HashMap<i64, Vec<&AssignmentCalcRow>> = HashMap::new();
     for a in &shared.assignments {
@@ -1154,8 +1398,11 @@ fn create_group_sums(
                 .iter()
                 .map(|a| {
                     let mut s = user_subs.and_then(|m| m.get(&a.id).copied());
-                    // ignore unposted submissions when ignore_muted
-                    if ignore_muted && s.is_none_or(|sub| sub.posted_at.is_none()) {
+                    let use_wi = |sub: Option<&SubmissionCalcRow>| {
+                        use_what_if_scores && sub.and_then(|x| x.student_entered_score).is_some()
+                    };
+                    // `ignore_submission?`: never ignore when testing a what-if score
+                    if !use_wi(s) && ignore_muted && s.is_none_or(|sub| sub.posted_at.is_none()) {
                         s = None;
                     }
                     // ignore pending_review when ignore_ungraded
@@ -1163,12 +1410,21 @@ fn create_group_sums(
                     {
                         s = None;
                     }
+                    let what_if = use_wi(s);
                     GroupSubmission {
                         assignment_id: a.id,
                         submission_id: s.map(|sub| sub.id),
-                        score: s.and_then(|sub| sub.score),
+                        score: if what_if {
+                            s.and_then(|sub| sub.student_entered_score)
+                        } else {
+                            s.and_then(|sub| sub.score)
+                        },
                         total: a.points_possible.unwrap_or(0.0),
-                        excused: s.and_then(|sub| sub.excused).unwrap_or(false),
+                        excused: if what_if {
+                            false
+                        } else {
+                            s.and_then(|sub| sub.excused).unwrap_or(false)
+                        },
                         omit_from_final_grade: a.omit_from_final_grade,
                         has_submission: s.is_some(),
                     }
@@ -1207,6 +1463,7 @@ fn create_group_sums(
                 .filter_map(|s| s.submission_id)
                 .collect();
 
+            let kept_empty = kept.is_empty();
             let (score_dec, possible_dec) = kept.iter().fold((0_i128, 0_i128), |(ss, ps), k| {
                 (ss + f64_to_dec(k.score), ps + f64_to_dec(k.total))
             });
@@ -1222,7 +1479,11 @@ fn create_group_sums(
                 id: group.id,
                 score,
                 possible,
+                score_dec,
+                possible_dec,
+                kept_empty,
                 weight: group.group_weight.unwrap_or(0.0),
+                raw_weight: group.group_weight,
                 grade,
                 dropped,
             }
@@ -1263,6 +1524,7 @@ fn calculate_total_from_group_scores(group_sums: &[GroupSum], percent_weighted: 
         TotalScore {
             grade: rounded,
             total: rounded,
+            possible: None,
             dropped: Some(dropped),
         }
     } else {
@@ -1276,12 +1538,14 @@ fn calculate_total_from_group_scores(group_sums: &[GroupSum], percent_weighted: 
             TotalScore {
                 grade: Some(grade),
                 total: Some(total),
+                possible: Some(possible),
                 dropped: Some(dropped),
             }
         } else {
             TotalScore {
                 grade: None,
                 total: Some(total),
+                possible: None,
                 dropped: Some(dropped),
             }
         }
@@ -1329,11 +1593,13 @@ fn calculate_total_from_weighted_grading_periods(
         TotalScore {
             grade: c_opt,
             total: c_opt,
+            possible: None,
             dropped: None,
         },
         TotalScore {
             grade: f_opt,
             total: f_opt,
+            possible: None,
             dropped: None,
         },
     )
@@ -1640,6 +1906,67 @@ async fn save_scores_in_tx(
     }
 
     tx.commit().await?;
+    Ok(())
+}
+
+/// Active submission belonging to `user_id` for `WhatIfGradesApiController#update`.
+pub async fn what_if_submission_lookup(
+    pool: &PgPool,
+    submission_id: i64,
+    user_id: i64,
+) -> Result<Option<(i64, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, a.context_id, a.workflow_state
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1 AND s.user_id = $2 AND s.workflow_state <> 'deleted'",
+    )
+    .bind(submission_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_root_account_id(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `submission.update_column(:student_entered_score, score)` — does NOT touch `updated_at`.
+pub async fn set_student_entered_score(
+    pool: &PgPool,
+    submission_id: i64,
+    score: Option<f64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submissions SET student_entered_score = $2 WHERE id = $1")
+        .bind(submission_id)
+        .bind(score)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `Submission.where(user:, course:).update_all(student_entered_score: nil, updated_at: now)`.
+pub async fn reset_student_entered_scores(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submissions SET student_entered_score = NULL, updated_at = $3
+         WHERE user_id = $1 AND course_id = $2",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

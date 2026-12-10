@@ -4184,3 +4184,264 @@ pub async fn support_active_tool_proxies_exist(pool: &PgPool) -> Result<bool, sq
         .fetch_one(pool)
         .await
 }
+
+// ============================================================================
+// DocviewerAuditEventsController#create
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DocviewerSubRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub submission_type: Option<String>,
+    pub attempt: Option<i32>,
+    pub attachment_id: Option<i64>,
+    pub attachment_ids: Option<String>,
+    pub course_id: i64,
+    pub submission_types: Option<String>,
+    pub annotatable_attachment_id: Option<i64>,
+    pub moderated_grading: Option<bool>,
+    pub anonymous_grading: Option<bool>,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub grader_count: Option<i32>,
+    pub final_grader_id: Option<i64>,
+}
+
+pub async fn docviewer_load_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<DocviewerSubRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, s.submission_type, s.attempt,
+                s.attachment_id, s.attachment_ids,
+                a.context_id AS course_id, a.submission_types,
+                a.annotatable_attachment_id, a.moderated_grading,
+                a.anonymous_grading, a.grades_published_at,
+                a.grader_count, a.final_grader_id
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn docviewer_find_canvadoc_by_att_and_doc(
+    pool: &PgPool,
+    att_ids: &[i64],
+    document_id: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    if att_ids.is_empty() {
+        return Ok(None);
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT attachment_id, id FROM public.canvadocs
+         WHERE attachment_id = ANY($1) AND document_id = $2",
+    )
+    .bind(att_ids)
+    .bind(document_id)
+    .fetch_all(pool)
+    .await?;
+    for &aid in att_ids {
+        if let Some((_, cd_id)) = rows.iter().find(|(a, _)| *a == aid) {
+            return Ok(Some(*cd_id));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn docviewer_find_annotation_ctx_canvadoc(
+    pool: &PgPool,
+    submission_id: i64,
+    attempt: Option<i32>,
+    document_id: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT cd.id
+         FROM public.canvadocs_annotation_contexts cac
+         INNER JOIN public.canvadocs cd ON cd.attachment_id = cac.attachment_id
+         WHERE cac.submission_id = $1 AND cac.submission_attempt IS NOT DISTINCT FROM $2
+           AND cd.document_id = $3
+         LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(attempt)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn docviewer_submission_version_yamls(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT yaml FROM public.versions
+         WHERE versionable_id = $1 AND versionable_type = 'Submission'
+         ORDER BY number DESC, id DESC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn docviewer_user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn docviewer_user_course_enrollment_type(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT type FROM public.enrollments
+         WHERE user_id = $1 AND course_id = $2
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+async fn docviewer_count_provisional_slots(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    assignment_id: i64,
+    final_grader_id: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    if let Some(fg) = final_grader_id {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM public.moderation_graders
+             WHERE assignment_id = $1 AND slot_taken = true AND user_id <> $2",
+        )
+        .bind(assignment_id)
+        .bind(fg)
+        .fetch_one(&mut **tx)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM public.moderation_graders
+             WHERE assignment_id = $1 AND slot_taken = true",
+        )
+        .bind(assignment_id)
+        .fetch_one(&mut **tx)
+        .await
+    }
+}
+
+/// `Assignment#ensure_grader_can_adjudicate(grader: user, provisional: true, occupy_slot: true)`.
+/// Returns `Ok(false)` on `Assignment::MaxGradersReachedError`.
+pub async fn docviewer_ensure_grader_can_adjudicate<F>(
+    pool: &PgPool,
+    assignment_id: i64,
+    grader_count: i32,
+    final_grader_id: Option<i64>,
+    grader_id: i64,
+    now: NaiveDateTime,
+    make_anon: F,
+) -> Result<bool, sqlx::Error>
+where
+    F: FnOnce(&[String]) -> String,
+{
+    let mut tx = pool.begin().await?;
+    let existing: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT id, slot_taken FROM public.moderation_graders
+         WHERE assignment_id = $1 AND user_id = $2
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(grader_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let is_final = final_grader_id == Some(grader_id);
+
+    match existing {
+        None => {
+            let taken = docviewer_count_provisional_slots(&mut tx, assignment_id, final_grader_id).await?;
+            if !is_final && taken >= grader_count as i64 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let existing_anon: Vec<String> = sqlx::query_scalar(
+                "SELECT anonymous_id FROM public.moderation_graders WHERE assignment_id = $1",
+            )
+            .bind(assignment_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let new_anon = make_anon(&existing_anon);
+            sqlx::query(
+                "INSERT INTO public.moderation_graders
+                 (assignment_id, user_id, anonymous_id, slot_taken, created_at, updated_at)
+                 VALUES ($1, $2, $3, true, $4, $4)",
+            )
+            .bind(assignment_id)
+            .bind(grader_id)
+            .bind(&new_anon)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            let after = docviewer_count_provisional_slots(&mut tx, assignment_id, final_grader_id).await?;
+            if after > grader_count as i64 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+        Some((mg_id, false)) => {
+            let taken = docviewer_count_provisional_slots(&mut tx, assignment_id, final_grader_id).await?;
+            if !is_final && taken >= grader_count as i64 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE public.moderation_graders SET slot_taken = true, updated_at = $2 WHERE id = $1",
+            )
+            .bind(mg_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            let after = docviewer_count_provisional_slots(&mut tx, assignment_id, final_grader_id).await?;
+            if after > grader_count as i64 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+        Some((_, true)) => {}
+    }
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn docviewer_insert_audit_event(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    submission_id: i64,
+    canvadoc_id: i64,
+    event_type: &str,
+    payload_json: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.anonymous_or_moderation_events
+         (assignment_id, user_id, submission_id, canvadoc_id, event_type, payload, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $7)
+         RETURNING id",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .bind(submission_id)
+    .bind(canvadoc_id)
+    .bind(event_type)
+    .bind(payload_json)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}

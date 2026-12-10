@@ -17,12 +17,14 @@ mod audit_and_aliases;
 mod canvadoc_links;
 mod checkpoints;
 mod comments_pdf;
+mod docviewer_audit;
 mod files_and_comments;
 mod peer_reviews;
 mod pending;
 mod plagiarism;
 mod show_vericite;
 mod support_helpers;
+mod what_if;
 pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;
@@ -525,6 +527,31 @@ pub fn routes() -> Router<AppState> {
             "/submissions/{submission_id}/comments",
             ported(get(comments_pdf::index_pdf)),
         )
+        .route(
+            "/submissions/{submission_id}/docviewer_audit_events",
+            ported(post(docviewer_audit::create)),
+        )
+        .route(
+            "/submissions/{submission_id}/docviewer_audit_events.json",
+            ported(post(docviewer_audit::create)),
+        )
+        // --- what_if_grades_api ---
+        .route(
+            "/api/v1/submissions/{id}/what_if_grades",
+            ported(put(what_if::update)),
+        )
+        .route(
+            "/api/v1/submissions/{id}/what_if_grades.json",
+            ported(put(what_if::update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/what_if_grades/reset",
+            ported(put(what_if::reset_for_student_course)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/what_if_grades/reset.json",
+            ported(put(what_if::reset_for_student_course)),
+        )
         // SupportHelpers controllers (site admin fixers)
         .route("/api/v1/support_helpers/turnitin/md5", ported(get(support_helpers::tii_md5)))
         .route("/api/v1/support_helpers/turnitin/error2305", ported(get(support_helpers::tii_error2305)))
@@ -799,6 +826,20 @@ impl<'a> SubPerm<'a> {
     ) -> Result<bool, Fallback> {
         let Some(target) =
             canvas_flags::Target::load(&self.env, canvas_db::feature_flags::ContextRef::Course(course_id))
+                .await?
+        else {
+            return Ok(false);
+        };
+        Ok(self.env.feature_enabled(&target, feature).await?)
+    }
+
+    pub async fn account_feature_enabled(
+        &self,
+        account_id: i64,
+        feature: &str,
+    ) -> Result<bool, Fallback> {
+        let Some(target) =
+            canvas_flags::Target::load(&self.env, canvas_db::feature_flags::ContextRef::Account(account_id))
                 .await?
         else {
             return Ok(false);
