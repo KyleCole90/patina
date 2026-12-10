@@ -66,68 +66,110 @@ async fn execute(State(app): State<AppState>, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("application/json"));
     let raw = {
-        let hdr = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-        LoginRedirectHeaders { cookie: hdr(header::COOKIE), referer: hdr(header::REFERER) }
+        let cookie = req.headers().get(header::COOKIE).cloned();
+        let referer = req
+            .headers()
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        LoginRedirectHeaders { cookie, referer }
     };
     let activity = req.extensions().get::<ActivitySlot>().cloned();
     api::serve_json(app, req, move |call| execute_action(call, accept_json, raw, activity)).await
 }
 
-/// `GraphQLController#get_context`: for `CreateDiscussionEntry` the topic's
-/// course or group is `@context`, so a 2xx answer records the course
-/// enrollment's activity (`update_enrollment_last_activity_at`).
-async fn subject_context(call: &Call, variables: &Map<String, Value>, slot: Option<ActivitySlot>) -> Result<(), Fallback> {
-    if call.params.get("operationName") != Some("CreateDiscussionEntry") {
-        return Ok(());
+fn parse_subject_id(v: Option<&Value>) -> Result<Option<i64>, Fallback> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(api::find::where_id(s)),
+        Some(Value::Number(n)) => Ok(n.as_i64()),
+        Some(Value::Bool(b)) => Ok(Some(i64::from(*b))),
+        _ => Err(Fallback("graphql: CreateDiscussionEntry subject id")),
     }
-    // `DiscussionTopic.where(id:)` casts the raw variable; an id no row can
-    // have (nil, "abc") picks nothing, so there is no context
-    let id = match variables.get("discussionTopicId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => api::find::where_id(s),
-        Some(Value::Number(n)) => Some(n.as_i64().ok_or(Fallback("graphql: CreateDiscussionEntry subject id"))?),
-        _ => return Err(Fallback("graphql: CreateDiscussionEntry subject id")),
-    };
-    let Some(id) = id else {
-        return Ok(());
-    };
-    let pool = call.ctx.app.db.default_pool();
-    let Some((context_type, context_id)) =
-        canvas_db::graphql_w17_discussions::topic_context(pool, id).await.map_err(raised::db_err)?
-    else {
-        return Ok(());
-    };
-    let (Some(login), true) = (call.ctx.login.as_ref(), context_type == "Course") else {
-        // a group's membership isn't an `Enrollment`; `api_find(Group.active)`
-        // and other contexts are Rails'
-        return match context_type.as_str() {
-            "Group" if canvas_db::graphql_w17_discussions::group_active(pool, context_id).await.map_err(raised::db_err)? => Ok(()),
-            "Course" => Ok(()),
-            _ => Err(Fallback("graphql: CreateDiscussionEntry subject context")),
-        };
-    };
-    // `api_find(Course.active, ...)`
-    if !canvas_db::graphql_w17_discussions::course_active(pool, context_id).await.map_err(raised::db_err)? {
-        return Err(Fallback("graphql: CreateDiscussionEntry subject context"));
-    }
-    let enrollment = canvas_db::recent_activity::find_context_enrollment(pool, context_id, login.user.id)
-        .await
-        .map_err(raised::db_err)?;
-    if let (Some(enrollment), Some(slot)) = (enrollment, slot) {
-        slot.set(PendingActivity { enrollment, clock: call.ctx.clock });
-    }
-    Ok(())
 }
 
-/// Request headers `redirect_to_login` reads (the session cookie and, for a
-/// POST, `store_location`'s referer).
+/// `GraphQLController#get_context`: for `CreateDiscussionEntry` and
+/// `CreateSubmission`, the topic/assignment's course or group is `@context`,
+/// so a 2xx answer records the course enrollment's activity
+/// (`update_enrollment_last_activity_at`).
+async fn subject_context(
+    call: &Call,
+    variables: &Map<String, Value>,
+    slot: Option<ActivitySlot>,
+) -> Result<Option<Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let ctx_pair = match call.params.get("operationName") {
+        Some("CreateDiscussionEntry") => {
+            let Some(id) = parse_subject_id(variables.get("discussionTopicId"))? else {
+                return Ok(None);
+            };
+            canvas_db::graphql_w17_discussions::topic_context(pool, id)
+                .await
+                .map_err(raised::db_err)?
+        }
+        Some("CreateSubmission") => {
+            let Some(id) = parse_subject_id(variables.get("assignmentLid"))? else {
+                return Ok(None);
+            };
+            canvas_db::graphql_rows::find_assignment_for_lti(pool, id)
+                .await
+                .map_err(raised::db_err)?
+                .filter(|a| a.workflow_state != "deleted")
+                .map(|a| (a.context_type, a.context_id))
+        }
+        _ => return Ok(None),
+    };
+    let Some((context_type, context_id)) = ctx_pair else {
+        return Ok(None);
+    };
+    match context_type.as_str() {
+        "Course" => {
+            // `api_find(Course.active, ...)`
+            if !canvas_db::graphql_w17_discussions::course_active(pool, context_id)
+                .await
+                .map_err(raised::db_err)?
+            {
+                return Ok(Some(call.error(ApiError::NotFound)));
+            }
+            if let Some(login) = call.ctx.login.as_ref() {
+                let enrollment = canvas_db::recent_activity::find_context_enrollment(
+                    pool,
+                    context_id,
+                    login.user.id,
+                )
+                .await
+                .map_err(raised::db_err)?;
+                if let (Some(enrollment), Some(slot)) = (enrollment, slot) {
+                    slot.set(PendingActivity { enrollment, clock: call.ctx.clock });
+                }
+            }
+            Ok(None)
+        }
+        "Group" => {
+            // `api_find(Group.active, ...)`
+            if !canvas_db::graphql_w17_discussions::group_active(pool, context_id)
+                .await
+                .map_err(raised::db_err)?
+            {
+                return Ok(Some(call.error(ApiError::NotFound)));
+            }
+            Ok(None)
+        }
+        other => Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "RuntimeError",
+            message: format!("Can not handle {other} in GraphQL context"),
+        })),
+    }
+}
+
+/// Request headers `redirect_to_login` and observer cookies read.
 struct LoginRedirectHeaders {
-    cookie: Option<String>,
+    cookie: Option<axum::http::HeaderValue>,
     referer: Option<String>,
 }
 
 /// `require_user` -> `redirect_to_login` for a non-JSON POST: `store_location`
-/// (the referer), the warning flash, then a 302 to the absolute login URL.
+/// (the referer when present), the warning flash, then a 302 to the absolute login URL.
 fn login_redirect(call: &Call, raw: &LoginRedirectHeaders) -> Outcome {
     use super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
     let key = &call.ctx.app.cookie_key;
@@ -137,18 +179,19 @@ fn login_redirect(call: &Call, raw: &LoginRedirectHeaders) -> Outcome {
     let return_to = raw
         .referer
         .as_deref()
-        .and_then(|r| clean_return_to(r, &call.origin))
-        .ok_or(Fallback("graphql: login redirect without a referer"))?;
+        .and_then(|r| clean_return_to(r, &call.origin));
     let now = call.ctx.clock.now().timestamp();
-    let mut sess = match (call.ctx.session.as_ref(), raw.cookie.as_deref()) {
+    let mut sess = match (call.ctx.session.as_ref(), raw.cookie.as_ref()) {
         (Some(_), Some(c)) => {
             let mut h = axum::http::HeaderMap::new();
-            h.insert(header::COOKIE, axum::http::HeaderValue::from_str(c).map_err(|_| Fallback("graphql: cookie header"))?);
+            h.insert(header::COOKIE, c.clone());
             SessionHash::from_headers_with_expiry(key, &h, now, call.ctx.session_expire_after)
         }
         _ => SessionHash::default(),
     };
-    sess.set_str("return_to", &return_to);
+    if let Some(rt) = return_to {
+        sess.set_str("return_to", &rt);
+    }
     sess.flash_keep_set("warning", "You must be logged in to access this page");
     let mut res = crate::redirect::found(&format!("{}/login", call.origin));
     let (_, csrf_cookie) = fresh_csrf_cookie();
@@ -167,10 +210,44 @@ pub(crate) struct GqlRequest {
     pub doc_hash: String,
     pub variables: Map<String, Value>,
     pub user_id: i64,
+    pub authenticated: bool,
+    pub cookie_header: Option<String>,
     /// The request's own document when the executor runs it as a
     /// projection of `raw_query` (a known document); `None` when the
     /// request is the known document.
     pub incoming_query: Option<String>,
+}
+
+impl GqlRequest {
+    pub(crate) fn viewer_id(&self) -> Option<i64> {
+        self.authenticated.then_some(self.user_id)
+    }
+}
+
+/// Static persisted queries from `ui/shared/graphql/persistedQueries/manifest.json`.
+/// All entries have `anonymous_access_allowed: true`.
+fn persisted_query(op_name: &str) -> Option<&'static str> {
+    match op_name {
+        "GetCourseStudentQuery" => Some(include_str!(
+            "../../../../../ui/shared/graphql/persistedQueries/GetCourseStudentQuery.graphql"
+        )),
+        "GetModulesStudentQuery" => Some(include_str!(
+            "../../../../../ui/shared/graphql/persistedQueries/GetModulesStudentQuery.graphql"
+        )),
+        "GetModulesQuery" => Some(include_str!(
+            "../../../../../ui/shared/graphql/persistedQueries/GetModulesQuery.graphql"
+        )),
+        "GetModuleItemsQuery" => Some(include_str!(
+            "../../../../../ui/shared/graphql/persistedQueries/GetModuleItemsQuery.graphql"
+        )),
+        "GetModuleItemsStudentQuery" => Some(include_str!(
+            "../../../../../ui/shared/graphql/persistedQueries/GetModuleItemsStudentQuery.graphql"
+        )),
+        "GetModuleItemTitlesQuery" => Some(include_str!(
+            "../../../../../ui/shared/graphql/persistedQueries/GetModuleItemTitlesQuery.graphql"
+        )),
+        _ => None,
+    }
 }
 
 pub(crate) async fn flag_env(call: &Call) -> Result<Env<'_>, Fallback> {
@@ -200,24 +277,40 @@ async fn execute_action(
     if let (Some(rc), Some(op)) = (call.ctx.request_context.as_ref(), call.params.get("operationName")) {
         rc.add_meta("on", op);
     }
+    let cookie_header = raw
+        .cookie
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     // 1. Auth gate matching `GraphQLController#require_auth?` + `require_user`.
     if call.ctx.login.is_none() {
         // When `graphql_persisted_queries` is enabled on the domain root account,
-        // anonymous persisted queries (e.g. public courses) may be allowed.
-        let env = flag_env(&call).await?;
-        let root_target = Target::account(&env, call.ctx.domain_root_account.id)
-            .await
-            .map_err(raised::db_err)?;
-
-        if env
-            .feature_enabled(&root_target, "graphql_persisted_queries")
-            .await
-            .unwrap_or(false)
-        {
-            return Err(Fallback("graphql: anonymous persisted query"));
+        // anonymous persisted queries in `manifest.json` bypass `require_user`.
+        if let Some(pq_text) = call.params.get("operationName").and_then(persisted_query) {
+            let env = flag_env(&call).await?;
+            let root_target = Target::account(&env, call.ctx.domain_root_account.id)
+                .await
+                .map_err(raised::db_err)?;
+            if env
+                .feature_enabled(&root_target, "graphql_persisted_queries")
+                .await
+                .unwrap_or(false)
+            {
+                let in_app = call.ctx.session.as_ref().is_some_and(|s| s.session_id.is_some());
+                let rc = call.ctx.request_context.clone();
+                let out = execute_request(
+                    call,
+                    None,
+                    cookie_header,
+                    in_app.then_some(pq_text),
+                    activity,
+                )
+                .await?;
+                return Ok(stamp_ge_meta(rc.as_ref(), out).await);
+            }
         }
         // Without `Accept: application/json`, Rails redirects 302 to `/login`
-        // and sets session cookies; let Rails handle browser-navigation redirects.
+        // and sets session cookies.
         if !accept_json {
             return login_redirect(&call, &raw);
         }
@@ -225,13 +318,24 @@ async fn execute_action(
     }
 
     let login = call.ctx.login.as_ref().unwrap();
-    // Scoped developer-key tokens check `AuthenticationMethods.graphql_type_authorized?`.
-    if matches!(login.source, Source::Token(_)) {
-        return Err(Fallback("graphql: access token scope check"));
+    // `AuthenticationMethods.graphql_type_authorized?` returns true unconditionally
+    // when `!developer_key.require_scopes`. Scoped tokens on `/api/graphql` are
+    // already intercepted by `auth::validate_scopes`; keep a safety guard for
+    // `/api/graphql.json`.
+    if let Source::Token(tok) = &login.source {
+        let key = canvas_db::developer_keys::find(
+            call.ctx.app.db.default_pool(),
+            tok.developer_key_id,
+        )
+        .await
+        .map_err(raised::db_err)?;
+        if key.is_some_and(|k| k.require_scopes) {
+            return Err(Fallback("graphql: access token scope check"));
+        }
     }
     let user_id = login.user.id;
     let rc = call.ctx.request_context.clone();
-    let out = execute_authenticated(call, user_id, activity).await?;
+    let out = execute_request(call, Some(user_id), cookie_header, None, activity).await?;
     Ok(stamp_ge_meta(rc.as_ref(), out).await)
 }
 
@@ -280,9 +384,46 @@ fn graphql_result_has_errors(result: &Value) -> bool {
         })
 }
 
-async fn execute_authenticated(
+async fn prep_page_view_missing_subject(
+    call: &Call,
+    variables: &Map<String, Value>,
+) -> Result<Option<Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    match call.params.get("operationName") {
+        Some("CreateSubmission") => {
+            let found = match parse_subject_id(variables.get("assignmentLid"))? {
+                Some(id) => canvas_db::graphql_rows::find_assignment_for_lti(pool, id)
+                    .await
+                    .map_err(raised::db_err)?
+                    .is_some_and(|a| a.workflow_state != "deleted"),
+                None => false,
+            };
+            if !found {
+                return Ok(Some(call.error(ApiError::NotFound)));
+            }
+        }
+        Some("CreateDiscussionEntry") => {
+            let found = match parse_subject_id(variables.get("discussionTopicId"))? {
+                Some(id) => canvas_db::graphql_w17_discussions::topic_context(pool, id)
+                    .await
+                    .map_err(raised::db_err)?
+                    .is_some(),
+                None => false,
+            };
+            if !found {
+                return Ok(Some(call.error(ApiError::NotFound)));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+async fn execute_request(
     call: Call,
-    user_id: i64,
+    viewer_id: Option<i64>,
+    cookie_header: Option<String>,
+    persisted_override: Option<&'static str>,
     activity: Option<ActivitySlot>,
 ) -> Outcome {
     // 2. Extract query text, operationName, and variables.
@@ -319,19 +460,37 @@ async fn execute_authenticated(
     // the document declares one
     let non_hash_vars = matches!(vars_param, Some(Param::List(_) | Param::Num(_) | Param::Bool(_)));
     let variables = extract_variables(&call);
-    subject_context(&call, &variables, activity).await?;
-    let query = match call.params.value("query") {
-        Some(Param::Str(q)) if !q.trim().is_empty() => q.to_string(),
-        // `prep_page_view_for_*` still runs after the error
-        None | Some(Param::Null | Param::Str(_)) if subject_op => return Err(Fallback("graphql: missing query")),
-        Some(Param::Str(_)) => return Ok(call.json(serde_json::json!({ "errors": [{ "message": "Unexpected end of document", "locations": [] }] }))),
-        None | Some(Param::Null) => return Ok(call.json(serde_json::json!({ "errors": [{ "message": "No query string was present" }] }))),
-        Some(other) => {
-            // write-safety: nothing has been written; Rails' 500
-            return Err(Fallback::after_write(crate::after_write::RubyError {
-                class: "ArgumentError",
-                message: format!("Query string argument should be a String, got {} instead.", ruby_class(other)),
-            }));
+    if let Some(res) = subject_context(&call, &variables, activity).await? {
+        return Ok(res);
+    }
+    let query = if let Some(pq) = persisted_override {
+        pq.to_string()
+    } else {
+        match call.params.value("query") {
+            Some(Param::Str(q)) if !q.trim().is_empty() => q.to_string(),
+            Some(Param::Str(_)) => {
+                if subject_op
+                    && let Some(res) = prep_page_view_missing_subject(&call, &variables).await?
+                {
+                    return Ok(res);
+                }
+                return Ok(call.json(serde_json::json!({ "errors": [{ "message": "Unexpected end of document", "locations": [] }] })));
+            }
+            None | Some(Param::Null) => {
+                if subject_op
+                    && let Some(res) = prep_page_view_missing_subject(&call, &variables).await?
+                {
+                    return Ok(res);
+                }
+                return Ok(call.json(serde_json::json!({ "errors": [{ "message": "No query string was present" }] })));
+            }
+            Some(other) => {
+                // write-safety: nothing has been written; Rails' 500
+                return Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "ArgumentError",
+                    message: format!("Query string argument should be a String, got {} instead.", ruby_class(other)),
+                }));
+            }
         }
     };
     if non_hash_vars && query.contains('$') {
@@ -362,7 +521,9 @@ async fn execute_authenticated(
         raw_query: query,
         doc_hash: hash,
         variables,
-        user_id,
+        user_id: viewer_id.unwrap_or(0),
+        authenticated: viewer_id.is_some(),
+        cookie_header,
         incoming_query: None,
     };
 
@@ -385,6 +546,9 @@ const UNPORTED: &str = "graphql: unported operation";
 /// projection of (`exec`), and reshape the answer. A document that isn't
 /// one goes to Rails before any resolver runs.
 async fn run_projection(gql: GqlRequest) -> Outcome {
+    if !gql.authenticated {
+        return Err(Fallback("graphql: document outside the ported fields"));
+    }
     warm();
     let overridden = canvas_db::graphql_tuning::graphql_tuning_overridden(gql.call.ctx.app.db.default_pool())
         .await
@@ -405,6 +569,8 @@ async fn run_projection(gql: GqlRequest) -> Outcome {
         doc_hash: plan.known_hash.clone(),
         variables: gql.variables,
         user_id: gql.user_id,
+        authenticated: gql.authenticated,
+        cookie_header: gql.cookie_header,
         incoming_query: Some(gql.raw_query),
     };
     let res = dispatch(&known).await?;
@@ -477,6 +643,23 @@ fn warm() {
 }
 
 async fn dispatch(gql: &GqlRequest) -> Outcome {
+    if !gql.authenticated {
+        if persisted_query(&gql.op_name).is_some() {
+            if let Some(res) = ops_modules::dispatch(gql).await {
+                return res;
+            }
+            if let Some(res) = ops_extra::dispatch(gql).await {
+                return res;
+            }
+            if let Some(res) = ops_batch2::dispatch(gql).await {
+                return res;
+            }
+            if let Some(res) = ops_batch3::dispatch(gql).await {
+                return res;
+            }
+        }
+        return Err(Fallback("graphql: unported operation"));
+    }
     if let Some(res) = introspection::dispatch(gql) { return res; }
     if let Some(res) = ops_w12_outcomes::dispatch(gql).await { return res; }
     if let Some(res) = ops_w12_writes::dispatch(gql).await { return res; }

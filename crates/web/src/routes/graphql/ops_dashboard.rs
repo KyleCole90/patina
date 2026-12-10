@@ -732,9 +732,16 @@ fn parse_legacy_id(raw: &str) -> Option<i64> {
 }
 
 fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.naive_utc())
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.naive_utc());
+    }
+    crate::time_parse::zone_parse(
+        &crate::routes::calendar::tz::CalTz::utc(),
+        raw,
+        chrono::Utc::now().naive_utc(),
+    )
+    .ok()
+    .flatten()
 }
 
 fn parse_ruby_to_i(raw: &str) -> i64 {
@@ -870,49 +877,20 @@ let state = based.effective.as_str();
 /// `AvatarHelper.avatar_url_for_user(user, request, root_account:, use_fallback: false)`
 async fn avatar_url_no_fallback(
     req: &GqlRequest,
+    user_id: i64,
     avatar_image_url: Option<&str>,
     avatar_image_source: Option<&str>,
     avatar_state: Option<&str>,
 ) -> Result<Option<String>, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
-    let root_layout = canvas_db::accounts::layout(pool, req.call.ctx.domain_root_account.id)
-        .await
-        .map_err(db_err)?;
-    let allowed = parse_allowed_services(
-        root_layout
-            .as_ref()
-            .and_then(|a| a.allowed_services.as_deref()),
-    );
-    if !allowed.contains("avatars") {
-        return Ok(None);
-    }
-    let setting = root_layout
-        .as_ref()
-        .and_then(|a| a.settings.as_deref())
-        .and_then(|s| yaml::decode(s).ok())
-        .and_then(|v| v.get("avatars").and_then(YVal::as_str).map(str::to_string))
-        .unwrap_or_else(|| "enabled".to_string());
-    if setting == "disabled" {
-        return Ok(None);
-    }
-    let approved = avatar_state == Some("approved");
-    if matches!(setting.as_str(), "enabled" | "sis_only")
-        || (setting == "enabled_pending" && approved)
-    {
-        if let Some(image) = avatar_image_url.filter(|s| !s.is_empty()) {
-            if matches!(avatar_image_source, Some("attachment" | "external")) {
-                return Err(Fallback("graphql: avatar_location check"));
-            }
-            if image.starts_with("http://") || image.starts_with("https://") {
-                return Ok(Some(image.to_string()));
-            }
-            return Ok(Some(format!("{}{image}", request_origin(req))));
-        }
-    }
-    if setting == "enabled" && avatar_image_source == Some("gravatar") {
-        return Err(Fallback("graphql: gravatar avatar"));
-    }
-    Ok(None)
+    super::helpers::resolve_avatar_url(
+        req,
+        user_id,
+        avatar_image_url,
+        avatar_image_source,
+        avatar_state,
+        false,
+    )
+    .await
 }
 
 /// `Submission::Tardiness#seconds_late`, `#late?`, `#missing?`, `#graded?`
@@ -2092,11 +2070,9 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
         Ok(id) => id,
         Err(out) => return out,
     };
-    if target_uid != req.user_id {
-        if !other_user_loads(req, target_uid).await? {
-            return null_legacy_node(req);
-        }
-        return Err(Fallback("graphql: GetUserCourses non-self user"));
+    let is_self = target_uid == req.user_id;
+    if !is_self && !other_user_loads(req, target_uid).await? {
+        return null_legacy_node(req);
     }
 
     let horizon_courses = var_bool(&req.variables, "horizonCourses");
@@ -2104,12 +2080,48 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
 
-    // 1. User email
-    let email = gdb_dash::user_default_email(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
+    // 1. User email (`UserType#email`: requires `read_email_addresses` on domain root or target user)
+    let can_read_email = if is_self {
+        true
+    } else {
+        let shared = canvas_db::graphql_rows::shared_enrollment_course_ids(pool, target_uid, req.user_id)
+            .await
+            .map_err(db_err)?;
+        let scope = GroupScope {
+            users: vec![UserId(req.user_id), UserId(target_uid)],
+            courses: shared.into_iter().map(CourseId).collect(),
+            accounts: vec![AccountId(req.call.ctx.domain_root_account.id)],
+            ..Default::default()
+        };
+        let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+        let env = flag_env(&req.call).await?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                let me = Some(UserId(req.user_id));
+                let root_ok = facts
+                    .accounts
+                    .get(&AccountId(req.call.ctx.domain_root_account.id))
+                    .is_some_and(|a| p.grants(a, me, "read_email_addresses"));
+                root_ok
+                    || facts
+                        .users
+                        .get(&UserId(target_uid))
+                        .is_some_and(|u| p.grants(u, me, "read_email_addresses"))
+            })
+            .await
+            .map_err(db_err)?
+    };
+    let email = if can_read_email {
+        gdb_dash::user_default_email(pool, target_uid)
+            .await
+            .map_err(db_err)?
+    } else {
+        None
+    };
 
-    // 2. Course nicknames (`User#course_nickname(course)` -> nil if no nickname set)
+    // 2. Course nicknames (`CourseType#course_nickname` always reads `current_user`'s nicknames)
     let user_prefs_row = ddb::user_prefs(pool, req.user_id)
         .await
         .map_err(db_err)?;
@@ -2118,135 +2130,169 @@ async fn handle_get_user_courses(req: &GqlRequest, include_typename: bool) -> Ou
     )?;
     let nicknames = dashboard::read_all_nicknames(pool, req.user_id, &prefs_pairs).await?;
 
-    // 3. Favorite groups (`UserType#favorite_groups_connection(include_non_collaborative: false)`)
-    let all_groups = gdb_dash::user_active_collaborative_groups(pool, req.user_id)
-        .await
-        .map_err(db_err)?;
-    let fav_group_ids: HashSet<i64> = ddb::favorite_context_ids(pool, req.user_id, "Group")
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .collect();
-    let fav_groups: Vec<&gdb_dash::UserGroupRow> = all_groups
-        .iter()
-        .filter(|g| fav_group_ids.contains(&g.id))
-        .collect();
-    let chosen_groups: Vec<&gdb_dash::UserGroupRow> = if !fav_groups.is_empty() {
-        fav_groups
+    // 3 & 4. `favoriteGroupsConnection` and `favoriteCoursesConnection` return nil unless `object == current_user`.
+    let (fav_groups_val, fav_courses_val) = if !is_self {
+        (Value::Null, Value::Null)
     } else {
-        all_groups.iter().collect()
-    };
-    let groups_page = paginate_connection(
-        &chosen_groups,
-        None,
-        None,
-        None,
-        None,
-        DEFAULT_PAGE_SIZE,
-    );
-
-    // Check `group.grants_right?(current_user, :send_messages)` via canvas_policy
-    let mut group_can_msg: HashMap<i64, bool> = HashMap::new();
-    if !groups_page.edges.is_empty() {
-        let group_ids: Vec<i64> = groups_page.edges.iter().map(|(_, g)| g.id).collect();
-        let group_course_ids: Vec<CourseId> = groups_page
-            .edges
-            .iter()
-            .filter(|(_, g)| g.context_type.as_deref() == Some("Course"))
-            .filter_map(|(_, g)| g.context_id.map(CourseId))
+        let all_groups = gdb_dash::user_active_collaborative_groups(pool, req.user_id)
+            .await
+            .map_err(db_err)?;
+        let fav_group_ids: HashSet<i64> = ddb::favorite_context_ids(pool, req.user_id, "Group")
+            .await
+            .map_err(db_err)?
+            .into_iter()
             .collect();
-        let scope = GroupScope {
-            users: vec![UserId(req.user_id)],
-            groups: group_ids.clone(),
-            courses: group_course_ids,
-            ..Default::default()
+        let fav_groups: Vec<&gdb_dash::UserGroupRow> = all_groups
+            .iter()
+            .filter(|g| fav_group_ids.contains(&g.id))
+            .collect();
+        let chosen_groups: Vec<&gdb_dash::UserGroupRow> = if !fav_groups.is_empty() {
+            fav_groups
+        } else {
+            all_groups.iter().collect()
         };
-        let facts = load_groups(pool, &scope)
-            .await
-            .map_err(db_err)?;
-        let env = flag_env(&req.call).await?;
-        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-        group_can_msg = flags
-            .settle(&env, |f| {
-                let p = Policy::new(&facts, f, now);
-                let mut m = HashMap::new();
-                for &gid in &group_ids {
-                    let allowed = facts
-                        .group_facts
-                        .groups
-                        .get(&gid)
-                        .is_some_and(|g| p.grants(g, Some(UserId(req.user_id)), "send_messages"));
-                    m.insert(gid, allowed);
-                }
-                m
-            })
-            .await
-            .map_err(db_err)?;
-    }
+        let groups_page = paginate_connection(
+            &chosen_groups,
+            None,
+            None,
+            None,
+            None,
+            DEFAULT_PAGE_SIZE,
+        );
 
-    let mut group_nodes = Vec::with_capacity(groups_page.edges.len());
-    for (_, g) in &groups_page.edges {
-        let mut obj = Map::new();
-        obj.insert("_id".into(), Value::String(g.id.to_string()));
-        obj.insert(
-            "contextName".into(),
-            g.name.clone().map(Value::String).unwrap_or(Value::Null),
-        );
-        obj.insert("assetString".into(), Value::String(format!("group_{}", g.id)));
-        obj.insert(
-            "canMessage".into(),
-            Value::Bool(*group_can_msg.get(&g.id).unwrap_or(&false)),
-        );
-        if include_typename {
-            obj.insert("__typename".into(), Value::String("Group".into()));
+        // Check `group.grants_right?(current_user, :send_messages)` via canvas_policy
+        let mut group_can_msg: HashMap<i64, bool> = HashMap::new();
+        if !groups_page.edges.is_empty() {
+            let group_ids: Vec<i64> = groups_page.edges.iter().map(|(_, g)| g.id).collect();
+            let group_course_ids: Vec<CourseId> = groups_page
+                .edges
+                .iter()
+                .filter(|(_, g)| g.context_type.as_deref() == Some("Course"))
+                .filter_map(|(_, g)| g.context_id.map(CourseId))
+                .collect();
+            let scope = GroupScope {
+                users: vec![UserId(req.user_id)],
+                groups: group_ids.clone(),
+                courses: group_course_ids,
+                ..Default::default()
+            };
+            let facts = load_groups(pool, &scope)
+                .await
+                .map_err(db_err)?;
+            let env = flag_env(&req.call).await?;
+            let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+            group_can_msg = flags
+                .settle(&env, |f| {
+                    let p = Policy::new(&facts, f, now);
+                    let mut m = HashMap::new();
+                    for &gid in &group_ids {
+                        let allowed = facts
+                            .group_facts
+                            .groups
+                            .get(&gid)
+                            .is_some_and(|g| p.grants(g, Some(UserId(req.user_id)), "send_messages"));
+                        m.insert(gid, allowed);
+                    }
+                    m
+                })
+                .await
+                .map_err(db_err)?;
         }
-        group_nodes.push(Value::Object(obj));
-    }
 
-    // 4. Favorite courses (`UserType#favorite_courses_connection` -> `User#menu_courses`)
-    let menu_courses = load_menu_courses_for_user(req, req.user_id, now).await?;
-    let courses_page = paginate_connection(
-        &menu_courses,
-        None,
-        None,
-        None,
-        None,
-        DEFAULT_PAGE_SIZE,
-    );
-    let mut fav_course_nodes = Vec::with_capacity(courses_page.edges.len());
-    for (_, c) in &courses_page.edges {
-        fav_course_nodes.push(inbox_course_json(
-            c.id,
-            c.name.as_deref(),
-            nicknames.get(&c.id).map(String::as_str),
-            include_typename,
-        ));
-    }
+        let mut group_nodes = Vec::with_capacity(groups_page.edges.len());
+        for (_, g) in &groups_page.edges {
+            let mut obj = Map::new();
+            obj.insert("_id".into(), Value::String(g.id.to_string()));
+            obj.insert(
+                "contextName".into(),
+                g.name.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            obj.insert("assetString".into(), Value::String(format!("group_{}", g.id)));
+            obj.insert(
+                "canMessage".into(),
+                Value::Bool(*group_can_msg.get(&g.id).unwrap_or(&false)),
+            );
+            if include_typename {
+                obj.insert("__typename".into(), Value::String("Group".into()));
+            }
+            group_nodes.push(Value::Object(obj));
+        }
+
+        // 4. Favorite courses (`UserType#favorite_courses_connection` -> `User#menu_courses`)
+        let menu_courses = load_menu_courses_for_user(req, req.user_id, now).await?;
+        let courses_page = paginate_connection(
+            &menu_courses,
+            None,
+            None,
+            None,
+            None,
+            DEFAULT_PAGE_SIZE,
+        );
+        let mut fav_course_nodes = Vec::with_capacity(courses_page.edges.len());
+        for (_, c) in &courses_page.edges {
+            fav_course_nodes.push(inbox_course_json(
+                c.id,
+                c.name.as_deref(),
+                nicknames.get(&c.id).map(String::as_str),
+                include_typename,
+            ));
+        }
+
+        let mut fav_groups_conn = Map::new();
+        fav_groups_conn.insert("nodes".into(), Value::Array(group_nodes));
+        if include_typename {
+            fav_groups_conn.insert("__typename".into(), Value::String("GroupConnection".into()));
+        }
+        let mut fav_courses_conn = Map::new();
+        fav_courses_conn.insert("nodes".into(), Value::Array(fav_course_nodes));
+        if include_typename {
+            fav_courses_conn.insert(
+                "__typename".into(),
+                Value::String("CourseConnection".into()),
+            );
+        }
+        (Value::Object(fav_groups_conn), Value::Object(fav_courses_conn))
+    };
 
     // 5. Enrollments (`UserType#enrollments(horizonCourses:)`)
-    let enrollments = gdb_dash::inbox_user_enrollments(pool, req.user_id, horizon_courses)
+    let mut enrollments = gdb_dash::inbox_user_enrollments(pool, target_uid, horizon_courses)
         .await
         .map_err(db_err)?;
+    if !is_self && !enrollments.is_empty() {
+        let cids: Vec<i64> = {
+            let mut v: Vec<i64> = enrollments.iter().map(|e| e.course_id).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let readable = readable_enrollment_course_ids(req, target_uid, &cids, now).await?;
+        enrollments.retain(|e| readable.contains(&e.course_id));
+    }
     let mut enrollment_nodes = Vec::with_capacity(enrollments.len());
     for e in &enrollments {
-        let concluded = if e.section_restrict_to_dates == Some(true) && e.section_end_at.is_some() {
-            e.section_end_at.unwrap() < now
-        } else if e.course_restrict_to_dates == Some(true) && e.course_conclude_at.is_some() {
-            e.course_conclude_at.unwrap() < now
+        let concluded = if is_self {
+            let v = if e.section_restrict_to_dates == Some(true) && e.section_end_at.is_some() {
+                e.section_end_at.unwrap() < now
+            } else if e.course_restrict_to_dates == Some(true) && e.course_conclude_at.is_some() {
+                e.course_conclude_at.unwrap() < now
+            } else {
+                let based = enrollment_state_based_on_date(
+                    req,
+                    e.id,
+                    &e.workflow_state,
+                    e.es_state.as_deref(),
+                    e.es_restricted_access,
+                    e.es_state_is_current,
+                    e.es_access_is_current,
+                    e.es_state_valid_until,
+                    now,
+                )
+                .await?;
+                based.effective.as_str() != "active"
+            };
+            Value::Bool(v)
         } else {
-            let based = enrollment_state_based_on_date(
-                req,
-                e.id,
-                &e.workflow_state,
-                e.es_state.as_deref(),
-                e.es_restricted_access,
-                e.es_state_is_current,
-                e.es_access_is_current,
-                e.es_state_valid_until,
-                now,
-            ).await?;
-let eff = based.effective.as_str();
-            eff != "active"
+            Value::Null
         };
 
         let mut e_obj = Map::new();
@@ -2260,26 +2306,11 @@ let eff = based.effective.as_str();
                 include_typename,
             ),
         );
-        e_obj.insert("concluded".into(), Value::Bool(concluded));
+        e_obj.insert("concluded".into(), concluded);
         if include_typename {
             e_obj.insert("__typename".into(), Value::String("Enrollment".into()));
         }
         enrollment_nodes.push(Value::Object(e_obj));
-    }
-
-    let mut fav_groups_conn = Map::new();
-    fav_groups_conn.insert("nodes".into(), Value::Array(group_nodes));
-    if include_typename {
-        fav_groups_conn.insert("__typename".into(), Value::String("GroupConnection".into()));
-    }
-
-    let mut fav_courses_conn = Map::new();
-    fav_courses_conn.insert("nodes".into(), Value::Array(fav_course_nodes));
-    if include_typename {
-        fav_courses_conn.insert(
-            "__typename".into(),
-            Value::String("CourseConnection".into()),
-        );
     }
 
     let mut user_obj = Map::new();
@@ -2291,14 +2322,8 @@ let eff = based.effective.as_str();
         "email".into(),
         email.map(Value::String).unwrap_or(Value::Null),
     );
-    user_obj.insert(
-        "favoriteGroupsConnection".into(),
-        Value::Object(fav_groups_conn),
-    );
-    user_obj.insert(
-        "favoriteCoursesConnection".into(),
-        Value::Object(fav_courses_conn),
-    );
+    user_obj.insert("favoriteGroupsConnection".into(), fav_groups_val);
+    user_obj.insert("favoriteCoursesConnection".into(), fav_courses_val);
     user_obj.insert("enrollments".into(), Value::Array(enrollment_nodes));
     if include_typename {
         user_obj.insert("__typename".into(), Value::String("User".into()));
@@ -2307,6 +2332,73 @@ let eff = based.effective.as_str();
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(user_obj));
     Ok(req.call.json(data_response(data)))
+}
+
+/// Courses where `enrollment.grants_right?(current_user, session, :read)` holds
+/// for an enrollment belonging to `target_uid` (non-self).
+async fn readable_enrollment_course_ids(
+    req: &GqlRequest,
+    target_uid: i64,
+    course_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<HashSet<i64>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id), UserId(target_uid)],
+        courses: course_ids.iter().copied().map(CourseId).collect(),
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let me = Some(UserId(req.user_id));
+    let rights: Vec<(i64, bool, bool, bool)> = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            course_ids
+                .iter()
+                .filter_map(|&cid| {
+                    let c = facts.courses.get(&CourseId(cid))?;
+                    let direct = p.grants(c, me, "manage_students")
+                        || p.grants(c, me, "allow_course_admin_actions")
+                        || p.grants(c, me, "read_roster");
+                    let grades = p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades");
+                    let admin = direct || grades || p.grants(c, me, "read_as_admin");
+                    Some((cid, direct, grades, admin))
+                })
+                .collect()
+        })
+        .await
+        .map_err(db_err)?;
+
+    let mut out = HashSet::new();
+    let obs_pairs = gdb_dash::observed_students_in_courses(pool, req.user_id, course_ids)
+        .await
+        .map_err(db_err)?;
+    for (cid, sid) in obs_pairs {
+        if sid == target_uid {
+            out.insert(cid);
+        }
+    }
+    for (cid, direct, grades, admin) in rights {
+        if direct {
+            out.insert(cid);
+            continue;
+        }
+        if grades {
+            let vis = super::helpers::EnrollmentVisibility::load(pool, cid, req.user_id, false, admin).await?;
+            let enrs = canvas_db::graphql_rows::user_course_enrollment_sections(pool, cid, target_uid)
+                .await
+                .map_err(db_err)?;
+            if enrs.iter().any(|(sec, ty)| {
+                matches!(ty.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+                    && vis.internal_admits(*sec, ty, target_uid)
+            }) {
+                out.insert(cid);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn inbox_course_json(
@@ -2482,7 +2574,12 @@ fn rewrite_plain_text_amp(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn safe_announcement_message(raw: Option<&str>) -> Result<Value, Fallback> {
+async fn safe_announcement_message(
+    req: &GqlRequest,
+    raw: Option<&str>,
+    context_id: i64,
+    topic_id: i64,
+) -> Result<Value, Fallback> {
     let Some(s) = raw else {
         return Ok(Value::Null);
     };
@@ -2497,7 +2594,19 @@ fn safe_announcement_message(raw: Option<&str>) -> Result<Value, Fallback> {
             return Ok(Value::String(format!("<p>{rewritten}</p>")));
         }
     }
-    Err(Fallback("graphql: GetUserAnnouncements api_user_content"))
+    let loc = format!("discussion_topic_{topic_id}");
+    let html = crate::routes::calendar::rewrite_api_user_content(
+        &req.call,
+        s,
+        "Course",
+        context_id,
+        None,
+        Some(&loc),
+        Some(req.user_id),
+        false,
+    )
+    .await?;
+    Ok(Value::String(html))
 }
 
 async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool) -> Outcome {
@@ -2574,18 +2683,6 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
         DEFAULT_MAX_PAGE_SIZE,
     );
 
-    // Check brand overrides once if any announcement has non-empty message.
-    if slice.edges.iter().any(|(_, r)| r.message.as_deref().is_some_and(|m| !m.trim().is_empty())) {
-        if canvas_db::accounts::any_brand_config(pool)
-            .await
-            .map_err(db_err)?
-        {
-            return Err(Fallback(
-                "graphql: GetUserAnnouncements brand config present",
-            ));
-        }
-    }
-
     let mut nodes_json = Vec::with_capacity(slice.edges.len());
     for (_, r) in &slice.edges {
         if r.locked == Some(true) {
@@ -2594,11 +2691,12 @@ async fn handle_get_user_announcements(req: &GqlRequest, include_typename: bool)
         if r.anonymous_state.is_some() {
             return Err(Fallback("graphql: GetUserAnnouncements anonymous topic"));
         }
-        let msg_val = safe_announcement_message(r.message.as_deref())?;
+        let msg_val = safe_announcement_message(req, r.message.as_deref(), r.context_id, r.topic_id).await?;
 
         let author_val = if let Some(aid) = r.author_id {
             let avatar_url = avatar_url_no_fallback(
                 req,
+                aid,
                 r.author_avatar_image_url.as_deref(),
                 r.author_avatar_image_source.as_deref(),
                 r.author_avatar_state.as_deref(),
@@ -2884,6 +2982,7 @@ async fn handle_get_course_instructors(req: &GqlRequest, include_typename: bool)
         let u = g.first;
         let avatar_url = avatar_url_no_fallback(
             req,
+            u.user_id,
             u.avatar_image_url.as_deref(),
             u.avatar_image_source.as_deref(),
             u.avatar_state.as_deref(),
@@ -3068,11 +3167,9 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
         Ok(id) => id,
         Err(out) => return out,
     };
-    if target_uid != req.user_id {
-        if !other_user_loads(req, target_uid).await? {
-            return null_legacy_node(req);
-        }
-        return Err(Fallback("graphql: GetUserCourseStatistics non-self user"));
+    let is_self = target_uid == req.user_id;
+    if !is_self && !other_user_loads(req, target_uid).await? {
+        return null_legacy_node(req);
     }
 
     // `observed_user_id.present?`, then `student.id.to_s == observed_user_id.to_s`:
@@ -3087,9 +3184,19 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
     let pool = req.call.ctx.app.db.default_pool();
     let now = req.call.ctx.clock.now_naive();
 
-    let enrollments = gdb_dash::current_course_enrollments(pool, req.user_id)
+    let mut enrollments = gdb_dash::current_course_enrollments(pool, target_uid)
         .await
         .map_err(db_err)?;
+    if !is_self && !enrollments.is_empty() {
+        let cids: Vec<i64> = {
+            let mut v: Vec<i64> = enrollments.iter().map(|e| e.course_id).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let readable = readable_enrollment_course_ids(req, target_uid, &cids, now).await?;
+        enrollments.retain(|e| readable.contains(&e.course_id));
+    }
 
     if enrollments.is_empty() {
         let mut user_obj = Map::new();
@@ -3163,20 +3270,20 @@ async fn handle_get_user_course_statistics(req: &GqlRequest, include_typename: b
             observed_students.retain(|&s| s == obs_id);
         }
         if !observed_students.is_empty() {
-            if observed_given && observed_uid.is_none() {
-                return Err(Fallback("graphql: GetUserCourseStatistics blank observedUserId"));
-            }
-            let selected = if let Some(obs_id) = observed_uid {
-                observed_students.into_iter().find(|&s| s == obs_id)
-            } else if observed_students.len() == 1 {
-                observed_students.first().copied()
+            // `ObserverCourseSubmissionDataLoader`: non-nil `observed_user_id`
+            // (including blank `""`) matches `s.id.to_s == @observed_user_id.to_s`
+            // (empty submissions when blank); nil falls back to observer cookie.
+            let selected = if observed_given {
+                observed_uid.and_then(|obs_id| observed_students.into_iter().find(|&s| s == obs_id))
             } else {
-                // Multiple observed students without explicit observedUserId depends on observer cookie.
-                return Err(Fallback(
-                    "graphql: GetUserCourseStatistics observer cookie",
-                ));
+                super::helpers::selected_observed_student(
+                    req.cookie_header.as_deref(),
+                    req.user_id,
+                    &observed_students,
+                )
             };
-            target_user_by_course.insert(cid, selected);
+            // `submissionStatistics` is still non-null (0 counts) when selected is None.
+            target_user_by_course.insert(cid, Some(selected.unwrap_or(crate::api::find::NO_ROW)));
             if let Some(uid) = selected {
                 courses_by_target_user.entry(uid).or_default().push(cid);
             }
@@ -3349,18 +3456,19 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
 
     let filters_obj: Option<&Map<String, Value>> = match filters_val {
         None | Some(Value::Null) => None,
+        Some(Value::Bool(false)) => None,
         Some(Value::Object(map)) => {
-            if !validate_widget_filters(widget_id, map) {
-                return Err(Fallback(
-                    "graphql: UpdateWidgetDashboardConfig invalid filters",
-                ));
+            if let Err(msg) = validate_widget_filters_err(widget_id, map) {
+                return super::helpers::root_field_error(req, "updateWidgetDashboardConfig", &msg);
             }
             Some(map)
         }
         Some(_) => {
-            return Err(Fallback(
-                "graphql: UpdateWidgetDashboardConfig non-object filters",
-            ));
+            return super::helpers::root_field_error(
+                req,
+                "updateWidgetDashboardConfig",
+                "filters must be an object",
+            );
         }
     };
 
@@ -3382,12 +3490,12 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
         "widget_dashboard_config"
     };
 
-    let user_row = ddb::user_prefs(pool, req.user_id)
+    let user_prefs_raw = ddb::user_prefs(pool, req.user_id)
         .await
         .map_err(db_err)?
-        .ok_or(Fallback("graphql: user not found"))?;
+        .and_then(|u| u.preferences);
 
-    let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_row.preferences.as_deref())?;
+    let mut prefs_pairs: Vec<(YVal, YVal)> = crate::routes::dashboard::decode_prefs_hash(user_prefs_raw.as_deref())?;
 
     let existing_val = get_pref_from_pairs(pool, req.user_id, &prefs_pairs, pref_key).await?;
     let mut config_pairs: Vec<(YVal, YVal)> = match existing_val {
@@ -3476,59 +3584,88 @@ async fn handle_update_widget_dashboard_config(req: &GqlRequest, include_typenam
 }
 
 fn validate_widget_filters(widget_id: &str, filters: &Map<String, Value>) -> bool {
+    validate_widget_filters_err(widget_id, filters).is_ok()
+}
+
+fn validate_widget_filters_err(widget_id: &str, filters: &Map<String, Value>) -> Result<(), String> {
     if filters.keys().any(|k| k.is_empty()) {
-        return false;
+        return Err("filter keys must be non-empty strings".into());
     }
     match widget_id {
         "announcements-widget" => {
-            for (k, v) in filters {
-                if k != "filter" {
-                    return false;
-                }
-                if !matches!(v.as_str(), Some("unread" | "read" | "all")) {
-                    return false;
-                }
+            if let Some(v) = filters.get("filter")
+                && !matches!(v.as_str(), Some("unread" | "read" | "all"))
+            {
+                return Err("filter must be one of: unread, read, all".into());
             }
-            true
+            let invalid: Vec<&str> = filters
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "filter")
+                .collect();
+            if !invalid.is_empty() {
+                return Err(format!(
+                    "invalid filter keys for announcements widget: {}",
+                    invalid.join(", ")
+                ));
+            }
+            Ok(())
         }
         "todo-list-widget" => {
-            for (k, v) in filters {
-                if k != "filter" {
-                    return false;
-                }
-                if !matches!(
+            if let Some(v) = filters.get("filter")
+                && !matches!(
                     v.as_str(),
                     Some("incomplete_items" | "complete_items" | "all")
-                ) {
-                    return false;
-                }
+                )
+            {
+                return Err("filter must be one of: incomplete_items, complete_items, all".into());
             }
-            true
+            let invalid: Vec<&str> = filters
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "filter")
+                .collect();
+            if !invalid.is_empty() {
+                return Err(format!(
+                    "invalid filter keys for todo list widget: {}",
+                    invalid.join(", ")
+                ));
+            }
+            Ok(())
         }
         "course-work-widget" | "course-work-combined-widget" | "course-work-summary-widget" => {
-            for (k, v) in filters {
-                match k.as_str() {
-                    "selectedCourse" => {
-                        let Some(s) = v.as_str() else { return false };
-                        let ok = s == "all"
-                            || s.strip_prefix("course_").is_some_and(|rest| {
-                                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-                            });
-                        if !ok {
-                            return false;
-                        }
-                    }
-                    "selectedDateFilter" => {
-                        if !matches!(v.as_str(), Some("not_submitted" | "missing" | "submitted")) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
+            if let Some(v) = filters.get("selectedCourse") {
+                let ok = v.as_str().is_some_and(|s| {
+                    s == "all"
+                        || s.strip_prefix("course_").is_some_and(|rest| {
+                            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                        })
+                });
+                if !ok {
+                    return Err("selectedCourse must be 'all' or 'course_{id}'".into());
                 }
             }
-            true
+            if let Some(v) = filters.get("selectedDateFilter")
+                && !matches!(v.as_str(), Some("not_submitted" | "missing" | "submitted"))
+            {
+                return Err(
+                    "selectedDateFilter must be one of: not_submitted, missing, submitted".into(),
+                );
+            }
+            let invalid: Vec<&str> = filters
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !matches!(*k, "selectedCourse" | "selectedDateFilter"))
+                .collect();
+            if !invalid.is_empty() {
+                return Err(format!(
+                    "invalid filter keys for course work widget: {}",
+                    invalid.join(", ")
+                ));
+            }
+            Ok(())
         }
-        _ => true,
+        _ => Ok(()),
     }
 }
 
@@ -3617,7 +3754,7 @@ fn json_object_to_yaml(map: &Map<String, Value>) -> Result<YVal, Fallback> {
     for (k, v) in map {
         pairs.push((YVal::Str(k.clone()), json_to_yaml(v)?));
     }
-    Ok(YVal::Hash(pairs))
+    Ok(YVal::HashWithIndifferentAccess(pairs))
 }
 
 #[cfg(test)]

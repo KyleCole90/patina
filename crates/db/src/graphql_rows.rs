@@ -849,6 +849,26 @@ pub async fn course_has_grading_periods(
     Ok(exists.is_some())
 }
 
+pub async fn assignment_ids_in_grading_period(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+    grading_period_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id
+         FROM public.submissions
+         WHERE assignment_id = ANY($1)
+           AND grading_period_id = $2",
+    )
+    .bind(assignment_ids)
+    .bind(grading_period_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn assignments_have_active_overrides(
     pool: &PgPool,
     assignment_ids: &[i64],

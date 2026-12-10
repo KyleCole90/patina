@@ -1,30 +1,26 @@
-//! Additional high-volume GraphQL operations across `courses`, `discussions`,
-//! `gradebook`, `groups-collab`, `enrollments`, and `modules`:
+//! Additional high-volume GraphQL operations across `courses`,
+//! `gradebook`, `groups-collab`, and `enrollments`:
 //! - `GetCourseStudentQuery`
-//! - `GetPreferredLanguage` (plain + Apollo `addTypename`)
 //! - `GradebookSectionsQuery`
 //! - `GradebookAssignmentGroupsQuery`
 //! - `Selective_Release_GetStudentsQuery`
 //! - `GetGroupQuery` (plain + Apollo `addTypename`)
-//! - `GetModuleItemsQuery` (teacher module items)
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use canvas_db::graphql_rows as gdb;
-use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_policy::modules_facts;
 use canvas_policy::Policy;
 use chrono::TimeDelta;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::doc::doc_hash;
 use super::helpers::{
-    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, opt_iso8601,
-    paginate_connection, var_i64, var_id, var_str,
+    DEFAULT_MAX_PAGE_SIZE, data_response, encode_cursor, encode_relay_id, paginate_connection,
+    var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
 use crate::api::Fallback;
@@ -47,55 +43,6 @@ const DOC_GET_COURSE_STUDENT: &str = r#"
           showStudentOnlyModuleId
         }
       }
-    }
-  }
-"#;
-
-const DOC_GET_PREFERRED_LANG_PLAIN: &str = r#"
-  query GetPreferredLanguage($discussionTopicId: ID!) {
-    legacyNode(_id: $discussionTopicId, type: Discussion) {
-      ... on Discussion {
-        id
-        _id
-        participant {
-          id
-          preferredLanguage
-        }
-      }
-    }
-    __type(name: "PreferredLanguageType") {
-      name
-      enumValues {
-        name
-        description
-      }
-    }
-  }
-"#;
-
-const DOC_GET_PREFERRED_LANG_APOLLO: &str = r#"
-  query GetPreferredLanguage($discussionTopicId: ID!) {
-    legacyNode(_id: $discussionTopicId, type: Discussion) {
-      ... on Discussion {
-        id
-        _id
-        participant {
-          id
-          preferredLanguage
-          __typename
-        }
-        __typename
-      }
-      __typename
-    }
-    __type(name: "PreferredLanguageType") {
-      name
-      enumValues {
-        name
-        description
-        __typename
-      }
-      __typename
     }
   }
 "#;
@@ -198,281 +145,13 @@ const DOC_GET_GROUP_APOLLO: &str = r#"
   }
 "#;
 
-const DOC_GET_MODULE_ITEMS: &str = r#"
-  query GetModuleItemsQuery($moduleId: ID!, $cursor: String, $first: Int) {
-    legacyNode(_id: $moduleId, type: Module) {
-      ... on Module {
-        moduleItemsConnection(first: $first, after: $cursor) {
-          edges {
-            cursor
-            node {
-              _id
-              id
-              url
-              moduleItemUrl
-              title
-              published
-              indent
-              newTab
-              position
-              masterCourseRestrictions {
-                content
-                points
-                availabilityDates
-                settings
-                dueDates
-                all
-              }
-              content {
-                ... on Assignment {
-                  _id
-                  id
-                  title
-                  type: __typename
-                  pointsPossible
-                  graded
-                  dueAt(applyOverrides: false)
-                  lockAt(applyOverrides: false)
-                  unlockAt(applyOverrides: false)
-                  isNewQuiz
-                  canUnpublish
-                  isLockedByMasterCourse
-                  canDuplicate
-                  canManageAssignTo
-                  assignmentOverrides(first: 100) {
-                    edges {
-                      cursor
-                      node {
-                        _id
-                        dueAt
-                        lockAt
-                        unlockAt
-                        set {
-                          ... on AdhocStudents {
-                            students {
-                              id
-                            }
-                          }
-                          ... on Course {
-                            courseId: id
-                          }
-                          ... on Group {
-                            groupId: id
-                          }
-                          ... on Section {
-                            sectionId: id
-                          }
-                        }
-                      }
-                    }
-                  }
-                  assignedToDates {
-                    id
-                    dueAt
-                    unlockAt
-                    lockAt
-                    title
-                    base
-                    set {
-                      id
-                      type
-                    }
-                  }
-                  submissionsConnection(filter: { includeUnsubmitted: true }) {
-                    nodes {
-                      _id
-                      cachedDueDate
-                      missing
-                    }
-                  }
-                }
-                ... on Discussion {
-                  _id
-                  id
-                  title
-                  type: __typename
-                  lockAt
-                  todoDate
-                  discussionType
-                  canUnpublish
-                  isLockedByMasterCourse
-                  canDuplicate
-                  canManageAssignTo
-                  graded
-                  replyToEntryRequiredCount
-                  submissionsConnection(filter: { includeUnsubmitted: true }) {
-                    nodes {
-                      _id
-                      cachedDueDate
-                      missing
-                    }
-                  }
-                  checkpoints {
-                    dueAt(applyOverrides: true)
-                    name
-                    tag
-                    assignedToDates {
-                      id
-                      dueAt
-                      unlockAt
-                      lockAt
-                      title
-                      base
-                      set {
-                        id
-                        type
-                      }
-                    }
-                  }
-                  assignment {
-                    _id
-                    dueAt(applyOverrides: false)
-                    assignmentOverrides(first: 100) {
-                      edges {
-                        cursor
-                        node {
-                          _id
-                          dueAt
-                          lockAt
-                          unlockAt
-                          set {
-                            ... on AdhocStudents {
-                              students {
-                                id
-                              }
-                            }
-                            ... on Course {
-                              courseId: id
-                            }
-                            ... on Group {
-                              groupId: id
-                            }
-                            ... on Section {
-                              sectionId: id
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                  assignedToDates {
-                    id
-                    dueAt
-                    unlockAt
-                    lockAt
-                    title
-                    base
-                    set {
-                      id
-                      type
-                    }
-                  }
-                }
-                ... on File {
-                  _id
-                  id
-                  title: displayName
-                  type: __typename
-                  contentType
-                  size
-                  thumbnailUrl
-                  url
-                  canUnpublish
-                  isLockedByMasterCourse
-                  canDuplicate
-                  fileState
-                  locked
-                  lockAt
-                  unlockAt
-                  graded
-                }
-                ... on Page {
-                  _id
-                  id
-                  title
-                  canUnpublish
-                  type: __typename
-                  isLockedByMasterCourse
-                  canDuplicate
-                  canManageAssignTo
-                  graded
-                }
-                ... on Quiz {
-                  _id
-                  id
-                  title
-                  type: __typename
-                  pointsPossible
-                  canUnpublish
-                  isLockedByMasterCourse
-                  canDuplicate
-                  canManageAssignTo
-                  graded
-                  assignedToDates {
-                    id
-                    dueAt
-                    unlockAt
-                    lockAt
-                    title
-                    base
-                    set {
-                      id
-                      type
-                    }
-                  }
-                  submissionsConnection(filter: { includeUnsubmitted: true }) {
-                    nodes {
-                      _id
-                      cachedDueDate
-                      missing
-                    }
-                  }
-                }
-                ... on ExternalUrl {
-                  title
-                  type: __typename
-                  canUnpublish
-                  newTab
-                  graded
-                }
-                ... on ModuleExternalTool {
-                  title
-                  type: __typename
-                  canUnpublish
-                  graded
-                }
-                ... on ExternalTool {
-                  type: __typename
-                  canUnpublish
-                  graded
-                }
-                ... on SubHeader {
-                  title
-                  type: __typename
-                }
-              }
-            }
-          }
-          pageInfo {
-            hasNextPage
-            endCursor
-          }
-        }
-      }
-    }
-  }
-"#;
-
 struct ExtraHashes {
     get_course_student: String,
-    get_preferred_lang_plain: String,
-    get_preferred_lang_apollo: String,
     gradebook_sections: String,
     gradebook_assignment_groups: String,
     selective_release_students: String,
     get_group_plain: String,
     get_group_apollo: String,
-    get_module_items: String,
 }
 
 /// Registers this module's documents with `doc::doc_hash`.
@@ -484,14 +163,11 @@ fn hashes() -> &'static ExtraHashes {
     static H: OnceLock<ExtraHashes> = OnceLock::new();
     H.get_or_init(|| ExtraHashes {
         get_course_student: doc_hash(DOC_GET_COURSE_STUDENT),
-        get_preferred_lang_plain: doc_hash(DOC_GET_PREFERRED_LANG_PLAIN),
-        get_preferred_lang_apollo: doc_hash(DOC_GET_PREFERRED_LANG_APOLLO),
         gradebook_sections: doc_hash(DOC_GRADEBOOK_SECTIONS),
         gradebook_assignment_groups: doc_hash(DOC_GRADEBOOK_ASSIGNMENT_GROUPS),
         selective_release_students: doc_hash(DOC_SELECTIVE_RELEASE_STUDENTS),
         get_group_plain: doc_hash(DOC_GET_GROUP_PLAIN),
         get_group_apollo: doc_hash(DOC_GET_GROUP_APOLLO),
-        get_module_items: doc_hash(DOC_GET_MODULE_ITEMS),
     })
 }
 
@@ -500,13 +176,6 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     match req.op_name.as_str() {
         "GetCourseStudentQuery" => Some(if req.doc_hash == h.get_course_student {
             get_course_student(req).await
-        } else {
-            return None
-        }),
-        "GetPreferredLanguage" => Some(if req.doc_hash == h.get_preferred_lang_plain {
-            get_preferred_language(req, false).await
-        } else if req.doc_hash == h.get_preferred_lang_apollo {
-            get_preferred_language(req, true).await
         } else {
             return None
         }),
@@ -531,11 +200,6 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
             get_group_query(req, false).await
         } else if req.doc_hash == h.get_group_apollo {
             get_group_query(req, true).await
-        } else {
-            return None
-        }),
-        "GetModuleItemsQuery" => Some(if req.doc_hash == h.get_module_items {
-            get_module_items(req).await
         } else {
             return None
         }),
@@ -568,8 +232,9 @@ async fn load_readable_course(
     else {
         return Ok(None);
     };
+    let viewer = req.viewer_id().map(UserId);
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: viewer.into_iter().collect(),
         courses: vec![CourseId(course.id)],
         accounts: vec![AccountId(req.call.ctx.domain_root_account.id)],
         ..Default::default()
@@ -586,7 +251,7 @@ async fn load_readable_course(
             facts
                 .courses
                 .get(&CourseId(course.id))
-                .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read"))
+                .is_some_and(|c| p.grants(c, viewer, "read"))
         })
         .await
         .map_err(super::raised::db_err)?;
@@ -673,44 +338,83 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
     };
 
     let pool = req.call.ctx.app.db.default_pool();
-    if gdb::has_observer_enrollments(pool, course.id, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: GetCourseStudentQuery observer path"));
-    }
-    if gdb::course_has_grading_periods(pool, course.id, course.root_account_id)
-        .await
-        .map_err(super::raised::db_err)?
-    {
-        return Err(Fallback("graphql: GetCourseStudentQuery grading periods"));
-    }
-
-    let subs = gdb::student_course_submissions_for_stats(pool, course.id, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?;
     let now = req.call.ctx.clock.now_naive();
     let end_date = now + TimeDelta::days(7);
 
-    let mut missing_count: i64 = 0;
-    let mut due_this_week_count: i64 = 0;
-    for s in &subs {
-        let missing = sub_is_missing(s, now);
-        if missing {
-            missing_count += 1;
-        }
-        if let Some(due) = s.cached_due_date {
-            if due >= now
-                && due <= end_date
-                && !sub_is_submitted(s)
-                && !sub_is_graded(s)
-                && !sub_is_excused(s)
-                && !missing
-            {
-                due_this_week_count += 1;
+    let (missing_count, due_this_week_count): (i64, i64) = match req.viewer_id() {
+        None => (0, 0),
+        Some(viewer_id) => {
+            // `CourseType#submission_statistics`: if observer has observed students,
+            // load the selected observed student's submissions via cookie; otherwise
+            // load viewer's own submissions (or empty if lone observer without students?
+            // Note: `CourseType#submission_statistics` uses `CourseSubmissionDataLoader`
+            // whenever `observed_students.empty?`, NOT `ObserverCourseSubmissionDataLoader`!).
+            let observed = canvas_db::graphql_dashboard::observed_students_in_courses(
+                pool,
+                viewer_id,
+                &[course.id],
+            )
+            .await
+            .map_err(super::raised::db_err)?;
+            let obs_ids: Vec<i64> = observed.into_iter().map(|(_, uid)| uid).collect();
+            let target_uid = if !obs_ids.is_empty() {
+                super::helpers::selected_observed_student(
+                    req.cookie_header.as_deref(),
+                    viewer_id,
+                    &obs_ids,
+                )
+            } else {
+                Some(viewer_id)
+            };
+            let subs = match target_uid {
+                Some(uid) => gdb::student_course_submissions_for_stats(pool, course.id, uid)
+                    .await
+                    .map_err(super::raised::db_err)?,
+                None => Vec::new(),
+            };
+            let current_period: Option<i64> =
+                if gdb::course_has_grading_periods(pool, course.id, course.root_account_id)
+                    .await
+                    .map_err(super::raised::db_err)?
+                {
+                    canvas_db::dashboard_rows::current_grading_period_ids_for_courses(
+                        pool,
+                        &[course.id],
+                        now,
+                    )
+                    .await
+                    .map_err(super::raised::db_err)?
+                    .get(&course.id)
+                    .copied()
+                    .flatten()
+                } else {
+                    None
+                };
+
+            let mut missing_count: i64 = 0;
+            let mut due_this_week_count: i64 = 0;
+            for s in &subs {
+                let missing = sub_is_missing(s, now);
+                if missing
+                    && current_period.is_none_or(|gp_id| s.grading_period_id == Some(gp_id))
+                {
+                    missing_count += 1;
+                }
+                if let Some(due) = s.cached_due_date {
+                    if due >= now
+                        && due <= end_date
+                        && !sub_is_submitted(s)
+                        && !sub_is_graded(s)
+                        && !sub_is_excused(s)
+                        && !missing
+                    {
+                        due_this_week_count += 1;
+                    }
+                }
             }
+            (missing_count, due_this_week_count)
         }
-    }
+    };
 
     let mut stats = Map::new();
     stats.insert(
@@ -738,194 +442,6 @@ async fn get_course_student(req: &GqlRequest) -> Outcome {
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(node));
-    Ok(req.call.json(data_response(data)))
-}
-
-// ============================================================================
-// 14. GetPreferredLanguage (plain + Apollo __typename)
-// ============================================================================
-
-/// Exact `Translation.languages` table from Rails (`Types::PreferredLanguageType`).
-const PREFERRED_LANGUAGES: &[(&str, &str, &str)] = &[
-    ("ca", "CA", "Catalan"),
-    ("zh-Hans", "ZH_HANS", "Chinese (Simplified)"),
-    ("nl", "NL", "Dutch"),
-    ("en", "EN", "English"),
-    ("fr", "FR", "French"),
-    ("de", "DE", "German"),
-    ("pt-BR", "PT_BR", "Portuguese (Brazil)"),
-    ("ru", "RU", "Russian"),
-    ("es", "ES", "Spanish"),
-    ("sv", "SV", "Swedish"),
-];
-
-async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
-        return super::variables::required_variable(req, "discussionTopicId");
-    };
-    let pool = req.call.ctx.app.db.default_pool();
-
-    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
-    let legacy_node = {
-        let topic = gdb::find_discussion_topic_for_node(pool, topic_id)
-            .await
-            .map_err(super::raised::db_err)?;
-        match topic {
-            None => return Err(super::helpers::missing_discussion()),
-            Some((id, ctx_type, ctx_id, ws))
-                if ws != "deleted" && (ctx_type == "Course" || ctx_type == "Group") =>
-            {
-                let scope = if ctx_type == "Course" {
-                    GroupScope {
-                        users: vec![UserId(req.user_id)],
-                        courses: vec![CourseId(ctx_id)],
-                        ..Default::default()
-                    }
-                } else {
-                    let Some(grp) = gdb::find_group(pool, ctx_id)
-                        .await
-                        .map_err(super::raised::db_err)?
-                    else {
-                        return Ok(req.call.json({
-                            let mut ty_obj = Map::new();
-                            ty_obj.insert("name".into(), Value::String("PreferredLanguageType".into()));
-                            let enum_vals: Vec<Value> = PREFERRED_LANGUAGES
-                                .iter()
-                                .map(|(_, name, desc)| {
-                                    let mut ev = Map::new();
-                                    ev.insert("name".into(), Value::String((*name).to_string()));
-                                    ev.insert("description".into(), Value::String((*desc).to_string()));
-                                    if with_typename {
-                                        ev.insert("__typename".into(), Value::String("__EnumValue".into()));
-                                    }
-                                    Value::Object(ev)
-                                })
-                                .collect();
-                            ty_obj.insert("enumValues".into(), Value::Array(enum_vals));
-                            if with_typename {
-                                ty_obj.insert("__typename".into(), Value::String("__Type".into()));
-                            }
-                            let mut data = Map::new();
-                            data.insert("legacyNode".into(), Value::Null);
-                            data.insert("__type".into(), Value::Object(ty_obj));
-                            data_response(data)
-                        }));
-                    };
-                    let mut courses = Vec::new();
-                    if grp.context_type.as_deref() == Some("Course") {
-                        if let Some(cid) = grp.context_id {
-                            courses.push(CourseId(cid));
-                        }
-                    }
-                    GroupScope {
-                        users: vec![UserId(req.user_id)],
-                        courses,
-                        groups: vec![grp.id],
-                        ..Default::default()
-                    }
-                };
-                let mut facts = load_groups(pool, &scope)
-                    .await
-                    .map_err(super::raised::db_err)?;
-                let cw_scope = CourseworkScope {
-                    discussion_topics: vec![id],
-                    ..Default::default()
-                };
-                coursework_facts::load(pool, &mut facts, &cw_scope)
-                    .await
-                    .map_err(super::raised::db_err)?;
-                let env = flag_env(&req.call).await?;
-                let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-                let now = req.call.ctx.clock.now_naive();
-                let can_read = flags
-                    .settle(&env, |f| {
-                        let p = Policy::new(&facts, f, now);
-                        facts
-                            .coursework
-                            .discussion_topics
-                            .get(&id)
-                            .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
-                    })
-                    .await
-                    .map_err(super::raised::db_err)?;
-                if !can_read {
-                    Value::Null
-                } else {
-                    // `DiscussionType#participant` creates a participant row if absent;
-                    // only serve from Rust when the row already exists.
-                    let Some(part) =
-                        gdb::find_discussion_participant(pool, id, req.user_id)
-                            .await
-                            .map_err(super::raised::db_err)?
-                    else {
-                        return Err(Fallback(
-                            "graphql: GetPreferredLanguage create participant",
-                        ));
-                    };
-                    let lang_enum = part.preferred_language.as_deref().and_then(|raw| {
-                        PREFERRED_LANGUAGES
-                            .iter()
-                            .find(|(code, _, _)| *code == raw)
-                            .map(|(_, gql_name, _)| Value::String((*gql_name).to_string()))
-                    });
-                    let mut pm = Map::new();
-                    pm.insert(
-                        "id".into(),
-                        Value::String(encode_relay_id("DiscussionParticipant", part.id)),
-                    );
-                    pm.insert(
-                        "preferredLanguage".into(),
-                        lang_enum.unwrap_or(Value::Null),
-                    );
-                    if with_typename {
-                        pm.insert(
-                            "__typename".into(),
-                            Value::String("DiscussionParticipant".into()),
-                        );
-                    }
-
-                    let mut dm = Map::new();
-                    dm.insert(
-                        "id".into(),
-                        Value::String(encode_relay_id("Discussion", id)),
-                    );
-                    dm.insert("_id".into(), Value::String(id.to_string()));
-                    dm.insert("participant".into(), Value::Object(pm));
-                    if with_typename {
-                        dm.insert("__typename".into(), Value::String("Discussion".into()));
-                    }
-                    Value::Object(dm)
-                }
-            }
-            Some((_, ctx_type, _, ws)) if ws != "deleted" && ctx_type != "Course" => {
-                return Err(Fallback("graphql: GetPreferredLanguage non-course topic"));
-            }
-            _ => Value::Null,
-        }
-    };
-
-    let enum_vals: Vec<Value> = PREFERRED_LANGUAGES
-        .iter()
-        .map(|(_, name, desc)| {
-            let mut ev = Map::new();
-            ev.insert("name".into(), Value::String((*name).to_string()));
-            ev.insert("description".into(), Value::String((*desc).to_string()));
-            if with_typename {
-                ev.insert("__typename".into(), Value::String("__EnumValue".into()));
-            }
-            Value::Object(ev)
-        })
-        .collect();
-    let mut ty_obj = Map::new();
-    ty_obj.insert("name".into(), Value::String("PreferredLanguageType".into()));
-    ty_obj.insert("enumValues".into(), Value::Array(enum_vals));
-    if with_typename {
-        ty_obj.insert("__typename".into(), Value::String("__Type".into()));
-    }
-
-    let mut data = Map::new();
-    data.insert("legacyNode".into(), legacy_node);
-    data.insert("__type".into(), Value::Object(ty_obj));
     Ok(req.call.json(data_response(data)))
 }
 
@@ -1314,513 +830,3 @@ async fn get_group_query(req: &GqlRequest, with_typename: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-// ============================================================================
-// 19. GetModuleItemsQuery (teacher module items)
-// ============================================================================
-
-async fn get_module_items(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "moduleId") else {
-        return super::variables::required_variable(req, "moduleId");
-    };
-    let mod_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_module)?;
-    let pool = req.call.ctx.app.db.default_pool();
-    let Some(cm) = gdb::find_module(pool, mod_id)
-        .await
-        .map_err(super::raised::db_err)?
-    else {
-        return Err(super::helpers::missing_module());
-    };
-    if cm.context_type != "Course" || cm.workflow_state == "deleted" {
-        return null_field(req, "legacyNode");
-    }
-    let Some(course) = gdb::find_course(pool, cm.context_id)
-        .await
-        .map_err(super::raised::db_err)?
-    else {
-        return null_field(req, "legacyNode");
-    };
-
-
-    let bp_status = canvas_db::master_courses::course_blueprint_status(pool, course.id)
-        .await
-        .map_err(super::raised::db_err)?;
-
-    let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
-        courses: vec![CourseId(course.id)],
-        ..Default::default()
-    };
-    let mut facts = load_groups(pool, &scope)
-        .await
-        .map_err(super::raised::db_err)?;
-    modules_facts::load_into(pool, &mut facts, &[cm.id], &[])
-        .await
-        .map_err(super::raised::db_err)?;
-
-    let env = flag_env(&req.call).await?;
-    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-    let now = req.call.ctx.clock.now_naive();
-    let (can_read, is_admin, can_manage_assign_to_course) = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            let r = facts
-                .modules
-                .context_modules
-                .get(&cm.id)
-                .is_some_and(|m| p.grants(m, Some(UserId(req.user_id)), "read"));
-            let c = facts.courses.get(&CourseId(course.id));
-            let a = c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read_as_admin"));
-            let mat = c.is_some_and(|c| {
-                p.grants(c, Some(UserId(req.user_id)), "manage_assignments_edit")
-            });
-            (r, a, mat)
-        })
-        .await
-        .map_err(super::raised::db_err)?;
-    if !can_read {
-        return null_field(req, "legacyNode");
-    }
-    if !is_admin {
-        return Err(Fallback("graphql: GetModuleItemsQuery non-admin visibility"));
-    }
-
-    let tags = gdb::module_content_tags(pool, &[cm.id])
-        .await
-        .map_err(super::raised::db_err)?;
-    let first = var_i64(&req.variables, "first");
-    let cursor = var_str(&req.variables, "cursor");
-    let page = paginate_connection(&tags, first, cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
-
-    let mut asgn_ids = vec![];
-    let mut page_ids = vec![];
-    let mut disc_ids = vec![];
-    let mut quiz_ids = vec![];
-    for (_, t) in &page.edges {
-        match t.content_type.as_deref() {
-            Some("Assignment") => {
-                if let Some(cid) = t.content_id {
-                    asgn_ids.push(cid);
-                }
-            }
-            Some("WikiPage") => {
-                if let Some(cid) = t.content_id {
-                    page_ids.push(cid);
-                }
-            }
-            Some("DiscussionTopic") => {
-                if let Some(cid) = t.content_id {
-                    disc_ids.push(cid);
-                }
-            }
-            Some("Quizzes::Quiz") => {
-                if let Some(cid) = t.content_id {
-                    quiz_ids.push(cid);
-                }
-            }
-            Some("Attachment") => {
-                return Err(Fallback("graphql: GetModuleItemsQuery File item"));
-            }
-            Some("ContextExternalTool") => {
-                if t.content_id.unwrap_or(0) != 0 {
-                    return Err(Fallback("graphql: GetModuleItemsQuery ExternalTool item"));
-                }
-            }
-            Some("ContextModuleSubHeader") | Some("ExternalUrl") => {}
-            _ => return Err(Fallback("graphql: GetModuleItemsQuery unknown item type")),
-        }
-    }
-
-    let asgns: HashMap<i64, gdb::ModuleItemAssignmentRow> =
-        gdb::module_item_assignments(pool, &asgn_ids)
-            .await
-            .map_err(super::raised::db_err)?
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect();
-    let wpages: HashMap<i64, gdb::ModuleItemPageRow> = gdb::module_item_pages(pool, &page_ids)
-        .await
-        .map_err(super::raised::db_err)?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
-    let discs: HashMap<i64, gdb::ModuleItemDiscussionRow> =
-        gdb::module_item_discussions(pool, &disc_ids)
-            .await
-            .map_err(super::raised::db_err)?
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect();
-    let quizzes: HashMap<i64, gdb::ModuleItemQuizRow> = gdb::module_item_quizzes(pool, &quiz_ids)
-        .await
-        .map_err(super::raised::db_err)?
-        .into_iter()
-        .map(|r| (r.id, r))
-        .collect();
-
-    // Check module-level overrides too: if module itself has active overrides,
-    // `assignedToDates` merges module overrides onto items -> fall back to Rails.
-    let mod_overrides = gdb::modules_with_active_overrides(pool, &[cm.id])
-        .await
-        .map_err(super::raised::db_err)?;
-    if !mod_overrides.is_empty() && (!asgn_ids.is_empty() || !disc_ids.is_empty() || !quiz_ids.is_empty()) {
-        return Err(Fallback("graphql: GetModuleItemsQuery module overrides"));
-    }
-
-    // Load `canManageAssignTo` policy for assignments/discussions/pages via coursework/wiki policy
-    // only when needed, or fall back if any item has complex overrides/submissions/checkpoints.
-    for a in asgns.values() {
-        if a.has_overrides
-            || a.has_submissions
-            || a.has_sub_assignments
-            || a.only_visible_to_overrides
-            || (a.is_external_tool_tag && !a.quiz_lti)
-        {
-            return Err(Fallback("graphql: GetModuleItemsQuery complex assignment item"));
-        }
-    }
-    for d in discs.values() {
-        if d.assignment_id.is_some() || d.has_overrides || d.has_entries || d.only_visible_to_overrides {
-            return Err(Fallback("graphql: GetModuleItemsQuery complex discussion item"));
-        }
-    }
-    for q in quizzes.values() {
-        if q.has_overrides || q.has_quiz_submissions || q.only_visible_to_overrides || q.assignment_id.is_some() {
-            return Err(Fallback("graphql: GetModuleItemsQuery complex quiz item"));
-        }
-    }
-    for wp in wpages.values() {
-        if wp.only_visible_to_overrides || wp.front_page {
-            return Err(Fallback("graphql: GetModuleItemsQuery complex page item"));
-        }
-    }
-
-    let mc_restrictions_map: std::collections::HashMap<i64, canvas_db::master_courses::Restrictions> =
-        if !matches!(bp_status, canvas_db::master_courses::BlueprintStatus::None) {
-            let valid_tag_ids: Vec<i64> = page
-                .edges
-                .iter()
-                .filter(|(_, t)| {
-                    matches!(
-                        t.content_type.as_deref(),
-                        Some("Assignment" | "Attachment" | "DiscussionTopic" | "Quizzes::Quiz" | "WikiPage")
-                    )
-                })
-                .map(|(_, t)| t.id)
-                .collect();
-            if valid_tag_ids.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                let rows = match bp_status {
-                    canvas_db::master_courses::BlueprintStatus::Master => {
-                        canvas_db::modules_rows::fetch_module_item_restrictions_for_master(
-                            pool,
-                            &valid_tag_ids,
-                        )
-                        .await
-                        .map_err(super::raised::db_err)?
-                    }
-                    canvas_db::master_courses::BlueprintStatus::Child => {
-                        canvas_db::modules_rows::fetch_module_item_restrictions_for_child(
-                            pool,
-                            &valid_tag_ids,
-                        )
-                        .await
-                        .map_err(super::raised::db_err)?
-                    }
-                    canvas_db::master_courses::BlueprintStatus::None => Vec::new(),
-                };
-                rows.into_iter()
-                    .map(|(tid, raw)| {
-                        (
-                            tid,
-                            canvas_db::master_courses::Restrictions::parse_or_empty(raw.as_deref()),
-                        )
-                    })
-                    .collect()
-            }
-        } else {
-            std::collections::HashMap::new()
-        };
-
-    let origin = &req.call.origin;
-    let mut edges = Vec::with_capacity(page.edges.len());
-    for (idx, t) in page.edges {
-        let item_mc_r = mc_restrictions_map.get(&t.id);
-        let item_locked = item_mc_r.is_some_and(|r| r.any_truthy());
-        let item_mc_json = match item_mc_r {
-            Some(r) => {
-                let opt_b = |k: &str| {
-                    r.get(k)
-                        .map(|v| Value::Bool(v.is_truthy()))
-                        .unwrap_or(Value::Null)
-                };
-                let mut rm = Map::new();
-                rm.insert("content".into(), opt_b("content"));
-                rm.insert("points".into(), opt_b("points"));
-                rm.insert("availabilityDates".into(), opt_b("availability_dates"));
-                rm.insert("settings".into(), opt_b("settings"));
-                rm.insert("dueDates".into(), opt_b("due_dates"));
-                rm.insert("all".into(), opt_b("all"));
-                Value::Object(rm)
-            }
-            None => Value::Null,
-        };
-        let content_val = match t.content_type.as_deref() {
-            Some("ContextModuleSubHeader") => {
-                let mut m = Map::new();
-                m.insert(
-                    "title".into(),
-                    t.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("SubHeader".into()));
-                Value::Object(m)
-            }
-            Some("ExternalUrl") => {
-                let mut m = Map::new();
-                m.insert(
-                    "title".into(),
-                    t.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("ExternalUrl".into()));
-                m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert(
-                    "newTab".into(),
-                    t.new_tab.map(Value::Bool).unwrap_or(Value::Null),
-                );
-                m.insert("graded".into(), Value::Bool(false));
-                Value::Object(m)
-            }
-            Some("ContextExternalTool") => {
-                let mut m = Map::new();
-                m.insert(
-                    "title".into(),
-                    t.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("ModuleExternalTool".into()));
-                m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("graded".into(), Value::Bool(false));
-                Value::Object(m)
-            }
-            Some("WikiPage") => {
-                let Some(wp) = t.content_id.and_then(|cid| wpages.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing page"));
-                };
-                let mut m = Map::new();
-                m.insert("_id".into(), Value::String(wp.id.to_string()));
-                m.insert("id".into(), Value::String(encode_relay_id("Page", wp.id)));
-                m.insert(
-                    "title".into(),
-                    wp.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("type".into(), Value::String("Page".into()));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
-                m.insert("canDuplicate".into(), Value::Bool(true));
-                m.insert(
-                    "canManageAssignTo".into(),
-                    Value::Bool(can_manage_assign_to_course),
-                );
-                m.insert("graded".into(), Value::Bool(false));
-                Value::Object(m)
-            }
-            Some("Assignment") => {
-                let Some(a) = t.content_id.and_then(|cid| asgns.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing assignment"));
-                };
-                let is_new_quiz =
-                    a.quiz_lti && a.submission_types.as_deref() == Some("external_tool");
-                let graded = a.grading_type.as_deref() != Some("not_graded");
-                let base_date = base_assigned_to_date(a.due_at, a.unlock_at, a.lock_at);
-                let mut m = Map::new();
-                m.insert("_id".into(), Value::String(a.id.to_string()));
-                m.insert(
-                    "id".into(),
-                    Value::String(encode_relay_id("Assignment", a.id)),
-                );
-                m.insert(
-                    "title".into(),
-                    a.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("Assignment".into()));
-                m.insert(
-                    "pointsPossible".into(),
-                    a.points_possible
-                        .and_then(serde_json::Number::from_f64)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null),
-                );
-                m.insert("graded".into(), Value::Bool(graded));
-                m.insert("dueAt".into(), opt_iso8601(a.due_at));
-                m.insert("lockAt".into(), opt_iso8601(a.lock_at));
-                m.insert("unlockAt".into(), opt_iso8601(a.unlock_at));
-                m.insert("isNewQuiz".into(), Value::Bool(is_new_quiz));
-                m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
-                m.insert(
-                    "canDuplicate".into(),
-                    Value::Bool(a.submission_types.as_deref() != Some("online_quiz")),
-                );
-                m.insert(
-                    "canManageAssignTo".into(),
-                    Value::Bool(can_manage_assign_to_course),
-                );
-                m.insert("assignmentOverrides".into(), json!({"edges": []}));
-                m.insert("assignedToDates".into(), Value::Array(vec![base_date]));
-                m.insert("submissionsConnection".into(), json!({"nodes": []}));
-                Value::Object(m)
-            }
-            Some("DiscussionTopic") => {
-                let Some(d) = t.content_id.and_then(|cid| discs.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing discussion"));
-                };
-                let can_manage_at = can_manage_assign_to_course && d.group_category_id.is_none();
-                let mut m = Map::new();
-                m.insert("_id".into(), Value::String(d.id.to_string()));
-                m.insert(
-                    "id".into(),
-                    Value::String(encode_relay_id("Discussion", d.id)),
-                );
-                m.insert(
-                    "title".into(),
-                    d.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("Discussion".into()));
-                m.insert("lockAt".into(), opt_iso8601(d.lock_at));
-                m.insert("todoDate".into(), opt_iso8601(d.todo_date));
-                m.insert(
-                    "discussionType".into(),
-                    d.discussion_type
-                        .clone()
-                        .map(Value::String)
-                        .unwrap_or(Value::Null),
-                );
-                m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
-                m.insert("canDuplicate".into(), Value::Bool(true));
-                m.insert("canManageAssignTo".into(), Value::Bool(can_manage_at));
-                m.insert("graded".into(), Value::Bool(false));
-                m.insert(
-                    "replyToEntryRequiredCount".into(),
-                    d.reply_to_entry_required_count
-                        .map(|n| Value::Number(n.into()))
-                        .unwrap_or(Value::Null),
-                );
-                m.insert("submissionsConnection".into(), Value::Null);
-                m.insert("checkpoints".into(), Value::Array(vec![]));
-                m.insert("assignment".into(), Value::Null);
-                m.insert("assignedToDates".into(), Value::Null);
-                Value::Object(m)
-            }
-            Some("Quizzes::Quiz") => {
-                let Some(q) = t.content_id.and_then(|cid| quizzes.get(&cid)) else {
-                    return Err(Fallback("graphql: GetModuleItemsQuery missing quiz"));
-                };
-                let graded = matches!(
-                    q.quiz_type.as_deref(),
-                    Some("assignment" | "graded_survey")
-                );
-                let base_date = base_assigned_to_date(q.due_at, q.unlock_at, q.lock_at);
-                let mut m = Map::new();
-                m.insert("_id".into(), Value::String(q.id.to_string()));
-                m.insert("id".into(), Value::String(encode_relay_id("Quiz", q.id)));
-                m.insert(
-                    "title".into(),
-                    q.title.clone().map(Value::String).unwrap_or(Value::Null),
-                );
-                m.insert("type".into(), Value::String("Quiz".into()));
-                m.insert(
-                    "pointsPossible".into(),
-                    q.points_possible
-                        .and_then(serde_json::Number::from_f64)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null),
-                );
-                m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
-                m.insert("canDuplicate".into(), Value::Bool(false));
-                m.insert(
-                    "canManageAssignTo".into(),
-                    Value::Bool(can_manage_assign_to_course),
-                );
-                m.insert("graded".into(), Value::Bool(graded));
-                m.insert("assignedToDates".into(), Value::Array(vec![base_date]));
-                m.insert("submissionsConnection".into(), Value::Null);
-                Value::Object(m)
-            }
-            _ => unreachable!(),
-        };
-
-        let redirect_url = format!("{origin}/courses/{}/modules/items/{}", course.id, t.id);
-        let mut n = Map::new();
-        n.insert("_id".into(), Value::String(t.id.to_string()));
-        n.insert(
-            "id".into(),
-            Value::String(encode_relay_id("ModuleItem", t.id)),
-        );
-        n.insert("url".into(), Value::String(redirect_url));
-        n.insert(
-            "moduleItemUrl".into(),
-            t.url.clone().map(Value::String).unwrap_or(Value::Null),
-        );
-        n.insert(
-            "title".into(),
-            t.title.clone().map(Value::String).unwrap_or(Value::Null),
-        );
-        n.insert("published".into(), Value::Bool(t.workflow_state == "active"));
-        n.insert(
-            "indent".into(),
-            t.indent
-                .map(|i| Value::Number(i.into()))
-                .unwrap_or(Value::Null),
-        );
-        n.insert(
-            "newTab".into(),
-            t.new_tab.map(Value::Bool).unwrap_or(Value::Null),
-        );
-        n.insert(
-            "position".into(),
-            t.position
-                .map(|p| Value::Number(p.into()))
-                .unwrap_or(Value::Null),
-        );
-        n.insert("masterCourseRestrictions".into(), item_mc_json);
-        n.insert("content".into(), content_val);
-
-        let mut e = Map::new();
-        e.insert("cursor".into(), Value::String(encode_cursor(idx)));
-        e.insert("node".into(), Value::Object(n));
-        edges.push(Value::Object(e));
-    }
-
-    let mut pi = Map::new();
-    pi.insert("hasNextPage".into(), Value::Bool(page.has_next_page));
-    pi.insert(
-        "endCursor".into(),
-        page.end_cursor.map(Value::String).unwrap_or(Value::Null),
-    );
-    let mut conn = Map::new();
-    conn.insert("edges".into(), Value::Array(edges));
-    conn.insert("pageInfo".into(), Value::Object(pi));
-
-    let mut mobj = Map::new();
-    mobj.insert("moduleItemsConnection".into(), Value::Object(conn));
-    let mut data = Map::new();
-    data.insert("legacyNode".into(), Value::Object(mobj));
-    Ok(req.call.json(data_response(data)))
-}
-
-fn base_assigned_to_date(
-    due_at: Option<chrono::NaiveDateTime>,
-    unlock_at: Option<chrono::NaiveDateTime>,
-    lock_at: Option<chrono::NaiveDateTime>,
-) -> Value {
-    let mut m = Map::new();
-    m.insert("id".into(), Value::Null);
-    m.insert("dueAt".into(), opt_iso8601(due_at));
-    m.insert("unlockAt".into(), opt_iso8601(unlock_at));
-    m.insert("lockAt".into(), opt_iso8601(lock_at));
-    m.insert("title".into(), Value::Null);
-    m.insert("base".into(), Value::Null);
-    m.insert("set".into(), Value::Null);
-    Value::Object(m)
-}

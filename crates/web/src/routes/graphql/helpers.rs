@@ -221,14 +221,20 @@ pub fn node_id(req: &super::GqlRequest, raw: &str, expected: &str, key: &str) ->
     while !s.ends_with('=') && s.len() % 4 != 0 {
         s.push('=');
     }
-    let bytes = STANDARD.decode(&s).map_err(|_| Err(Fallback("graphql: node id")))?;
+    // `relay_id_invalid_input(raw)` already checked this exact base64 decode.
+    let Ok(bytes) = STANDARD.decode(&s) else {
+        return Ok(None);
+    };
     let mut parts = bytes.splitn(2, |b| *b == b'-');
     if parts.next() != Some(expected.as_bytes()) {
         return Err(Err(Fallback("graphql: node of another type")));
     }
     match parts.next() {
         None => Ok(None),
-        Some(id) => loader_id(std::str::from_utf8(id).map_err(|_| Err(Fallback("graphql: node id")))?).map_err(Err),
+        Some(id) => match std::str::from_utf8(id) {
+            Ok(text) => loader_id(text).map_err(Err),
+            Err(_) => Ok(None),
+        },
     }
 }
 
@@ -289,17 +295,39 @@ pub fn invalid_input_message(relay_id: &str) -> Option<String> {
     Some(format!("Invalid input: {}", ruby_inspect(relay_id)?))
 }
 
-/// `String#inspect` for printable ASCII; `None` for anything else.
+/// `String#inspect` for UTF-8 strings (ASCII escapes + printable chars).
 pub fn ruby_inspect(s: &str) -> Option<String> {
     let mut out = String::from("\"");
     let b = s.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
         match c {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'#' if matches!(b.get(i + 1), Some(b'{' | b'$' | b'@')) => out.push_str("\\#"),
-            0x20..=0x7e => out.push(c as char),
-            _ => return None,
+            b'"' => { out.push_str("\\\""); i += 1; }
+            b'\\' => { out.push_str("\\\\"); i += 1; }
+            b'#' if matches!(b.get(i + 1), Some(b'{' | b'$' | b'@')) => { out.push_str("\\#"); i += 1; }
+            b'\x07' => { out.push_str("\\a"); i += 1; }
+            b'\x08' => { out.push_str("\\b"); i += 1; }
+            b'\t' => { out.push_str("\\t"); i += 1; }
+            b'\n' => { out.push_str("\\n"); i += 1; }
+            b'\x0b' => { out.push_str("\\v"); i += 1; }
+            b'\x0c' => { out.push_str("\\f"); i += 1; }
+            b'\r' => { out.push_str("\\r"); i += 1; }
+            b'\x1b' => { out.push_str("\\e"); i += 1; }
+            0x20..=0x7e => { out.push(c as char); i += 1; }
+            0x00..=0x1f | 0x7f => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\u{:04X}", c);
+                i += 1;
+            }
+            _ => {
+                let ch = s[i..].chars().next()?;
+                if ch.is_control() {
+                    return None;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
     }
     out.push('"');
@@ -998,4 +1026,149 @@ pub async fn user_node_visible(req: &super::GqlRequest, user_id: i64) -> Result<
         }
     }
     Ok(false)
+}
+
+/// `ObserverEnrollmentsHelper#selected_observed_student_from_cookie`:
+/// picks the observed student named by cookie `k5_observed_user_for_<viewer>`
+/// if present in `observed_students`, otherwise the first observed student.
+pub fn selected_observed_student(
+    cookie_header: Option<&str>,
+    viewer_id: i64,
+    observed_students: &[i64],
+) -> Option<i64> {
+    if observed_students.is_empty() {
+        return None;
+    }
+    if let Some(raw_cookies) = cookie_header {
+        let cname = format!("k5_observed_user_for_{viewer_id}");
+        for pair in raw_cookies.split(';') {
+            let pair = pair.trim();
+            if let Some((k, v)) = pair.split_once('=')
+                && k.trim() == cname
+            {
+                let val = v.trim();
+                if let Some(&uid) = observed_students.iter().find(|id| id.to_string() == val) {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    observed_students.first().copied()
+}
+
+/// `AvatarHelper.avatar_url_for_user(user, request, root_account:, use_fallback:)`
+/// matching `app/helpers/avatar_helper.rb` and `User#avatar_url`.
+pub async fn resolve_avatar_url(
+    req: &super::GqlRequest,
+    user_id: i64,
+    avatar_image_url: Option<&str>,
+    avatar_image_source: Option<&str>,
+    avatar_state: Option<&str>,
+    use_fallback: bool,
+) -> Result<Option<String>, crate::api::Fallback> {
+    use canvas_core::yaml::{self, Value as Yaml};
+    use canvas_flags::Target;
+    let pool = req.call.ctx.app.db.default_pool();
+    let origin = &req.call.origin;
+    let domain_root_id = req.call.ctx.domain_root_account.id;
+    let default_avatar = use_fallback.then(|| canvas_serializers::avatar::avatar_fallback_url(None, origin));
+
+    let root_layout = canvas_db::accounts::layout(pool, domain_root_id)
+        .await
+        .map_err(super::raised::db_err)?;
+    let avatars_enabled = canvas_serializers::submissions_ext::avatars_service_enabled(
+        root_layout
+            .as_ref()
+            .and_then(|a| a.allowed_services.as_deref()),
+    );
+
+    let mut url: Option<String> = if !avatars_enabled {
+        default_avatar.clone()
+    } else {
+        let setting = root_layout
+            .as_ref()
+            .and_then(|a| a.settings.as_deref())
+            .and_then(|s| yaml::decode(s).ok())
+            .and_then(|v| match v {
+                Yaml::Hash(pairs) => pairs.into_iter().find_map(|(k, val)| match (k, val) {
+                    (Yaml::Str(ks) | Yaml::Symbol(ks), Yaml::Str(vs)) if ks == "avatars" => Some(vs),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| "enabled".to_string());
+
+        if setting == "disabled" {
+            default_avatar.clone()
+        } else {
+            let mut chosen: Option<String> = None;
+            let allowed_custom = matches!(setting.as_str(), "enabled" | "sis_only")
+                || (setting == "enabled_pending" && avatar_state == Some("approved"));
+            if allowed_custom
+                && let Some(img) = avatar_image_url.filter(|s| !s.is_empty())
+            {
+                let needs_loc = matches!(avatar_image_source, Some("attachment" | "external"));
+                if needs_loc {
+                    let roots = canvas_db::users_rows::user_associated_root_account_ids(pool, user_id)
+                        .await
+                        .map_err(super::raised::db_err)?;
+                    let env = super::flag_env(&req.call).await?;
+                    let mut faa = false;
+                    for rid in roots {
+                        let t = Target::account(&env, rid).await.map_err(super::raised::db_err)?;
+                        if env.feature_enabled(&t, "file_association_access").await.unwrap_or(false) {
+                            faa = true;
+                            break;
+                        }
+                    }
+                    if faa {
+                        chosen = Some(
+                            canvas_serializers::avatar::avatar_location(user_id, img)
+                                .unwrap_or_else(|| img.to_string()),
+                        );
+                    } else {
+                        chosen = Some(img.to_string());
+                    }
+                } else {
+                    chosen = Some(img.to_string());
+                }
+            }
+            if chosen.is_none() && avatar_image_source == Some("no_pic") {
+                chosen = default_avatar.clone();
+            }
+            if chosen.is_none() && setting == "enabled" && avatar_image_source == Some("gravatar") {
+                let email = canvas_db::graphql_dashboard::user_default_email(pool, user_id)
+                    .await
+                    .map_err(super::raised::db_err)?;
+                chosen = Some(canvas_serializers::avatar::gravatar_url(
+                    email.as_deref(),
+                    50,
+                    None,
+                    origin,
+                ));
+            }
+            chosen.or(default_avatar)
+        }
+    };
+
+    // Strip host for `/images/thumbnails/...` belonging to the same domain root account
+    if let Some(ref u) = url
+        && let Some(rest) = u.strip_prefix("http://").or_else(|| u.strip_prefix("https://"))
+        && let Some((host, path)) = rest.split_once('/')
+        && path.starts_with("images/thumbnails/")
+    {
+        let hosts = canvas_db::auth_admin_rows::active_account_domain_hosts(pool, domain_root_id).await;
+        if hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            url = Some(format!("/{path}"));
+        }
+    }
+
+    if let Some(u) = url.as_mut()
+        && !u.is_empty()
+        && !u.starts_with("http://")
+        && !u.starts_with("https://")
+    {
+        *u = format!("{origin}{u}");
+    }
+    Ok(url.filter(|s| !s.is_empty()))
 }

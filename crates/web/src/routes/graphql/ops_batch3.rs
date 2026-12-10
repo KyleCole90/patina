@@ -774,8 +774,9 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     };
 
 
+    let viewer_uid = req.viewer_id().map(UserId);
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: viewer_uid.into_iter().collect(),
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
@@ -791,7 +792,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
             let Some(c) = facts.courses.get(&CourseId(course.id)) else {
                 return (false, false, false);
             };
-            let u = Some(UserId(req.user_id));
+            let u = viewer_uid;
             (
                 p.grants(c, u, "read"),
                 p.grants(c, u, "read_as_admin"),
@@ -803,9 +804,10 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     if !can_read {
         return null_field(req, "legacyNode");
     }
-    if gdb::has_observer_enrollments(pool, course.id, req.user_id)
-        .await
-        .map_err(db_err)?
+    if let Some(uid) = req.viewer_id()
+        && gdb::has_observer_enrollments(pool, course.id, uid)
+            .await
+            .map_err(db_err)?
     {
         return Err(Fallback("graphql: GetModulesStudentQuery observer path"));
     }
@@ -819,7 +821,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     let mut perm = crate::routes::modules::ModPerm::load(
         &req.call,
         GroupScope {
-            users: vec![UserId(req.user_id)],
+            users: viewer_uid.into_iter().collect(),
             courses: vec![CourseId(course.id)],
             ..Default::default()
         },
@@ -833,7 +835,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         pool,
         &mut perm,
         &course_row,
-        Some(req.user_id),
+        req.viewer_id(),
     )
     .await?;
 
@@ -850,15 +852,18 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
 
     // Load progressions; for students evaluate any missing or outdated progression
     // matching `ModuleProgressionLoader` (`app/graphql/types/module_type.rb`).
-    let mut progs: HashMap<i64, mdb::ProgressionRow> =
-        mdb::progressions_for_user(pool, req.user_id, &mod_ids)
+    let mut progs: HashMap<i64, mdb::ProgressionRow> = if let Some(uid) = req.viewer_id() {
+        mdb::progressions_for_user(pool, uid, &mod_ids)
             .await
             .map_err(db_err)?
             .into_iter()
             .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
-            .collect();
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
-    if is_student {
+    if is_student && let Some(uid) = req.viewer_id() {
         for (_, m) in &page.edges {
             if let Some(existing) = progs.get(&m.id).cloned() {
                 if crate::routes::modules::progression_is_outdated(&existing, m, now) {
@@ -878,7 +883,7 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
                 &mut perm,
                 &course_row,
                 m,
-                req.user_id,
+                uid,
                 now,
             )
             .await?
@@ -914,9 +919,9 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     // Check if any module item has unpublished content or overrides for student visibility;
     // also load submissionStatistics per module.
     let mut stats_by_mod: HashMap<i64, (Option<NaiveDateTime>, i64)> = HashMap::new();
-    if has_graded_items {
+    if has_graded_items && let Some(uid) = req.viewer_id() {
         // Fall back if any assignment has sub_assignments (discussion checkpoints) or student visibility differs
-        let sub_rows = gdb::student_module_submission_stats(pool, req.user_id, &mod_ids)
+        let sub_rows = gdb::student_module_submission_stats(pool, uid, &mod_ids)
             .await
             .map_err(db_err)?;
         if sub_rows.iter().any(|r| r.has_sub_assignments || r.only_visible_to_overrides) {

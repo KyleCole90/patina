@@ -16,6 +16,7 @@ use canvas_db::graphql_modules_rows as gmdb;
 use canvas_db::graphql_rows as gdb;
 use canvas_db::modules_rows as mdb;
 use canvas_flags::Target;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::files_facts::{FilesScope, load_files};
@@ -858,8 +859,9 @@ async fn load_readable_course(
     else {
         return Ok(None);
     };
+    let viewer_uid = req.viewer_id().map(UserId);
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: viewer_uid.into_iter().collect(),
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
@@ -875,7 +877,7 @@ async fn load_readable_course(
             facts
                 .courses
                 .get(&CourseId(course.id))
-                .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read"))
+                .is_some_and(|c| p.grants(c, viewer_uid, "read"))
         })
         .await
         .map_err(db_err)?;
@@ -930,15 +932,14 @@ async fn course_has_any_right(
     let env = flag_env(&req.call).await?;
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
+    let viewer_uid = req.viewer_id().map(UserId);
     flags
         .settle(&env, |f| {
             let p = Policy::new(facts, f, now);
             let Some(c) = facts.courses.get(&CourseId(course_id)) else {
                 return false;
             };
-            rights
-                .iter()
-                .any(|r| p.grants(c, Some(UserId(req.user_id)), r))
+            rights.iter().any(|r| p.grants(c, viewer_uid, r))
         })
         .await
         .map_err(db_err)
@@ -1732,17 +1733,22 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     let Some(course_id) = parse_legacy_id(&raw_id) else {
         return null_legacy_node(req, "course");
     };
-    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
+    let Some((course, mut facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
     };
 
     let pool = req.call.ctx.app.db.default_pool();
-    if gdb::course_has_grading_periods(pool, course.id, course.root_account_id)
+    let now = req.call.ctx.clock.now_naive();
+    let gps = canvas_db::graphql_grading::course_grading_periods(pool, course.id)
         .await
-        .map_err(db_err)?
-    {
-        return Err(Fallback("graphql: course has grading periods"));
-    }
+        .map_err(db_err)?;
+    let has_grading_periods = !gps.is_empty();
+    let current_gp_id = gps
+        .iter()
+        .find(|gp| {
+            gp.start_date.is_some_and(|s| s < now) && gp.end_date.is_some_and(|e| now <= e)
+        })
+        .map(|gp| gp.id);
 
     let can_view_unpub = course_has_any_right(
         req,
@@ -1775,7 +1781,7 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
         .map(gdb::wildcard_like);
     let after = var_str(&req.variables, "after");
 
-    let assignments = gdb::course_assignments(
+    let mut assignments = gdb::course_assignments(
         pool,
         course.id,
         can_view_unpub,
@@ -1786,7 +1792,26 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     .map_err(db_err)?;
 
     if !can_view_unpub && assignments.iter().any(|a| a.only_visible_to_overrides) {
-        return Err(Fallback("graphql: assignment student DA scoping"));
+        if let Some(uids) = da_filter_user_ids(req, &facts, course.id).await? {
+            let vis_asgns = mdb::visible_assignment_ids_for_students(pool, course.id, &uids)
+                .await
+                .map_err(db_err)?;
+            assignments.retain(|a| vis_asgns.contains(&a.id));
+        } else {
+            assignments.retain(|a| !a.only_visible_to_overrides);
+        }
+    }
+
+    if let Some(gp_id) = current_gp_id {
+        let aids: Vec<i64> = assignments.iter().map(|a| a.id).collect();
+        let in_gp: HashSet<i64> = gdb::assignment_ids_in_grading_period(pool, &aids, gp_id)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+        assignments.retain(|a| in_gp.contains(&a.id));
+    } else if has_grading_periods {
+        assignments.clear();
     }
 
     let page = paginate_connection(
@@ -1799,12 +1824,39 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
     );
 
     let page_ids: Vec<i64> = page.edges.iter().map(|(_, a)| a.id).collect();
-    if gdb::assignments_have_active_overrides(pool, &page_ids)
+    let overridden_due: HashMap<i64, Option<NaiveDateTime>> = if gdb::assignments_have_active_overrides(pool, &page_ids)
         .await
         .map_err(db_err)?
     {
-        return Err(Fallback("graphql: assignment dueAt with overrides"));
-    }
+        let cw_scope = CourseworkScope {
+            assignments: page_ids.clone(),
+            ..Default::default()
+        };
+        coursework_facts::load(pool, &mut facts, &cw_scope)
+            .await
+            .map_err(db_err)?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        let now = req.call.ctx.clock.now_naive();
+        let u = req.viewer_id().map(UserId);
+        flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                page_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        facts
+                            .coursework
+                            .assignments
+                            .get(&id)
+                            .map(|af| (id, p.assignment_overridden_dates(af, u).2))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(db_err)?
+    } else {
+        HashMap::new()
+    };
 
     let mut nodes = Vec::with_capacity(page.edges.len());
     for (_, a) in page.edges {
@@ -1841,7 +1893,8 @@ async fn get_assignments(req: &GqlRequest) -> Outcome {
                 .unwrap_or(Value::Null),
         );
         n.insert("submissionTypes".into(), Value::Array(sub_types));
-        n.insert("dueAt".into(), opt_iso8601(a.due_at));
+        let eff_due_at = overridden_due.get(&a.id).copied().unwrap_or(a.due_at);
+        n.insert("dueAt".into(), opt_iso8601(eff_due_at));
         n.insert(
             "published".into(),
             Value::Bool(a.workflow_state == "published"),
@@ -2095,8 +2148,9 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
     }
 
     // Authorize `ContextModule#grants_right?(user, :read)` via `canvas_policy::modules_facts`.
+    let viewer_uid = req.viewer_id().map(UserId);
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: viewer_uid.into_iter().collect(),
         courses: vec![CourseId(cm.context_id)],
         ..Default::default()
     };
@@ -2116,11 +2170,11 @@ async fn get_module_item_titles(req: &GqlRequest) -> Outcome {
                 .modules
                 .context_modules
                 .get(&cm.id)
-                .is_some_and(|m| p.grants(m, Some(UserId(req.user_id)), "read"));
+                .is_some_and(|m| p.grants(m, viewer_uid, "read"));
             let a = facts
                 .courses
                 .get(&CourseId(cm.context_id))
-                .is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read_as_admin"));
+                .is_some_and(|c| p.grants(c, viewer_uid, "read_as_admin"));
             (r, a)
         })
         .await
@@ -3008,8 +3062,9 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         return null_legacy_node(req, "legacyNode");
     };
 
+    let viewer_uid = req.viewer_id().map(UserId);
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: viewer_uid.into_iter().collect(),
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
@@ -3036,18 +3091,15 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 .modules
                 .context_modules
                 .get(&cm.id)
-                .is_some_and(|m| p.grants(m, Some(UserId(req.user_id)), "read"));
+                .is_some_and(|m| p.grants(m, viewer_uid, "read"));
             let c = facts.courses.get(&CourseId(course.id));
-            let a = c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read_as_admin"));
-            let mae = c.is_some_and(|c| {
-                p.grants(c, Some(UserId(req.user_id)), "manage_assignments_edit")
-            });
-            let mwu =
-                c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "manage_wiki_update"));
-            let mf = c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "moderate_forum"));
+            let a = c.is_some_and(|c| p.grants(c, viewer_uid, "read_as_admin"));
+            let mae = c.is_some_and(|c| p.grants(c, viewer_uid, "manage_assignments_edit"));
+            let mwu = c.is_some_and(|c| p.grants(c, viewer_uid, "manage_wiki_update"));
+            let mf = c.is_some_and(|c| p.grants(c, viewer_uid, "moderate_forum"));
             let mg = c.is_some_and(|c| {
-                p.grants(c, Some(UserId(req.user_id)), "manage_grades")
-                    || p.grants(c, Some(UserId(req.user_id)), "view_all_grades")
+                p.grants(c, viewer_uid, "manage_grades")
+                    || p.grants(c, viewer_uid, "view_all_grades")
             });
             (r, a, mae, mwu, mf, mg)
         })
@@ -3957,7 +4009,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
         Ok(id) => id,
         Err(answer) => return answer,
     };
-    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
+    let Some((course, mut facts)) = load_readable_course(req, course_id).await? else {
         return null_legacy_node(req, "course");
     };
 
@@ -4176,6 +4228,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
     };
 
     let mut pr_subs_by_parent: HashMap<i64, gmdb::PeerReviewSubAssignmentRow> = HashMap::new();
+    let mut pr_sub_override_ids: Vec<i64> = Vec::new();
     if pr_alloc_enabled {
         let pr_asgn_ids: Vec<i64> = assignments
             .values()
@@ -4187,13 +4240,41 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
             .map_err(db_err)?
         {
             if sub.has_overrides {
-                return Err(Fallback(
-                    "graphql: GetCourseModulesForPeerReviews sub_assignment overrides",
-                ));
+                pr_sub_override_ids.push(sub.id);
             }
             pr_subs_by_parent.entry(sub.parent_assignment_id).or_insert(sub);
         }
     }
+    let pr_sub_overridden_due: HashMap<i64, Option<NaiveDateTime>> = if !pr_sub_override_ids.is_empty() {
+        let cw_scope = CourseworkScope {
+            assignments: pr_sub_override_ids.clone(),
+            ..Default::default()
+        };
+        coursework_facts::load(pool, &mut facts, &cw_scope)
+            .await
+            .map_err(db_err)?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        let now = req.call.ctx.clock.now_naive();
+        let u = Some(UserId(req.user_id));
+        flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                pr_sub_override_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        facts
+                            .coursework
+                            .assignments
+                            .get(&id)
+                            .map(|af| (id, p.assignment_overridden_dates(af, u).2))
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(db_err)?
+    } else {
+        HashMap::new()
+    };
 
     let mut reqs_by_asgn: HashMap<i64, Vec<gmdb::AssessmentRequestRow>> = HashMap::new();
     for ar in gmdb::assessment_requests_for_assessor(pool, course.id, req.user_id, &asgn_ids)
@@ -4252,8 +4333,9 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
 
                         let pr_sub_val = match sub_row {
                             Some(s) => {
+                                let eff_due = pr_sub_overridden_due.get(&s.id).copied().unwrap_or(s.due_at);
                                 let mut sm = Map::new();
-                                sm.insert("dueAt".into(), opt_iso8601(s.due_at));
+                                sm.insert("dueAt".into(), opt_iso8601(eff_due));
                                 if include_typename {
                                     sm.insert(
                                         "__typename".into(),

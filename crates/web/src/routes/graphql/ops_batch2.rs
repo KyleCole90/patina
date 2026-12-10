@@ -175,34 +175,6 @@ const DOC_GET_COURSE_APOLLO: &str = r#"
   }
 "#;
 
-const DOC_GET_STUDENT_ENTRIES_DISCUSSION: &str = r#"
-  query GetStudentEntriesDiscussionQuery(
-    $discussionID: ID!
-    $perPage: Int!
-    $discussionPageAmount: Int!
-    $userSearchId: String
-    $cursor: String
-  ) {
-    legacyNode(_id: $discussionID, type: Discussion) {
-      ... on Discussion {
-        discussionEntriesConnection(userSearchId: $userSearchId, first: $perPage, after: $cursor) {
-          nodes {
-            _id
-            rootEntryId
-            rootEntryPageNumber(perPage: $discussionPageAmount)
-          }
-          pageInfo {
-            endCursor
-            hasNextPage
-            hasPreviousPage
-            startCursor
-          }
-        }
-      }
-    }
-  }
-"#;
-
 const DOC_GET_MODULE_ITEMS_STUDENT: &str = r#"
   query GetModuleItemsStudentQuery($moduleId: ID!, $cursor: String, $first: Int) {
     legacyNode(_id: $moduleId, type: Module) {
@@ -437,7 +409,6 @@ const DOC_GET_COURSE_USER_APOLLO: &str = r#"
 struct Batch2Hashes {
     get_course_plain: String,
     get_course_apollo: String,
-    get_student_entries: String,
     get_module_items_student: String,
     gradebook_enrollments: String,
     get_discussion_entry_count_plain: String,
@@ -456,7 +427,6 @@ fn hashes() -> &'static Batch2Hashes {
     H.get_or_init(|| Batch2Hashes {
         get_course_plain: doc_hash(DOC_GET_COURSE_PLAIN),
         get_course_apollo: doc_hash(DOC_GET_COURSE_APOLLO),
-        get_student_entries: doc_hash(DOC_GET_STUDENT_ENTRIES_DISCUSSION),
         get_module_items_student: doc_hash(DOC_GET_MODULE_ITEMS_STUDENT),
         gradebook_enrollments: doc_hash(DOC_GRADEBOOK_ENROLLMENTS),
         get_discussion_entry_count_plain: doc_hash(DOC_GET_DISCUSSION_ENTRY_COUNT_PLAIN),
@@ -474,11 +444,6 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
     if req.doc_hash == h.get_course_apollo && (op.is_empty() || op == "GetCourseQuery") {
         return Some(get_course_query(req, true).await);
-    }
-    if req.doc_hash == h.get_student_entries
-        && (op.is_empty() || op == "GetStudentEntriesDiscussionQuery")
-    {
-        return Some(get_student_entries_discussion(req).await);
     }
     if req.doc_hash == h.get_module_items_student
         && (op.is_empty() || op == "GetModuleItemsStudentQuery")
@@ -799,178 +764,6 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
 }
 
 // ============================================================================
-// 21. GetStudentEntriesDiscussionQuery
-// ============================================================================
-
-async fn get_student_entries_discussion(req: &GqlRequest) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "discussionID") else {
-        return super::variables::required_variable(req, "discussionID");
-    };
-    let Some(per_page) = var_i64(&req.variables, "perPage") else {
-        return super::variables::required_variable(req, "perPage");
-    };
-    let Some(page_amount) = var_i64(&req.variables, "discussionPageAmount") else {
-        return super::variables::required_variable(req, "discussionPageAmount");
-    };
-    let user_search_id = match var_str(&req.variables, "userSearchId") {
-        Some(s) if !s.is_empty() => match s.parse::<i64>() {
-            Ok(id) => Some(id),
-            Err(_) => return Err(Fallback("graphql: non-integer userSearchId")),
-        },
-        _ => None,
-    };
-    let cursor = var_str(&req.variables, "cursor");
-
-    let topic_id = super::helpers::node_row_id(&raw_id, super::helpers::missing_discussion)?;
-    let pool = req.call.ctx.app.db.default_pool();
-    let Some(topic) = gdb::find_discussion_topic_for_entries(pool, topic_id)
-        .await
-        .map_err(super::raised::db_err)?
-    else {
-        return Err(super::helpers::missing_discussion());
-    };
-    if topic.context_type != "Course" || topic.workflow_state == "deleted" {
-        return Err(Fallback("graphql: non-course or deleted discussion"));
-    }
-
-    let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
-        courses: vec![CourseId(topic.context_id)],
-        ..Default::default()
-    };
-    let mut facts = load_groups(pool, &scope)
-        .await
-        .map_err(super::raised::db_err)?;
-    let cw_scope = CourseworkScope {
-        discussion_topics: vec![topic.id],
-        ..Default::default()
-    };
-    coursework_facts::load(pool, &mut facts, &cw_scope)
-        .await
-        .map_err(super::raised::db_err)?;
-    let env = flag_env(&req.call).await?;
-    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
-    let now = req.call.ctx.clock.now_naive();
-    let can_read = flags
-        .settle(&env, |f| {
-            let p = Policy::new(&facts, f, now);
-            facts
-                .coursework
-                .discussion_topics
-                .get(&topic.id)
-                .is_some_and(|dt| p.grants(dt, Some(UserId(req.user_id)), "read"))
-        })
-        .await
-        .map_err(super::raised::db_err)?;
-    if !can_read {
-        return null_field(req, "legacyNode");
-    }
-
-    // Fall back for topics with initial-post gating, date/explicit locks, or section scoping
-    if topic.require_initial_post
-        || topic.locked
-        || topic.lock_at.is_some()
-        || topic.delayed_post_at.is_some()
-        || topic.is_section_specific
-        || topic.could_be_locked
-    {
-        return Err(Fallback("graphql: gated/locked discussion entries"));
-    }
-
-    // Compute sort_order_for_user
-    let topic_sort = topic.sort_order.as_deref().unwrap_or("desc");
-    let sort_asc = if topic.sort_order_locked {
-        topic_sort == "asc"
-    } else {
-        let participant_sort = gdb::find_discussion_participant_sort(pool, topic.id, req.user_id)
-            .await
-            .map_err(super::raised::db_err)?;
-        match participant_sort.as_deref() {
-            Some("asc") => true,
-            Some("desc") => false,
-            Some("inherit") => topic_sort == "asc",
-            _ => false, // DiscussionTopic::SortOrder::DEFAULT == "desc"
-        }
-    };
-
-    let all_entries = gdb::discussion_entries_for_topic(pool, topic.id, sort_asc)
-        .await
-        .map_err(super::raised::db_err)?;
-
-    // Root entries in the exact same order (for rootEntryPageNumber)
-    let root_positions: HashMap<i64, usize> = all_entries
-        .iter()
-        .filter(|e| e.parent_id.is_none())
-        .enumerate()
-        .map(|(i, e)| (e.id, i))
-        .collect();
-
-    let filtered: Vec<&gdb::DiscussionEntryPosRow> = match user_search_id {
-        Some(uid) => all_entries
-            .iter()
-            .filter(|e| e.user_id == Some(uid))
-            .collect(),
-        None => all_entries.iter().collect(),
-    };
-
-    let page = paginate_connection(
-        &filtered,
-        Some(per_page),
-        cursor,
-        None,
-        None,
-        DEFAULT_MAX_PAGE_SIZE,
-    );
-    // `(root_entry_index / per_page).floor`: Ruby's Integer#/ floors
-    if page_amount == 0 && !page.edges.is_empty() {
-        return Err(super::helpers::ruby_zero_division());
-    }
-    let nodes: Vec<Value> = page
-        .edges
-        .into_iter()
-        .map(|(_, entry)| {
-            let root_id = entry.root_entry_id.unwrap_or(entry.id);
-            let idx = root_positions.get(&root_id).copied().unwrap_or(0) as i64;
-            let page_num = idx.div_euclid(page_amount) - i64::from(page_amount < 0 && idx % page_amount != 0);
-            let mut m = Map::new();
-            m.insert("_id".into(), Value::String(entry.id.to_string()));
-            m.insert(
-                "rootEntryId".into(),
-                entry
-                    .root_entry_id
-                    .map(|r| Value::String(r.to_string()))
-                    .unwrap_or(Value::Null),
-            );
-            m.insert("rootEntryPageNumber".into(), json!(page_num));
-            Value::Object(m)
-        })
-        .collect();
-
-    // Field order in query: endCursor, hasNextPage, hasPreviousPage, startCursor
-    let mut pi = Map::new();
-    pi.insert(
-        "endCursor".into(),
-        page.end_cursor.map(Value::String).unwrap_or(Value::Null),
-    );
-    pi.insert("hasNextPage".into(), Value::Bool(page.has_next_page));
-    pi.insert("hasPreviousPage".into(), Value::Bool(page.has_previous_page));
-    pi.insert(
-        "startCursor".into(),
-        page.start_cursor.map(Value::String).unwrap_or(Value::Null),
-    );
-
-    let mut conn = Map::new();
-    conn.insert("nodes".into(), Value::Array(nodes));
-    conn.insert("pageInfo".into(), Value::Object(pi));
-
-    let mut disc = Map::new();
-    disc.insert("discussionEntriesConnection".into(), Value::Object(conn));
-    let mut data = Map::new();
-    data.insert("legacyNode".into(), Value::Object(disc));
-    Ok(req.call.json(data_response(data)))
-}
-
-// ============================================================================
 // 22. GetModuleItemsStudentQuery
 // ============================================================================
 
@@ -987,11 +780,12 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
         return Err(super::helpers::missing_module());
     };
     if cm.context_type != "Course" || cm.workflow_state == "deleted" {
-        return Err(Fallback("graphql: non-course or deleted module"));
+        return null_field(req, "legacyNode");
     }
 
+    let viewer_uid = req.viewer_id().map(UserId);
     let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
+        users: viewer_uid.into_iter().collect(),
         courses: vec![CourseId(cm.context_id)],
         ..Default::default()
     };
@@ -1008,7 +802,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     let (can_read, can_manage_content, can_view_all_grades, can_read_grades) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
-            let u = Some(UserId(req.user_id));
+            let u = viewer_uid;
             let mod_read = facts
                 .modules
                 .context_modules
@@ -1044,9 +838,10 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
     {
         return Err(Fallback("graphql: module items with mastery paths"));
     }
-    if gdb::has_observer_enrollments(pool, cm.context_id, req.user_id)
-        .await
-        .map_err(super::raised::db_err)?
+    if let Some(uid) = req.viewer_id()
+        && gdb::has_observer_enrollments(pool, cm.context_id, uid)
+            .await
+            .map_err(super::raised::db_err)?
     {
         return Err(Fallback("graphql: observer student module items"));
     }
@@ -1138,7 +933,43 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
             .map(|r| (r.id, r))
             .collect();
 
-    // Filter tags visible to the user (students only see published tags with published, non-override-only content)
+    // Preload student DA visibility sets if `!can_manage_content` and any item has `only_visible_to_overrides`.
+    let needs_page_vis = !can_manage_content && pages_map.values().any(|p| p.only_visible_to_overrides);
+    let needs_disc_vis = !can_manage_content && discussions_map.values().any(|d| d.only_visible_to_overrides);
+    let needs_quiz_vis = !can_manage_content && quizzes_map.values().any(|q| q.only_visible_to_overrides);
+    let da_uids: Vec<i64> = req.viewer_id().into_iter().collect();
+    let vis_pages = if needs_page_vis {
+        canvas_db::modules_rows::visible_wiki_page_ids_for_students(pool, cm.context_id, &da_uids)
+            .await
+            .map_err(super::raised::db_err)?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let vis_discs = if needs_disc_vis {
+        let vis_asgns =
+            canvas_db::modules_rows::visible_assignment_ids_for_students(pool, cm.context_id, &da_uids)
+                .await
+                .map_err(super::raised::db_err)?;
+        canvas_db::modules_rows::visible_discussion_ids_for_students(
+            pool,
+            cm.context_id,
+            &da_uids,
+            &vis_asgns,
+        )
+        .await
+        .map_err(super::raised::db_err)?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let vis_quizzes = if needs_quiz_vis {
+        canvas_db::modules_rows::visible_quiz_ids_for_students(pool, cm.context_id, &da_uids)
+            .await
+            .map_err(super::raised::db_err)?
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    // Filter tags visible to the user (students only see published tags with visible content)
     let mut visible_tags = Vec::with_capacity(raw_tags.len());
     let mut graded_assignment_ids: Vec<i64> = vec![];
     for t in &raw_tags {
@@ -1165,8 +996,8 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 let Some(pg) = pages_map.get(&id) else {
                     return Err(Fallback("graphql: missing page content"));
                 };
-                if pg.only_visible_to_overrides {
-                    return Err(Fallback("graphql: override-only page"));
+                if !can_manage_content && pg.only_visible_to_overrides && !vis_pages.contains(&id) {
+                    continue;
                 }
                 if !can_manage_content && pg.workflow_state != "active" {
                     continue;
@@ -1176,8 +1007,8 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 let Some(d) = discussions_map.get(&id) else {
                     return Err(Fallback("graphql: missing discussion content"));
                 };
-                if d.only_visible_to_overrides {
-                    return Err(Fallback("graphql: override-only discussion"));
+                if !can_manage_content && d.only_visible_to_overrides && !vis_discs.contains(&id) {
+                    continue;
                 }
                 if !can_manage_content && d.workflow_state != "active" {
                     continue;
@@ -1202,8 +1033,8 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 let Some(q) = quizzes_map.get(&id) else {
                     return Err(Fallback("graphql: missing quiz content"));
                 };
-                if q.only_visible_to_overrides {
-                    return Err(Fallback("graphql: override-only quiz"));
+                if !can_manage_content && q.only_visible_to_overrides && !vis_quizzes.contains(&id) {
+                    continue;
                 }
                 if !can_manage_content && q.workflow_state != "available" {
                     continue;
@@ -1222,10 +1053,14 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
 
     // Load current student's own submissions for graded items (when not teacher)
     let mut subs_by_assignment: HashMap<i64, Vec<gdb::StudentModuleSubmissionRow>> = HashMap::new();
-    if !graded_assignment_ids.is_empty() && !can_view_all_grades && can_read_grades {
+    if let Some(uid) = req.viewer_id()
+        && !graded_assignment_ids.is_empty()
+        && !can_view_all_grades
+        && can_read_grades
+    {
         let rows = gdb::student_submissions_for_assignments(
             pool,
-            req.user_id,
+            uid,
             &graded_assignment_ids,
         )
         .await
@@ -1259,6 +1094,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 &quizzes_map,
                 &subs_by_assignment,
                 disc_checkpoints_enabled,
+                req.viewer_id().is_some(),
                 now,
             );
             let mut node = Map::new();
@@ -1352,8 +1188,12 @@ fn sub_is_missing(s: &gdb::StudentModuleSubmissionRow, now: NaiveDateTime) -> bo
 
 fn build_subs_conn(
     subs: Option<&Vec<gdb::StudentModuleSubmissionRow>>,
+    has_viewer: bool,
     now: NaiveDateTime,
 ) -> Value {
+    if !has_viewer {
+        return Value::Null;
+    }
     let nodes: Vec<Value> = subs
         .map(|list| {
             list.iter()
@@ -1385,6 +1225,7 @@ fn build_student_module_item_content(
     quizzes: &HashMap<i64, gdb::ModuleItemQuizRow>,
     subs_by_assignment: &HashMap<i64, Vec<gdb::StudentModuleSubmissionRow>>,
     disc_checkpoints_enabled: bool,
+    has_viewer: bool,
     now: NaiveDateTime,
 ) -> Value {
     match (t.content_type.as_deref(), t.content_id) {
@@ -1463,7 +1304,7 @@ fn build_student_module_item_content(
             m.insert("isNewQuiz".into(), Value::Bool(is_nq));
             m.insert(
                 "submissionsConnection".into(),
-                build_subs_conn(subs_by_assignment.get(&a.id), now),
+                build_subs_conn(subs_by_assignment.get(&a.id), has_viewer, now),
             );
             Value::Object(m)
         }
@@ -1507,7 +1348,7 @@ fn build_student_module_item_content(
             m.insert(
                 "submissionsConnection".into(),
                 match d.assignment_id {
-                    Some(aid) => build_subs_conn(subs_by_assignment.get(&aid), now),
+                    Some(aid) => build_subs_conn(subs_by_assignment.get(&aid), has_viewer, now),
                     None => Value::Null,
                 },
             );
@@ -1538,7 +1379,7 @@ fn build_student_module_item_content(
             m.insert(
                 "submissionsConnection".into(),
                 match q.assignment_id {
-                    Some(aid) => build_subs_conn(subs_by_assignment.get(&aid), now),
+                    Some(aid) => build_subs_conn(subs_by_assignment.get(&aid), has_viewer, now),
                     None => Value::Null,
                 },
             );
@@ -1685,14 +1526,22 @@ async fn get_discussion_entry_count(req: &GqlRequest, with_typename: bool) -> Ou
     else {
         return Err(super::helpers::missing_discussion());
     };
-    if ctx_type != "Course" || ws == "deleted" {
-        return Err(Fallback("graphql: non-course or deleted discussion"));
+    if ws == "deleted" {
+        return null_field(req, "legacyNode");
     }
 
-    let scope = GroupScope {
-        users: vec![UserId(req.user_id)],
-        courses: vec![CourseId(ctx_id)],
-        ..Default::default()
+    let scope = match ctx_type.as_str() {
+        "Course" => GroupScope {
+            users: vec![UserId(req.user_id)],
+            courses: vec![CourseId(ctx_id)],
+            ..Default::default()
+        },
+        "Group" => GroupScope {
+            users: vec![UserId(req.user_id)],
+            groups: vec![ctx_id],
+            ..Default::default()
+        },
+        _ => return null_field(req, "legacyNode"),
     };
     let mut facts = load_groups(pool, &scope)
         .await
