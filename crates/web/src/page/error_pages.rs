@@ -15,17 +15,31 @@ use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
 /// The `submit_error_form` partial (`shared/errors/_error_form`). `email` is
 /// the field's `value`; `None` renders no attribute (`@current_user.email` nil).
 pub fn error_form(category: &str, url: &str, roles: Option<&str>, email: Option<&str>) -> String {
+    error_form_in("en", category, url, roles, email)
+}
+
+fn error_form_in(locale: &str, category: &str, url: &str, roles: Option<&str>, email: Option<&str>) -> String {
     let esc = crate::redirect::html_escape;
     let (label, roles) = match roles {
         Some(r) => (
-            "Email (optional):",
+            esc(&crate::i18n::before_label(
+                locale,
+                &crate::i18n::t(locale, "shared.errors.error_form.labels.email_optional", "Email (optional)", &[]),
+            )),
             format!(
                 "\n      <input value=\"{}\" autocomplete=\"off\" type=\"hidden\" name=\"error[user_roles]\" id=\"error_user_roles\" />",
                 esc(r)
             ),
         ),
-        None => ("Email (required):", String::new()),
+        None => (
+            esc(&crate::i18n::before_label(
+                locale,
+                &crate::i18n::t(locale, "shared.errors.error_form.labels.email_required", "Email (required)", &[]),
+            )),
+            String::new(),
+        ),
     };
+    let submit = esc(&crate::i18n::t(locale, "shared.errors.error_form.buttons.submit", "Send Comments", &[]));
     let email_value = email.map_or(String::new(), |e| format!("value=\"{}\" ", esc(e)));
     format!(
         r##"<form id="submit_error_form" style="display: none;" action="/error_reports" method="POST">
@@ -40,7 +54,7 @@ pub fn error_form(category: &str, url: &str, roles: Option<&str>, email: Option<
     <input {email_value}style="border: 1px solid #888;" type="text" name="error[email]" id="error_email" />
   </div>
   <div class="button-container">
-    <button type="submit" class="btn">Send Comments</button>
+    <button type="submit" class="btn">{submit}</button>
   </div>
 </form>
 "##,
@@ -57,10 +71,7 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
     // `_csrf_token` branch (the `needs_cookies` redirect) can't follow:
     // `load_user`, prepended before `verify_authenticity_token`, has already
     // set the cookie through `masked_authenticity_token`.
-    if accept.starts_with("text/plain") {
-        return crate::proxy::forward_parts(&app, parts, Body::from(body), "CSRF token").await;
-    }
-    if xhr {
+    if xhr || accept.starts_with("text/plain") {
         let app2 = app.clone();
         let parts2 = parts.clone();
         return crate::page::serve_error_page(app2, parts, body, move |req| async move {
@@ -157,32 +168,58 @@ pub async fn exception_page(
         team: "unknown".to_string(),
         in_context: false,
     };
-    raised_page(app, parts, body, raise, path_parameters).await
+    raised_page(app, parts, body, raise, path_parameters, false).await
 }
 
 /// [`crate::api::Fallback::RAISED`]: the 500 Rails answers for the exception
 /// the handler noted, `rescue_action_in_api`'s on /api/, else the page's.
-/// `context_to_rails`: a page in a context goes to Rails, whose 500 page
-/// carries the context's `js_env`; false for an error Rails can't have
-/// ([`crate::api::Fallback::TEMPLATE_ERROR`]), which gets the plain page.
+/// `context_to_rails`: when true and the route has a context, load that
+/// context's shell so the 500 page carries its navigation and `js_env`; false
+/// for an error Rails can't have ([`crate::api::Fallback::TEMPLATE_ERROR`]).
 pub(crate) async fn raised(app: &AppState, parts: Parts, body: Body, context_to_rails: bool) -> Response {
     let raise = crate::after_write::page_raise(&parts);
     let Some(raise) = raise.filter(|_| !parts.uri.path().starts_with("/api/")) else {
         return crate::after_write::respond(app, &parts, body).await;
     };
-    if context_to_rails && raise.in_context && !is_xhr(&parts.headers) {
-        // the page carries the context's `js_env`, which this one lacks
-        return crate::proxy::forward_parts(app, parts, body, "500 page in a context").await;
-    }
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
         use axum::response::IntoResponse;
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let mut res = raised_page(app.clone(), parts, bytes, raise, &[]).await;
+    let mut res = raised_page(app.clone(), parts, bytes, raise, &[], context_to_rails).await;
     // the rescue renders on a fresh response: `no-cache`, no `Pragma`
     res.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
     res.headers_mut().remove(header::PRAGMA);
     res
+}
+
+async fn resolve_route_context(
+    req: &crate::page::Req,
+    routed: &[(String, String)],
+) -> Result<Option<(&'static str, i64)>, Fallback> {
+    for (param, kind) in [
+        ("course_id", "Course"),
+        ("group_id", "Group"),
+        ("account_id", "Account"),
+        ("user_id", "User"),
+    ] {
+        let Some((_, raw)) = routed.iter().find(|(k, _)| k == param) else {
+            continue;
+        };
+        let id = match kind {
+            "Account" => crate::page::account_id_param(req, raw).await.ok(),
+            "Course" => crate::api::find::course_id_in(&req.ctx, raw).await.ok().flatten(),
+            "Group" => crate::api::find::find_id(raw).ok().flatten(),
+            "User" => match raw.as_str() {
+                "self" => req.ctx.login.as_ref().map(|l| l.user.id),
+                _ => crate::api::find::find_id(raw).ok().flatten(),
+            },
+            _ => None,
+        };
+        if let Some(id) = id {
+            return Ok(Some((kind, id)));
+        }
+    }
+    Ok(None)
 }
 
 async fn raised_page(
@@ -191,8 +228,9 @@ async fn raised_page(
     body: Bytes,
     raise: crate::after_write::PageRaise,
     path_parameters: &'static [(&'static str, &'static str)],
+    with_context: bool,
 ) -> Response {
-    let crate::after_write::PageRaise { class, message, meta_headers, team, .. } = raise;
+    let crate::after_write::PageRaise { class, message, meta_headers, team, in_context } = raise;
     let h = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let is_text = h("accept").is_some_and(|a| a.starts_with("text/plain"))
@@ -233,19 +271,32 @@ async fn raised_page(
             res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
             return Ok(res);
         }
-        req.html_format = true;
+        let routed = crate::api::error_report::route_path_parameters(&parts2);
+        req.html_format = html_request(&req, &parts2.headers);
         let shell = match req.ctx.login {
             Some(_) => crate::page::Shell::load(&req).await?,
             None => crate::page::Shell::load_anonymous(&req).await?,
         };
+        let layout = if with_context && in_context {
+            if let Some(ctx) = resolve_route_context(&req, &routed).await? {
+                let at = ErrorAt { ctx: Some(ctx), ..ErrorAt::default() };
+                context_layout(&req, &shell, &parts2.headers, at).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        req.html_format = true;
         let content = page_error_content(&req, &shell).await?;
+        let l = shell.locale.as_str();
         // a non-HTML request renders the template with an empty `js_env`
         let mut env = serde_json::Map::new();
         if !json_request {
             env.insert("SENTRY_BOOT_MESSAGE".into(), "Invalid authenticity token on post".into());
         }
-        let page = crate::page::Page {
-            title: Some("Page Error".into()),
+        let mut page = crate::page::Page {
+            title: Some(crate::i18n::t(l, "shared.errors.500_message.title", "Page Error", &[])),
             body_classes: vec!["full-width"],
             js_bundles: vec!["error_form"],
             env,
@@ -253,10 +304,24 @@ async fn raised_page(
             js_env_from_view: json_request,
             ..crate::page::Page::default()
         };
+        if let Some(layout) = layout {
+            page = layout(page);
+            if json_request {
+                page.env.clear();
+                page.js_env_from_view = true;
+                if let Some(c) = page.context.as_mut().and_then(|c| c.course.as_mut()) {
+                    c.badge = None;
+                    c.badge_write = None;
+                }
+            }
+            page.crumbs.clear();
+            page.crumb_ids.clear();
+            page.context_crumbs = 0;
+            page.active_tab = None;
+        }
         let mut res = crate::page::render(&req, &shell, page).await?;
         *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
         // the page is rendered (it never shows the id): write the report
-        let routed = crate::api::error_report::route_path_parameters(&parts2);
         let path_parameters: Vec<(&str, &str)> = if path_parameters.is_empty() {
             routed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
         } else {
@@ -297,12 +362,30 @@ async fn error_message_content(req: &crate::page::Req, shell: &crate::page::Shel
         Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
         None => Some(String::new()),
     };
+    let l = shell.locale.as_str();
+    let esc = crate::redirect::html_escape;
+    let heading_key = if bad_request { "shared.errors.400_message.headings.page" } else { "shared.errors.500_message.headings.page" };
+    let heading = esc(&crate::i18n::t(l, heading_key, "Page Error", &[]));
+    let broke = esc(&crate::i18n::t_inferred(l, "Something broke unexpectedly.", &[]));
+    let tell_raw = crate::i18n::t_inferred(l, "If you have a moment, *click here to tell us what happened*.", &[]);
+    let tell = match tell_raw.split_once('*') {
+        Some((before, rest)) => match rest.split_once('*') {
+            Some((inner, after)) => format!(
+                "{}<a href=\"#\" class=\"submit_error_link\">{}</a>{}",
+                esc(before),
+                esc(inner),
+                esc(after)
+            ),
+            None => esc(&tell_raw),
+        },
+        None => esc(&tell_raw),
+    };
     Ok(format!(
         r##"<div class="ic-Error-page">
   <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
-  <h1>Page Error</h1>
-  <p>Something broke unexpectedly.
-  {}<br>If you have a moment, <a href="#" class="submit_error_link">click here to tell us what happened</a>.</p>
+  <h1>{heading}</h1>
+  <p>{broke}
+  {}<br>{tell}</p>
   <div class="ic-Error-form">
     
 {}
@@ -311,7 +394,7 @@ async fn error_message_content(req: &crate::page::Req, shell: &crate::page::Shel
 </div>
 "##,
         if bad_request { "  " } else { "" },
-        error_form(if bad_request { "400" } else { "500" }, &url, roles.as_deref(), email.as_deref())
+        error_form_in(l, if bad_request { "400" } else { "500" }, &url, roles.as_deref(), email.as_deref())
     ))
 }
 
@@ -546,7 +629,12 @@ async fn render_unreported(
         Some(_) => SessionHash::from_headers_with_expiry(key, headers, now, req.ctx.session_expire_after),
         None => SessionHash::default(),
     };
-    let mut res = if is_xhr(headers) {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let is_text = match request_format(req) {
+        Some(f) => f == "text",
+        None => accept.starts_with("text/plain"),
+    };
+    let mut res = if is_xhr(headers) || is_text {
         let line = format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default());
         crate::api::Encoding::default().render(
             status,
@@ -564,10 +652,17 @@ async fn render_unreported(
             }
         };
         not_acceptable_unported(req, headers, Some(shell))?;
+        let l = shell.locale.as_str();
+        let title_key = if status == StatusCode::BAD_REQUEST {
+            "shared.errors.400_message.title"
+        } else {
+            "shared.errors.500_message.title"
+        };
+        let title = crate::i18n::t(l, title_key, "Page Error", &[]);
         // `provide :page_title`: an `@page_title` the action set wins in `<title>`
         let mut p = crate::page::Page {
-            title: Some("Page Error".into()),
-            header_title: Some("Page Error".into()),
+            title: Some(title.clone()),
+            header_title: Some(title),
             body_classes: vec!["full-width"],
             js_bundles: vec!["error_form"],
             active_tab: nf.active_tab.map(Into::into),
@@ -610,26 +705,14 @@ async fn render_unreported(
 }
 
 /// What [`render_not_acceptable`] leaves to Rails, for a handler to check
-/// before it writes: session state the layout reads, `format.text`'s
-/// `render_xhr_exception`, and a locale the page isn't translated to.
+/// before it writes: session state the layout reads.
 pub fn not_acceptable_unported(
     req: &crate::page::Req,
-    headers: &axum::http::HeaderMap,
-    shell: Option<&crate::page::Shell>,
+    _headers: &axum::http::HeaderMap,
+    _shell: Option<&crate::page::Shell>,
 ) -> Result<(), Fallback> {
     if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("406 page session state"));
-    }
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let text = match request_format(req) {
-        Some(f) => f == "text",
-        None => accept.starts_with("text/plain"),
-    };
-    if text {
-        return Err(Fallback("406 page for format text"));
-    }
-    if !is_xhr(headers) && shell.is_some_and(|s| s.locale != "en") {
-        return Err(Fallback("406 page locale"));
     }
     Ok(())
 }
@@ -772,6 +855,7 @@ pub(crate) async fn render_unauthorized(
         let h = res.headers_mut();
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         h.remove(header::PRAGMA);
+        h.remove("content-security-policy");
     }
     Ok(res)
 }
@@ -1003,8 +1087,7 @@ async fn login_required(app: &AppState, parts: Parts, bytes: Bytes, enc: crate::
     }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     crate::page::serve_error_page(app.clone(), parts, bytes, move |req| async move {
-        let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
-        if is_xhr(&headers) || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+        if is_xhr(&headers) {
             return Err(Fallback("redirect_to_login format"));
         }
         crate::routes::auth::login_redirect::redirect_to_login(&req, cookie.as_deref())

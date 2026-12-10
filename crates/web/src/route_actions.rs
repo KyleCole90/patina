@@ -68,8 +68,8 @@ fn find_in(
                 if p.starts_with('*') {
                     break;
                 }
-                if p.starts_with(':') {
-                    if s.is_empty() {
+                if let Some((prefix, _)) = p.split_once(':') {
+                    if !s.starts_with(prefix) || s.len() <= prefix.len() {
                         return None;
                     }
                 } else if p == s {

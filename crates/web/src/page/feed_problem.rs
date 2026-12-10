@@ -83,8 +83,7 @@ pub async fn render(
     anonymous: bool,
     active_tab: Option<&'static str>,
 ) -> Response {
-    let req = Request::from_parts(parts, axum::body::Body::empty());
-    crate::page::serve(app, req, move |mut req| async move {
+    crate::page::serve_error_page(app, parts, axum::body::Bytes::new(), move |mut req| async move {
         // the request's format is ics or atom: nothing calls js_env
         req.html_format = false;
         req.ctx.localized = true;

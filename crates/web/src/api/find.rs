@@ -190,7 +190,8 @@ impl From<UserFindError> for crate::ctx::CtxError {
 pub async fn account_id(ctx: &crate::ctx::Ctx, raw: &str) -> Result<Option<i64>, Fallback> {
     match raw {
         "self" => return Ok(Some(ctx.domain_root_account.id)),
-        "default" | "site_admin" => return Err(Fallback("account context by special id")),
+        "site_admin" => return Ok(Some(crate::site_admin::id(ctx).await?)),
+        "default" => return Ok(Some(crate::site_admin::default_account(ctx).await?.id)),
         _ => {}
     }
     sis_table_id(ctx, SisTable::Accounts, raw).await

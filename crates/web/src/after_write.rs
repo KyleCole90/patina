@@ -262,35 +262,40 @@ fn context_meta(path_params: &[(String, String)]) -> String {
     String::new()
 }
 
-/// Writes the `ErrorReport` and renders Rails' 500.
+/// Writes the `ErrorReport` and renders Rails' 500 (or 400 for `ActionController::BadRequest`).
 pub(crate) async fn respond(app: &AppState, parts: &Parts, body: Body) -> Response {
+    let bad_request = STATE
+        .try_with(|s| s.borrow().raised.as_ref().is_some_and(|(c, _)| c == "ActionController::BadRequest"))
+        .unwrap_or(false);
     tracing::error!(method = %parts.method, path = parts.uri.path(), "500 after a write");
     let api = parts.uri.path().starts_with("/api/");
-    let id = match report(app, parts, body).await {
+    let id = match report(app, parts, body, if bad_request { 400 } else { 500 }).await {
         Ok(id) => id,
         Err(e) => {
             tracing::error!(error = ?e, "error report after a write");
             None
         }
     };
+    let status = if bad_request { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
     if api {
+        let code = if bad_request { "bad_request" } else { "internal_server_error" };
         let mut body = serde_json::json!({
-            "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }],
+            "errors": [{ "message": "An error occurred.", "error_code": code }],
         });
         if let Some(id) = id {
             body["error_report_id"] = id.into();
         }
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            status,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
             body.to_string(),
         )
             .into_response()
     } else {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            status,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            "Internal Server Error",
+            if bad_request { "Bad Request" } else { "Internal Server Error" },
         )
             .into_response()
     }
@@ -300,6 +305,7 @@ async fn report(
     app: &AppState,
     parts: &Parts,
     body: Body,
+    response_code: u16,
 ) -> Result<Option<i64>, canvas_db::Error> {
     let Ok((who, raised, context, noted_team)) = STATE.try_with(|s| {
         let s = s.borrow();
@@ -326,7 +332,7 @@ async fn report(
     let raised = Raised {
         class: &class,
         message: &message,
-        response_code: 500,
+        response_code,
         meta_headers: &meta,
         path_parameters: &pp,
         request_parameters: &request_parameters,

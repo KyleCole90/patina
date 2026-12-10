@@ -251,26 +251,46 @@ def w21_routes(s):
         Case("plugins update html canvadocs patch", "/plugins/canvadocs", who="admin", method="PATCH", accept=HTML, form={"plugin_setting[disabled]": "0", "settings[api_key]": "k2", "settings[base_url]": "https://example.org"}, write=True),
         Case("plugins update html unknown", "/plugins/nope_plugin", who="admin", method="PUT", accept=HTML, form={"plugin_setting[disabled]": "1"}, write=True),
         Case("plugins update html student", "/plugins/canvadocs", who="student", method="PUT", accept=HTML, form={"plugin_setting[disabled]": "1"}, write=True),
-        # feeds 401/404
+        # feeds 401/404 and bogus codes
         Case("feed topics deleted enr 401", f"/feeds/topics/{topic}/enrollment_{del_u}.atom", accept="application/atom+xml"),
         Case("feed topics missing topic 404", f"/feeds/topics/999999/enrollment_{act_u}.atom", accept="application/atom+xml"),
         Case("feed forums deleted enr", f"/feeds/forums/enrollment_{del_u}.atom", accept="application/atom+xml"),
         Case("feed courses deleted enr", f"/feeds/courses/enrollment_{del_u}.atom", accept="application/atom+xml"),
+        Case("feed forums bogus code", "/feeds/forums/bogus.atom", accept="application/atom+xml"),
+        Case("feed users bogus code", "/feeds/users/bogus.atom", accept="application/atom+xml"),
+        # sis_import redirects & site_admin, web notifications ParameterMissing, sub_account show HTML errors
+        Case("sis_import sub redirect html", f"/accounts/{sub}/sis_import", who="admin", accept=HTML),
+        Case("sis_import sub redirect json", f"/accounts/{sub}/sis_import", who="admin", accept="application/json"),
+        Case("sis_import site_admin html", "/accounts/site_admin/sis_import", who="admin", accept=HTML),
+        Case("notif web missing param html", f"/accounts/{root}/account_notifications", who="admin", method="POST", accept=HTML, write=True),
+        Case("sub_account show html unauth", f"/accounts/{root}/sub_accounts/{sub}", who="student", accept=HTML),
+        Case("sub_account show html missing", f"/accounts/{root}/sub_accounts/999999", who="admin", accept=HTML),
     ]
     return out
 
 
 def w21_sis(s):
-    """Wave 21: jobs_v1, jobs_v2, sis_imports huge page."""
+    """Wave 21: jobs_v1, jobs_v2, sis_imports huge page, locale repeated range."""
     root = s["root"]
     return [
         Case("jobs_v1 invalid flavor", "/api/v1/jobs?flavor=bogus", who="admin"),
         Case("jobs_v1 unknown only", "/api/v1/jobs?only=bogus", who="admin"),
+        Case("jobs_v1 invalid tags flavor", "/api/v1/jobs?only=tags&flavor=bogus", who="admin", write=True),
+        Case("jobs_v1 invalid jobs flavor", "/api/v1/jobs?only=jobs&flavor=bogus&q=foo", who="admin", write=True),
+        Case("jobs_v1 non-numeric limit", "/api/v1/jobs?only=jobs&limit=abc", who="admin", write=True),
+        Case("jobs_v1 batch_update invalid action", "/api/v1/jobs/batch_update?update_action=bogus", who="admin", method="POST", write=True),
+        Case("jobs_v1 batch_update hold failed", "/api/v1/jobs/batch_update?update_action=hold&flavor=failed", who="admin", method="POST", write=True),
         Case("jobs_v1 unauth html", "/jobs_v1", who="student", accept=HTML),
-        Case("jobs_v2 invalid bucket", "/api/v1/jobs2/bogus", who="admin"),
+        Case("jobs_v2 invalid bucket grouped", "/api/v1/jobs2/bogus/by_tag", who="admin", write=True),
+        Case("jobs_v2 search missing term", "/api/v1/jobs2/queued/by_tag/search", who="admin", write=True),
+        Case("jobs_v2 throttle_check missing term", "/api/v1/jobs2/throttle/check", who="admin", write=True),
         Case("jobs_v2 non-numeric shard_id", "/api/v1/jobs2/running?shard_id=abc", who="admin"),
         Case("jobs_v2 huge page", "/api/v1/jobs2/running?page=99999999999999999999", who="admin"),
+        Case("jobs_v2 grouped huge page", "/api/v1/jobs2/queued/by_tag?page=99999999999999999999", who="admin"),
+        Case("jobs_v2 manage empty args", "/api/v1/jobs2/manage?strand=foo", who="admin", method="PUT", write=True),
         Case("sis_imports huge page", f"/api/v1/accounts/{root}/sis_imports?page=99999999999999999999&per_page=50", who="admin"),
+        Case("sis_import_errors huge page", f"/api/v1/accounts/{root}/sis_import_errors?page=99999999999999999999", who="admin"),
+        Case("locale repeated accept-language", "/accounts/1", who="admin", accept=HTML, headers={"Accept-Language": "en,en;q=0.5"}),
     ]
 
 

@@ -216,6 +216,17 @@ fn mime(json: bool, js: bool, accept: Option<&str>) -> Y {
             ],
         };
     }
+    if accept.is_some_and(|a| a.starts_with("text/plain")) {
+        return Y::Object {
+            class: "Mime::Type".into(),
+            ivars: vec![
+                (s("symbol"), Y::Symbol("text".into())),
+                (s("synonyms"), Y::Array(vec![])),
+                (s("string"), s("text/plain")),
+                (s("hash"), Y::Int(0)),
+            ],
+        };
+    }
     // `Accept: */*` alone is `Mime::ALL`: no symbol, no synonyms
     if !json && accept.map(str::trim) == Some("*/*") {
         return Y::Object {

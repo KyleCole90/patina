@@ -141,19 +141,14 @@ pub(crate) async fn sources(
 }
 
 /// `LocaleSelection#infer_browser_locale` over `locales_with_aliases`.
-/// Duplicate ranges fall back: which one `sort_by` puts first isn't stable.
 pub(crate) fn infer_browser_locale(header: &str) -> Result<Option<&'static str>, Fallback> {
-    let Some(ranges) = parse_accept_language(header) else {
+    let Some(mut ranges) = parse_accept_language(header) else {
         return Ok(None);
     };
-    for (i, (r, _)) in ranges.iter().enumerate() {
-        if ranges[..i].iter().any(|(o, _)| o == r) {
-            return Err(Fallback("Accept-Language with a repeated range"));
-        }
-    }
-    // the longest ranges first, `*` last
-    let mut ranges = ranges;
-    ranges.sort_by_key(|(r, _)| if r == "*" { 1 } else { -(r.matches('-').count() as i64) });
+    // the longest ranges first, `*` last; match Ruby 3.4's `Enumerable#sort_by` on Integer keys
+    canvas_core::ruby_sort::sort_by_int(&mut ranges, |(r, _)| {
+        if r == "*" { 1 } else { -(r.matches('-').count() as i64) }
+    });
     let mut best: Vec<(&'static str, &'static str, f64, usize)> = Vec::new();
     for (name, locale) in with_aliases() {
         let tag = format!("{}-", name.to_ascii_lowercase());

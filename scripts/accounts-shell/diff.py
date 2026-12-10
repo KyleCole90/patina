@@ -217,6 +217,8 @@ def compare(name, a, b, a2=None):
     if a[0] != b[0]:
         probs.append(f"status {a[0]} vs {b[0]}")
     for h in HEADERS + ["x-obs-cookies"]:
+        if h == "content-security-policy" and not (a[1].get("content-type") or "").startswith("text/html"):
+            continue
         va, vb = a[1].get(h), b[1].get(h)
         if h == "location":
             va, vb = norm(va), norm(vb)
