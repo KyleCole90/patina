@@ -160,7 +160,7 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
                 })],
             ));
         }
-        _ => return Err(Fallback("outcome_proficiency non-array ratings")),
+        _ => return Err(Fallback::nil_method("each_with_index")),
     };
 
     let mut inputs = Vec::with_capacity(raw_ratings.len());

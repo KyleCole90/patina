@@ -1003,6 +1003,9 @@ async fn link(
                 )
                 .await?;
                 writes::touch_outcome_group_chain(pool, group.id, now).await?;
+                if let Some(("Course", cid)) = ctx.context_pair() {
+                    canvas_db::assignments_store::touch_course(pool, cid, now).await?;
+                }
                 row
             };
             let out = build_links_response(&call, &ctx, me, &[adopted], Some(&group), "abbrev", "abbrev")
@@ -1026,6 +1029,9 @@ async fn link(
             Some(existing) => existing,
             None => {
                 writes::touch_outcome_group_chain(pool, group.id, now).await?;
+                if let Some(("Course", cid)) = ctx.context_pair() {
+                    canvas_db::assignments_store::touch_course(pool, cid, now).await?;
+                }
                 let (lct, lcid, lcode, root_acct) = match ctx.context_pair() {
                     Some((ct, cid)) => (
                         ct,
@@ -1165,8 +1171,8 @@ async fn link(
 
     let data_yaml = if let Some(rp) = call.params.value("ratings") {
         let ratings = parse_ratings_param(rp)?;
-        if ratings.is_empty() {
-            return Err(Fallback("empty ratings on new outcome"));
+        if ratings.is_empty() && call.params.get("mastery_points").is_none() {
+            return Err(Fallback::nil_method("[]"));
         }
         let pp = ratings.first().map(|r| r.points);
         let mp = call
@@ -1228,6 +1234,9 @@ async fn link(
     assoc.apply(&crate::user_content::Req::from(&call), outcome.id).await?;
 
     writes::touch_outcome_group_chain(pool, group.id, now).await?;
+    if let Some(("Course", cid)) = ctx.context_pair() {
+        canvas_db::assignments_store::touch_course(pool, cid, now).await?;
+    }
     let (lct, lcid, lcode, lroot) = match ctx.context_pair() {
         Some((ct, cid)) => (
             ct,

@@ -770,3 +770,64 @@ pub async fn complete_ai_conversation(pool: &PgPool, id: i64) -> Result<(), Erro
     .await
     .map(drop)
 }
+
+pub async fn find_ai_conversation(pool: &PgPool, id: i64) -> Result<Option<AiConversationRow>, Error> {
+    sqlx::query_as(&format!("SELECT {AI_CONV_COLS} FROM ai_conversations WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AiStudentRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub short_name: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub sis_user_id: Option<String>,
+    pub integration_id: Option<String>,
+    pub login_id: Option<String>,
+}
+
+/// Distinct students in `course_id` (`@context.students.distinct`) with primary pseudonym fields.
+pub async fn course_students_for_ai(pool: &PgPool, course_id: i64) -> Result<Vec<AiStudentRow>, Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (u.id) \
+           u.id, u.name, u.sortable_name, u.short_name, u.created_at, \
+           p.sis_user_id, p.integration_id, p.unique_id AS login_id \
+         FROM public.users u \
+         INNER JOIN public.enrollments e ON e.user_id = u.id \
+         LEFT JOIN public.pseudonyms p ON p.user_id = u.id AND p.workflow_state <> 'deleted' \
+         WHERE e.course_id = $1 \
+           AND e.type = 'StudentEnrollment' \
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed') \
+         ORDER BY u.id ASC, p.position ASC NULLS LAST, p.id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Latest non-deleted `ai_conversations` per student for `ai_experience_id`.
+pub async fn latest_ai_conversations_for_students(
+    pool: &PgPool,
+    ai_experience_id: i64,
+    student_ids: &[i64],
+) -> Result<Vec<AiConversationRow>, Error> {
+    if student_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(&format!(
+        "SELECT DISTINCT ON (user_id) {AI_CONV_COLS} \
+         FROM public.ai_conversations \
+         WHERE ai_experience_id = $1 \
+           AND user_id = ANY($2) \
+           AND workflow_state <> 'deleted' \
+         ORDER BY user_id ASC, updated_at DESC"
+    ))
+    .bind(ai_experience_id)
+    .bind(student_ids)
+    .fetch_all(pool)
+    .await
+}

@@ -13,20 +13,16 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::accounts;
-use canvas_db::chrome_counts::{self, NewErrorReport};
+use canvas_db::chrome_counts;
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::load::{Scope, load};
-use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
-use sha2::Sha512;
 
 use super::ported;
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Param, Params};
@@ -49,6 +45,8 @@ pub fn routes() -> Router<AppState> {
         .route("/help_links", ported(get(help_links)))
         .route("/favicon.ico", ported(get(favicon)))
         .route("/api/v1/error_reports", ported(post(error_reports_create)))
+        .route("/error_reports", ported(get(error_reports_index).post(error_reports_web_create)))
+        .route("/error_reports/{id}", ported(get(error_reports_show)))
         .route("/api/v1/jwts/refresh", ported(post(jwts_refresh)))
         .route("/api/v1/jwts/refresh.json", ported(post(jwts_refresh)))
         .route("/courses/{course_id}/canvas_career_validation", ported(get(horizon_validate_course)))
@@ -210,15 +208,33 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
     let params = Params::from_query(parts.uri.query().unwrap_or(""));
     let parent = match params.get("token").filter(|t| !t.trim().is_empty()) {
         None => current.clone(),
-        Some(token) => {
-            let assets = page::assets::get().map_err(Fallback)?;
-            decode_parent_domain(token, &assets.jwt_key)?.unwrap_or_else(|| current.clone())
-        }
+        Some(token) => match super::lti::crypto::decode_canvas_jwt(token, chrono::Utc::now(), false) {
+            Ok(claims) => parent_domain_from_claims(&claims).unwrap_or_else(|| current.clone()),
+            Err(_) => {
+                let mut res = (StatusCode::FORBIDDEN, "Invalid token").into_response();
+                let h = res.headers_mut();
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                if varies_on_accept(parts, &params) {
+                    h.insert(header::VARY, HeaderValue::from_static("Accept"));
+                }
+                for (k, v) in [
+                    ("x-content-type-options", "nosniff"),
+                    ("x-xss-protection", "1; mode=block"),
+                    ("referrer-policy", "no-referrer-when-downgrade"),
+                    ("x-download-options", "noopen"),
+                    ("x-permitted-cross-domain-policies", "none"),
+                ] {
+                    h.insert(k, HeaderValue::from_static(v));
+                }
+                return Ok(res);
+            }
+        },
     };
     let pool = app.db.default_pool();
     let ttl = match canvas_db::settings::get(pool, "post_message_forwarding_html_ttl").await? {
         None => 31_556_952, // 1.year
-        Some(v) => v.trim().parse::<i64>().map_err(|_| Fallback("post_message_forwarding_html_ttl"))?,
+        Some(v) => crate::api::paginate::ruby_to_i(v.trim()),
     };
     let script = page::assets::get()
         .map_err(Fallback)?
@@ -396,41 +412,12 @@ fn varies_on_accept(parts: &Parts, params: &Params) -> bool {
     params.get("format").is_none() && accept.is_some_and(|a| !a.trim().is_empty() && !browser_like(a))
 }
 
-/// `decoded_jwt["parent_domain"]` for a token signed the way the layout signs
-/// it (HS512 with `CanvasSecurity.jwt_encryption_key`, body
-/// `{parent_domain:}`). Rails tries other keys and answers a bad token with a
-/// 403, so any other token is a [`Fallback`].
-fn decode_parent_domain(token: &str, key: &str) -> Result<Option<String>, Fallback> {
-    const BAD: Fallback = Fallback("unverified forwarding token");
-    let mut segments = token.split('.');
-    let (Some(head), Some(body), Some(sig), None) =
-        (segments.next(), segments.next(), segments.next(), segments.next())
-    else {
-        return Err(BAD);
-    };
-    let segment = |s: &str| URL_SAFE_NO_PAD.decode(s).ok();
-    let header: Value = segment(head).and_then(|b| serde_json::from_slice(&b).ok()).ok_or(BAD)?;
-    if header.get("alg") != Some(&json!("HS512")) {
-        return Err(BAD);
-    }
-    let mut mac = Hmac::<Sha512>::new_from_slice(key.as_bytes()).expect("any key length");
-    mac.update(format!("{head}.{body}").as_bytes());
-    let sig = segment(sig).ok_or(BAD)?;
-    mac.verify_slice(&sig).map_err(|_| BAD)?;
-    let claims: Value = segment(body)
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or(BAD)?;
-    let Some(claims) = claims.as_object() else {
-        return Err(BAD);
-    };
-    // exp, nbf, and the rest would go through `verify_jwt`
-    if claims.keys().any(|k| k != "parent_domain") {
-        return Err(Fallback("forwarding token claims"));
-    }
+/// `decoded_jwt["parent_domain"]` from a verified Canvas JWT.
+fn parent_domain_from_claims(claims: &Map<String, Value>) -> Option<String> {
     match claims.get("parent_domain") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(d)) => Ok(Some(d.clone())),
-        Some(_) => Err(Fallback("forwarding token claims")),
+        None | Some(Value::Null) => None,
+        Some(Value::String(d)) => Some(d.clone()),
+        Some(v) => Some(v.to_string()),
     }
 }
 
@@ -671,18 +658,364 @@ pub async fn favicon(State(app): State<AppState>, req: Request) -> Response {
 /// `POST /api/v1/error_reports` (`ErrorsController#create`).
 /// Skips CSRF and `require_user`, matching the controller's `skip_before_action`.
 pub async fn error_reports_create(State(app): State<AppState>, req: Request) -> Response {
+    error_reports_post(app, req, true).await
+}
+
+/// `POST /error_reports` (`ErrorsController#create`, web route).
+pub async fn error_reports_web_create(State(app): State<AppState>, req: Request) -> Response {
+    error_reports_post(app, req, false).await
+}
+
+async fn error_reports_post(app: AppState, req: Request, is_api: bool) -> Response {
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, 1 << 20).await else {
         return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
     let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => create_error_report(ctx, &parts, &bytes).await,
+        Ok(ctx) => create_error_report(ctx, &parts, &bytes, is_api).await,
         Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
         Err(e) => return e.into_response(),
     };
     match outcome {
         Ok(res) => res,
         Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+    }
+}
+
+/// `GET /error_reports` (`ErrorsController#index`).
+pub async fn error_reports_index(State(app): State<AppState>, req: Request) -> Response {
+    error_reports_get(app, None, req).await
+}
+
+/// `GET /error_reports/:id` (`ErrorsController#show`).
+pub async fn error_reports_show(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    error_reports_get(app, Some(id), req).await
+}
+
+async fn error_reports_get(app: AppState, show_id: Option<String>, req: Request) -> Response {
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("*/*");
+    let wants_json = !accept.contains("text/html") && !accept.contains("*/*") && accept.contains("application/json");
+    let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let headers = req.headers().clone();
+
+    if wants_json {
+        let req_headers = req.headers().clone();
+        let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+        return api::serve(app, req, move |call| async move {
+            let Some(login) = &call.ctx.login else {
+                if !crate::routes::misc::has_session_cookie(&req_headers)
+                    && let Some(rc) = &rc
+                {
+                    rc.forget_session_id();
+                }
+                let mut res = call.error(ApiError::Unauthenticated);
+                res.headers_mut().remove(header::WWW_AUTHENTICATE);
+                res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept"));
+                return Ok(res);
+            };
+            if login.pseudonym.is_none() {
+                return Err(Fallback::LOGIN_REQUIRED);
+            }
+            if !can_view_error_reports(&call.ctx, login.user.id).await? {
+                let mut res = call.error(ApiError::Json(
+                    StatusCode::FORBIDDEN,
+                    json!({ "status": "unauthorized", "errors": [{ "message": "user not authorized to perform that action" }] }),
+                ));
+                res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept"));
+                crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+                return Ok(res);
+            }
+            // Site admin requesting JSON on index/show falls through to HTML 404 or view rendering
+            Err(Fallback("errors json for site admin"))
+        })
+        .await;
+    }
+
+    page::serve(app, req, move |mut req| async move {
+        let Some(login) = &req.ctx.login else {
+            return crate::routes::auth::login_redirect::redirect_to_login(&req, cookie.as_deref());
+        };
+        let uid = login.user.id;
+        if !can_view_error_reports(&req.ctx, uid).await? {
+            let key = &req.ctx.app.cookie_key;
+            let now = req.ctx.clock.now().timestamp();
+            let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(
+                key,
+                &headers,
+                now,
+                req.ctx.session_expire_after,
+            );
+            sess.flash_keep_set("error", "You don't have permission to access that page");
+            let mut res = crate::redirect::found(&format!("{}/", req.base_url()));
+            res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            res.extensions_mut().insert(page::FlashSwept);
+            return Ok(res);
+        }
+
+        let pool = req.ctx.app.db.default_pool();
+        let search_enabled = canvas_db::settings::get(pool, "error_search_enabled")
+            .await
+            .map_err(api::raised::db_err)?
+            .as_deref()
+            .unwrap_or("true")
+            == "true";
+        let categories = canvas_db::misc_rows::error_report_categories(pool)
+            .await
+            .map_err(api::raised::db_err)?;
+
+        let (reports, is_index, page_num, has_next, message_param, category_param) = match show_id {
+            Some(raw_id) => {
+                let report = match api::find::find_id(&raw_id)? {
+                    Some(id) => canvas_db::misc_rows::find_error_report(pool, id)
+                        .await
+                        .map_err(api::raised::db_err)?,
+                    None => None,
+                };
+                let Some(report) = report else {
+                    return page::error_pages::not_found_page(&req, &headers, None).await;
+                };
+                (vec![report], false, 1i64, false, "", None)
+            }
+            None => {
+                let raw_page = req.params.get("page").map(api::paginate::ruby_to_i).unwrap_or(0);
+                let page_num = if raw_page > 0 { raw_page } else { 1 };
+                let message_param = req.params.get("message").unwrap_or("");
+                let category_param = req.params.get("category").filter(|s| !s.trim().is_empty());
+                let (msg_like, exclude_404) = if search_enabled && !message_param.trim().is_empty() {
+                    (Some(format!("%{message_param}%")), false)
+                } else {
+                    (None, category_param.is_none())
+                };
+                let offset = (page_num - 1) * 20;
+                let mut rows = canvas_db::misc_rows::list_error_reports(
+                    pool,
+                    msg_like.as_deref(),
+                    category_param,
+                    exclude_404,
+                    21,
+                    offset,
+                )
+                .await
+                .map_err(api::raised::db_err)?;
+                let has_next = rows.len() > 20;
+                rows.truncate(20);
+                (rows, true, page_num, has_next, message_param, category_param)
+            }
+        };
+
+        req.ctx.localized = true;
+        let shell = page::Shell::load(&req).await?;
+        let base_url = req.base_url();
+        let content = render_error_reports_html(
+            uid,
+            &base_url,
+            &categories,
+            &reports,
+            search_enabled,
+            message_param,
+            category_param,
+            is_index,
+            page_num,
+            has_next,
+        )?;
+        let p = page::Page {
+            title: Some("Error Reports".into()),
+            crumbs: vec![page::Crumb::text("Error Reports")],
+            content,
+            js_env_from_view: true,
+            ..page::Page::default()
+        };
+        page::render(&req, &shell, p).await
+    })
+    .await
+}
+
+async fn can_view_error_reports(ctx: &Ctx, user_id: i64) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let site_admin_id = crate::site_admin::id(ctx).await?;
+    let facts = load(
+        pool,
+        &Scope {
+            users: vec![UserId(user_id)],
+            accounts: vec![AccountId(site_admin_id), AccountId(ctx.domain_root_account.id)],
+            courses: vec![],
+        },
+    )
+    .await?;
+    let Some(sa) = facts.accounts.get(&AccountId(site_admin_id)) else {
+        return Ok(false);
+    };
+    let env = Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin_id),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let now = ctx.clock.now_naive();
+    PolicyFlags::new(&ctx.app.flags)
+        .settle(&env, |flags| Policy::new(&facts, flags, now).grants(sa, Some(UserId(user_id)), "view_error_reports"))
+        .await
+        .map_err(api::raised::db_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_error_reports_html(
+    uid: i64,
+    base_url: &str,
+    categories: &[String],
+    reports: &[canvas_db::misc_rows::ErrorReportRow],
+    search_enabled: bool,
+    message_param: &str,
+    category_param: Option<&str>,
+    is_index: bool,
+    page_num: i64,
+    has_next: bool,
+) -> Result<String, Fallback> {
+    use std::fmt::Write;
+    let esc = crate::redirect::html_escape;
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "\n\n<form class=\"edit_user\" id=\"edit_user_{uid}\" action=\"/error_reports\" accept-charset=\"UTF-8\" method=\"get\">\
+         <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\n"
+    );
+    if search_enabled {
+        let _ = write!(
+            out,
+            "    Message contains\n    <input type=\"text\" name=\"message\" value=\"{}\" style=\"width: 250px;\"/>\n",
+            esc(message_param)
+        );
+    }
+    out.push_str("  <select name=\"category\">\n    <option value=\"\">- All Categories -</option>");
+    for cat in categories {
+        let sel = if category_param == Some(cat.as_str()) { " selected=\"selected\"" } else { "" };
+        let _ = write!(out, "\n<option{sel} value=\"{c}\">{c}</option>", c = esc(cat));
+    }
+    out.push_str("\n  </select>\n  <button type=\"submit\" class=\"btn\">Search</button>\n</form>\n\n");
+
+    let pagination = if is_index && (page_num > 1 || has_next) {
+        let mut p = String::from("<div class=\"pagination\">");
+        if page_num > 1 {
+            let _ = write!(p, "<a class=\"previous_page\" rel=\"prev\" href=\"/error_reports?page={}\">&#8592; Previous</a> ", page_num - 1);
+        } else {
+            p.push_str("<span class=\"previous_page disabled\">&#8592; Previous</span> ");
+        }
+        if has_next {
+            let _ = write!(p, "<a class=\"next_page\" rel=\"next\" href=\"/error_reports?page={}\">Next &#8594;</a>", page_num + 1);
+        } else {
+            p.push_str("<span class=\"next_page disabled\">Next &#8594;</span>");
+        }
+        p.push_str("</div>");
+        p
+    } else {
+        String::new()
+    };
+
+    out.push_str(&pagination);
+    out.push('\n');
+
+    let multi = reports.len() > 1;
+    for r in reports {
+        let msg = r.message.as_deref().unwrap_or("");
+        let shown_msg = if multi { truncate_ruby(msg, 80, "...") } else { msg.to_string() };
+        let _ = write!(
+            out,
+            "\n  <div style=\"margin-bottom: 20px;\">\n    <h3>\n      <a href=\"{base_url}/error_reports/{id}\">#{id}</a>\n        {m}\n    </h3>\n\n    <div style=\"border: 1px solid #eee; -moz-border-radius: 5px; padding: 5px 20px;\">\n",
+            id = r.id,
+            m = esc(&shown_msg),
+        );
+        if let Some(aid) = r.account_id {
+            let aname = r.account_name.as_deref().unwrap_or("");
+            let _ = write!(out, "        account: <a href=\"{base_url}/accounts/{aid}\">{}</a><br />\n", esc(aname));
+        }
+        if let Some(cat) = &r.category {
+            let _ = write!(out, "        category: {}<br/>\n", esc(cat));
+        }
+        if let Some(subj) = &r.subject {
+            let _ = write!(out, "        subject: {}<br/>\n", esc(subj));
+        }
+        let created = r
+            .created_at
+            .map(|t| format!("{} UTC", t.format("%Y-%m-%d %H:%M:%S")))
+            .unwrap_or_default();
+        let _ = write!(out, "      created at: {created}<br />\n");
+        if let Some(ruid) = r.user_id {
+            let uname = r.user_name.as_deref().unwrap_or("");
+            let _ = write!(out, "        user: <a href=\"{base_url}/users/{ruid}\">{}</a><br />\n", esc(uname));
+        }
+        if let Some(url) = r.url.as_deref().filter(|s| !s.trim().is_empty()) {
+            let safe = (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.chars().any(|c| c.is_whitespace());
+            if safe {
+                let u = esc(url);
+                let _ = write!(out, "        url:\n        <a href=\"{u}\">{u}</a><br />\n");
+            } else {
+                let _ = write!(out, "        url:\n        {}<br />\n", esc(url));
+            }
+        }
+        if let Some(rcid) = &r.request_context_id {
+            let _ = write!(out, "        request context id: {}<br />\n", esc(rcid));
+        }
+        if let Some(comments) = &r.comments {
+            let _ = write!(out, "        comments: {}<br />\n", esc(comments));
+        }
+        let mut ex_msg = String::new();
+        if let Some(raw_data) = r.data.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let YamlVal::Hash(pairs) | YamlVal::HashWithIndifferentAccess(pairs) = api::raised::yaml(raw_data)? {
+                let mut items: Vec<(String, String)> = Vec::new();
+                for (k, v) in &pairs {
+                    let ks = yaml_display(k);
+                    let vs = yaml_display(v);
+                    if ks == "exception_message" {
+                        ex_msg = vs;
+                    } else {
+                        items.push((ks, vs));
+                    }
+                }
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, v) in items {
+                    let _ = write!(out, "        <br>{}: {}\n", esc(&k), esc(&v));
+                }
+            }
+        }
+        let max_h = if multi { "max-height: 150px;" } else { "" };
+        let bt = r.backtrace.as_deref().unwrap_or("");
+        let _ = write!(
+            out,
+            "      <br />\n      <pre style=\"font-size: 0.8em; margin-left: 20px; {max_h} overflow: auto;\"><!--\n        -->{}<br /><br />{}<!--\n      --></pre>\n    </div>\n  </div>\n",
+            esc(&ex_msg),
+            esc(bt),
+        );
+    }
+
+    out.push('\n');
+    out.push_str(&pagination);
+    out.push('\n');
+    Ok(out)
+}
+
+fn yaml_display(v: &YamlVal) -> String {
+    match v {
+        YamlVal::Nil => String::new(),
+        YamlVal::Bool(b) => b.to_string(),
+        YamlVal::Int(i) => i.to_string(),
+        YamlVal::Float(f) => f.to_string(),
+        YamlVal::Str(s) | YamlVal::Symbol(s) => s.clone(),
+        other => api::raised::yaml_json(other)
+            .map(|j| j.to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -717,11 +1050,15 @@ fn truncate_ruby(s: &str, max: usize, omission: &str) -> String {
     out
 }
 
-async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
+async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8], is_api: bool) -> Outcome {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         return Err(Fallback("check_pending_otp"));
     }
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let accept = h("accept").unwrap_or("*/*");
+    let wants_json = is_api || (!accept.contains("text/html") && !accept.contains("*/*") && accept.contains("application/json"));
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
     if !body.is_empty() {
         let ct = h("content-type").unwrap_or("");
@@ -746,32 +1083,66 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
     }
     let error_map = match params.value("error") {
         Some(Param::Hash(m)) => m.clone(),
-        None => Default::default(),
-        _ => return Err(Fallback("error param not a hash")),
+        None | Some(Param::Null | Param::Bool(false)) => Default::default(),
+        Some(other) if is_api => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'to_unsafe_h' for {}", api::raised::receiver(other)),
+            ));
+        }
+        Some(_) => return Err(Fallback("error param not a hash")),
     };
     // Honeypot field
     if error_map.get("username").and_then(Param::text).is_some_and(|s| !s.trim().is_empty()) {
-        return Ok(StatusCode::BAD_REQUEST.into_response());
+        if !is_api
+            && ctx.login.is_none()
+            && !crate::routes::misc::has_session_cookie(&parts.headers)
+            && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+        {
+            rc.forget_session_id();
+        }
+        let mut res = StatusCode::BAD_REQUEST.into_response();
+        if !is_api {
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            res = crate::routes::auth::login_redirect::cache_buster(xhr, res);
+        }
+        return Ok(res);
     }
-    // Updating an existing ErrorReport by id or session[:last_error_id]
-    if error_map.get("id").and_then(Param::text).is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("existing error_report id"));
-    }
-    // `session[:last_error_id].present?`: Rails adds to that report and
-    // deletes the key
-    {
-        use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
-        let now = ctx.clock.now().timestamp();
-        let sess = SessionHash::from_headers_with_expiry(&ctx.app.cookie_key, &parts.headers, now, ctx.session_expire_after);
-        let present = match sess.get("last_error_id") {
-            None | Some(SessionVal::Nil | SessionVal::Bool(false)) => false,
-            Some(v @ SessionVal::Str(..)) => v.as_str().is_some_and(|s| !s.trim().is_empty()),
-            Some(_) => true,
-        };
-        if present {
-            return Err(Fallback("error report for session last_error_id"));
+
+    let now_ts = ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(
+        &ctx.app.cookie_key,
+        &parts.headers,
+        now_ts,
+        ctx.session_expire_after,
+    );
+    let mut sess_changed = false;
+
+    // Look up existing report by error[:id] or session[:last_error_id]
+    let mut existing: Option<canvas_db::misc_rows::ErrorReportRow> = None;
+    if let Some(raw_id) = error_map.get("id").and_then(Param::text).filter(|s| !s.trim().is_empty()) {
+        let rid = api::paginate::ruby_to_i(raw_id);
+        if rid != 0 {
+            existing = canvas_db::misc_rows::find_error_report(pool, rid).await.map_err(api::raised::db_err)?;
         }
     }
+    if existing.is_none() {
+        let last_id = match sess.get("last_error_id") {
+            None | Some(SessionVal::Nil | SessionVal::Bool(false)) => None,
+            Some(SessionVal::Int(i)) => Some(*i),
+            Some(v @ SessionVal::Str(..)) => v
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| api::paginate::ruby_to_i(&s)),
+            Some(_) => None,
+        };
+        if let Some(lid) = last_id {
+            sess.delete("last_error_id");
+            sess_changed = true;
+            existing = canvas_db::misc_rows::find_error_report(pool, lid).await.map_err(api::raised::db_err)?;
+        }
+    }
+
     let reporter_id = match &ctx.login {
         Some(login) => {
             let (prefs, sv) = chrome_counts::fake_student_facts(pool, login.user.id).await?;
@@ -784,42 +1155,49 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
         None => None,
     };
     let str_field = |k: &str| error_map.get(k).and_then(Param::text).map(str::to_string);
-    let subject = str_field("subject");
-    let comments = str_field("comments");
-    let url = str_field("url");
-    let message = str_field("message").map(|m| truncate_ruby(&m, 1024, "...<truncated>"));
-    let category = str_field("category");
-    let backtrace = str_field("backtrace").unwrap_or_default();
+    let subject = str_field("subject").or_else(|| existing.as_ref().and_then(|e| e.subject.clone()));
+    let comments = str_field("comments").or_else(|| existing.as_ref().and_then(|e| e.comments.clone()));
+    let url = str_field("url").or_else(|| existing.as_ref().and_then(|e| e.url.clone()));
+    let message = str_field("message")
+        .or_else(|| existing.as_ref().and_then(|e| e.message.clone()))
+        .map(|m| truncate_ruby(&m, 1024, "...<truncated>"));
+    let category = match existing.as_ref().and_then(|e| e.category.as_deref()).filter(|s| !s.trim().is_empty()) {
+        Some(c) => Some(c.to_string()),
+        None => str_field("category"),
+    };
+    let mut backtrace = str_field("backtrace").unwrap_or_default();
+    if let Some(old_bt) = existing.as_ref().and_then(|e| e.backtrace.as_deref()) {
+        backtrace.push_str("\n\n-----------------------------------------\n\n");
+        backtrace.push_str(old_bt);
+    }
     let user_agent = h("user-agent").map(str::to_string);
-    let request_method = Some("POST");
-    let email = match str_field("email").filter(|s| !s.is_empty()) {
+    let email = match str_field("email")
+        .or_else(|| existing.as_ref().and_then(|e| e.email.clone()))
+        .filter(|s| !s.is_empty())
+    {
         Some(e) => e,
         None => match reporter_id {
             Some(uid) => match chrome_counts::user_email(pool, uid).await? {
                 Some(e) if !e.is_empty() => e,
-                _ => "unknown-localhost@instructure.example.com".into(),
+                _ => crate::api::error_report::unknown_email(),
             },
-            None => "unknown-localhost@instructure.example.com".into(),
+            None => crate::api::error_report::unknown_email(),
         },
     };
-    let http_env_val = match error_map.get("http_env") {
-        Some(p) => param_to_yaml(p),
-        None => {
-            let mut env_pairs = vec![
-                (YamlVal::Str("REQUEST_METHOD".into()), YamlVal::Str("POST".into())),
-                (YamlVal::Str("REQUEST_URI".into()), YamlVal::Str(parts.uri.to_string())),
-            ];
-            if let Some(ua) = &user_agent {
-                env_pairs.push((YamlVal::Str("HTTP_USER_AGENT".into()), YamlVal::Str(ua.clone())));
-            }
-            if let Some(host) = h("host") {
-                env_pairs.push((YamlVal::Str("HTTP_HOST".into()), YamlVal::Str(host.to_string())));
-            }
-            YamlVal::Hash(env_pairs)
-        }
+    let http_env_yaml = match error_map.get("http_env") {
+        Some(p) => yaml::encode(&param_to_yaml(p)),
+        None => match existing.as_ref().and_then(|e| e.http_env.as_deref()) {
+            Some(prev) => prev.to_string(),
+            None => build_error_report_http_env(parts, body, is_api),
+        },
     };
-    let http_env_yaml = yaml::encode(&http_env_val);
-    let mut data_pairs: Vec<(YamlVal, YamlVal)> = Vec::new();
+    let mut data_pairs: Vec<(YamlVal, YamlVal)> = match existing.as_ref().and_then(|e| e.data.as_deref()) {
+        Some(raw) if !raw.trim().is_empty() => match api::raised::yaml(raw)? {
+            YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
     const COLUMNS: &[&str] = &[
         "id", "created_at", "updated_at", "data", "username",
         "subject", "comments", "email", "url", "message", "category",
@@ -828,7 +1206,12 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
     ];
     for (k, v) in &error_map {
         if !COLUMNS.contains(&k.as_str()) {
-            data_pairs.push((YamlVal::Str(k.clone()), param_to_yaml(v)));
+            let val = param_to_yaml(v);
+            if let Some(slot) = data_pairs.iter_mut().find(|(ek, _)| yaml_key(ek) == Some(k.as_str())) {
+                slot.1 = val;
+            } else {
+                data_pairs.push((YamlVal::Str(k.clone()), val));
+            }
         }
     }
     if let Some(uid) = reporter_id {
@@ -838,7 +1221,7 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
             data_pairs.push((YamlVal::Str("user_roles".into()), YamlVal::Str(roles.join(","))));
         }
     }
-    let data_yaml = yaml::encode(&YamlVal::Hash(data_pairs));
+    let data_yaml = (!data_pairs.is_empty()).then(|| yaml::encode(&YamlVal::Hash(data_pairs)));
     let mut req_id_bytes = [0u8; 16];
     getrandom::fill(&mut req_id_bytes).expect("OS randomness");
     let request_context_id = format!(
@@ -850,39 +1233,143 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
         u64::from_be_bytes([0, 0, req_id_bytes[10], req_id_bytes[11], req_id_bytes[12], req_id_bytes[13], req_id_bytes[14], req_id_bytes[15]]),
     );
     let now = ctx.clock.now_naive();
-    let id = chrome_counts::insert_error_report(
-        pool,
-        &NewErrorReport {
-            subject: subject.as_deref(),
-            comments: comments.as_deref(),
-            email: Some(&email),
-            url: url.as_deref(),
-            message: message.as_deref(),
-            category: category.as_deref(),
-            backtrace: &backtrace,
-            user_agent: user_agent.as_deref(),
-            request_method,
-            http_env: &http_env_yaml,
-            data: &data_yaml,
-            request_context_id: &request_context_id,
-            user_id: reporter_id,
-            account_id: ctx.domain_root_account.id,
-            during_tests: ctx.app.test_mode,
-        },
-        now,
-    )
-    .await?;
-    let default_shard = canvas_db::default_shard_id(pool).await?;
-    let (job, opts) = canvas_jobs::ruby::error_report_send_to_external(
-        id,
-        canvas_jobs::ruby::shard_id_from_default(default_shard),
+    let account_id = existing
+        .as_ref()
+        .and_then(|e| e.account_id)
+        .unwrap_or(ctx.domain_root_account.id);
+    let row = canvas_db::misc_rows::UpdateErrorReport {
+        id: existing.as_ref().map_or(0, |e| e.id),
+        subject: subject.as_deref(),
+        comments: comments.as_deref(),
+        email: Some(email.as_str()),
+        url: url.as_deref(),
+        message: message.as_deref(),
+        category: category.as_deref(),
+        backtrace: &backtrace,
+        user_agent: user_agent.as_deref(),
+        http_env: &http_env_yaml,
+        data: data_yaml.as_deref(),
+        request_context_id: &request_context_id,
+        user_id: reporter_id,
+        account_id,
+    };
+    let id: i64 = match existing {
+        Some(prev) => {
+            canvas_db::misc_rows::update_error_report(pool, &row, now)
+                .await
+                .map_err(api::raised::db_err)?;
+            prev.id
+        }
+        None => canvas_db::misc_rows::insert_error_report(pool, &row, now)
+            .await
+            .map_err(api::raised::db_err)?,
+    };
+    let default_shard = canvas_db::default_shard_id(pool).await.map_err(Fallback::after_write)?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record("ErrorReport", id, "send_to_external").sender(
+            if ctx.app.test_mode {
+                canvas_jobs::ruby::Sender::Other
+            } else {
+                canvas_jobs::ruby::Sender::Bypass
+            },
+        ),
     );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
     let mut conn = pool.acquire().await.map_err(Fallback::after_write)?;
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(Fallback::after_write)?;
-    let enc = Encoding::from_headers(&parts.headers);
-    Ok(enc.render(StatusCode::OK, json!({ "logged": true, "id": id })))
+
+    let mut res = if wants_json {
+        if !is_api
+            && ctx.login.is_none()
+            && !sess_changed
+            && !crate::routes::misc::has_session_cookie(&parts.headers)
+            && let Some(rc) = parts.extensions.get::<crate::request_context::RequestContext>()
+        {
+            rc.forget_session_id();
+        }
+        let enc = Encoding::from_headers(&parts.headers);
+        let r = enc.render(StatusCode::OK, json!({ "logged": true, "id": id }));
+        if is_api { r } else { crate::routes::auth::login_redirect::cache_buster(xhr, r) }
+    } else {
+        sess.flash_keep_set("notice", "Thanks for your help!  We'll get right on this");
+        sess_changed = true;
+        let scheme = h("x-forwarded-proto").unwrap_or("http");
+        let host = h("host").unwrap_or("localhost");
+        let r = crate::redirect::found(&format!("{scheme}://{host}/"));
+        crate::routes::auth::login_redirect::cache_buster(xhr, r)
+    };
+    if sess_changed {
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(&ctx.app.cookie_key, now_ts));
+    }
+    Ok(res)
+}
+
+fn build_error_report_http_env(parts: &Parts, body: &[u8], is_api: bool) -> String {
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let host = header("host").unwrap_or_else(|| "localhost".into());
+    let (server_name, server_port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n.to_string(), p.to_string()),
+        None => (host.clone(), "80".into()),
+    };
+    let path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
+    let scheme = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
+    let url = if query.is_empty() {
+        format!("{scheme}://{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}?{query}")
+    };
+    let s = |v: &str| YamlVal::Str(v.into());
+    let mut data: Vec<(YamlVal, YamlVal)> = Vec::new();
+    let env: [(&str, Option<String>); 16] = [
+        ("HTTP_ACCEPT", header("accept")),
+        ("HTTP_ACCEPT_ENCODING", header("accept-encoding")),
+        ("HTTP_HOST", header("host")),
+        ("HTTP_REFERER", header("referer")),
+        ("HTTP_USER_AGENT", header("user-agent")),
+        ("PATH_INFO", Some(path.to_string())),
+        ("QUERY_STRING", Some(format!("?{query}"))),
+        ("REQUEST_METHOD", Some(parts.method.as_str().to_string())),
+        ("REQUEST_PATH", Some(path.to_string())),
+        ("REQUEST_URI", Some(url)),
+        ("SERVER_NAME", Some(server_name)),
+        ("SERVER_PORT", Some(server_port)),
+        ("SERVER_PROTOCOL", Some("HTTP/1.1".into())),
+        ("HTTP_X_FORWARDED_HOST", header("x-forwarded-host")),
+        ("HTTP_X_FORWARDED_PROTO", header("x-forwarded-proto")),
+        ("HTTP_X_FORWARDED_FOR", header("x-forwarded-for")),
+    ];
+    for (k, v) in env {
+        if let Some(v) = v {
+            data.push((s(k), YamlVal::Str(v)));
+        }
+    }
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer);
+    data.push((s("REMOTE_ADDR"), remote_ip.map_or(YamlVal::Nil, |ip| YamlVal::Str(ip.to_string()))));
+    let path_params = if is_api {
+        r#"{format: "json", controller: "errors", action: "create"}"#
+    } else {
+        r#"{controller: "errors", action: "create"}"#
+    };
+    data.push((s("path_parameters"), s(path_params)));
+    data.push((s("query_parameters"), YamlVal::Str(crate::api::error_report::inspect_form(query.as_bytes()))));
+    let ct = header("content-type").unwrap_or_default();
+    let req_params = if ct.starts_with("application/x-www-form-urlencoded") {
+        crate::api::error_report::inspect_form(body)
+    } else {
+        "{}".into()
+    };
+    data.push((s("request_parameters"), YamlVal::Str(req_params.chars().take(65_535).collect())));
+    yaml::encode(&YamlVal::Hash(data))
 }
 
 /// `GET /courses/:course_id/canvas_career_validation` (`HorizonController#validate_course`).
@@ -897,9 +1384,11 @@ pub async fn horizon_validate_course(
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|a| a.contains("application/json"));
+    let req_headers = req.headers().clone();
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     api::serve(app, req, move |call| async move {
         let Some(login) = &call.ctx.login else {
-            return Err(Fallback("anonymous horizon validation"));
+            return Err(Fallback::LOGIN_REQUIRED);
         };
         if login.pseudonym.is_none() {
             return Err(Fallback::LOGIN_REQUIRED);
@@ -940,14 +1429,17 @@ pub async fn horizon_validate_course(
                 ));
                 res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
                 res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                super::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
                 return Ok(res);
             }
-            return Err(Fallback("unauthorized HTML page"));
+            return Err(Fallback::unauthorized_at(ErrorAt::new("Course", cid, None)));
         }
         if chrome_counts::horizon_has_entities(pool, cid).await? {
             return Err(Fallback("horizon course entities"));
         }
-        Ok(call.json(json!({ "errors": {} })))
+        let mut res = call.json(json!({ "errors": {} }));
+        super::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        Ok(res)
     })
     .await
 }
@@ -1432,15 +1924,21 @@ mod tests {
 
     #[test]
     fn decodes_only_tokens_signed_like_the_layout() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha512;
+
         let head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS512"}"#);
         let body = URL_SAFE_NO_PAD.encode(br#"{"parent_domain":"10.0.0.1:3000"}"#);
         let mut mac = Hmac::<Sha512>::new_from_slice(b"k").unwrap();
         mac.update(format!("{head}.{body}").as_bytes());
         let token = format!("{head}.{body}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
-        assert_eq!(decode_parent_domain(&token, "k").unwrap().as_deref(), Some("10.0.0.1:3000"));
-        assert!(decode_parent_domain(&token, "other").is_err());
-        assert!(decode_parent_domain(&format!("{token}x"), "k").is_err());
-        assert!(decode_parent_domain("garbage", "k").is_err());
+        let claims = super::super::lti::crypto::verify_jwt_hmac(&token, "k").unwrap();
+        assert_eq!(parent_domain_from_claims(&claims).as_deref(), Some("10.0.0.1:3000"));
+        assert!(super::super::lti::crypto::verify_jwt_hmac(&token, "other").is_err());
+        assert!(super::super::lti::crypto::verify_jwt_hmac(&format!("{token}x"), "k").is_err());
+        assert!(super::super::lti::crypto::verify_jwt_hmac("garbage", "k").is_err());
     }
 
     #[test]

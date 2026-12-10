@@ -253,11 +253,32 @@ pub fn routes() -> Router<AppState> {
                     .delete(rw::user_assoc_destroy),
             ),
         )
-        // `/rubrics/...`: no context, so `require_context` 404s
-        .route("/rubrics", ported(no_context::every_method()))
-        .route("/rubrics/{id}", ported(no_context::every_method()))
-        .route("/rubrics/{rubric_id}/assessments", ported(no_context::every_method()))
-        .route("/rubrics/{rubric_id}/assessments/{id}", ported(no_context::every_method()))
+        // `/rubrics/...`: no context (`require_context` 404s; 4 GET routes lack controller actions)
+        .route("/rubrics", ported(get(no_context::context_required).post(no_context::context_required)))
+        .route("/rubrics/new", ported(get(no_context::action_not_found)))
+        .route(
+            "/rubrics/{id}",
+            ported(
+                get(no_context::context_required)
+                    .put(no_context::context_required)
+                    .patch(no_context::context_required)
+                    .delete(no_context::context_required),
+            ),
+        )
+        .route(
+            "/rubrics/{rubric_id}/assessments",
+            ported(get(no_context::action_not_found).post(no_context::context_required)),
+        )
+        .route("/rubrics/{rubric_id}/assessments/new", ported(get(no_context::action_not_found)))
+        .route(
+            "/rubrics/{rubric_id}/assessments/{id}",
+            ported(
+                get(no_context::action_not_found)
+                    .put(no_context::context_required)
+                    .patch(no_context::context_required)
+                    .delete(no_context::context_required),
+            ),
+        )
         // LearningMasteryGradebookSettingsApiController & LmgbUserDetailsController (3 actions, 42 reqs)
         .route(
             "/api/v1/courses/{course_id}/learning_mastery_gradebook_settings",

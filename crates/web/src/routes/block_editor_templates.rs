@@ -77,7 +77,7 @@ async fn action(
         Err(res) => return Ok(res),
     };
     english_context(&call, &course).await?;
-    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("block editor without a user"))?;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).expect("require_user guarantees login");
     if let Act::Index = act {
         // `@context.account.feature_enabled?(:block_editor)`
         if flag(&call, course.account_id, "block_editor").await? {

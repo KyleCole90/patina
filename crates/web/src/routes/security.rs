@@ -26,15 +26,24 @@ pub fn routes() -> Router<AppState> {
 
 /// `OAuthProxyController#redirect_proxy`: sends the browser to the
 /// `redirect_uri` signed into `state`, with `code` and `state` added. A
-/// missing or bad `state` is `reject!`'s error page, which Rails renders.
+/// missing or bad `state` renders `reject!`'s 400 error page.
 async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
     let xhr = is_xhr(&req);
-    api::serve(app, req, move |call| async move {
-        let Some(state) = call.params.get("state") else {
-            return Err(Fallback("redirect_proxy missing state"));
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    let has_sess = super::misc::has_session_cookie(req.headers());
+    let (mut parts, body) = req.into_parts();
+    // `OAuthProxyController` skips `load_user`, so no `_csrf_token` cookie is set.
+    parts.extensions.remove::<crate::session_sync::UserIdSlot>();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::response::IntoResponse::into_response(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    crate::page::serve_error_page(app, parts, bytes, move |r| async move {
+        let Some(state) = r.params.get("state") else {
+            return redirect_proxy_400(r, "The state parameter is required", has_sess, rc).await;
         };
-        let claims = super::lti::crypto::decode_canvas_jwt(state, call.ctx.clock.now(), false)
-            .map_err(|_| Fallback("redirect_proxy invalid state"))?;
+        let Ok(claims) = super::lti::crypto::decode_canvas_jwt(state, r.ctx.clock.now(), false) else {
+            return redirect_proxy_400(r, "Invalid state parameter", has_sess, rc).await;
+        };
         let Some(uri) = claims.get("redirect_uri").and_then(Value::as_str) else {
             return Err(Fallback("redirect_proxy state without redirect_uri"));
         };
@@ -44,7 +53,7 @@ async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
         // `params.permit(:state, :code).to_h.to_query`: sorted, CGI-escaped
         let mut pairs = Vec::new();
         for k in ["code", "state"] {
-            if let Some(api::Param::Str(v)) = call.params.value(k) {
+            if let Some(api::Param::Str(v)) = r.params.value(k) {
                 pairs.push(format!("{k}={}", api::params::cgi_escape(v)));
             }
         }
@@ -57,6 +66,51 @@ async fn redirect_proxy(State(app): State<AppState>, req: Request) -> Response {
         Ok(crate::routes::auth::login_redirect::cache_buster(xhr, crate::redirect::found(&url)))
     })
     .await
+}
+
+async fn redirect_proxy_400(
+    r: crate::page::Req,
+    msg: &'static str,
+    has_sess: bool,
+    rc: Option<crate::request_context::RequestContext>,
+) -> Outcome {
+    let now = r.ctx.clock.now().timestamp();
+    let app = r.ctx.app.clone();
+    let mut res = super::misc::render_400_page_req(r, Some(msg), true).await?;
+    // `OAuthProxyController` skips `load_user`, so strip `_csrf_token` set by `page::render`.
+    let kept: Vec<HeaderValue> = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter(|v| !v.as_bytes().starts_with(b"_csrf_token="))
+        .cloned()
+        .collect();
+    res.headers_mut().remove(header::SET_COOKIE);
+    for v in kept {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if !has_sess {
+        let sid = rc
+            .as_ref()
+            .and_then(|x| x.session_id())
+            .unwrap_or_else(super::misc::fresh_session_id);
+        let entries = vec![(
+            canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
+                bytes: b"session_id".to_vec(),
+                encoding: canvas_core::marshal::Encoding::Utf8,
+            })),
+            canvas_core::marshal::Value::Str(std::rc::Rc::new(canvas_core::marshal::RString {
+                bytes: sid.into_bytes(),
+                encoding: canvas_core::marshal::Encoding::Utf8,
+            })),
+        )];
+        if let Some(c) = crate::session::fresh(&app.cookie_key, now, entries)
+            && let Ok(hv) = HeaderValue::from_str(&c)
+        {
+            res.headers_mut().append(header::SET_COOKIE, hv);
+        }
+    }
+    Ok(res)
 }
 
 /// `SecurityController.key_storages_by_path`: each path's
@@ -314,7 +368,7 @@ async fn openid_configuration_action(call: Call) -> Outcome {
 async fn account_id_from_claim(pool: &canvas_db::PgPool, raw: &Value) -> Result<Option<i64>, Fallback> {
     // `Account.find_by(id:)` takes Switchman's integral ids only: `"2abc"` finds nothing
     let id = match raw {
-        Value::Number(n) => Some(n.as_i64().ok_or(Fallback("openid_configuration non-integer account id"))?),
+        Value::Number(n) => n.as_i64(),
         Value::String(s) => crate::api::find::find_id(s)?,
         _ => None,
     };
@@ -326,7 +380,7 @@ async fn account_id_from_claim(pool: &canvas_db::PgPool, raw: &Value) -> Result<
     if gid.shard() == canvas_db::default_shard_id(pool).await? {
         return Ok(Some(gid.local()));
     }
-    Err(Fallback("openid_configuration account on another shard"))
+    Ok(None)
 }
 
 /// `URI(iss).host` for an http(s) URL.

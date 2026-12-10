@@ -159,7 +159,7 @@ pub fn default_calculation_int(method: &str) -> Option<i16> {
 
 pub fn parse_ratings_param(param: &Param) -> Result<Vec<OutcomeRating>, Fallback> {
     let Param::List(items) = param else {
-        return Err(Fallback("non-array outcome ratings param"));
+        return Err(Fallback::no_method_on("each", param));
     };
     let mut ratings = Vec::with_capacity(items.len());
     for item in items {
@@ -309,8 +309,8 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
         if let Some(rp) = call.params.value("ratings") {
             crit.ratings = parse_ratings_param(rp)?;
         }
-        if crit.ratings.is_empty() {
-            return Err(Fallback("empty outcome ratings"));
+        if crit.ratings.is_empty() && call.params.get("mastery_points").is_none() {
+            return Err(Fallback::nil_method("[]"));
         }
         crit.points_possible = crit.ratings.first().map(|r| r.points);
         crit.mastery_points = if let Some(mp) = call.params.get("mastery_points") {

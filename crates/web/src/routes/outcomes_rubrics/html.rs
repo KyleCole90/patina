@@ -367,11 +367,11 @@ pub(super) async fn user_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
 
 /// `rubrics#show` without enhanced rubrics: `params[:id].match?(Api::ID_REGEX)`, then
 /// `find_by(rubric_id: params[:id])`. Any other id is the `RecordNotFound` (`not_found`).
-fn legacy_rubric_id(raw: &str, not_found: &'static str) -> Result<i64, Fallback> {
+fn legacy_rubric_id(raw: &str, at: crate::page::error_pages::ErrorAt) -> Result<i64, Fallback> {
     if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Fallback(not_found));
+        return Err(Fallback::not_found_at(at));
     }
-    crate::api::find::plain_id(raw)?.ok_or(Fallback(not_found))
+    crate::api::find::plain_id(raw)?.ok_or_else(|| Fallback::not_found_at(at))
 }
 
 async fn course_outcomes_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
@@ -405,7 +405,12 @@ async fn course_outcomes_page(mut req: Req, raw_course: String, headers: axum::h
         return crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
     }
     if !ctx.tab_enabled(nav::TAB_OUTCOMES) {
-        return Err(Fallback("outcomes tab disabled"));
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(
+            &req,
+            &headers,
+            &req.base_url(),
+            course_id,
+        );
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -743,7 +748,10 @@ async fn course_rubrics_page(
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Course(course_id), "enhanced_rubrics").await?;
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
-        (Some(raw), false) => Some(legacy_rubric_id(raw, "legacy rubrics#show not found")?),
+        (Some(raw), false) => Some(legacy_rubric_id(
+            raw,
+            crate::page::error_pages::ErrorAt::new("Course", course_id, Some("rubrics")),
+        )?),
         _ => None,
     };
 
@@ -879,7 +887,10 @@ async fn account_rubrics_page(
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Account(account_id), "enhanced_rubrics").await?;
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
-        (Some(raw), false) => Some(legacy_rubric_id(raw, "legacy rubrics#show not found")?),
+        (Some(raw), false) => Some(legacy_rubric_id(
+            raw,
+            crate::page::error_pages::ErrorAt::new("Account", account_id, Some("rubrics")),
+        )?),
         _ => None,
     };
 
@@ -1006,7 +1017,10 @@ async fn user_rubrics_page(
     let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
     let enhanced = flag_on_target(&fenv, &domain_root_t, "enhanced_rubrics").await?;
     let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
-        (Some(raw), false) => Some(legacy_rubric_id(raw, "user rubrics#show not found")?),
+        (Some(raw), false) => Some(legacy_rubric_id(
+            raw,
+            crate::page::error_pages::ErrorAt::new("User", target_uid, Some("rubrics")),
+        )?),
         _ => None,
     };
 

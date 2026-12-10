@@ -2432,14 +2432,14 @@ async fn user_rubric_write(
     };
     if is_destroy {
         let Some(rid) = raw_id.as_deref().and_then(|s| parse_id(s).ok()) else {
-            return Err(Fallback("user rubrics#destroy missing id"));
+            return Err(Fallback::nil_method("rubric"));
         };
         let pool = call.ctx.app.db.default_pool();
         if writes::find_active_assoc_for_rubric_destroy(pool, rid, "User", uid)
             .await?
             .is_none()
         {
-            return Err(Fallback("user rubrics#destroy missing assoc"));
+            return Err(Fallback::nil_method("rubric"));
         }
     }
     Ok(unauthorized(&call))

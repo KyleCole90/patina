@@ -2939,10 +2939,42 @@ async fn outcome_order_action(call: Call, raw_course_id: String, body: &[u8]) ->
     let Some(me) = setup.me else {
         return Ok(unauthorized(&call));
     };
-    let parsed: Value = serde_json::from_slice(body)
-        .map_err(|_| Fallback("invalid JSON array in assign_outcome_order"))?;
+    let parsed: Value = if body.is_empty() {
+        return Err(Fallback::raised(
+            "JSON::ParserError",
+            "An empty string is not a valid JSON string.".into(),
+        ));
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|e| Fallback::raised("JSON::ParserError", e.to_string()))?
+    };
     let Some(arr) = parsed.as_array() else {
-        return Err(Fallback("non-array body in assign_outcome_order"));
+        return Err(match &parsed {
+            Value::Object(_) => Fallback::raised(
+                "TypeError",
+                "no implicit conversion of String into Integer".into(),
+            ),
+            Value::Null => Fallback::nil_method("each"),
+            Value::Bool(true) => {
+                Fallback::raised("NoMethodError", "undefined method 'each' for true".into())
+            }
+            Value::Bool(false) => {
+                Fallback::raised("NoMethodError", "undefined method 'each' for false".into())
+            }
+            Value::Number(n) if n.is_f64() => Fallback::raised(
+                "NoMethodError",
+                "undefined method 'each' for an instance of Float".into(),
+            ),
+            Value::Number(_) => Fallback::raised(
+                "NoMethodError",
+                "undefined method 'each' for an instance of Integer".into(),
+            ),
+            Value::String(_) => Fallback::raised(
+                "NoMethodError",
+                "undefined method 'each' for an instance of String".into(),
+            ),
+            Value::Array(_) => unreachable!(),
+        });
     };
     let course_oids: HashSet<i64> = setup.outcomes.iter().map(|o| o.id).collect();
     let mut entries: Vec<(i64, i32)> = Vec::with_capacity(arr.len());

@@ -583,17 +583,20 @@ async fn serialize_poll_session(
     Ok(Value::Object(m))
 }
 
-fn first_item_hash<'a>(call: &'a api::Call, key: &str) -> Result<&'a Param, Fallback> {
+fn first_item_hash<'a>(call: &'a api::Call, key: &str) -> Result<Result<&'a Param, Response>, Fallback> {
     let Some(Param::List(items)) = call.params.value(key) else {
-        return Err(Fallback("missing polling array param"));
+        return Ok(Err(call.error(ApiError::param_missing(key))));
     };
     let Some(first) = items.first() else {
-        return Err(Fallback("empty polling array param"));
+        return Ok(Err(call.error(ApiError::param_missing(key))));
     };
     if !matches!(first, Param::Hash(_)) {
-        return Err(Fallback("non-hash polling item param"));
+        return Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'permit' for {}", api::raised::receiver(first)),
+        ));
     }
-    Ok(first)
+    Ok(Ok(first))
 }
 
 fn no_content() -> Response {
@@ -635,7 +638,10 @@ async fn handle_polls_show(e: &Env<'_>, id_raw: &str) -> Outcome {
 }
 
 async fn handle_polls_create(e: &Env<'_>) -> Outcome {
-    let item = first_item_hash(e.call, "polls")?;
+    let item = match first_item_hash(e.call, "polls")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
     let question = item.get("question").and_then(Param::text).map(str::to_string);
     let description = item.get("description").and_then(Param::text).map(str::to_string);
 
@@ -672,7 +678,10 @@ async fn handle_polls_update(e: &Env<'_>, id_raw: &str) -> Outcome {
     let Some(poll) = db::find_poll(e.pool, id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
-    let item = first_item_hash(e.call, "polls")?;
+    let item = match first_item_hash(e.call, "polls")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
     if !poll_grants(e, &poll, "update").await? {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
@@ -776,7 +785,10 @@ async fn handle_poll_choices_create(e: &Env<'_>, poll_id_raw: &str) -> Outcome {
     let Some(poll) = db::find_poll(e.pool, poll_id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
-    let item = first_item_hash(e.call, "poll_choices")?;
+    let item = match first_item_hash(e.call, "poll_choices")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
     if !poll_grants(e, &poll, "update").await? {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
@@ -820,7 +832,10 @@ async fn handle_poll_choices_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &str
     let Some(poll) = db::find_poll(e.pool, poll_id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
-    let item = first_item_hash(e.call, "poll_choices")?;
+    let item = match first_item_hash(e.call, "poll_choices")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
     let Some(choice) = db::find_poll_choice(e.pool, poll.id, id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
@@ -932,7 +947,10 @@ async fn handle_poll_sessions_create(e: &Env<'_>, poll_id_raw: &str) -> Outcome 
     let Some(poll) = db::find_poll(e.pool, poll_id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
-    let item = first_item_hash(e.call, "poll_sessions")?;
+    let item = match first_item_hash(e.call, "poll_sessions")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
 
     let course_id = match item.get("course_id").and_then(Param::text) {
         Some(s) if !s.trim().is_empty() => parse_id(s)?,
@@ -992,7 +1010,10 @@ async fn handle_poll_sessions_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &st
     if !poll_grants(e, &poll, "update").await? {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    let item = first_item_hash(e.call, "poll_sessions")?;
+    let item = match first_item_hash(e.call, "poll_sessions")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
     // `validates :course, presence: true`: a blank or unknown course_id
     // leaves no course (a list or hash isn't permitted, so it's kept)
     let course_id = match item.get("course_id") {
@@ -1016,14 +1037,11 @@ async fn handle_poll_sessions_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &st
         },
     };
     if let Some(sid) = course_section_id {
-        match db::course_section_course_id(e.pool, sid).await? {
-            // `belongs_to` finds no section, and the save hits the foreign key
-            None => return Err(Fallback("poll_session unknown course_section_id")),
-            Some(c) if c != course_id => {
+        if let Some(c) = db::course_section_course_id(e.pool, sid).await? {
+            if c != course_id {
                 let msg = "That course section does not belong to the existing course.";
                 return invalid(e, &[("base", msg, msg)]).await;
             }
-            Some(_) => {}
         }
     }
     let has_public_results = match item.get("has_public_results") {
@@ -1039,7 +1057,8 @@ async fn handle_poll_sessions_update(e: &Env<'_>, poll_id_raw: &str, id_raw: &st
         has_public_results,
         e.call.ctx.clock.now_naive(),
     )
-    .await?;
+    .await
+    .map_err(api::raised::db_err)?;
     let json = serialize_poll_session(e, &poll, &updated).await?;
     Ok(e.call.json(wrap_collection("poll_sessions", vec![json], None)))
 }
@@ -1156,7 +1175,10 @@ async fn handle_poll_submissions_create(
     let Some(session) = db::find_poll_session(e.pool, poll.id, poll_session_id).await? else {
         return Ok(e.call.error(ApiError::NotFound));
     };
-    let item = first_item_hash(e.call, "poll_submissions")?;
+    let item = match first_item_hash(e.call, "poll_submissions")? {
+        Ok(i) => i,
+        Err(res) => return Ok(res),
+    };
     let choice_id = match item.get("poll_choice_id").and_then(Param::text) {
         Some(s) if !s.trim().is_empty() => parse_id(s)?,
         _ => return Ok(e.call.error(ApiError::NotFound)),

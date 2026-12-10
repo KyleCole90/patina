@@ -270,8 +270,10 @@ async fn og_create(
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
         return Err(unauthorized_in(&ctx, None));
     }
-    let Some(Param::Hash(h)) = call.params.value("learning_outcome_group") else {
-        return Err(Fallback("outcome_groups#create missing params"));
+    let h = match call.params.value("learning_outcome_group") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => return Err(Fallback::nil_method("delete")),
+        Some(other) => return Err(Fallback::no_method_on("delete", other)),
     };
     let pool = call.ctx.app.db.default_pool();
     if let Some(pid_s) = h
@@ -331,8 +333,10 @@ async fn og_update(
     if edb::find_active_og_in_context(pool, ct, cid, id).await?.is_none() {
         return Err(not_found_in(&ctx, None));
     }
-    if !matches!(call.params.value("learning_outcome_group"), Some(Param::Hash(_))) {
-        return Err(Fallback("outcome_groups#update missing params"));
+    match call.params.value("learning_outcome_group") {
+        Some(Param::Hash(_)) => {}
+        None | Some(Param::Null) => return Err(Fallback::nil_method("delete")),
+        Some(other) => return Err(Fallback::no_method_on("delete", other)),
     }
     // `OutcomeGroupsController#update:66` assigns unpermitted `params[:learning_outcome_group]`
     // directly to `@outcome_group.attributes =`, raising `ActiveModel::ForbiddenAttributesError`.
@@ -538,8 +542,14 @@ async fn outcome_create(call: Call, scope: ScopeKind, raw_ctx: String) -> Outcom
     if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
         return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
-    let Some(Param::Hash(h)) = call.params.value("learning_outcome") else {
-        return Err(Fallback("outcomes#create missing learning_outcome"));
+    let h = match call.params.require("learning_outcome") {
+        Ok(Param::Hash(h)) => h,
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
+        Err(_) => {
+            return Err(Fallback::parameter_missing_at(
+                crate::page::error_pages::ErrorAt::new(ct, cid, Some("outcomes")),
+            ));
+        }
     };
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -652,8 +662,14 @@ async fn outcome_update(call: Call, scope: ScopeKind, raw_ctx: String, raw_id: S
     let Some(existing) = edb::find_created_lo_in_context(pool, ct, cid, id).await? else {
         return Err(not_found_in(&ctx, Some("outcomes")));
     };
-    let Some(Param::Hash(h)) = call.params.value("learning_outcome") else {
-        return Err(Fallback("outcomes#update missing learning_outcome"));
+    let h = match call.params.require("learning_outcome") {
+        Ok(Param::Hash(h)) => h,
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
+        Err(_) => {
+            return Err(Fallback::parameter_missing_at(
+                crate::page::error_pages::ErrorAt::new(ct, cid, Some("outcomes")),
+            ));
+        }
     };
     let short_desc = h
         .get("title")
@@ -1151,14 +1167,16 @@ async fn alignment_redirect(
     if !perm.context_grants(&ctx, me, "read").await? {
         return Err(unauthorized_in(&ctx, Some("outcomes")));
     }
-    // a missing outcome is a `NoMethodError` (500) in Rails, a missing
-    // alignment a 404; this lookup can't tell them apart
-    let (Ok(oid), Ok(al_id)) = (parse_id(&raw_oid), parse_id(&raw_id)) else {
-        return Err(Fallback("alignment_redirect non-numeric id"));
-    };
     let pool = call.ctx.app.db.default_pool();
+    let oid = crate::api::paginate::ruby_to_i(&raw_oid);
+    if oid <= 0 || db::find_active_outcome(pool, oid).await?.is_none() {
+        return Err(Fallback::nil_method("alignments"));
+    }
+    let Ok(al_id) = parse_id(&raw_id) else {
+        return Err(not_found_in(&ctx, Some("outcomes")));
+    };
     let Some(al) = edb::find_outcome_alignment_by_id(pool, oid, al_id).await? else {
-        return Err(Fallback("alignment_redirect outcome or alignment missing"));
+        return Err(not_found_in(&ctx, Some("outcomes")));
     };
     let prefix = if ct == "Course" {
         format!("{}/courses/{cid}", call.origin)

@@ -402,12 +402,12 @@ async fn question_bank_reorder(
         return Ok(unauthorized(&call));
     }
 
-    if !rdb::question_bank_has_active_question(pool, bank_id).await? {
-        return Err(Fallback("question_bank_reorder empty bank"));
-    }
     let Some(order_str) = call.params.get("order") else {
-        return Err(Fallback("question_bank_reorder missing order"));
+        return Err(Fallback::nil_method("split"));
     };
+    if !rdb::question_bank_has_active_question(pool, bank_id).await? {
+        return Err(Fallback::nil_method("update_order"));
+    }
     let ids: Vec<i64> = order_str
         .split(',')
         .map(|s| s.trim().parse::<i64>().unwrap_or(0))

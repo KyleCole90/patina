@@ -1429,7 +1429,7 @@ fn decode_bookmark(page: &str) -> Result<Option<Value>, Fallback> {
     }
     // Numeric page > 1 -> BookmarkedCollection::InvalidPage -> 404
     if page.bytes().all(|b| b.is_ascii_digit()) && api::paginate::ruby_to_i(page) > 1 {
-        return Err(Fallback("bookmarked collection invalid numeric page (404)"));
+        return Err(Fallback::INVALID_PAGE);
     }
     Ok(None)
 }

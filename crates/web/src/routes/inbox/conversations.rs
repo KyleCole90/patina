@@ -1676,7 +1676,7 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
     };
 
     if !call.params.has("remove") {
-        return Err(Fallback("remove_messages without remove param"));
+        return Ok(axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT));
     }
     let remove_ids: Vec<i64> = param_array(&call.params, "remove")
         .iter()
@@ -2632,13 +2632,19 @@ async fn validate_forwarded_messages(
     conv_ids.sort_unstable();
     conv_ids.dedup();
     if conv_ids.len() != 1 {
-        return Err(Fallback("forwarded_message_ids from != 1 conversation"));
+        return Err(Fallback::raised(
+            "RuntimeError",
+            "can only forward one conversation at a time".into(),
+        ));
     }
     if inbox_store::find_participant(pool, me, conv_ids[0], true)
         .await?
         .is_none()
     {
-        return Err(Fallback("forwarded_message_ids unauthorized"));
+        return Err(Fallback::raised(
+            "RuntimeError",
+            "user doesn't have permission to forward these messages".into(),
+        ));
     }
     let has_att = msgs.iter().any(|m| m.has_attachments == Some(true));
     let has_media = msgs.iter().any(|m| m.has_media_objects == Some(true));

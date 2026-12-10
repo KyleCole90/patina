@@ -5,7 +5,7 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::polls_ai::{self as db, AiExperienceRow, CourseRow};
 use canvas_flags::{Env as FlagEnv, Target};
@@ -40,7 +40,7 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/ai_experiences/new", ported(get(html_new)))
         .route(
             "/courses/{course_id}/ai_experiences/{id}",
-            ported(get(web_show).put(web_update).delete(web_destroy)),
+            ported(get(web_show).put(web_update).patch(web_update).delete(web_destroy)),
         )
         .route(
             "/courses/{course_id}/ai_experiences/{id}/edit",
@@ -55,10 +55,42 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/ai_experiences/{id}",
             ported(get(api_show).put(api_update).delete(api_destroy)),
         )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{id}/edit",
+            ported(get(api_edit)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{id}/ai_conversations",
+            ported(get(api_ai_conversations_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{id}/ai_conversations/{conversation_id}",
+            ported(get(api_ai_conversation_show)),
+        )
         // AI Conversations
         .route(
             "/api/v1/courses/{course_id}/ai_experiences/{ai_experience_id}/conversations",
             ported(get(conv_active).post(conv_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{ai_experience_id}/conversations/{id}",
+            ported(get(conv_show).delete(conv_destroy)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{ai_experience_id}/conversations/{id}/evaluation",
+            ported(get(conv_evaluation)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{ai_experience_id}/conversations/{id}/messages",
+            ported(post(conv_post_message)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{ai_experience_id}/conversations/{id}/messages/{message_id}/feedback",
+            ported(post(conv_create_feedback)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/ai_experiences/{ai_experience_id}/conversations/{id}/messages/{message_id}/feedback/{feedback_id}",
+            ported(delete(conv_delete_feedback)),
         )
 }
 
@@ -160,13 +192,16 @@ async fn web_update(
     req: Request,
 ) -> Response {
     let xhr = is_xhr(&req);
+    let req_headers = req.headers().clone();
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     api::serve_json(app, req, move |call| async move {
         let e = match Env::new(&call).await? {
             Ok(e) => e,
             Err(err) => return Ok(web_json_error(&call, err, xhr)),
         };
-        let res = handle_json_update(&e, &course_id, &id).await?;
-        Ok(apply_cache_buster(res, xhr, false))
+        let mut res = apply_cache_buster(handle_json_update(&e, &course_id, &id).await?, xhr, false);
+        crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        Ok(res)
     })
     .await
 }
@@ -289,6 +324,152 @@ async fn conv_create(
             Err(err) => return Ok(call.error(err)),
         };
         handle_conv_create(&e, &course_id, &exp_id).await
+    })
+    .await
+}
+
+async fn api_edit(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        let ctx = match load_course_ctx(&e, &course_id).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        };
+        if !ctx.can_manage {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if let Err(res) = load_experience_for_course(&e, ctx.course.id, &id).await? {
+            return Ok(res);
+        }
+        // `js_env(...)` returns `nil` on `/api/` requests, so `js_env[:FEATURES] ||= {}` raises.
+        Err(Fallback::raised("NoMethodError", "undefined method '[]=' for nil".into()))
+    })
+    .await
+}
+
+async fn api_ai_conversations_index(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_ai_conversations_index(&e, &course_id, &id).await
+    })
+    .await
+}
+
+async fn api_ai_conversation_show(
+    State(app): State<AppState>,
+    Path((course_id, id, conv_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_ai_conversation_show(&e, &course_id, &id, &conv_id).await
+    })
+    .await
+}
+
+async fn conv_show(
+    State(app): State<AppState>,
+    Path((course_id, exp_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_conv_show_or_eval(&e, &course_id, &exp_id, &id).await
+    })
+    .await
+}
+
+async fn conv_destroy(
+    State(app): State<AppState>,
+    Path((course_id, exp_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_conv_destroy(&e, &course_id, &exp_id, &id).await
+    })
+    .await
+}
+
+async fn conv_evaluation(
+    State(app): State<AppState>,
+    Path((course_id, exp_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_conv_show_or_eval(&e, &course_id, &exp_id, &id).await
+    })
+    .await
+}
+
+async fn conv_post_message(
+    State(app): State<AppState>,
+    Path((course_id, exp_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_conv_post_message(&e, &course_id, &exp_id, &id).await
+    })
+    .await
+}
+
+async fn conv_create_feedback(
+    State(app): State<AppState>,
+    Path((course_id, exp_id, id, _msg_id)): Path<(String, String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_conv_llm_action(&e, &course_id, &exp_id, &id).await
+    })
+    .await
+}
+
+async fn conv_delete_feedback(
+    State(app): State<AppState>,
+    Path((course_id, exp_id, id, _msg_id, _fb_id)): Path<(String, String, String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = match Env::new(&call).await? {
+            Ok(e) => e,
+            Err(err) => return Ok(call.error(err)),
+        };
+        handle_conv_llm_action(&e, &course_id, &exp_id, &id).await
     })
     .await
 }
@@ -525,12 +706,9 @@ async fn handle_json_create(e: &Env<'_>, course_id_raw: &str) -> Outcome {
     if !ctx.can_manage {
         return Ok(e.call.error(ApiError::Unauthorized));
     }
-    let Some(exp_param) = e.call.params.value("ai_experience") else {
-        return Err(Fallback("missing ai_experience param"));
+    let Some(exp_param) = e.call.params.value("ai_experience").filter(|p| matches!(p, Param::Hash(_))) else {
+        return Ok(e.call.error(ApiError::param_missing("ai_experience")));
     };
-    if !matches!(exp_param, Param::Hash(_)) {
-        return Err(Fallback("non-hash ai_experience param"));
-    }
     if ctx.context_file_upload {
         match exp_param.get("context_file_ids") {
             None | Some(Param::Null) => {}
@@ -612,12 +790,9 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
         Ok(exp) => exp,
         Err(res) => return Ok(res),
     };
-    let Some(exp_param) = e.call.params.value("ai_experience") else {
-        return Err(Fallback("missing ai_experience param"));
+    let Some(exp_param) = e.call.params.value("ai_experience").filter(|p| matches!(p, Param::Hash(_))) else {
+        return Ok(e.call.error(ApiError::param_missing("ai_experience")));
     };
-    if !matches!(exp_param, Param::Hash(_)) {
-        return Err(Fallback("non-hash ai_experience param"));
-    }
     if ctx.context_file_upload {
         let non_empty_incoming = match exp_param.get("context_file_ids") {
             None | Some(Param::Null) => false,
@@ -799,6 +974,250 @@ fn validate_ai_experience(
     (!errors.is_empty()).then_some(json!({ "errors": Value::Object(errors) }))
 }
 
+async fn handle_ai_conversations_index(
+    e: &Env<'_>,
+    course_id_raw: &str,
+    exp_id_raw: &str,
+) -> Outcome {
+    let ctx = match load_course_ctx(e, course_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if !ctx.can_manage {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    let exp = match load_experience_for_course(e, ctx.course.id, exp_id_raw).await? {
+        Ok(exp) => exp,
+        Err(res) => return Ok(res),
+    };
+    let students = db::course_students_for_ai(e.pool, ctx.course.id).await?;
+    let student_ids: Vec<i64> = students.iter().map(|s| s.id).collect();
+    let latest = db::latest_ai_conversations_for_students(e.pool, exp.id, &student_ids).await?;
+    let by_user: std::collections::HashMap<i64, &db::AiConversationRow> =
+        latest.iter().map(|c| (c.user_id, c)).collect();
+    let mut conversations = Vec::with_capacity(students.len());
+    for st in &students {
+        if let Some(conv) = by_user.get(&st.id) {
+            let mut student_obj = Map::new();
+            student_obj.insert("id".into(), json!(st.id));
+            student_obj.insert("name".into(), json!(st.name));
+            student_obj.insert("created_at".into(), st.created_at.map_or(Value::Null, |t| json!(format_time(t))));
+            student_obj.insert("sortable_name".into(), json!(st.sortable_name.as_deref().or(st.name.as_deref())));
+            student_obj.insert("short_name".into(), json!(st.short_name.as_deref().or(st.name.as_deref())));
+            student_obj.insert("sis_user_id".into(), json!(st.sis_user_id));
+            student_obj.insert("integration_id".into(), json!(st.integration_id));
+            student_obj.insert("login_id".into(), json!(st.login_id));
+            let mut row = Map::new();
+            row.insert("id".into(), json!(conv.id));
+            row.insert("root_account_id".into(), json!(conv.root_account_id));
+            row.insert("account_id".into(), json!(conv.account_id));
+            row.insert("course_id".into(), json!(conv.course_id));
+            row.insert("user_id".into(), json!(conv.user_id));
+            row.insert("ai_experience_id".into(), json!(conv.ai_experience_id));
+            row.insert("llm_conversation_id".into(), json!(conv.llm_conversation_id));
+            row.insert("workflow_state".into(), json!(conv.workflow_state));
+            row.insert("created_at".into(), json!(format_time(conv.created_at)));
+            row.insert("updated_at".into(), json!(format_time(conv.updated_at)));
+            row.insert("student".into(), Value::Object(student_obj));
+            conversations.push(Value::Object(row));
+        } else {
+            conversations.push(json!({
+                "id": Value::Null,
+                "user_id": st.id.to_string(),
+                "student": {
+                    "id": st.id.to_string(),
+                    "name": st.name,
+                    "avatar_url": Value::Null
+                },
+                "has_conversation": false
+            }));
+        }
+    }
+    Ok(e.call.json(json!({ "conversations": conversations })))
+}
+
+async fn handle_ai_conversation_show(
+    e: &Env<'_>,
+    course_id_raw: &str,
+    exp_id_raw: &str,
+    conv_id_raw: &str,
+) -> Outcome {
+    let ctx = match load_course_ctx(e, course_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if !ctx.can_manage {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    let exp = match load_experience_for_course(e, ctx.course.id, exp_id_raw).await? {
+        Ok(exp) => exp,
+        Err(res) => return Ok(res),
+    };
+    let conv = match crate::api::find::where_id(conv_id_raw) {
+        Some(cid) => db::find_ai_conversation(e.pool, cid).await?,
+        None => None,
+    };
+    let Some(conv) = conv.filter(|c| c.ai_experience_id == exp.id && c.course_id == ctx.course.id) else {
+        return Ok(e.call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "Conversation not found" }),
+        )));
+    };
+    let _ = conv;
+    if llm_base_url_configured(e.pool).await? {
+        return Err(Fallback("llm_conversation_base_url configured"));
+    }
+    Ok(e.call.error(ApiError::Json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": LLM_UNCONFIGURED_MSG }),
+    )))
+}
+
+async fn load_conversation_for_action(
+    e: &Env<'_>,
+    ctx: &CourseCtx,
+    exp_id: i64,
+    conv_id_raw: &str,
+) -> Result<Result<db::AiConversationRow, Response>, Fallback> {
+    let conv = match crate::api::find::where_id(conv_id_raw) {
+        Some(cid) => db::find_ai_conversation(e.pool, cid).await?,
+        None => None,
+    };
+    let found = conv.filter(|c| {
+        if c.ai_experience_id != exp_id {
+            return false;
+        }
+        ctx.can_manage || (c.workflow_state == "active" && c.user_id == e.user_id)
+    });
+    match found {
+        Some(c) => Ok(Ok(c)),
+        None => Ok(Err(json_404(e))),
+    }
+}
+
+async fn handle_conv_show_or_eval(
+    e: &Env<'_>,
+    course_id_raw: &str,
+    exp_id_raw: &str,
+    conv_id_raw: &str,
+) -> Outcome {
+    let ctx = match load_course_ctx(e, course_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if !(ctx.can_manage || ctx.read_as_member) {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    let exp = match load_experience_for_course(e, ctx.course.id, exp_id_raw).await? {
+        Ok(exp) => exp,
+        Err(res) => return Ok(res),
+    };
+    if let Err(res) = load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        return Ok(res);
+    }
+    if !ctx.can_manage {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    if llm_base_url_configured(e.pool).await? {
+        return Err(Fallback("llm_conversation_base_url configured"));
+    }
+    Ok(e.call.error(ApiError::Json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": LLM_UNCONFIGURED_MSG }),
+    )))
+}
+
+async fn handle_conv_destroy(
+    e: &Env<'_>,
+    course_id_raw: &str,
+    exp_id_raw: &str,
+    conv_id_raw: &str,
+) -> Outcome {
+    let ctx = match load_course_ctx(e, course_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if !(ctx.can_manage || ctx.read_as_member) {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    let exp = match load_experience_for_course(e, ctx.course.id, exp_id_raw).await? {
+        Ok(exp) => exp,
+        Err(res) => return Ok(res),
+    };
+    let conv = match load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    db::complete_ai_conversation(e.pool, conv.id)
+        .await
+        .map_err(api::raised::db_err)?;
+    Ok(e.call.json(json!({ "message": "Conversation completed successfully" })))
+}
+
+async fn handle_conv_post_message(
+    e: &Env<'_>,
+    course_id_raw: &str,
+    exp_id_raw: &str,
+    conv_id_raw: &str,
+) -> Outcome {
+    let ctx = match load_course_ctx(e, course_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if !(ctx.can_manage || ctx.read_as_member) {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    let exp = match load_experience_for_course(e, ctx.course.id, exp_id_raw).await? {
+        Ok(exp) => exp,
+        Err(res) => return Ok(res),
+    };
+    if let Err(res) = load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        return Ok(res);
+    }
+    if e.call.params.get("message").is_none_or(|m| m.trim().is_empty()) {
+        return Ok(e.call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "message is required" }),
+        )));
+    }
+    if llm_base_url_configured(e.pool).await? {
+        return Err(Fallback("llm_conversation_base_url configured"));
+    }
+    Ok(e.call.error(ApiError::Json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": LLM_UNCONFIGURED_MSG }),
+    )))
+}
+
+async fn handle_conv_llm_action(
+    e: &Env<'_>,
+    course_id_raw: &str,
+    exp_id_raw: &str,
+    conv_id_raw: &str,
+) -> Outcome {
+    let ctx = match load_course_ctx(e, course_id_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if !(ctx.can_manage || ctx.read_as_member) {
+        return Ok(e.call.error(ApiError::Unauthorized));
+    }
+    let exp = match load_experience_for_course(e, ctx.course.id, exp_id_raw).await? {
+        Ok(exp) => exp,
+        Err(res) => return Ok(res),
+    };
+    if let Err(res) = load_conversation_for_action(e, &ctx, exp.id, conv_id_raw).await? {
+        return Ok(res);
+    }
+    if llm_base_url_configured(e.pool).await? {
+        return Err(Fallback("llm_conversation_base_url configured"));
+    }
+    Ok(e.call.error(ApiError::Json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": LLM_UNCONFIGURED_MSG }),
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // AI Conversations handlers
 // ---------------------------------------------------------------------------
@@ -918,9 +1337,6 @@ async fn html_gate(req: &mut Req, raw: &str, headers: &HeaderMap, manage_only: b
         return Ok(Err(render_404_page(req, &h.shell, h.ctx, headers).await?));
     }
     if !(h.can_manage || (!manage_only && h.read_as_member)) {
-        if h.shell.locale != "en" {
-            return Err(Fallback("ai_experiences unauthorized in a locale"));
-        }
         let opts = CourseUnauthOpts { halted_before_action: true, ..CourseUnauthOpts { js_env_from_view: true, ..Default::default() } };
         return Ok(Err(render_course_unauthorized(req, &h.shell, h.ctx, headers, opts).await?));
     }
@@ -959,7 +1375,7 @@ async fn render_404_page(req: &mut Req, shell: &Shell, ctx: CourseShell, headers
 }
 
 async fn handle_html_index(mut req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
-    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&mut req, &course_id_raw, &headers, false).await? {
+    let Html { shell, ctx, can_manage, .. } = match html_gate(&mut req, &course_id_raw, &headers, false).await? {
         Ok(h) => h,
         Err(res) => return Ok(res),
     };
@@ -1007,7 +1423,8 @@ async fn handle_html_show(mut req: Req, course_id_raw: String, id_raw: String, h
         return render_404_page(&mut req, &shell, ctx, &headers).await;
     };
     if !(can_manage || (exp.workflow_state == "published" && read_as_member)) {
-        return Err(Fallback("ai_experiences unauthorized html"));
+        let opts = CourseUnauthOpts { js_env_from_view: true, ..Default::default() };
+        return render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
     }
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;

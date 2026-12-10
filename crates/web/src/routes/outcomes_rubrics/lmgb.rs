@@ -253,7 +253,7 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
 
     let incoming = match call.params.require("learning_mastery_gradebook_settings") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash learning_mastery_gradebook_settings param")),
+        Ok(other) => return Err(Fallback::no_method_on("permit", other)),
         Err(e) => return Ok(call.error(e)),
     };
 

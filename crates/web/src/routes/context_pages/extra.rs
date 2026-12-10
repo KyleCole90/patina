@@ -193,7 +193,12 @@ async fn group_roster_user_page(
     if raw_user.is_empty() || raw_user.len() > 19 || !raw_user.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Fallback::not_found_at(page::error_pages::ErrorAt::new("Group", gid, None)));
     }
-    let target: i64 = raw_user.parse().map_err(|_| Fallback("roster_user id past i64"))?;
+    let target: i64 = raw_user.parse().map_err(|_| {
+        Fallback::raised(
+            "ActiveModel::RangeError",
+            format!("{raw_user} is out of range for ActiveModel::Type::Integer with limit 8 bytes"),
+        )
+    })?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let base = req.base_url();
@@ -607,7 +612,7 @@ async fn course_usage_json(
 async fn usage_json(call: &Call, all: &[udb::AssetUserAccessRow], base_url: &str) -> Result<Response, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let mut page = ApiPage::from_params(&call.params, all.len())
-        .ok_or(Fallback("usage invalid pagination"))?;
+        .ok_or(Fallback::INVALID_PAGE)?;
     if call.params.get("per_page").is_none() {
         page.per_page = 50;
     }
@@ -700,7 +705,10 @@ async fn course_usage_html(
     let exp_date = now
         .date()
         .with_year(now.date().year() - 2)
-        .ok_or(Fallback("course usage leap year expiration"))?;
+        .unwrap_or_else(|| {
+            chrono::NaiveDate::from_ymd_opt(now.date().year() - 2, 2, 28)
+                .expect("Feb 28 is always valid")
+        });
     let exp_dt = exp_date
         .and_hms_opt(0, 0, 0)
         .expect("midnight is a valid time");

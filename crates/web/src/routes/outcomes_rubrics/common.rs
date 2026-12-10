@@ -681,9 +681,10 @@ impl OutcomeCriterion {
         if let Some(mp) = self.mastery_points {
             entries.push((Yaml::Symbol("mastery_points".into()), Yaml::Float(mp)));
         }
-        if let Some(pp) = self.points_possible {
-            entries.push((Yaml::Symbol("points_possible".into()), Yaml::Float(pp)));
-        }
+        entries.push((
+            Yaml::Symbol("points_possible".into()),
+            self.points_possible.map_or(Yaml::Nil, Yaml::Float),
+        ));
         Yaml::Hash(entries)
     }
 

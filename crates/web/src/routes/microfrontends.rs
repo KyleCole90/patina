@@ -4,16 +4,17 @@
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use canvas_core::id::IDS_PER_SHARD;
+use serde_json::json;
 
 use super::auth::crypto::random_bytes;
 use super::auth::session_cookie::{SessionHash, SessionVal, hash_get};
 use super::ported;
 use crate::AppState;
-use crate::api::{self, Call, Fallback, Param};
+use crate::api::{self, ApiError, Call, Fallback, Param};
 
 type Outcome = Result<Response, Fallback>;
 
@@ -40,23 +41,35 @@ async fn destroy(State(app): State<AppState>, req: Request) -> Response {
 }
 
 /// `validate_environment`: `not_found` unless the Setting is "true".
-async fn enabled(call: &Call) -> Result<(), Fallback> {
+async fn enabled(call: &Call) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let v = canvas_db::settings::get(pool, "allow_microfrontend_release_tag_override").await?;
-    if v.as_deref() != Some("true") {
-        return Err(Fallback::NOT_FOUND);
-    }
-    Ok(())
+    Ok(v.as_deref() == Some("true"))
 }
 
-/// `URI.parse(url).host` for a plain `http(s)://host/...` URL; anything else
-/// is left to Rails.
-fn host_of(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    let ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    let ok = ok && url.bytes().all(|b| b.is_ascii_graphic());
-    ok.then_some(host)
+fn unprocessable(call: &Call, msg: String) -> Response {
+    call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": msg })))
+}
+
+/// `URI.parse(url).host` for a plain `http(s)://host/...` URL.
+enum ParsedUrl<'a> {
+    Host(&'a str),
+    NoHost,
+    Invalid,
+}
+
+fn parse_url_host(url: &str) -> ParsedUrl<'_> {
+    if url.bytes().any(|b| !b.is_ascii_graphic()) {
+        return ParsedUrl::Invalid;
+    }
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return ParsedUrl::NoHost;
+    };
+    let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        return ParsedUrl::Invalid;
+    }
+    ParsedUrl::Host(host)
 }
 
 async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
@@ -64,23 +77,44 @@ async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
     if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    enabled(&call).await?;
+    if !enabled(&call).await? {
+        return Ok(call.error(ApiError::NotFound));
+    }
     // `validate_params!`: a hash of supported apps to allowed-host URLs
     let Some(Param::Hash(over)) = call.params.value("override") else {
-        return Err(Fallback("microfrontends override param shape"));
+        return Ok(unprocessable(&call, "override parameter must be a hash".into()));
     };
     let mut sets = vec![];
     for (app, url) in over {
-        let Param::Str(url) = url else {
-            return Err(Fallback("microfrontends override param shape"));
+        let url_str = match url {
+            Param::Str(s) => s.as_str(),
+            Param::Null | Param::Bool(false) => continue,
+            _ => return Err(Fallback("microfrontends override param shape")),
         };
-        if url.trim().is_empty() {
+        if url_str.trim().is_empty() {
             continue;
         }
-        if !SUPPORTED_APPS.contains(&app.as_str()) || !host_of(url).is_some_and(|h| ALLOWED_HOSTS.contains(&h)) {
-            return Err(Fallback("microfrontends override invalid"));
+        if !SUPPORTED_APPS.contains(&app.as_str()) {
+            return Ok(unprocessable(
+                &call,
+                format!("app '{app}' must be one of: {}", SUPPORTED_APPS.join(", ")),
+            ));
         }
-        sets.push((app.clone(), url.clone()));
+        match parse_url_host(url_str) {
+            ParsedUrl::Host(h) if ALLOWED_HOSTS.contains(&h) => sets.push((app.clone(), url_str.to_string())),
+            ParsedUrl::Host(_) | ParsedUrl::NoHost => {
+                return Ok(unprocessable(
+                    &call,
+                    format!("assets_url host for '{app}' must be one of: {}", ALLOWED_HOSTS.join(", ")),
+                ));
+            }
+            ParsedUrl::Invalid => {
+                return Ok(unprocessable(
+                    &call,
+                    format!("assets_url for '{app}' must be a valid URL"),
+                ));
+            }
+        }
     }
     let (mut session, before) = load(&call, &headers).await?;
     // `@session[SESSION_KEY] ||= {}` then `[app] = assets_url`
@@ -108,7 +142,9 @@ async fn destroy_action(call: Call, headers: HeaderMap, delete: bool) -> Outcome
     if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
         return Err(Fallback::LOGIN_REQUIRED);
     }
-    enabled(&call).await?;
+    if !enabled(&call).await? {
+        return Ok(call.error(ApiError::NotFound));
+    }
     let (mut session, before) = load(&call, &headers).await?;
     session.delete(SESSION_KEY);
     let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).filter(|r| !r.is_empty());

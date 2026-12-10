@@ -267,6 +267,7 @@ async fn create_dispatch(
     if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
         return proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
     }
+    let facts = crate::rescue::RequestFacts::new(&parts);
     let scheme = h("x-forwarded-proto").unwrap_or("http");
     let host = h("host").unwrap_or("localhost");
     let call = Call {
@@ -298,7 +299,24 @@ async fn create_dispatch(
             .filter(|s| !s.is_empty())
             .unwrap_or("instructure_csv");
         if import_type != "instructure_csv" {
-            return Err(Fallback("outcome_import invalid import_type"));
+            let (ct, cid) = context.context_pair().unwrap();
+            let ctx_key = if ct == "Course" { "course_id" } else { "account_id" };
+            let mut pp: Vec<(&str, &str)> = vec![(ctx_key, &ctx_id)];
+            if let Some(gid) = group_id.as_deref() {
+                pp.push(("learning_outcome_group_id", gid));
+            }
+            let act = crate::rescue::Action {
+                controller: "outcome_imports_api",
+                action: "create",
+                path_params: &pp,
+                format_json: true,
+                context: Some((ct, cid)),
+            };
+            let raised = crate::rescue::Raised {
+                class: "RuntimeError",
+                message: "invalid import type parameter",
+            };
+            return crate::rescue::api_error(&call, &facts, &act, &raised).await;
         }
 
         let learning_outcome_group_id = match group_id

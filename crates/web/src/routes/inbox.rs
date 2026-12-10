@@ -84,6 +84,9 @@ pub fn routes() -> Router<AppState> {
         .route("/search/recipients", ported(get(search_recipients)))
         .route("/search/recipients.json", ported(get(search_recipients)))
         .route("/search/all_courses", ported(get(page::all_courses)))
+        .route("/api/v1/search/all_courses", ported(get(search_all_courses_api)))
+        .route("/api/v1/search/rubrics", ported(get(search_rubrics)))
+        .route("/search/rubrics", ported(get(search_rubrics_web)))
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +562,237 @@ pub(crate) fn format_pronouns(raw: Option<&str>, can_add_pronouns: bool) -> Valu
         Some("they_them") => json!("They/Them"),
         Some(other) => json!(other),
     }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/search/all_courses (`SearchController#all_courses`)
+// GET /api/v1/search/rubrics & GET /search/rubrics (`SearchController#rubrics`)
+// ---------------------------------------------------------------------------
+
+async fn search_all_courses_api(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, search_all_courses_api_inner).await
+}
+
+async fn search_rubrics(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, search_rubrics_inner).await
+}
+
+async fn search_rubrics_web(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let req_headers = req.headers().clone();
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    api::serve(app, req, move |call| async move {
+        let mut res = search_rubrics_inner_ref(&call).await?;
+        res = crate::routes::auth::login_redirect::cache_buster(xhr, res);
+        crate::routes::misc::ensure_web_session_cookie(&call.ctx, &req_headers, rc.as_ref(), &mut res).await;
+        Ok(res)
+    })
+    .await
+}
+
+fn pg_ts_to_iso_utc(val: &mut Value) {
+    if let Value::String(s) = val {
+        let base = s.split('.').next().unwrap_or(s);
+        let iso = if base.ends_with('Z') {
+            base.to_string()
+        } else {
+            format!("{base}Z")
+        };
+        *s = iso;
+    }
+}
+
+fn yaml_to_json_val(y: &yaml_rust2::Yaml) -> Value {
+    match y {
+        yaml_rust2::Yaml::Real(s) => s
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        yaml_rust2::Yaml::Integer(i) => json!(i),
+        yaml_rust2::Yaml::String(s) => Value::String(s.strip_prefix(':').unwrap_or(s).to_string()),
+        yaml_rust2::Yaml::Boolean(b) => Value::Bool(*b),
+        yaml_rust2::Yaml::Array(a) => Value::Array(a.iter().map(yaml_to_json_val).collect()),
+        yaml_rust2::Yaml::Hash(h) => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in h {
+                let ks = match k {
+                    yaml_rust2::Yaml::String(s) => s.strip_prefix(':').unwrap_or(s).to_string(),
+                    yaml_rust2::Yaml::Integer(i) => i.to_string(),
+                    yaml_rust2::Yaml::Boolean(b) => b.to_string(),
+                    _ => continue,
+                };
+                m.insert(ks, yaml_to_json_val(v));
+            }
+            Value::Object(m)
+        }
+        _ => Value::Null,
+    }
+}
+
+fn decode_yaml_field(raw: Option<&str>, default: Value) -> Value {
+    let Some(s) = raw else {
+        return default;
+    };
+    let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(s) else {
+        return default;
+    };
+    let Some(doc) = docs.into_iter().next() else {
+        return default;
+    };
+    let v = yaml_to_json_val(&doc);
+    if v.is_null() { default } else { v }
+}
+
+async fn search_all_courses_api_inner(call: Call) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback::NOT_FOUND)?;
+    let root_settings = Settings::parse(root.settings.as_deref());
+    if !root_settings.truthy("enable_course_catalog") {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+    let search = call.params.get("search").filter(|s| !s.trim().is_empty());
+    let public_only = call.params.has("public_only");
+    let open_only = call.params.has("open_enrollment_only");
+    let raw_rows = canvas_db::misc_rows::catalog_courses_raw_json(
+        pool,
+        root.id,
+        search,
+        public_only,
+        open_only,
+    )
+    .await?;
+
+    let page = crate::api::Page::from_params(&call.params, raw_rows.len())
+        .ok_or(Fallback::INVALID_PAGE)?;
+    let base_url = format!("{}/api/v1/search/all_courses", call.origin);
+    let link = page.link_header(&base_url, &call.params);
+    let slice = page.slice(&raw_rows);
+
+    let default_quota: i64 = canvas_db::settings::get(pool, "course_default_quota")
+        .await?
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(500_000_000);
+    let mut out = Vec::with_capacity(slice.len());
+    for raw in slice {
+        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        obj.remove("uuid");
+        if let Some(v) = obj.shift_remove("career_learning_library_only") {
+            obj.insert("career_learning_library_only".into(), v);
+        }
+        if obj.get("storage_quota").is_some_and(Value::is_null) {
+            let aid = obj.get("account_id").and_then(Value::as_i64);
+            let acct_quota = match aid {
+                Some(id) => canvas_db::accounts_rows::find_account(pool, id)
+                    .await?
+                    .and_then(|a| a.default_storage_quota),
+                None => None,
+            };
+            obj.insert("storage_quota".into(), json!(acct_quota.unwrap_or(default_quota)));
+        }
+        for k in ["start_at", "conclude_at", "created_at", "updated_at", "deleted_at", "archived_at"] {
+            if let Some(v) = obj.get_mut(k) {
+                pg_ts_to_iso_utc(v);
+            }
+        }
+        if let Some(v) = obj.get_mut("tab_configuration") {
+            let s = v.as_str().map(str::to_string);
+            *v = decode_yaml_field(s.as_deref(), json!([]));
+        }
+        let mut allow_forum_att = true;
+        if let Some(v) = obj.get_mut("settings") {
+            let s = v.as_str().map(str::to_string);
+            *v = decode_yaml_field(s.as_deref(), json!({}));
+            if let Some(b) = v.get("allow_student_forum_attachments").and_then(Value::as_bool) {
+                allow_forum_att = b;
+            }
+        }
+        if let Some(v) = obj.get_mut("allow_student_forum_attachments") {
+            *v = json!(allow_forum_att);
+        }
+        if let Some(v) = obj.get_mut("stuck_sis_fields") {
+            *v = match v.as_str() {
+                Some(s) if !s.is_empty() => json!(s.split(',').filter(|p| !p.is_empty()).collect::<Vec<_>>()),
+                _ if v.is_null() || v.as_str() == Some("") => json!([]),
+                _ => v.clone(),
+            };
+        }
+        let raw_tz = obj
+            .get("time_zone")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| root.default_time_zone.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Etc/UTC")
+            .to_string();
+        let tz = match raw_tz.as_str() {
+            "UTC" => "Etc/UTC",
+            n if n.contains('/') => n,
+            n => canvas_serializers::course::rails_zone_iana(n).unwrap_or(n),
+        };
+        obj.insert("time_zone".into(), json!(tz));
+        out.push(json!({ "course": Value::Object(obj) }));
+    }
+
+    let mut res = call.json(json!(out));
+    if !link.is_empty() {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&link) {
+            res.headers_mut().insert(axum::http::header::LINK, v);
+        }
+    }
+    Ok(res)
+}
+
+async fn search_rubrics_inner(call: Call) -> Outcome {
+    search_rubrics_inner_ref(&call).await
+}
+
+async fn search_rubrics_inner_ref(call: &Call) -> Outcome {
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    let Some(q) = call.params.get("q") else {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'downcase' for nil".into()));
+    };
+    let q_lower = q.to_lowercase();
+    let pool = call.ctx.app.db.default_pool();
+    let raw_rows = canvas_db::misc_rows::search_rubrics_raw_json(pool, login.user.id, q).await?;
+
+    let mut out = Vec::new();
+    for raw in &raw_rows {
+        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let title_lower = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if !title_lower.contains(&q_lower) {
+            continue;
+        }
+        for k in ["created_at", "updated_at"] {
+            if let Some(v) = obj.get_mut(k) {
+                pg_ts_to_iso_utc(v);
+            }
+        }
+        if let Some(v) = obj.get_mut("data") {
+            let s = v.as_str().map(str::to_string);
+            if s.is_some() {
+                *v = decode_yaml_field(s.as_deref(), Value::Null);
+            }
+        }
+        out.push(json!({ "rubric": Value::Object(obj) }));
+    }
+    Ok(call.json(json!(out)))
 }
 
 #[cfg(test)]
