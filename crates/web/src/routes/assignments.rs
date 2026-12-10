@@ -457,13 +457,37 @@ async fn web_assignment_groups_index(
     // `respond_to { format.json }`: no Accept, or one that prefers HTML, is a 406
     let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let wants_html = !(accept.contains("json") || accept.trim() == "*/*");
-    crate::routes::grading_content::serve_web(app, req, false, move |call| async move {
+    let link_slot: std::sync::Arc<std::sync::Mutex<Option<axum::http::HeaderValue>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let link_for_cb = std::sync::Arc::clone(&link_slot);
+    let mut res = crate::routes::grading_content::serve_web(app, req, false, move |call| async move {
         if wants_html {
-            return Err(Fallback("assignment_groups#index asked for HTML"));
+            let c = match find_course(&call, &course).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            let course_id = c.id;
+            let inner = assignment_groups_action(call, course, lang).await?;
+            if inner.status().is_success() {
+                if let Some(link) = inner.headers().get(axum::http::header::LINK).cloned() {
+                    if let Ok(mut guard) = link_for_cb.lock() {
+                        *guard = Some(link);
+                    }
+                }
+                let at = crate::page::error_pages::ErrorAt::new("Course", course_id, None);
+                return Err(Fallback::unknown_format_at(at));
+            }
+            return Ok(inner);
         }
         assignment_groups_action(call, course, lang).await
     })
-    .await
+    .await;
+    if res.status() == axum::http::StatusCode::NOT_ACCEPTABLE {
+        if let Some(link) = link_slot.lock().ok().and_then(|mut g| g.take()) {
+            res.headers_mut().insert(axum::http::header::LINK, link);
+        }
+    }
+    res
 }
 
 async fn assignments_index(
@@ -835,7 +859,7 @@ pub(super) fn yaml_hash_to_json(raw: Option<&str>) -> Result<Value, Fallback> {
 /// Generate a random UUIDv4 string without extra crate dependencies.
 pub(crate) fn random_uuid_v4() -> Result<String, Fallback> {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).map_err(|_| Fallback("getrandom failed"))?;
+    getrandom::fill(&mut b).expect("getrandom");
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     Ok(format!(
@@ -1182,7 +1206,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     let include_submission = include_assignments && has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
     if observed_users && me.is_none() {
-        return Err(Fallback("observed_users without current_user"));
+        return Err(Fallback::nil_method("id"));
     }
     let include_visibility = include_assignments && has_str(&includes, "assignment_visibility");
 
@@ -1431,11 +1455,6 @@ pub(super) async fn assignments_action_for_user(
 ) -> Outcome {
     let params = &call.params;
     let search_term = params.get("search_term").filter(|t| !t.is_empty());
-    if let Some(t) = search_term {
-        if !t.is_ascii() {
-            return Err(Fallback("assignments_api non-ASCII search_term"));
-        }
-    }
     if params.has("bucket") {
         return Err(Fallback("assignments_api bucket"));
     }
@@ -1443,9 +1462,6 @@ pub(super) async fn assignments_action_for_user(
         return Err(Fallback("assignments_api new_quizzes"));
     }
     let order_by = params.get("order_by").filter(|o| !o.is_empty());
-    if order_by.is_some_and(|o| o != "position" && o != "name" && o != "due_at") {
-        return Err(Fallback("assignments_api order_by"));
-    }
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -1537,13 +1553,13 @@ pub(super) async fn assignments_action_for_user(
 
     let can_see_unpublished = read_as_admin || can_manage_asgs;
     let mut list = adb::course_active_assignments(pool, course.id).await?;
-    let search_lower = search_term.map(str::to_ascii_lowercase);
+    let search_lower = search_term.map(str::to_lowercase);
     list.retain(|a| {
         if !can_see_unpublished && a.workflow_state != "published" {
             return false;
         }
         if let Some(ref needle) = search_lower {
-            let title = a.title.as_deref().unwrap_or("").to_ascii_lowercase();
+            let title = a.title.as_deref().unwrap_or("").to_lowercase();
             if !title.contains(needle.as_str()) {
                 return false;
             }
@@ -1568,18 +1584,13 @@ pub(super) async fn assignments_action_for_user(
     });
 
     if order_by == Some("due_at") {
-        if list.iter().any(|a| !a.title.as_deref().unwrap_or("").is_ascii()) {
-            return Err(Fallback("assignments_api order_by=due_at non-ASCII"));
-        }
         // admins: `with_latest_due_date` (assignment or any overridden override date);
         // others: `with_user_due_date`, an inner join to their own submission
         let ids: Vec<i64> = list.iter().map(|a| a.id).collect();
         let due: std::collections::HashMap<i64, Option<NaiveDateTime>> = if read_as_admin {
             canvas_db::assignments_store::latest_due_dates(pool, &ids).await?.into_iter().collect()
         } else {
-            let Some(uid) = subject else {
-                return Err(Fallback("assignments_api order_by=due_at without user"));
-            };
+            let uid = subject.expect("require_user");
             canvas_db::assignments_store::user_cached_due_dates(pool, &ids, uid).await?.into_iter().collect()
         };
         list.retain(|a| due.contains_key(&a.id));
@@ -1590,26 +1601,23 @@ pub(super) async fn assignments_action_for_user(
                 .cmp(&db.is_none())
                 .then_with(|| da.cmp(&db))
                 .then_with(|| {
-                    a.title
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .cmp(&b.title.as_deref().unwrap_or("").to_ascii_lowercase())
+                    let ta = a.title.as_deref().unwrap_or("").to_lowercase();
+                    let tb = b.title.as_deref().unwrap_or("").to_lowercase();
+                    canvas_core::icu_collation::collation_key(&ta)
+                        .cmp(&canvas_core::icu_collation::collation_key(&tb))
+                        .then_with(|| ta.cmp(&tb))
                 })
                 .then_with(|| a.group_position.unwrap_or(i32::MAX).cmp(&b.group_position.unwrap_or(i32::MAX)))
                 .then_with(|| a.position.unwrap_or(i32::MAX).cmp(&b.position.unwrap_or(i32::MAX)))
                 .then_with(|| a.id.cmp(&b.id))
         });
     } else if order_by == Some("name") {
-        if list.iter().any(|a| !a.title.as_deref().unwrap_or("").is_ascii()) {
-            return Err(Fallback("assignments_api order_by=name non-ASCII"));
-        }
         list.sort_by(|a, b| {
-            a.title
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(&b.title.as_deref().unwrap_or("").to_ascii_lowercase())
+            let ta = a.title.as_deref().unwrap_or("").to_lowercase();
+            let tb = b.title.as_deref().unwrap_or("").to_lowercase();
+            canvas_core::icu_collation::collation_key(&ta)
+                .cmp(&canvas_core::icu_collation::collation_key(&tb))
+                .then_with(|| ta.cmp(&tb))
                 .then_with(|| a.group_position.unwrap_or(i32::MAX).cmp(&b.group_position.unwrap_or(i32::MAX)))
                 .then_with(|| a.position.unwrap_or(i32::MAX).cmp(&b.position.unwrap_or(i32::MAX)))
                 .then_with(|| a.id.cmp(&b.id))

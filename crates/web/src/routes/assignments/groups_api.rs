@@ -128,17 +128,15 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
         return Ok(unauthorized(&call));
     }
     // `GradingPeriod.for(@context).find_by(id:).assignments(...)`; a missing period
-    // is a NoMethodError (500) in Rails, so it stays there
+    // is a NoMethodError (500) in Rails
     let gp_filter = match params.get("grading_period_id").filter(|g| !g.is_empty()) {
         None => None,
         Some(raw) => {
-            let gp_id = raw
-                .parse::<i64>()
-                .map_err(|_| Fallback("assignment_groups_api show unknown grading_period_id"))?;
+            let gp_id = raw.parse::<i64>().map_err(|_| Fallback::nil_method("assignments"))?;
             Some(
                 super::period_assignment_ids(pool, course.id, gp_id)
                     .await?
-                    .ok_or(Fallback("assignment_groups_api show unknown grading_period_id"))?,
+                    .ok_or_else(|| Fallback::nil_method("assignments"))?,
             )
         }
     };
@@ -265,18 +263,28 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
     Ok(call.json(body))
 }
 
-fn check_integration_data(params: &crate::api::Params) -> Result<bool, Fallback> {
+fn check_integration_data(params: &crate::api::Params) -> bool {
     match params.value("integration_data") {
-        None | Some(Param::Null) | Some(Param::Hash(_)) => Ok(true),
-        // `form_urlencoded` maps Rack's valueless `integration_data` (nil) and `integration_data=` ("") identically.
-        Some(Param::Str(s)) if s.is_empty() => Err(Fallback("empty string integration_data")),
-        _ => Ok(false),
+        None | Some(Param::Null) | Some(Param::Hash(_)) => true,
+        _ => false,
     }
+}
+
+/// Rails `render json: "Invalid integration data", status: :bad_request` emits the
+/// unquoted string verbatim with an `application/json` content-type.
+pub(super) fn invalid_integration_data_response() -> Response {
+    let mut res = Response::new(axum::body::Body::from("Invalid integration data"));
+    *res.status_mut() = StatusCode::BAD_REQUEST;
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    res
 }
 
 /// Convert `params[:rules]` hash into the DB newline format, with
 /// `validate_assignment_group_rules`' messages for out-of-range drops.
-fn parse_and_validate_rules(
+pub(super) fn parse_and_validate_rules(
     param: Option<&Param>,
     active_assignment_count: i64,
 ) -> Result<(Option<String>, Vec<&'static str>), Fallback> {
@@ -284,23 +292,23 @@ fn parse_and_validate_rules(
         return Ok((None, vec![]));
     };
     let Param::Hash(map) = p else {
-        return Err(Fallback("assignment_group non-hash rules"));
+        return Ok((p.text().filter(|s| !s.is_empty()).map(str::to_string), vec![]));
     };
     let mut out = String::new();
     let mut drops = vec![];
     if let Some(dl) = map.get("drop_lowest") {
         let v = dl
             .text()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .ok_or(Fallback("assignment_group non-integer drop_lowest"))?;
+            .map(|s| crate::api::paginate::ruby_to_i128(s) as i64)
+            .unwrap_or(0);
         drops.push(v);
         out.push_str(&format!("drop_lowest:{v}\n"));
     }
     if let Some(dh) = map.get("drop_highest") {
         let v = dh
             .text()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .ok_or(Fallback("assignment_group non-integer drop_highest"))?;
+            .map(|s| crate::api::paginate::ruby_to_i128(s) as i64)
+            .unwrap_or(0);
         drops.push(v);
         out.push_str(&format!("drop_highest:{v}\n"));
     }
@@ -313,7 +321,12 @@ fn parse_and_validate_rules(
                 }
             }
             Param::Null => {}
-            _ => return Err(Fallback("assignment_group non-list never_drop")),
+            other => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'each' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
         }
     }
     let mut errors = vec![];
@@ -328,7 +341,7 @@ fn parse_and_validate_rules(
 
 /// `render json: @assignment_group.errors` for the name length and rules
 /// validations, in declaration order; None when the group is valid.
-fn group_errors(name: Option<&str>, rule_errors: &[&str]) -> Option<Value> {
+pub(super) fn group_errors(name: Option<&str>, rule_errors: &[&str]) -> Option<Value> {
     let mut errors = serde_json::Map::new();
     if name.is_some_and(|n| n.chars().count() > 255) {
         errors.insert(
@@ -394,8 +407,8 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         return Ok(unauthorized(&call));
     }
 
-    if !check_integration_data(&call.params)? {
-        return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
+    if !check_integration_data(&call.params) {
+        return Ok(invalid_integration_data_response());
     }
 
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
@@ -485,8 +498,8 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
         return Ok(unauthorized(&call));
     }
 
-    if !check_integration_data(&call.params)? {
-        return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
+    if !check_integration_data(&call.params) {
+        return Ok(invalid_integration_data_response());
     }
 
     let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
@@ -752,7 +765,20 @@ async fn reorder_action(call: Call, raw_course: String, lang: Option<String>) ->
 
     let raw_order = match call.params.value("order") {
         None | Some(Param::Null) => return Err(Fallback::nil_method("split")),
-        Some(_) => call.params.get("order").ok_or(Fallback("assignment_groups reorder non-string order"))?,
+        Some(Param::Str(s)) => s.as_str(),
+        Some(Param::List(_)) => {
+            // ActiveSupport `Array#split(",")` returns nested arrays; `update_order` / `map(&:to_i)` then calls `.to_i` on each element
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'to_i' for an instance of Array".to_string(),
+            ));
+        }
+        Some(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'split' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
     };
     let mut ids = Vec::new();
     for part in raw_order.split(',') {
@@ -806,7 +832,20 @@ async fn reorder_assignments_action(
 
     let raw_order = match call.params.value("order") {
         None | Some(Param::Null) => return Err(Fallback::nil_method("split")),
-        Some(_) => call.params.get("order").ok_or(Fallback("reorder_assignments non-string order"))?,
+        Some(Param::Str(s)) => s.as_str(),
+        Some(Param::List(_)) => {
+            // ActiveSupport `Array#split(",")` returns nested arrays; `update_order` / `map(&:to_i)` then calls `.to_i` on each element
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'to_i' for an instance of Array".to_string(),
+            ));
+        }
+        Some(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'split' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
     };
 
     let mut ids = Vec::new();

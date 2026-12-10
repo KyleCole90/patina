@@ -35,7 +35,10 @@ pub async fn toggle_mute(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| toggle_mute_action(call, course, asg, lang)).await
+    super::super::grading_content::serve_web(app, req, true, move |call| {
+        toggle_mute_action(call, course, asg, lang)
+    })
+    .await
 }
 
 pub async fn delete_peer_review(
@@ -82,7 +85,7 @@ pub async fn delete_peer_review_method_override(
         };
         match method.as_deref() {
             Some("delete") => delete_peer_review_action(call, course, asg, id, wants_json, lang).await,
-            _ => Err(Fallback("POST peer_review without _method override")),
+            _ => Err(Fallback::method_override_or_no_route(method.as_deref())),
         }
     })
     .await
@@ -108,7 +111,7 @@ pub async fn web_create_assignment(
 ) -> Response {
     let lang = accept_language(&req);
     let wants_json = wants_json_request(&req);
-    api::serve_json(app, req, move |call| {
+    super::super::grading_content::serve_web(app, req, true, move |call| {
         web_create_assignment_action(call, course, wants_json, lang)
     })
     .await
@@ -135,7 +138,7 @@ pub async fn web_create_assignment_group(
     let lang = accept_language(&req);
     let headers = req.headers().clone();
     let wants_json = respond_to_picks_json(&req);
-    api::serve_json(app, req, move |call| {
+    super::super::grading_content::serve_web(app, req, true, move |call| {
         web_create_assignment_group_action(call, course, lang, headers, wants_json)
     })
     .await
@@ -335,7 +338,15 @@ async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool
     };
     if !meta.muted || (!grades_published && meta.anonymous_grading) {
         // `unmute!` returns nil/false: `render json: @assignment, status: :bad_request`
-        return Err(Fallback("assignments#toggle_mute unmute refused"));
+        let row = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id)
+            .await?
+            .ok_or(ApiError::NotFound);
+        let row = match row {
+            Ok(r) => r,
+            Err(e) => return Ok(call.error(e)),
+        };
+        let json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "assignment": Value::Object(json) })));
     }
     // save callbacks and post_submissions steps the port doesn't model
     let sub_types = meta.submission_types.as_deref().unwrap_or("");
@@ -585,11 +596,16 @@ async fn web_create_assignment_action(
         None | Some(crate::api::Param::Null | crate::api::Param::Hash(_)) => match call.params.require("assignment") {
             Ok(crate::api::Param::Hash(ap)) => ap,
             _ => {
-                let at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"));
+                let at = crate::page::error_pages::ErrorAt::new("Course", course.id, None);
                 return Err(Fallback::parameter_missing_at(at));
             }
         },
-        Some(_) => return Err(Fallback("assignments#create web non-hash assignment param")),
+        Some(_) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".to_string(),
+            ));
+        }
     };
     if !wants_json {
         return Err(Fallback("assignments#create web html flash redirect"));
@@ -674,14 +690,17 @@ async fn web_create_assignment_action(
     }
 
     let now = call.ctx.clock.now_naive();
+    let mut invalid = super::api_crud::ModelErrors::default();
     let title = ap
         .get("title")
         .or_else(|| ap.get("name"))
         .and_then(crate::api::Param::text)
-        .filter(|s| !s.is_empty())
-        .ok_or(Fallback("assignments#create web blank title"))?;
+        .unwrap_or("");
+    if title.trim().is_empty() {
+        invalid.title_blank();
+    }
     if title.chars().count() > 255 {
-        return Err(Fallback("assignments#create web title length"));
+        invalid.title_too_long();
     }
 
     let grading_type = ap
@@ -690,7 +709,10 @@ async fn web_create_assignment_action(
         .filter(|s| !s.is_empty())
         .unwrap_or("points");
     if !matches!(grading_type, "points" | "percent" | "pass_fail" | "not_graded") {
-        return Err(Fallback("assignments#create web grading_type"));
+        if matches!(grading_type, "letter_grade" | "gpa_scale") {
+            return Err(Fallback("assignments#create web grading_type"));
+        }
+        invalid.grading_type();
     }
 
     // `@assignment.quiz_lti! if params.key?(:quiz_lti) || params[:assignment][:quiz_lti]`:
@@ -734,36 +756,23 @@ async fn web_create_assignment_action(
         }
     };
 
-    let parse_opt_date = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    let parse_opt_date = |key: &str| -> Option<chrono::NaiveDateTime> {
         match ap.get(key) {
-            None | Some(crate::api::Param::Null) => Ok(None),
+            None | Some(crate::api::Param::Null) => None,
             Some(p) => match p.text() {
-                None | Some("") => Ok(None),
+                None | Some("") => None,
                 Some(s) => crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive())
-                    .map(|d| Some(super::micros(d)))
-                    .ok_or(Fallback("assignments#create web invalid date")),
+                    .map(super::micros),
             },
         }
     };
     // `infer_times`: `CanvasTime.fancy_midnight` in `Time.zone`
     let fancy = |d: chrono::NaiveDateTime| zone.local_to_utc(super::fancy_midnight(zone.utc_to_local(d)));
-    let due_at = parse_opt_date("due_at")?.map(fancy);
-    let unlock_at = parse_opt_date("unlock_at")?;
-    let lock_at = parse_opt_date("lock_at")?.map(fancy);
-    if let (Some(u), Some(d)) = (unlock_at, due_at) {
-        if u > d {
-            return Err(Fallback("assignments#create web date validation"));
-        }
-    }
-    if let (Some(d), Some(l)) = (due_at, lock_at) {
-        if d > l {
-            return Err(Fallback("assignments#create web date validation"));
-        }
-    }
-    if let (Some(u), Some(l)) = (unlock_at, lock_at) {
-        if u > l {
-            return Err(Fallback("assignments#create web date validation"));
-        }
+    let due_at = parse_opt_date("due_at").map(fancy);
+    let unlock_at = parse_opt_date("unlock_at");
+    let lock_at = parse_opt_date("lock_at").map(fancy);
+    if super::api_crud::due_outside_availability(due_at, unlock_at, lock_at) {
+        invalid.add(super::api_crud::Check::DueDate, "must be between availability dates", None);
     }
 
     let points_possible: Option<f64> = match ap.get("points_possible") {
@@ -771,15 +780,16 @@ async fn web_create_assignment_action(
         Some(p) => match p.text() {
             None | Some("") => None,
             Some(_) => {
-                let v = super::param_to_f64(p)
-                    .ok_or(Fallback("assignments#create web non-numeric points"))?;
-                if v < 0.0 || v > 1_000_000_000.0 || v.is_nan() {
+                let v = super::peer_review_crud::ruby_to_f64(p);
+                if !v.is_finite() {
                     return Err(Fallback("assignments#create web points validation"));
                 }
                 Some(v)
             }
         },
     };
+    let gradeable = !matches!(submission_types_str.as_str(), "not_graded" | "wiki_page");
+    invalid.points(points_possible, None, gradeable);
 
     let mut hide_in_gradebook = ap.get("hide_in_gradebook").is_some_and(super::param_to_bool);
     let mut omit_from_final_grade = ap.get("omit_from_final_grade").is_some_and(super::param_to_bool);
@@ -800,30 +810,40 @@ async fn web_create_assignment_action(
         }
     }
     let settings = (!new_quizzes.is_empty()).then(|| json!({ "new_quizzes": new_quizzes }));
-    if hide_in_gradebook && (!omit_from_final_grade || points_possible.is_some_and(|p| p > 0.0)) {
-        return Err(Fallback("assignments#create web hide_in_gradebook validation"));
-    }
+    invalid.hide_in_gradebook(hide_in_gradebook, omit_from_final_grade, points_possible.filter(|_| gradeable));
 
-    let group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
+    // Validate `assignment_group_id` lookup BEFORE returning validation errors (Rails `find` runs before save)
+    let explicit_group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
         let s = ag_p.text().unwrap_or("").trim();
         if s.is_empty() {
-            store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
-                .await?
-                .id
+            None
         } else {
             let gid = s.parse::<i64>().unwrap_or(0);
             if gid <= 0 {
-                return Err(Fallback("assignments#create web invalid assignment_group_id"));
+                let at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"));
+                return Err(Fallback::not_found_at(at));
             }
             let Some(g) = store::find_active_assignment_group(pool, course.id, gid).await? else {
-                return Ok(call.error(ApiError::NotFound));
+                let at = crate::page::error_pages::ErrorAt::new("Course", course.id, Some("assignments"));
+                return Err(Fallback::not_found_at(at));
             };
-            g.id
+            Some(g.id)
         }
     } else {
-        store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
-            .await?
-            .id
+        None
+    };
+
+    if !invalid.is_empty() {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(false)));
+    }
+
+    let group_id = match explicit_group_id {
+        Some(gid) => gid,
+        None => {
+            store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
+                .await?
+                .id
+        }
     };
 
     let position = match ap.get("position").and_then(super::param_to_i32) {
@@ -1171,7 +1191,8 @@ async fn web_create_assignment_group_action(
     }
 
     let Some(crate::api::Param::Hash(gp)) = call.params.value("assignment_group") else {
-        return Err(Fallback("assignment_groups#create web missing assignment_group"));
+        let at = crate::page::error_pages::ErrorAt::new("Course", course.id, None);
+        return Err(Fallback::parameter_missing_at(at));
     };
     if ["rules", "sis_source_id", "integration_data", "assignment_weighting_scheme", "position"]
         .iter()
@@ -1187,8 +1208,8 @@ async fn web_create_assignment_group_action(
     }
     // `generate_default_values`
     let raw_name = gp.get("name").and_then(crate::api::Param::text).unwrap_or("").trim().to_string();
-    if raw_name.chars().count() > 255 {
-        return Err(Fallback("assignment_group name length validation"));
+    if let Some(errors) = super::groups_api::group_errors(gp.get("name").and_then(crate::api::Param::text), &[]) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors));
     }
     let name = if raw_name.is_empty() { "Assignments".to_string() } else { raw_name };
     let group_weight = gp
@@ -1245,12 +1266,12 @@ async fn web_create_assignment_group_action(
 /// in API time format.
 pub(super) fn ar_row_as_json(raw: &str) -> Result<serde_json::Map<String, Value>, Fallback> {
     let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(raw) else {
-        return Err(Fallback("row_to_json not an object"));
+        return Err(Fallback::AFTER_WRITE);
     };
     for (k, v) in row.iter_mut() {
         if let (true, Value::String(t)) = (k.ends_with("_at"), &*v) {
             let t = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
-                .map_err(|_| Fallback("row_to_json timestamp"))?;
+                .map_err(|_| Fallback::AFTER_WRITE)?;
             *v = json!(api::json::time(t.and_utc()));
         }
     }

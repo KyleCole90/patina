@@ -3078,6 +3078,7 @@ pub async fn update_quiz_dates_only(
     unlock_at: Option<NaiveDateTime>,
     lock_at: Option<NaiveDateTime>,
     only_visible_to_overrides: bool,
+    leading: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     let before = crate::quiz_versions::snapshot(pool, quiz_id).await?;
@@ -3114,8 +3115,13 @@ pub async fn update_quiz_dates_only(
         .await?;
     }
     tx.commit().await?;
-    // `quiz.update!(params)`
-    crate::quiz_versions::after_save(pool, Some(&before), quiz_id, now).await?;
+    // `quiz.update!(params)`: `set_defaults` + `simply_versioned` with Rails' attribute key order
+    crate::quiz_versions::set_last_assignment_id(pool, &before).await?;
+    let after = crate::quiz_versions::snapshot(pool, quiz_id).await?;
+    if !before.same_except_updated_at(&after) {
+        let yaml = after.version_yaml(leading);
+        crate::quizzes_store::insert_quiz_version(pool, quiz_id, &yaml, now).await?;
+    }
     Ok(())
 }
 
@@ -7253,4 +7259,57 @@ pub async fn user_in_any_group(
     .bind(user_id)
     .fetch_one(pool)
     .await
+}
+
+/// `update_due_date_smart_alerts` for any `context_type` (`Assignment`, `PeerReviewSubAssignment`, `SubAssignment`).
+pub async fn sync_due_date_smart_alert_for_type(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    due_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    match due_at.filter(|d| *d >= now) {
+        None => {
+            sqlx::query(
+                "DELETE FROM public.scheduled_smart_alerts WHERE id = (SELECT id FROM public.scheduled_smart_alerts \
+                 WHERE context_type = $1 AND context_id = $2 AND alert_type = 'due_date_reminder' ORDER BY id LIMIT 1)",
+            )
+            .bind(context_type)
+            .bind(context_id)
+            .execute(pool)
+            .await?;
+        }
+        Some(due) => {
+            let updated = sqlx::query(
+                "UPDATE public.scheduled_smart_alerts s SET due_at = $3, updated_at = CASE WHEN s.due_at = $3 THEN s.updated_at ELSE $4 END \
+                 WHERE s.id = (SELECT x.id FROM public.scheduled_smart_alerts x \
+                   WHERE x.context_type = $1 AND x.context_id = $2 AND x.alert_type = 'due_date_reminder' \
+                     AND x.root_account_id = $5 ORDER BY x.id LIMIT 1)",
+            )
+            .bind(context_type)
+            .bind(context_id)
+            .bind(due)
+            .bind(now)
+            .bind(root_account_id)
+            .execute(pool)
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                sqlx::query(
+                    "INSERT INTO public.scheduled_smart_alerts (context_type, alert_type, context_id, due_at, root_account_id, created_at, updated_at) \
+                     VALUES ($1, 'due_date_reminder', $2, $3, $4, $5, $5)",
+                )
+                .bind(context_type)
+                .bind(context_id)
+                .bind(due)
+                .bind(root_account_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }

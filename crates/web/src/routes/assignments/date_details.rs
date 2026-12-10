@@ -22,7 +22,7 @@ use super::super::courses::{
 };
 use super::{
     CwPerm, all_day_interpretation, encryption_key, fancy_midnight, has_str, jwt_encryption_key,
-    param_to_bool, parse_id, parse_iso8601_utc, strip_json,
+    param_to_bool, parse_id, strip_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -720,9 +720,6 @@ async fn build_assignment_date_details_response(
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
     let excludes = ruby_array(&call.params, "exclude").unwrap_or_default();
-    if has_str(&includes, "peer_review") {
-        return Err(Fallback("date_details include peer_review"));
-    }
 
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),
@@ -730,13 +727,11 @@ async fn build_assignment_date_details_response(
         ..Default::default()
     };
     let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
-    let (checkpoints_enabled, peer_review_flag) = perm
-        .ask(|p| {
-            let cp = p.feature_enabled(AccountId(course.account_id), "discussion_checkpoints");
-            let pr = p.feature_enabled(AccountId(course.account_id), "peer_review_allocation_and_grading");
-            (cp, pr)
-        })
+    let checkpoints_enabled = perm
+        .ask(|p| p.feature_enabled(AccountId(course.account_id), "discussion_checkpoints"))
         .await?;
+    let peer_review_flag =
+        super::api_crud::course_feature_enabled(call, course.id, "peer_review_allocation_and_grading").await?;
 
     let include_child_due_dates = checkpoints_enabled && !has_str(&excludes, "child_override_due_dates");
     let include_child_pr_dates = has_str(&includes, "child_peer_review_override_dates");
@@ -1819,27 +1814,20 @@ async fn update_page_action(
         return Ok(unauthorized(&call));
     }
 
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
+    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
         if !call.params.has(key) {
-            return Ok(cur);
+            return cur;
         }
         match call.params.value(key) {
-            None | Some(Param::Null) => Ok(None),
+            None | Some(Param::Null) => None,
             Some(p) => match p.text() {
-                None | Some("") => Ok(None),
-                Some(s) => crate::time_parse::ar_cast(&zone, s, now).map(Some).ok_or(Fallback("date_details invalid date")),
+                None | Some("") => None,
+                Some(s) => crate::time_parse::ar_cast(&zone, s, now),
             },
         }
     };
-    let new_unlock = parse_dt("unlock_at", page.unlock_at)?;
-    let new_lock = parse_dt("lock_at", page.lock_at)?;
-    // `WikiPage` doesn't validate its dates, but its version's key order isn't
-    // modeled: these stay with Rails until the page write is
-    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
-        if u > l {
-            return Err(Fallback("date_details page unlock_at > lock_at"));
-        }
-    }
+    let new_unlock = parse_dt("unlock_at", page.unlock_at);
+    let new_lock = parse_dt("lock_at", page.lock_at);
     let new_ov = call
         .params
         .value("only_visible_to_overrides")
@@ -1904,8 +1892,21 @@ async fn update_page_action(
         let saved = canvas_db::pages_store::find_page_by_id(pool, page.wiki_id, page.id, true)
             .await?
             .ok_or(crate::api::Fallback::AFTER_WRITE)?;
-        let yaml = crate::routes::pages::json::encode_version_yaml_in(&saved, &zone);
+        let mut leading: Vec<&str> = vec!["wiki_id"];
+        if call.params.has("unlock_at") {
+            leading.push("unlock_at");
+        }
+        if call.params.has("lock_at") {
+            leading.push("lock_at");
+        }
+        if call.params.has("only_visible_to_overrides") {
+            leading.push("only_visible_to_overrides");
+        }
+        leading.extend(["context_id", "context_type", "url", "publish_at", "title", "body"]);
         let mut tx = pool.begin().await?;
+        let yaml = crate::routes::pages::json::page_version_yaml(&mut tx, &saved, false, &leading, &zone)
+            .await
+            .map_err(crate::api::Fallback::after_write)?;
         canvas_db::pages_store::insert_version(&mut tx, page.id, &yaml, now).await?;
         tx.commit().await?;
     }
@@ -1992,10 +1993,7 @@ async fn update_discussion_action(
         return Ok(res);
     }
 
-    let cmeta = store::course_write_meta(pool, course.id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("learning_object_dates update discussion tz"));
-    }
+    let (zone, _) = super::assignment_zone(&call).await?;
     if lod_blueprint_date_lock_blocks(
         &call,
         pool,
@@ -2008,27 +2006,21 @@ async fn update_discussion_action(
         return Ok(unauthorized(&call));
     }
 
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
+    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
         if !call.params.has(key) {
-            return Ok(cur);
+            return cur;
         }
         match call.params.value(key) {
-            None | Some(Param::Null) => Ok(None),
+            None | Some(Param::Null) => None,
             Some(p) => match p.text() {
-                None | Some("") => Ok(None),
-                Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+                None | Some("") => None,
+                Some(s) => crate::time_parse::ar_cast(&zone, s, now),
             },
         }
     };
-    let new_unlock = parse_dt("unlock_at", topic.unlock_at.or(topic.delayed_post_at))?;
-    let new_lock = parse_dt("lock_at", topic.lock_at)?;
-    // not validated by Rails either; kept there until the topic's
-    // `update_based_on_date` job is modeled
-    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
-        if u > l {
-            return Err(Fallback("date_details discussion unlock_at > lock_at"));
-        }
-    }
+    let prev_unlock = topic.unlock_at.or(topic.delayed_post_at);
+    let new_unlock = parse_dt("unlock_at", prev_unlock);
+    let new_lock = parse_dt("lock_at", topic.lock_at);
 
     let all_group_overrides = topic.group_category_id.is_some()
         && match call.params.value("assignment_overrides") {
@@ -2075,6 +2067,33 @@ async fn update_discussion_action(
     };
 
     store::update_discussion_topic_dates(pool, topic.id, new_unlock, new_lock, new_ov, now).await?;
+    // `DiscussionTopic#schedule_delayed_post`: enqueue `update_based_on_date` when delayed_post_at changes to non-nil
+    if new_unlock != prev_unlock {
+        if let Some(run_at) = new_unlock {
+            let default_shard_id = canvas_db::default_shard_id(pool).await?;
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record(
+                    "DiscussionTopic",
+                    topic.id,
+                    "update_based_on_date",
+                )
+                .kwargs(vec![(
+                    "for_blueprint".into(),
+                    canvas_jobs::ruby::RubyValue::Nil,
+                )])
+                .sender(canvas_jobs::ruby::Sender::SelfObject),
+            );
+            let opts = canvas_jobs::ruby::RubyOptions {
+                run_at: Some(run_at),
+                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+        }
+    }
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if new_unlock != topic.unlock_at.or(topic.delayed_post_at) {
         mc_changed.push("delayed_post_at");
@@ -2162,10 +2181,10 @@ async fn update_quiz_action(
     let cmeta = store::course_write_meta(pool, course.id).await?;
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
         || store::any_notifications_exist(pool).await?
-        || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
     {
         return Err(Fallback("learning_object_dates update quiz complex"));
     }
+    let (zone, _) = super::assignment_zone(&call).await?;
     if lod_blueprint_date_lock_blocks(
         &call,
         pool,
@@ -2189,42 +2208,59 @@ async fn update_quiz_action(
         return Err(Fallback("learning_object_dates update quiz post_to_sis overrides"));
     }
 
-    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
+    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Option<NaiveDateTime> {
         if !call.params.has(key) {
-            return Ok(cur);
+            return cur;
         }
         match call.params.value(key) {
-            None | Some(Param::Null) => Ok(None),
+            None | Some(Param::Null) => None,
             Some(p) => match p.text() {
-                None | Some("") => Ok(None),
-                Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+                None | Some("") => None,
+                Some(s) => crate::time_parse::ar_cast(&zone, s, now),
             },
         }
     };
-    let raw_due = parse_dt("due_at", quiz.due_at)?;
+    let fancy = |d: NaiveDateTime| zone.local_to_utc(fancy_midnight(zone.utc_to_local(d)));
+    let raw_due = parse_dt("due_at", quiz.due_at);
     let new_due = if raw_due != quiz.due_at {
-        raw_due.map(fancy_midnight)
+        raw_due.map(fancy)
     } else {
         quiz.due_at
     };
-    let new_unlock = parse_dt("unlock_at", quiz.unlock_at)?;
-    let raw_lock = parse_dt("lock_at", quiz.lock_at)?;
+    let new_unlock = parse_dt("unlock_at", quiz.unlock_at);
+    let raw_lock = parse_dt("lock_at", quiz.lock_at);
     let new_lock = if raw_lock != quiz.lock_at {
-        raw_lock.map(fancy_midnight)
+        raw_lock.map(fancy)
     } else {
         quiz.lock_at
     };
-    // the quiz doesn't validate its dates, but its version and jobs aren't
-    // modeled yet: out-of-order dates stay with Rails
-    let after = |a: Option<chrono::NaiveDateTime>, b: Option<chrono::NaiveDateTime>| matches!((a, b), (Some(a), Some(b)) if a > b);
-    if after(new_unlock, new_due) || after(new_due, new_lock) || after(new_unlock, new_lock) {
-        return Err(Fallback("date_details quiz date ordering validation"));
-    }
     let new_ov = call
         .params
         .value("only_visible_to_overrides")
         .map(param_to_bool)
         .unwrap_or(quiz.only_visible_to_overrides);
+
+    if quiz.assignment_id.is_some()
+        && super::api_crud::due_outside_availability(new_due, new_unlock, new_lock)
+        && !call.params.has("assignment_overrides")
+    {
+        let has_ov = match quiz.assignment_id {
+            Some(aid) => store::any_override_row(pool, aid).await?,
+            None => false,
+        };
+        if !has_ov {
+            return Ok(call.enc.render(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "errors": [{
+                        "error_code": "must be between availability dates",
+                        "field": "due_at",
+                        "message": "must be between availability dates"
+                    }]
+                }),
+            ));
+        }
+    }
 
     let ov_plan = if call.params.has("assignment_overrides") {
         let uid = me.expect("require_user");
@@ -2257,6 +2293,93 @@ async fn update_quiz_action(
     {
         return Err(Fallback("date_details quiz graded recomputation"));
     }
+    let quiz_needs_slm = match quiz.assignment_id {
+        Some(aid) => {
+            store::course_has_student_enrollments(pool, course.id).await?
+                || store::assignment_has_any_submissions(pool, aid).await?
+        }
+        None => false,
+    };
+    let quiz_deprioritize = if quiz_needs_slm && call.ctx.app.test_mode {
+        if let Some(aid) = quiz.assignment_id {
+            if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[aid]).await? {
+                return Err(Fallback("date_details quiz test_mode sync SLM edge case"));
+            }
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
+    let smart_alert_active = if let Some(ref la) = linked_asg {
+        new_due != quiz.due_at
+            && cmeta.workflow_state == "available"
+            && la.workflow_state == "published"
+            && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
+    } else {
+        false
+    };
+
+    let mut quiz_leading: Vec<&str> = vec!["context_id"];
+    if call.params.has("due_at") {
+        quiz_leading.push("due_at");
+        if call
+            .params
+            .value("due_at")
+            .and_then(|p| p.text())
+            .is_some_and(|s| !s.contains(':'))
+        {
+            quiz_leading.push("lock_at");
+        }
+    }
+    if quiz.assignment_id.is_some() {
+        quiz_leading.push("only_visible_to_overrides");
+    }
+    for k in ["unlock_at", "lock_at", "only_visible_to_overrides"] {
+        if call.params.has(k) && !quiz_leading.contains(&k) {
+            quiz_leading.push(k);
+        }
+    }
+    if quiz.assignment_id.is_some() {
+        quiz_leading.extend([
+            "workflow_state",
+            "points_possible",
+            "quiz_type",
+            "ip_filter",
+            "time_limit",
+            "hide_results",
+            "show_correct_answers_at",
+            "hide_correct_answers_at",
+            "context_type",
+            "title",
+            "description",
+            "cant_go_back",
+            "show_correct_answers_last_attempt",
+            "assignment_id",
+            "last_assignment_id",
+            "require_lockdown_browser_for_results",
+            "question_count",
+        ]);
+    } else {
+        quiz_leading.extend([
+            "workflow_state",
+            "quiz_type",
+            "ip_filter",
+            "time_limit",
+            "hide_results",
+            "show_correct_answers_at",
+            "hide_correct_answers_at",
+            "context_type",
+            "title",
+            "points_possible",
+            "description",
+            "cant_go_back",
+            "show_correct_answers_last_attempt",
+            "assignment_id",
+            "require_lockdown_browser_for_results",
+            "question_count",
+        ]);
+    }
 
     store::update_quiz_dates_only(
         pool,
@@ -2266,9 +2389,32 @@ async fn update_quiz_action(
         new_unlock,
         new_lock,
         new_ov,
+        &quiz_leading,
         now,
     )
     .await?;
+    if let (Some(aid), Some(la)) = (quiz.assignment_id, linked_asg.as_ref()) {
+        let (all_day, all_day_date) = super::all_day_interpretation(
+            new_due.map(|d| zone.utc_to_local(d)),
+            la.due_at.map(|d| zone.utc_to_local(d)),
+            la.all_day,
+            la.all_day_date,
+        );
+        if all_day != la.all_day || all_day_date != la.all_day_date {
+            store::update_assignment_dates_only(
+                pool,
+                aid,
+                new_due,
+                new_unlock,
+                new_lock,
+                all_day,
+                all_day_date,
+                new_ov,
+                now,
+            )
+            .await?;
+        }
+    }
     let mut mc_changed: Vec<&'static str> = Vec::new();
     if new_due != quiz.due_at {
         mc_changed.push("due_at");
@@ -2315,19 +2461,33 @@ async fn update_quiz_action(
     }
 
     if let Some(aid) = quiz.assignment_id {
-        if store::course_has_student_enrollments(pool, course.id).await?
-            || store::assignment_has_any_submissions(pool, aid).await?
-        {
-            super::enqueue_slm_recompute(
-                pool,
-                course.id,
-                vec![aid],
-                true,
-                me,
-                "rust:learning_object_dates#update_quiz",
-                now,
-            )
-            .await?;
+        if smart_alert_active {
+            canvas_db::quizzes_store::sync_due_date_smart_alert(pool, aid, new_due, now).await?;
+        }
+        if quiz_needs_slm {
+            if call.ctx.app.test_mode {
+                canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                    pool,
+                    course.id,
+                    course.root_account_id,
+                    &[aid],
+                    quiz_deprioritize,
+                    now,
+                )
+                .await
+                .map_err(crate::api::Fallback::after_write)?;
+            } else {
+                super::enqueue_slm_recompute(
+                    pool,
+                    course.id,
+                    vec![aid],
+                    true,
+                    me,
+                    "rust:learning_object_dates#update_quiz",
+                    now,
+                )
+                .await?;
+            }
         }
     }
 
@@ -2698,11 +2858,7 @@ async fn file_action(call: Call, raw_course: String, raw_file: String, lang: Opt
     if !canvas_db::unreg_a_rows::course_attachment_exists(pool, course.id, id).await.map_err(api::raised::db_err)? {
         return Ok(call.error(ApiError::NotFound));
     }
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await
-        .map_err(api::raised::db_err)?
-        .ok_or(Fallback("no site admin"))?
-        .id;
+    let site_admin = crate::site_admin::id(&call.ctx).await?;
     let env = canvas_flags::Env {
         pool,
         registry: &call.ctx.app.flags,

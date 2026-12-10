@@ -435,7 +435,7 @@ fn parse_submission_types_param(param: Option<&Param>) -> Result<Option<Vec<Stri
             s.clone()
         }],
         Param::Null => return Ok(None),
-        _ => return Err(Fallback("assignment non-array submission_types")),
+        _ => return Ok(None),
     };
     Ok(Some(items))
 }
@@ -598,41 +598,47 @@ async fn resolve_tool_tag_content(
     Ok(tool.map(|t| (t.id, t.name)))
 }
 
-fn decode_secure_params_lti_id(token: &str) -> Result<String, Fallback> {
+fn decode_secure_params_lti_id(token: &str) -> Result<Option<String>, Fallback> {
     let mut parts = token.split('.');
     let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(Fallback("assignment secure_params invalid jwt"));
+        return Ok(None);
     };
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(h_b64)
-        .map_err(|_| Fallback("assignment secure_params invalid jwt"))?;
-    let header: Value = serde_json::from_slice(&header_bytes)
-        .map_err(|_| Fallback("assignment secure_params invalid jwt"))?;
+    let Ok(header_bytes) = URL_SAFE_NO_PAD.decode(h_b64) else {
+        return Ok(None);
+    };
+    let Ok(header) = serde_json::from_slice::<Value>(&header_bytes) else {
+        return Ok(None);
+    };
     if header.get("alg").and_then(Value::as_str) != Some("HS256") {
-        return Err(Fallback("assignment secure_params unsupported alg"));
+        return Ok(None);
     }
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(s_b64)
-        .map_err(|_| Fallback("assignment secure_params invalid jwt"))?;
+    let Ok(sig_bytes) = URL_SAFE_NO_PAD.decode(s_b64) else {
+        return Ok(None);
+    };
     let jwt_key = jwt_encryption_key()?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(jwt_key.as_bytes())
-        .map_err(|_| Fallback("assignment secure_params hmac"))?;
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(jwt_key.as_bytes()) else {
+        return Ok(None);
+    };
     mac.update(format!("{h_b64}.{p_b64}").as_bytes());
-    mac.verify_slice(&sig_bytes)
-        .map_err(|_| Fallback("assignment secure_params bad sig"))?;
-    let payload_bytes = URL_SAFE_NO_PAD
-        .decode(p_b64)
-        .map_err(|_| Fallback("assignment secure_params invalid jwt"))?;
-    let payload: Value = serde_json::from_slice(&payload_bytes)
-        .map_err(|_| Fallback("assignment secure_params invalid jwt"))?;
-    let lti_id = payload
+    if mac.verify_slice(&sig_bytes).is_err() {
+        return Ok(None);
+    }
+    let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(p_b64) else {
+        return Ok(None);
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&payload_bytes) else {
+        return Ok(None);
+    };
+    let Some(lti_id) = payload
         .get("lti_assignment_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or(Fallback("assignment secure_params missing lti_assignment_id"))?;
-    Ok(lti_id.to_string())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(lti_id.to_string()))
 }
 
 async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool, Fallback> {
@@ -1127,7 +1133,12 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
 
     let ap = match call.params.require("assignment") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("assignment create non-hash assignment param")),
+        Ok(_) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of Symbol into Integer".to_string(),
+            ));
+        }
         Err(e) => return Ok(call.error(e)),
     };
 
@@ -1239,23 +1250,25 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         .and_then(Param::text)
         .filter(|s| !s.is_empty())
         .unwrap_or("points");
-    if !ALLOWED_GRADING_TYPES.contains(&grading_type) {
-        return Err(Fallback("assignment create invalid grading_type validation"));
-    }
+    let grading_type_invalid = !ALLOWED_GRADING_TYPES.contains(&grading_type);
     // `update_api_assignment`: `GradingStandard.for(context).where(id:).first`, only with
     // `:set_grading_scheme`; an unknown id leaves the standard unset.
     let grading_standard_id = match ap.get("grading_standard_id").filter(|v| !is_blank_param(v)) {
         Some(v) if can_set_scheme => {
             let id = v
                 .text()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .ok_or(Fallback("assignment create grading_standard non-integer id"))?;
-            let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
-            let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-            match store::course_grading_standard_state(pool, course.id, &chain_ids, id).await?.as_deref() {
-                Some("active") => Some(id),
-                None => None,
-                Some(_) => return Err(Fallback("assignment create archived grading_standard")),
+                .map(|s| crate::api::paginate::ruby_to_i128(s) as i64)
+                .unwrap_or(0);
+            if id <= 0 {
+                None
+            } else {
+                let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+                let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+                match store::course_grading_standard_state(pool, course.id, &chain_ids, id).await?.as_deref() {
+                    Some("active") => Some(id),
+                    None => None,
+                    Some(_) => return Err(Fallback("assignment create archived grading_standard")),
+                }
             }
         }
         _ => None,
@@ -1263,10 +1276,19 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
 
     let peer_reviews = ap.get("peer_reviews").is_some_and(param_to_bool);
     let automatic_peer_reviews = ap.get("automatic_peer_reviews").is_some_and(param_to_bool);
+    let mut pr_parse_err: Option<super::peer_review_crud::PrPlanError> = None;
     let parsed_pr_params = if peer_reviews && peer_review_flag {
-        Some(super::peer_review_crud::parse_peer_review_params(
-            ap.get("peer_review"),
-        )?)
+        match super::peer_review_crud::parse_peer_review_params(ap.get("peer_review")) {
+            Ok(p) => Some(p),
+            Err(super::peer_review_crud::PrPlanError::Db(f)) => return Err(f),
+            Err(super::peer_review_crud::PrPlanError::Raised(cls, msg)) => {
+                return Err(Fallback::raised(cls, msg));
+            }
+            Err(e) => {
+                pr_parse_err = Some(e);
+                None
+            }
+        }
     } else {
         None
     };
@@ -1343,7 +1365,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             if p.text().is_none_or(|s| s.trim().is_empty()) {
                 Some(0.0)
             } else {
-                let v = param_to_f64(p).ok_or(Fallback("assignment create non-numeric points_possible"))?;
+                let v = super::peer_review_crud::ruby_to_f64(p);
                 if !v.is_finite() {
                     return Err(Fallback("assignment create points_possible validation"));
                 }
@@ -1366,24 +1388,34 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     };
     let ldb_settings = lockdown_browser_settings(ap, None)?;
     invalid.points(points_possible, None, gradeable);
+    if grading_type_invalid {
+        invalid.grading_type();
+    }
     invalid.hide_in_gradebook(hide_in_gradebook, omit_from_final_grade, points_possible.filter(|_| gradeable));
 
     let allowed_attempts = match ap.get("allowed_attempts") {
         None | Some(Param::Null) => None,
-        Some(p) => {
-            let v = param_to_i32(p).ok_or(Fallback("assignment create non-int allowed_attempts"))?;
-            if v == -1 {
-                None
-            } else {
+        Some(p) if p.text().is_some_and(|s| s.trim().is_empty()) => None,
+        Some(p) => match param_to_i32(p) {
+            Some(-1) => None,
+            Some(v) => {
                 if v <= 0 {
                     invalid.allowed_attempts();
                 }
                 Some(v)
             }
-        }
+            None => {
+                invalid.allowed_attempts_not_a_number();
+                None
+            }
+        },
     };
 
-    let title = ap.get("name").and_then(Param::text).ok_or(Fallback("assignment create blank name"))?;
+    let title = match ap.get("name") {
+        None => "Unnamed Assignment",
+        Some(Param::Null) => "",
+        Some(p) => p.text().unwrap_or(""),
+    };
     if title.trim().is_empty() {
         invalid.title_blank();
     }
@@ -1394,47 +1426,32 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         }
         invalid.title_too_long();
     }
-    if !invalid.is_empty() {
-        // `update_parameters_valid?` and the extensions check return first
-        let bad_group = ap.get("assignment_group_id").and_then(Param::text).is_some_and(|s| !s.is_empty());
-        if bad_group || ap.contains_key("allowed_extensions") || !matches!(caller, CreateCaller::Rest) {
-            return Err(Fallback("assignment create validation errors with pre-save checks"));
-        }
-        return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(false)));
-    }
 
-    // Assignment group resolution.
-    let group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
+    // `update_parameters_valid?`: `assignment_group_id` must be a positive number before save
+    let requested_group_id: Option<i64> = if let Some(ag_p) = ap.get("assignment_group_id") {
         let s = ag_p.text().unwrap_or("");
         if s.is_empty() {
-            store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
-                .await?
-                .id
+            None
         } else {
             let gid = s.parse::<i64>().unwrap_or(0);
             if gid <= 0 {
-                return Err(Fallback("assignment create invalid assignment_group_id"));
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "errors": {
+                            "assignment[assignment_group_id]": [{
+                                "attribute": "assignment[assignment_group_id]",
+                                "message": "must be a positive number",
+                                "type": "must be a positive number"
+                            }]
+                        }
+                    }),
+                ));
             }
-            match store::find_active_assignment_group(pool, course.id, gid).await? {
-                Some(g) => g.id,
-                None => {
-                    store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
-                        .await?
-                        .id
-                }
-            }
+            Some(gid)
         }
     } else {
-        store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
-            .await?
-            .id
-    };
-
-    let points_possible = if gradeable { points_possible } else { None };
-    let effective_allowed_attempts = if matches!(submission_types_str.as_str(), "none" | "on_paper") {
         None
-    } else {
-        allowed_attempts
     };
 
     let allowed_extensions = match ap.get("allowed_extensions") {
@@ -1443,15 +1460,52 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             let mut exts = Vec::with_capacity(items.len());
             for item in items {
                 let s = item.text().ok_or(Fallback("assignment create non-string extension"))?;
-                exts.push(s.trim_start_matches('.').to_string());
+                let clean = s.trim().trim_start_matches('.').to_ascii_lowercase();
+                exts.push(canvas_core::yaml::Value::Str(clean));
             }
-            let joined = exts.join(",");
-            if joined.len() > 255 {
-                return Err(Fallback("assignment create allowed_extensions length validation"));
+            if exts.is_empty() {
+                None
+            } else {
+                let encoded = canvas_core::yaml::encode(&canvas_core::yaml::Value::Array(exts));
+                if encoded.len() > 255 {
+                    invalid.allowed_extensions_too_long();
+                }
+                Some(encoded)
             }
-            Some(joined)
         }
-        _ => return Err(Fallback("assignment create non-list allowed_extensions")),
+        Some(p) => match p.text() {
+            Some(s) if !s.is_empty() => {
+                let exts: Vec<canvas_core::yaml::Value> = s
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter(|t| !t.is_empty())
+                    .map(|t| canvas_core::yaml::Value::Str(t.trim().trim_start_matches('.').to_ascii_lowercase()))
+                    .collect();
+                if exts.is_empty() {
+                    None
+                } else {
+                    let encoded = canvas_core::yaml::encode(&canvas_core::yaml::Value::Array(exts));
+                    if encoded.len() > 255 {
+                        invalid.allowed_extensions_too_long();
+                    }
+                    Some(encoded)
+                }
+            }
+            _ => None,
+        },
+    };
+
+    if !invalid.is_empty() {
+        if !matches!(caller, CreateCaller::Rest) {
+            return Err(Fallback("assignment create validation errors with pre-save checks"));
+        }
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, invalid.render(false)));
+    }
+
+    let points_possible = if gradeable { points_possible } else { None };
+    let effective_allowed_attempts = if matches!(submission_types_str.as_str(), "none" | "on_paper") {
+        None
+    } else {
+        allowed_attempts
     };
 
     let published = ap.get("published").is_some_and(param_to_bool);
@@ -1462,11 +1516,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     }
     // on a create only "Assignment Created" can broadcast; overrides notify 3 hours on
     let created_may_dispatch = store::assignment_created_may_dispatch(pool, &cmeta, published).await?;
-    let position = match ap.get("position").and_then(param_to_i32) {
-        Some(p) => p,
-        // `acts_as_list scope: :assignment_group` on the base class: every row in the group
-        None => canvas_db::assignments_submittable::acts_as_list_bottom(pool, group_id).await? + 1,
-    };
+    let explicit_position = ap.get("position").and_then(param_to_i32);
     // `infer_all_day` in `time_zone_edited`'s zone (`Time.zone` here)
     let (all_day, all_day_date) = all_day_interpretation(due_at.map(|d| zone.utc_to_local(d)), None, false, None);
     // `update_api_assignment`: without the param a new record takes the account's
@@ -1484,9 +1534,25 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     } && gradeable;
     let muted = true;
     let lti_context_id = if let Some(sp) = ap.get("secure_params").and_then(Param::text).filter(|s| !s.is_empty()) {
-        let lti_id = decode_secure_params_lti_id(sp)?;
+        let Some(lti_id) = decode_secure_params_lti_id(sp)? else {
+            return Ok(call.enc.render(
+                StatusCode::UNAUTHORIZED,
+                json!({ "errors": [{ "message": "An error occurred.", "error_code": "unauthorized" }] }),
+            ));
+        };
         if store::find_assignment_by_lti_context_id(pool, &lti_id).await?.is_some() {
-            return Err(Fallback("assignment create duplicate lti_context_id"));
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": {
+                        "assignment[lti_context_id]": [{
+                            "attribute": "assignment[lti_context_id]",
+                            "message": "lti_context_id should be unique",
+                            "type": "lti_context_id should be unique"
+                        }]
+                    }
+                }),
+            ));
         }
         lti_id
     } else {
@@ -1530,13 +1596,13 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
                 root_account_id: Some(course.root_account_id),
                 title: Some(title.to_string()),
                 description: description.map(str::to_string),
-                assignment_group_id: Some(group_id),
+                assignment_group_id: requested_group_id,
                 points_possible,
                 grading_type: Some(grading_type.to_string()),
                 grading_standard_id,
                 submission_types: Some(submission_types_str.clone()),
                 workflow_state: workflow_state.to_string(),
-                position: Some(position),
+                position: explicit_position,
                 due_at,
                 unlock_at,
                 lock_at,
@@ -1598,34 +1664,59 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     };
 
     // Validate & plan `PeerReviewSubAssignment` + `peer_review_overrides` BEFORE any DB write.
-    let pr_plan = if let Some(ref pr_parsed) = parsed_pr_params {
+    let pr_plan = if let Some(err) = pr_parse_err {
+        match err {
+            super::peer_review_crud::PrPlanError::Invalid(msg) => {
+                let m = format!("Peer Review: {msg}");
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "base": [{ "attribute": Value::Null, "message": m, "type": m }] } }),
+                ));
+            }
+            super::peer_review_crud::PrPlanError::ModelInvalid(_) => {
+                return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": {} })));
+            }
+            super::peer_review_crud::PrPlanError::NotFound => return Ok(call.error(ApiError::NotFound)),
+            super::peer_review_crud::PrPlanError::Raised(cls, msg) => return Err(Fallback::raised(cls, msg)),
+            super::peer_review_crud::PrPlanError::Db(f) => return Err(f),
+        }
+    } else if let Some(ref pr_parsed) = parsed_pr_params {
         let parent_ovs_after = match ov_plan {
             Some(ref p) => p.planned_parent_overrides(pool).await?,
             None => vec![],
         };
-        Some(
-            super::peer_review_crud::plan_peer_review_sync(
-                pool,
-                &super::peer_review_crud::ParentSnapshotForPr {
-                    course_id: course.id,
-                    account_id: course.account_id,
-                    submission_types: &submission_types_str,
-                    group_category_id,
-                    due_at,
-                    unlock_at,
-                    lock_at,
-                },
-                None,
-                pr_parsed,
-                &parent_ovs_after,
-            )
-            .await
-            .map_err(|e| match e {
-                super::peer_review_crud::PrPlanError::Fallback(f) => f,
-                // Rails rolls back the save, and the default group it made with it
-                super::peer_review_crud::PrPlanError::Invalid(_) => Fallback("assignment create peer review validation"),
-            })?,
+        match super::peer_review_crud::plan_peer_review_sync(
+            pool,
+            &super::peer_review_crud::ParentSnapshotForPr {
+                course_id: course.id,
+                account_id: course.account_id,
+                submission_types: &submission_types_str,
+                group_category_id,
+                due_at,
+                unlock_at,
+                lock_at,
+            },
+            None,
+            pr_parsed,
+            &parent_ovs_after,
         )
+        .await
+        {
+            Ok(p) => Some(p),
+            Err(super::peer_review_crud::PrPlanError::Invalid(msg)) => {
+                let m = format!("Peer Review: {msg}");
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "base": [{ "attribute": Value::Null, "message": m, "type": m }] } }),
+                ));
+            }
+            Err(super::peer_review_crud::PrPlanError::ModelInvalid(_)) => {
+                return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": {} })));
+            }
+            Err(super::peer_review_crud::PrPlanError::NotFound) => return Ok(call.error(ApiError::NotFound)),
+            Err(super::peer_review_crud::PrPlanError::Raised(cls, msg)) => return Err(Fallback::raised(cls, msg)),
+            Err(super::peer_review_crud::PrPlanError::Db(f)) => return Err(f),
+        }
     } else {
         None
     };
@@ -1661,6 +1752,36 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             .await?
     } else {
         false
+    };
+    let group = if let Some(gid) = requested_group_id {
+        match store::find_active_assignment_group(pool, course.id, gid).await? {
+            Some(g) => g,
+            None => {
+                store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
+                    .await?
+            }
+        }
+    } else {
+        store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
+            .await?
+    };
+    let group_id = group.id;
+    let default_title_owned: String;
+    let title = if ap.contains_key("name") {
+        title
+    } else {
+        default_title_owned = group
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(super::singularize_en)
+            .unwrap_or_else(|| "Assignment".to_string());
+        &default_title_owned
+    };
+    let position = match explicit_position {
+        Some(p) => p,
+        // `acts_as_list scope: :assignment_group` on the base class: every row in the group
+        None => canvas_db::assignments_submittable::acts_as_list_bottom(pool, group_id).await? + 1,
     };
     let new_id = store::create_assignment(
         pool,
@@ -1801,7 +1922,28 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             now,
         )
         .await?;
-        slm_ids.push(applied.pr_sub_id);
+        let sub_id = applied.pr_sub_id;
+        if applied.created {
+            store::create_default_post_policy(pool, course.id, sub_id, course.root_account_id, now).await?;
+            let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
+            let mut tx = pool.begin().await?;
+            av::insert_version(&mut tx, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
+            tx.commit().await?;
+            if workflow_state == "published" && cmeta.workflow_state == "available" {
+                if let Some(d) = applied.due_at.filter(|d| *d > now) {
+                    canvas_db::checkpoint_writes::insert_due_date_smart_alert(
+                        pool,
+                        "PeerReviewSubAssignment",
+                        sub_id,
+                        d,
+                        course.root_account_id,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+        slm_ids.push(sub_id);
     }
 
     // `CreateAssignment` with `for_checkpoints`: `has_sub_assignments = true`
@@ -2051,12 +2193,21 @@ async fn update_action_as(
 
     // `params.require(:assignment)` raises after both permission checks;
     // a string or array crashes `needs_grading_permission?`'s `dig` first
-    if matches!(call.params.value("assignment"), Some(Param::Str(_) | Param::List(_))) {
-        return Err(Fallback("assignment update non-hash assignment param"));
+    if let Some(p @ (Param::Str(_) | Param::List(_))) = call.params.value("assignment") {
+        let cls = match p {
+            Param::Str(_) => "String",
+            _ => "Array",
+        };
+        return Err(Fallback::raised("TypeError", format!("{cls} does not have #dig method")));
     }
     let ap = match call.params.require("assignment") {
         Ok(Param::Hash(h)) => Some(h),
-        Ok(_) => return Err(Fallback("assignment update non-hash assignment param")),
+        Ok(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'dig' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
         Err(_) => None,
     };
 
@@ -2175,7 +2326,10 @@ async fn update_action_as(
     // `save!`'s validations, rendered before the first write
     let mut invalid = ModelErrors::default();
     let new_title: String = if let Some(p) = ap.get("name") {
-        let s = p.text().ok_or(Fallback("assignment update name validation"))?;
+        let s = match p {
+            Param::Null => "",
+            _ => p.text().unwrap_or(""),
+        };
         if s.trim().is_empty() && existing.title.as_deref() != Some(s) {
             invalid.title_blank();
         }
@@ -2200,7 +2354,7 @@ async fn update_action_as(
         if p.text().is_none_or(|s| s.trim().is_empty()) {
             Some(0.0)
         } else {
-            let v = param_to_f64(p).ok_or(Fallback("assignment update non-numeric points_possible"))?;
+            let v = super::peer_review_crud::ruby_to_f64(p);
             if !v.is_finite() {
                 return Err(Fallback("assignment update points_possible validation"));
             }
@@ -2215,7 +2369,7 @@ async fn update_action_as(
     let new_grading_type: String = if let Some(p) = ap.get("grading_type") {
         let gt = p.text().unwrap_or("points");
         if !ALLOWED_GRADING_TYPES.contains(&gt) {
-            return Err(Fallback("assignment update grading_type"));
+            invalid.grading_type();
         }
         gt.to_string()
     } else {
@@ -2230,14 +2384,18 @@ async fn update_action_as(
             } else {
                 let id = v
                     .text()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .ok_or(Fallback("assignment update grading_standard non-integer id"))?;
-                let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
-                let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-                match store::course_grading_standard_state(pool, course.id, &chain_ids, id).await?.as_deref() {
-                    Some("active") => Some(id),
-                    None => existing.grading_standard_id,
-                    Some(_) => return Err(Fallback("assignment update archived grading_standard")),
+                    .map(|s| crate::api::paginate::ruby_to_i128(s) as i64)
+                    .unwrap_or(0);
+                if id <= 0 {
+                    existing.grading_standard_id
+                } else {
+                    let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+                    let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+                    match store::course_grading_standard_state(pool, course.id, &chain_ids, id).await?.as_deref() {
+                        Some("active") => Some(id),
+                        None => existing.grading_standard_id,
+                        Some(_) => return Err(Fallback("assignment update archived grading_standard")),
+                    }
                 }
             }
         }
@@ -2419,7 +2577,18 @@ async fn update_action_as(
         } else {
             let gid = s.parse::<i64>().unwrap_or(0);
             if gid <= 0 {
-                return Err(Fallback("assignment update invalid assignment_group_id"));
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "errors": {
+                            "assignment[assignment_group_id]": [{
+                                "attribute": "assignment[assignment_group_id]",
+                                "message": "must be a positive number",
+                                "type": "must be a positive number"
+                            }]
+                        }
+                    }),
+                ));
             }
             store::find_active_assignment_group(pool, course.id, gid)
                 .await?
@@ -2607,82 +2776,109 @@ async fn update_action_as(
     }
 
     let pr_plan = if new_peer_reviews && peer_review_flag && (existing_pr_sub.is_some() || !existing.peer_reviews) {
-        let parsed_pr = super::peer_review_crud::parse_peer_review_params(ap.get("peer_review"))?;
-        if let Some(ref ex_sub) = existing_pr_sub {
-            if let super::peer_review_crud::FieldUpdate::Set(new_pr_pts) = parsed_pr.points_possible {
-                if new_pr_pts != ex_sub.points_possible {
-                    let completed = check_pr_completed(pr_has_completed_cached).await?;
-                    if completed {
-                        return Err(Fallback("assignment update peer_review points with submissions"));
+        match super::peer_review_crud::parse_peer_review_params(ap.get("peer_review")) {
+            Err(e) => Some(Err(e)),
+            Ok(parsed_pr) => {
+                if let Some(ref ex_sub) = existing_pr_sub {
+                    if let super::peer_review_crud::FieldUpdate::Set(new_pr_pts) = parsed_pr.points_possible {
+                        if new_pr_pts != ex_sub.points_possible {
+                            let completed = check_pr_completed(pr_has_completed_cached).await?;
+                            if completed {
+                                return Err(Fallback("assignment update peer_review points with submissions"));
+                            }
+                        }
                     }
                 }
+                let parent_ovs_after = if let Some(ref p) = ov_plan {
+                    p.planned_parent_overrides(pool).await?
+                } else {
+                    let cur_ovs = store::all_active_overrides_for_assignment(pool, asg_id).await?;
+                    let adhoc_ids: Vec<i64> = cur_ovs
+                        .iter()
+                        .filter(|o| o.set_type.as_deref() == Some("ADHOC"))
+                        .map(|o| o.id)
+                        .collect();
+                    let mut sids_map: HashMap<i64, Vec<i64>> = HashMap::new();
+                    if !adhoc_ids.is_empty() {
+                        for row in adb::override_students(pool, &adhoc_ids).await? {
+                            sids_map
+                                .entry(row.assignment_override_id)
+                                .or_default()
+                                .push(row.user_id);
+                        }
+                        for list in sids_map.values_mut() {
+                            list.sort();
+                            list.dedup();
+                        }
+                    }
+                    cur_ovs
+                        .into_iter()
+                        .map(|o| {
+                            let st = o.set_type.clone().unwrap_or_default();
+                            let student_ids = sids_map.remove(&o.id).unwrap_or_default();
+                            super::overrides::PlannedParentOverride {
+                                set_type: st,
+                                set_id: o.set_id,
+                                student_ids,
+                                due_at: if o.due_at_overridden { o.due_at } else { None },
+                                unlock_at: if o.unlock_at_overridden { o.unlock_at } else { None },
+                                lock_at: if o.lock_at_overridden { o.lock_at } else { None },
+                            }
+                        })
+                        .collect()
+                };
+                Some(
+                    super::peer_review_crud::plan_peer_review_sync(
+                        pool,
+                        &super::peer_review_crud::ParentSnapshotForPr {
+                            course_id: course.id,
+                            account_id: course.account_id,
+                            submission_types: &new_sub_types,
+                            group_category_id: new_group_category_id,
+                            due_at: new_due,
+                            unlock_at: new_unlock,
+                            lock_at: new_lock,
+                        },
+                        existing_pr_sub.clone(),
+                        &parsed_pr,
+                        &parent_ovs_after,
+                    )
+                    .await,
+                )
             }
         }
-        let parent_ovs_after = if let Some(ref p) = ov_plan {
-            p.planned_parent_overrides(pool).await?
-        } else {
-            let cur_ovs = store::all_active_overrides_for_assignment(pool, asg_id).await?;
-            let adhoc_ids: Vec<i64> = cur_ovs
-                .iter()
-                .filter(|o| o.set_type.as_deref() == Some("ADHOC"))
-                .map(|o| o.id)
-                .collect();
-            let mut sids_map: HashMap<i64, Vec<i64>> = HashMap::new();
-            if !adhoc_ids.is_empty() {
-                for row in adb::override_students(pool, &adhoc_ids).await? {
-                    sids_map
-                        .entry(row.assignment_override_id)
-                        .or_default()
-                        .push(row.user_id);
-                }
-                for list in sids_map.values_mut() {
-                    list.sort();
-                    list.dedup();
-                }
-            }
-            cur_ovs
-                .into_iter()
-                .map(|o| {
-                    let st = o.set_type.clone().unwrap_or_default();
-                    let student_ids = sids_map.remove(&o.id).unwrap_or_default();
-                    super::overrides::PlannedParentOverride {
-                        set_type: st,
-                        set_id: o.set_id,
-                        student_ids,
-                        due_at: if o.due_at_overridden { o.due_at } else { None },
-                        unlock_at: if o.unlock_at_overridden { o.unlock_at } else { None },
-                        lock_at: if o.lock_at_overridden { o.lock_at } else { None },
-                    }
-                })
-                .collect()
-        };
-        Some(
-            super::peer_review_crud::plan_peer_review_sync(
-                pool,
-                &super::peer_review_crud::ParentSnapshotForPr {
-                    course_id: course.id,
-                    account_id: course.account_id,
-                    submission_types: &new_sub_types,
-                    group_category_id: new_group_category_id,
-                    due_at: new_due,
-                    unlock_at: new_unlock,
-                    lock_at: new_lock,
-                },
-                existing_pr_sub.clone(),
-                &parsed_pr,
-                &parent_ovs_after,
-            )
-            .await,
-        )
     } else {
         None
     };
+    enum PrUpdateErr {
+        Invalid(String),
+        ModelInvalid(&'static str),
+        NotFound,
+        Raised(&'static str, String),
+    }
     // a `PeerReviewError` rolls the save back after the parent's own validations
-    let (pr_plan, pr_invalid) = match pr_plan {
+    let (pr_plan, pr_err) = match pr_plan {
         None => (None, None),
         Some(Ok(p)) => (Some(p), None),
-        Some(Err(super::peer_review_crud::PrPlanError::Fallback(f))) => return Err(f),
-        Some(Err(super::peer_review_crud::PrPlanError::Invalid(msg))) => (None, Some(msg)),
+        Some(Err(super::peer_review_crud::PrPlanError::Db(f))) => return Err(f),
+        Some(Err(super::peer_review_crud::PrPlanError::Invalid(msg))) => (None, Some(PrUpdateErr::Invalid(msg))),
+        Some(Err(super::peer_review_crud::PrPlanError::ModelInvalid(msg))) => (None, Some(PrUpdateErr::ModelInvalid(msg))),
+        Some(Err(super::peer_review_crud::PrPlanError::NotFound)) => (None, Some(PrUpdateErr::NotFound)),
+        Some(Err(super::peer_review_crud::PrPlanError::Raised(cls, msg))) => (None, Some(PrUpdateErr::Raised(cls, msg))),
+    };
+    let pr_inline_slm = call.ctx.app.test_mode && has_students && pr_plan.is_some();
+    let pr_deprioritize_nonactive = if pr_inline_slm {
+        if inline_slm {
+            deprioritize_nonactive
+        } else {
+            if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
+                return Err(Fallback("assignment update test_mode sync SLM edge case"));
+            }
+            perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+                .await?
+        }
+    } else {
+        false
     };
 
     if pr_plan.is_some() && matches!(caller, UpdateCaller::Topic { .. }) {
@@ -2712,19 +2908,21 @@ async fn update_action_as(
     let new_allowed_attempts = if let Some(p) = ap.get("allowed_attempts") {
         match p {
             Param::Null => None,
-            _ => {
-                let v = param_to_i32(p).ok_or(Fallback("assignment update non-int allowed_attempts"))?;
-                if v == -1 && existing.allowed_attempts.is_none() {
-                    None
-                } else if v == -1 {
-                    Some(-1)
-                } else {
+            p if p.text().is_some_and(|s| s.trim().is_empty()) => None,
+            _ => match param_to_i32(p) {
+                Some(-1) if existing.allowed_attempts.is_none() => None,
+                Some(-1) => Some(-1),
+                Some(v) => {
                     if v <= 0 {
                         invalid.allowed_attempts();
                     }
                     Some(v)
                 }
-            }
+                None => {
+                    invalid.allowed_attempts_not_a_number();
+                    existing.allowed_attempts
+                }
+            },
         }
     } else {
         existing.allowed_attempts
@@ -2742,15 +2940,38 @@ async fn update_action_as(
                 let mut exts = Vec::with_capacity(items.len());
                 for item in items {
                     let s = item.text().ok_or(Fallback("assignment update non-string extension"))?;
-                    exts.push(s.trim_start_matches('.').to_string());
+                    let clean = s.trim().trim_start_matches('.').to_ascii_lowercase();
+                    exts.push(canvas_core::yaml::Value::Str(clean));
                 }
-                let joined = exts.join(",");
-                if joined.len() > 255 {
-                    return Err(Fallback("assignment update allowed_extensions length"));
+                if exts.is_empty() {
+                    None
+                } else {
+                    let encoded = canvas_core::yaml::encode(&canvas_core::yaml::Value::Array(exts));
+                    if encoded.len() > 255 {
+                        invalid.allowed_extensions_too_long();
+                    }
+                    Some(encoded)
                 }
-                Some(joined)
             }
-            _ => return Err(Fallback("assignment update non-list allowed_extensions")),
+            Some(p) => match p.text() {
+                Some(s) if !s.is_empty() => {
+                    let exts: Vec<canvas_core::yaml::Value> = s
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|t| !t.is_empty())
+                        .map(|t| canvas_core::yaml::Value::Str(t.trim().trim_start_matches('.').to_ascii_lowercase()))
+                        .collect();
+                    if exts.is_empty() {
+                        None
+                    } else {
+                        let encoded = canvas_core::yaml::encode(&canvas_core::yaml::Value::Array(exts));
+                        if encoded.len() > 255 {
+                            invalid.allowed_extensions_too_long();
+                        }
+                        Some(encoded)
+                    }
+                }
+                _ => None,
+            },
         }
     } else {
         existing.allowed_extensions.clone()
@@ -2921,12 +3142,24 @@ async fn update_action_as(
             }),
         ));
     }
-    if let Some(msg) = pr_invalid {
-        let msg = format!("Peer Review: {msg}");
-        return Ok(call.enc.render(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": { "base": [{ "attribute": Value::Null, "message": msg, "type": msg }] } }),
-        ));
+    if let Some(err) = pr_err {
+        match err {
+            PrUpdateErr::Invalid(msg) => {
+                let msg = format!("Peer Review: {msg}");
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "base": [{ "attribute": Value::Null, "message": msg, "type": msg }] } }),
+                ));
+            }
+            PrUpdateErr::ModelInvalid(msg) => {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "invalid_record": [{ "attribute": "invalid_record", "message": msg, "type": msg }] } }),
+                ));
+            }
+            PrUpdateErr::NotFound => return Ok(call.error(ApiError::NotFound)),
+            PrUpdateErr::Raised(cls, msg) => return Err(Fallback::raised(cls, msg)),
+        }
     }
     // `Assignment`'s broadcast policy on the save. Only a plain REST save is
     // modeled: anything that saves other records (overrides, peer reviews,
@@ -3103,52 +3336,7 @@ async fn update_action_as(
         .await?;
     }
 
-    let mut pr_slm_id: Option<i64> = None;
-    // deleting the PeerReviewSubAssignment changes an assignment's workflow_state too
-    if existing.peer_reviews && !new_peer_reviews {
-        store::mark_course_progressions_outdated(pool, course.id).await?;
-    }
-    if existing.peer_reviews && !new_peer_reviews {
-        store::soft_delete_allocation_rules(pool, asg_id).await?;
-        if peer_review_flag {
-            if let Some(ref ex_sub) = existing_pr_sub {
-                store::soft_delete_peer_review_sub_assignment(pool, ex_sub.id, now).await?;
-            }
-        }
-    } else if let Some(ref pr_p) = pr_plan {
-        let applied = super::peer_review_crud::apply_peer_review_sync(
-            pool,
-            &super::peer_review_crud::ParentRowForPrSync {
-                id: asg_id,
-                course_id: course.id,
-                root_account_id: course.root_account_id,
-                assignment_group_id: new_group_id,
-                title: &new_title,
-                description: new_description.as_deref(),
-                workflow_state: &new_workflow_state,
-                omit_from_final_grade: new_omit,
-                peer_reviews: new_peer_reviews,
-                automatic_peer_reviews: new_automatic_peer_reviews,
-                peer_review_count: new_peer_review_count,
-                peer_reviews_due_at: new_peer_reviews_due_at,
-                peer_reviews_assigned: existing.peer_reviews_assigned,
-                intra_group_peer_reviews: new_intra_group_peer_reviews,
-                anonymous_peer_reviews: new_anonymous_peer_reviews,
-                peer_review_submission_required: eff_pr_sub_req,
-                peer_review_across_sections: eff_pr_across_sec,
-                group_category_id: new_group_category_id,
-            },
-            pr_p,
-            now,
-        )
-        .await?;
-        if applied.should_recompute {
-            pr_slm_id = Some(applied.pr_sub_id);
-        }
-    }
-
-    // `workflow_change_refresh_content_partication_counts`, then
-    // `submission_types_change_refresh_content_participation_counts`
+    // Parent assignment saves (and writes its version) before peer review sub-assignment sync.
     let old_sub_types = existing.submission_types.as_deref().unwrap_or("none");
     let refreshes = usize::from(
         new_workflow_state != existing.workflow_state && matches!(new_workflow_state.as_str(), "published" | "unpublished"),
@@ -3192,6 +3380,102 @@ async fn update_action_as(
     )
     .await
     .map_err(crate::api::Fallback::after_write)?;
+
+    let mut pr_slm_id: Option<i64> = None;
+    // deleting the PeerReviewSubAssignment changes an assignment's workflow_state too
+    if existing.peer_reviews && !new_peer_reviews {
+        store::mark_course_progressions_outdated(pool, course.id).await?;
+    }
+    if existing.peer_reviews && !new_peer_reviews {
+        store::soft_delete_allocation_rules(pool, asg_id).await?;
+        if peer_review_flag {
+            if let Some(ref ex_sub) = existing_pr_sub {
+                store::soft_delete_peer_review_sub_assignment(pool, ex_sub.id, now).await?;
+            }
+        }
+    } else if let Some(ref pr_p) = pr_plan {
+        let applied = super::peer_review_crud::apply_peer_review_sync(
+            pool,
+            &super::peer_review_crud::ParentRowForPrSync {
+                id: asg_id,
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_group_id: new_group_id,
+                title: &new_title,
+                description: new_description.as_deref(),
+                workflow_state: &new_workflow_state,
+                omit_from_final_grade: new_omit,
+                peer_reviews: new_peer_reviews,
+                automatic_peer_reviews: new_automatic_peer_reviews,
+                peer_review_count: new_peer_review_count,
+                peer_reviews_due_at: new_peer_reviews_due_at,
+                peer_reviews_assigned: existing.peer_reviews_assigned,
+                intra_group_peer_reviews: new_intra_group_peer_reviews,
+                anonymous_peer_reviews: new_anonymous_peer_reviews,
+                peer_review_submission_required: eff_pr_sub_req,
+                peer_review_across_sections: eff_pr_across_sec,
+                group_category_id: new_group_category_id,
+            },
+            pr_p,
+            now,
+        )
+        .await?;
+        let sub_id = applied.pr_sub_id;
+        if applied.created {
+            store::create_default_post_policy(pool, course.id, sub_id, course.root_account_id, now).await?;
+            let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
+            let mut tx = pool.begin().await?;
+            av::insert_version(&mut tx, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
+            tx.commit().await?;
+            if new_workflow_state == "published" && cmeta.workflow_state == "available" {
+                if let Some(d) = applied.due_at.filter(|d| *d > now) {
+                    canvas_db::checkpoint_writes::insert_due_date_smart_alert(
+                        pool,
+                        "PeerReviewSubAssignment",
+                        sub_id,
+                        d,
+                        course.root_account_id,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        } else if applied.changed {
+            let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(crate::api::Fallback::after_write)?;
+            let mut tx = pool.begin().await?;
+            av::insert_version(&mut tx, sub_id, &sub_attrs.version_yaml(&applied.lead), now).await?;
+            tx.commit().await?;
+            if applied.due_changed
+                && new_workflow_state == "published"
+                && cmeta.workflow_state == "available"
+                && canvas_db::quizzes_store::course_active_now(pool, course.id, now).await?
+            {
+                store::sync_due_date_smart_alert_for_type(
+                    pool,
+                    "PeerReviewSubAssignment",
+                    sub_id,
+                    course.root_account_id,
+                    applied.due_at,
+                    now,
+                )
+                .await?;
+            }
+            if applied.points_changed && call.ctx.app.test_mode {
+                let post_manually = store::assignment_post_manually(pool, course.id, sub_id).await?;
+                let checkpoints = course_feature_enabled(&call, course.id, "discussion_checkpoints")
+                    .await
+                    .map_err(Fallback::after_write)?;
+                for sid in store::assignment_submission_ids(pool, sub_id).await? {
+                    canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now)
+                        .await
+                        .map_err(crate::api::Fallback::after_write)?;
+                }
+            }
+        }
+        if applied.should_recompute {
+            pr_slm_id = Some(sub_id);
+        }
+    }
     if let Some(plan) = &submittable_plan {
         super::submittable::apply(pool, plan, now).await?;
     }
@@ -3266,16 +3550,29 @@ async fn update_action_as(
     }
     if let Some(sub_id) = pr_slm_id {
         if has_students {
-            super::enqueue_slm_recompute(
-                pool,
-                course.id,
-                vec![sub_id],
-                true,
-                me,
-                "rust:assignments_api#update_pr_sub",
-                now,
-            )
-            .await?;
+            if call.ctx.app.test_mode {
+                canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                    pool,
+                    course.id,
+                    course.root_account_id,
+                    &[sub_id],
+                    pr_deprioritize_nonactive,
+                    now,
+                )
+                .await
+                .map_err(Fallback::after_write)?;
+            } else {
+                super::enqueue_slm_recompute(
+                    pool,
+                    course.id,
+                    vec![sub_id],
+                    true,
+                    me,
+                    "rust:assignments_api#update_pr_sub",
+                    now,
+                )
+                .await?;
+            }
         }
     }
 
@@ -3890,8 +4187,10 @@ pub(super) enum Check {
     DueDate,
     PointsPossible,
     TitleLength,
+    AllowedExtensions,
     AllowedAttempts,
     TitlePresence,
+    GradingType,
     HideInGradebook,
 }
 
@@ -3902,7 +4201,9 @@ impl Check {
             Check::DueDate => ("due_at", "Due at"),
             Check::PointsPossible => ("points_possible", "Points possible"),
             Check::TitleLength | Check::TitlePresence => ("title", "Title"),
+            Check::AllowedExtensions => ("allowed_extensions", "Allowed extensions"),
             Check::AllowedAttempts => ("allowed_attempts", "Allowed attempts"),
+            Check::GradingType => ("grading_type", "Grading type"),
             Check::HideInGradebook => ("hide_in_gradebook", "Hide in gradebook"),
         }
     }
@@ -3967,6 +4268,18 @@ impl ModelErrors {
 
     pub(super) fn allowed_attempts(&mut self) {
         self.add(Check::AllowedAttempts, "must be greater than 0", Some("greater_than"));
+    }
+
+    pub(super) fn allowed_attempts_not_a_number(&mut self) {
+        self.add(Check::AllowedAttempts, "is not a number", Some("not_a_number"));
+    }
+
+    pub(super) fn allowed_extensions_too_long(&mut self) {
+        self.add(Check::AllowedExtensions, "Value too long, allowed length is 255", None);
+    }
+
+    pub(super) fn grading_type(&mut self) {
+        self.add(Check::GradingType, "is not included in the list", Some("inclusion"));
     }
 
     pub(super) fn title_blank(&mut self) {

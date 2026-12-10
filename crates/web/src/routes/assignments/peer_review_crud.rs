@@ -9,10 +9,57 @@ use chrono::NaiveDateTime;
 
 use super::overrides::PlannedParentOverride;
 use super::{
-    all_day_interpretation, fancy_midnight, param_to_bool, param_to_f64, parse_iso8601_utc,
-    random_uuid_v4,
+    all_day_interpretation, fancy_midnight, param_to_bool, parse_iso8601_utc, random_uuid_v4,
 };
 use crate::api::{Fallback, Param};
+
+/// Ruby `String#to_f` / `Numeric#to_f` for `points_possible` assignment cast.
+pub(super) fn ruby_to_f64(p: &Param) -> f64 {
+    let Some(raw) = p.text() else {
+        return 0.0;
+    };
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == start_digits {
+        return 0.0;
+    }
+    let exp_start = i;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let d0 = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == d0 {
+            i = exp_start;
+        }
+    }
+    s[..i].parse::<f64>().unwrap_or(0.0)
+}
+
+fn ruby_to_i64(p: &Param) -> i64 {
+    match p.text() {
+        Some(s) => crate::api::paginate::ruby_to_i128(s) as i64,
+        None => 0,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum FieldUpdate<T> {
@@ -50,7 +97,7 @@ pub(super) struct RawPrOverride {
 
 /// Parse `assignment[peer_review]` matching `Api::V1::Assignment#prepare_peer_review_params`
 /// and `PeerReview::DateOverriderService#format_overrides`.
-pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrParams, Fallback> {
+pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrParams, PrPlanError> {
     let mut out = ParsedPrParams {
         points_possible: FieldUpdate::NotProvided,
         grading_type: FieldUpdate::NotProvided,
@@ -66,7 +113,10 @@ pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrPa
         return Ok(out);
     }
     let Param::Hash(h) = param else {
-        return Err(Fallback("peer_review non-hash param"));
+        return Err(PrPlanError::Raised(
+            "NoMethodError",
+            format!("undefined method 'key?' for {}", crate::api::raised::receiver(param)),
+        ));
     };
 
     if let Some(v) = h.get("points_possible") {
@@ -74,9 +124,16 @@ pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrPa
             Param::Null => out.points_possible = FieldUpdate::Set(None),
             p if p.text().is_none_or(|s| s.trim().is_empty()) => {}
             p => {
-                let n = param_to_f64(p).ok_or(Fallback("peer_review invalid points_possible"))?;
-                if n < 0.0 || n > 1_000_000_000.0 || n.is_nan() {
-                    return Err(Fallback("peer_review points_possible validation"));
+                let n = ruby_to_f64(p);
+                if n.is_nan() || n < 0.0 {
+                    return Err(PrPlanError::ModelInvalid(
+                        "Validation failed: Points possible The value of possible points for this assignment must be zero or greater.",
+                    ));
+                }
+                if n >= 1_000_000_000.0 {
+                    return Err(PrPlanError::ModelInvalid(
+                        "Validation failed: Points possible must be less than 1000000000",
+                    ));
                 }
                 out.points_possible = FieldUpdate::Set(Some(n));
             }
@@ -88,25 +145,29 @@ pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrPa
             Param::Null => out.grading_type = FieldUpdate::Set(None),
             p => match p.text() {
                 None | Some("") => {}
-                Some(s) => {
-                    if s == "not_graded"
-                        || !matches!(
-                            s,
-                            "pass_fail" | "percent" | "letter_grade" | "gpa_scale" | "points"
-                        )
-                    {
-                        return Err(Fallback("peer_review invalid grading_type"));
-                    }
-                    if matches!(s, "letter_grade" | "gpa_scale") {
-                        return Err(Fallback("peer_review grading_standard grading_type"));
-                    }
+                Some("not_graded") => {
+                    return Err(PrPlanError::Invalid(
+                        "Peer review sub assignments cannot have a not_graded grading type".into(),
+                    ));
+                }
+                Some(s)
+                    if matches!(
+                        s,
+                        "pass_fail" | "percent" | "letter_grade" | "gpa_scale" | "points"
+                    ) =>
+                {
                     out.grading_type = FieldUpdate::Set(Some(s.to_string()));
+                }
+                Some(_) => {
+                    return Err(PrPlanError::ModelInvalid(
+                        "Validation failed: Grading type is not included in the list",
+                    ));
                 }
             },
         }
     }
 
-    let parse_date_field = |key: &str| -> Result<FieldUpdate<Option<NaiveDateTime>>, Fallback> {
+    let parse_date_field = |key: &str| -> Result<FieldUpdate<Option<NaiveDateTime>>, PrPlanError> {
         let Some(v) = h.get(key) else {
             return Ok(FieldUpdate::NotProvided);
         };
@@ -116,7 +177,7 @@ pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrPa
                 None | Some("") => Ok(FieldUpdate::NotProvided),
                 Some(s) => parse_iso8601_utc(s)
                     .map(|dt| FieldUpdate::Set(Some(dt)))
-                    .ok_or(Fallback("peer_review invalid date")),
+                    .ok_or_else(|| PrPlanError::Invalid(format!("Invalid datetime format for {key}"))),
             },
         }
     };
@@ -136,13 +197,24 @@ pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrPa
                         continue;
                     }
                     let Param::Hash(oh) = item else {
-                        return Err(Fallback("peer_review_overrides non-hash element"));
+                        return Err(PrPlanError::Raised(
+                            "TypeError",
+                            "no implicit conversion of Symbol into Integer".into(),
+                        ));
                     };
                     parsed.push(parse_raw_pr_override(oh)?);
                 }
                 out.overrides = Some(parsed);
             }
-            _ => return Err(Fallback("peer_review_overrides non-list")),
+            other => {
+                return Err(PrPlanError::Raised(
+                    "NoMethodError",
+                    format!(
+                        "undefined method 'filter_map' for {}",
+                        crate::api::raised::receiver(other)
+                    ),
+                ));
+            }
         }
     }
 
@@ -151,22 +223,18 @@ pub(super) fn parse_peer_review_params(raw: Option<&Param>) -> Result<ParsedPrPa
 
 fn parse_raw_pr_override(
     h: &indexmap::IndexMap<String, Param>,
-) -> Result<RawPrOverride, Fallback> {
-    let parse_opt_i64 = |key: &str| -> Result<Option<i64>, Fallback> {
+) -> Result<RawPrOverride, PrPlanError> {
+    let parse_opt_i64 = |key: &str| -> Option<i64> {
         match h.get(key) {
-            None | Some(Param::Null) => Ok(None),
+            None | Some(Param::Null) => None,
             Some(p) => match p.text() {
-                None | Some("") => Ok(None),
-                Some(s) => s
-                    .trim()
-                    .parse::<i64>()
-                    .map(Some)
-                    .map_err(|_| Fallback("peer_review_override non-int id")),
+                None | Some("") => None,
+                Some(_) => Some(ruby_to_i64(p)),
             },
         }
     };
 
-    let parse_date_key = |key: &str| -> Result<FieldUpdate<Option<NaiveDateTime>>, Fallback> {
+    let parse_date_key = |key: &str| -> Result<FieldUpdate<Option<NaiveDateTime>>, PrPlanError> {
         let Some(v) = h.get(key) else {
             return Ok(FieldUpdate::NotProvided);
         };
@@ -176,41 +244,22 @@ fn parse_raw_pr_override(
                 None | Some("") => Ok(FieldUpdate::Set(None)),
                 Some(s) => parse_iso8601_utc(s)
                     .map(|dt| FieldUpdate::Set(Some(dt)))
-                    .ok_or(Fallback("peer_review_override invalid date")),
+                    .ok_or_else(|| PrPlanError::Invalid(format!("Invalid datetime format for {key}"))),
             },
         }
     };
 
-    let parse_sids = |v: &Param| -> Result<Vec<i64>, Fallback> {
+    let parse_sids = |v: &Param| -> Vec<i64> {
         match v {
-            Param::List(items) => {
-                let mut ids = Vec::with_capacity(items.len());
-                for it in items {
-                    let s = it
-                        .text()
-                        .ok_or(Fallback("peer_review_override non-int student_id"))?;
-                    let id = s
-                        .trim()
-                        .parse::<i64>()
-                        .map_err(|_| Fallback("peer_review_override non-int student_id"))?;
-                    ids.push(id);
-                }
-                Ok(ids)
-            }
+            Param::List(items) => items.iter().map(ruby_to_i64).collect(),
             p => match p.text() {
-                None | Some("") => Ok(vec![]),
-                Some(s) => {
-                    let id = s
-                        .trim()
-                        .parse::<i64>()
-                        .map_err(|_| Fallback("peer_review_override non-int student_id"))?;
-                    Ok(vec![id])
-                }
+                None | Some("") => vec![],
+                Some(_) => vec![ruby_to_i64(p)],
             },
         }
     };
 
-    let id = parse_opt_i64("id")?;
+    let id = parse_opt_i64("id");
     let due_at = parse_date_key("due_at")?;
     let unlock_at = parse_date_key("unlock_at")?;
     let lock_at = parse_date_key("lock_at")?;
@@ -221,13 +270,13 @@ fn parse_raw_pr_override(
         .and_then(Param::text)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
-    let raw_sec_id = parse_opt_i64("course_section_id")?;
-    let raw_grp_id = parse_opt_i64("group_id")?;
-    let raw_crs_id = parse_opt_i64("course_id")?;
+    let raw_sec_id = parse_opt_i64("course_section_id");
+    let raw_grp_id = parse_opt_i64("group_id");
+    let raw_crs_id = parse_opt_i64("course_id");
     let raw_sids = match h.get("student_ids") {
         None | Some(Param::Null) => None,
         Some(v) => {
-            let list = parse_sids(v)?;
+            let list = parse_sids(v);
             if list.is_empty() {
                 None
             } else {
@@ -251,10 +300,10 @@ fn parse_raw_pr_override(
         } else if let Some(cid) = raw_crs_id {
             (Some("Course".into()), Some(cid), None)
         } else {
-            (raw_set_type, parse_opt_i64("set_id")?, raw_sids)
+            (raw_set_type, parse_opt_i64("set_id"), raw_sids)
         }
     } else {
-        (raw_set_type, parse_opt_i64("set_id")?, raw_sids)
+        (raw_set_type, parse_opt_i64("set_id"), raw_sids)
     };
 
     Ok(RawPrOverride {
@@ -269,24 +318,21 @@ fn parse_raw_pr_override(
     })
 }
 
-/// Why [`plan_peer_review_sync`] refused: a request Rust leaves to Rails, or a
-/// `PeerReview::PeerReviewError` whose message Rails reports as the parent's
-/// `base` error (`"Peer Review: #{e.message}"`) after rolling the save back.
+/// Why [`plan_peer_review_sync`] refused: a `PeerReview::PeerReviewError`,
+/// an `ActiveRecord::RecordInvalid` on the sub-assignment, a 404 missing section,
+/// a Ruby exception before any write, or a DB error.
 #[derive(Debug)]
 pub(super) enum PrPlanError {
-    Fallback(Fallback),
-    Invalid(&'static str),
-}
-
-impl From<Fallback> for PrPlanError {
-    fn from(f: Fallback) -> Self {
-        PrPlanError::Fallback(f)
-    }
+    Db(Fallback),
+    Invalid(String),
+    ModelInvalid(&'static str),
+    NotFound,
+    Raised(&'static str, String),
 }
 
 impl From<canvas_db::Error> for PrPlanError {
     fn from(e: canvas_db::Error) -> Self {
-        PrPlanError::Fallback(e.into())
+        PrPlanError::Db(e.into())
     }
 }
 
@@ -314,7 +360,7 @@ fn validate_pr_dates(
     Ok(())
 }
 
-/// `validate_dates_within_parent_boundaries(is_override: false)`.
+/// `validate_dates_within_parent_boundaries(is_override:)`.
 fn validate_dates_within_parent(
     parent_unlock: Option<NaiveDateTime>,
     parent_due: Option<NaiveDateTime>,
@@ -322,41 +368,70 @@ fn validate_dates_within_parent(
     child_unlock: Option<NaiveDateTime>,
     child_due: Option<NaiveDateTime>,
     child_lock: Option<NaiveDateTime>,
+    is_override: bool,
 ) -> Result<(), &'static str> {
     if let (Some(pu), Some(pd)) = (parent_unlock, parent_due) {
         if pu > pd {
-            return Err("Assignment due date cannot be before assignment available from date");
+            return Err(if is_override {
+                "Parent override due date cannot be before parent override available from date"
+            } else {
+                "Assignment due date cannot be before assignment available from date"
+            });
         }
     }
     if let Some(pd) = parent_due {
         if let Some(cu) = child_unlock {
             if pd > cu {
-                return Err("Peer review available from date cannot be before assignment due date");
+                return Err(if is_override {
+                    "Peer review override available from date cannot be before parent override due date"
+                } else {
+                    "Peer review available from date cannot be before assignment due date"
+                });
             }
         }
     } else if let (Some(pu), Some(cu)) = (parent_unlock, child_unlock) {
         if pu > cu {
-            return Err("Peer review available from date cannot be before assignment available from date");
+            return Err(if is_override {
+                "Peer review override available from date cannot be before parent override available from date"
+            } else {
+                "Peer review available from date cannot be before assignment available from date"
+            });
         }
     }
     if let (Some(pu), Some(cd)) = (parent_unlock, child_due) {
         if pu > cd {
-            return Err("Peer review due date cannot be before assignment available from date");
+            return Err(if is_override {
+                "Peer review override due date cannot be before parent override available from date"
+            } else {
+                "Peer review due date cannot be before assignment available from date"
+            });
         }
     }
     if let (Some(pd), Some(cd)) = (parent_due, child_due) {
         if pd > cd {
-            return Err("Peer review due date cannot be before assignment due date");
+            return Err(if is_override {
+                "Peer review override due date cannot be before parent override due date"
+            } else {
+                "Peer review due date cannot be before assignment due date"
+            });
         }
     }
     if let (Some(cd), Some(pl)) = (child_due, parent_lock) {
         if cd > pl {
-            return Err("Peer review due date cannot be after assignment until date");
+            return Err(if is_override {
+                "Peer review override due date cannot be after parent override until date"
+            } else {
+                "Peer review due date cannot be after assignment until date"
+            });
         }
     }
     if let (Some(cl), Some(pl)) = (child_lock, parent_lock) {
         if cl > pl {
-            return Err("Peer review until date cannot be after assignment until date");
+            return Err(if is_override {
+                "Peer review override until date cannot be after parent override until date"
+            } else {
+                "Peer review until date cannot be after assignment until date"
+            });
         }
     }
     Ok(())
@@ -445,10 +520,10 @@ pub(super) async fn plan_peer_review_sync(
 ) -> Result<PlannedPeerReviewSync, PrPlanError> {
     // `validate_assignment_submission_types`
     if parent.submission_types == "external_tool" {
-        return Err(PrPlanError::Invalid("Peer reviews cannot be used with External Tool assignments"));
+        return Err(PrPlanError::Invalid("Peer reviews cannot be used with External Tool assignments".into()));
     }
     if parent.submission_types == "discussion_topic" {
-        return Err(PrPlanError::Invalid("Peer reviews cannot be used with Discussion Topic assignments"));
+        return Err(PrPlanError::Invalid("Peer reviews cannot be used with Discussion Topic assignments".into()));
     }
 
     // Validate base peer review dates (only if at least one date field was explicitly provided).
@@ -465,8 +540,9 @@ pub(super) async fn plan_peer_review_sync(
             FieldUpdate::Set(v) => v,
             FieldUpdate::NotProvided => None,
         };
-        validate_pr_dates(d, u, l).map_err(PrPlanError::Invalid)?;
-        validate_dates_within_parent(parent.unlock_at, parent.due_at, parent.lock_at, u, d, l).map_err(PrPlanError::Invalid)?;
+        validate_pr_dates(d, u, l).map_err(|m| PrPlanError::Invalid(m.into()))?;
+        validate_dates_within_parent(parent.unlock_at, parent.due_at, parent.lock_at, u, d, l, false)
+            .map_err(|m| PrPlanError::Invalid(m.into()))?;
     }
 
     let (mode, eff_points, eff_gt, eff_due, eff_unlock, eff_lock, existing_pr_ovs) =
@@ -556,16 +632,17 @@ pub(super) async fn plan_peer_review_sync(
                 FieldUpdate::Set(v) => v,
                 FieldUpdate::NotProvided => None,
             };
-            // `DateOverriderService` reports these with its own messages
-            validate_pr_dates(d, u, l).map_err(|_| Fallback("peer_review_override date ordering validation"))?;
-
             let ex_row = if let Some(oid) = raw.id {
-                Some(
-                    ex_by_id
-                        .get(&oid)
-                        .cloned()
-                        .ok_or(Fallback("peer_review_override not found"))?,
-                )
+                if raw.set_type.is_none() {
+                    Some(
+                        ex_by_id
+                            .get(&oid)
+                            .cloned()
+                            .ok_or_else(|| PrPlanError::Invalid("Override does not exist".into()))?,
+                    )
+                } else {
+                    ex_by_id.get(&oid).cloned()
+                }
             } else {
                 None
             };
@@ -575,14 +652,22 @@ pub(super) async fn plan_peer_review_sync(
                 (None, Some(ex)) => ex
                     .set_type
                     .clone()
-                    .ok_or(Fallback("peer_review_override missing set_type"))?,
-                (None, None) => return Err(Fallback("peer_review_override set_type required").into()),
+                    .ok_or_else(|| PrPlanError::Invalid("Set type is required".into()))?,
+                (None, None) => return Err(PrPlanError::Invalid("Set type is required".into())),
             };
 
-            if let Some(ref ex) = ex_row {
-                if ex.set_type.as_deref() != Some(set_type.as_str()) {
-                    return Err(Fallback("peer_review_override set_type mismatch").into());
-                }
+            if !matches!(set_type.as_str(), "ADHOC" | "CourseSection" | "Group" | "Course") {
+                return Err(PrPlanError::Invalid(format!(
+                    "Set type '{set_type}' is not supported. Supported types are: ADHOC, CourseSection, Group, Course"
+                )));
+            }
+
+            validate_pr_dates(d, u, l).map_err(|m| PrPlanError::Invalid(m.into()))?;
+
+            if raw.id.is_some()
+                && ex_row.as_ref().is_none_or(|ex| ex.set_type.as_deref() != Some(set_type.as_str()))
+            {
+                return Err(PrPlanError::Invalid("Override does not exist".into()));
             }
 
             let (resolved_set_id, resolved_sids, resolved_title, parent_ov) = match set_type
@@ -592,14 +677,18 @@ pub(super) async fn plan_peer_review_sync(
                     let sid = raw
                         .set_id
                         .or_else(|| ex_row.as_ref().and_then(|e| e.set_id))
-                        .ok_or(Fallback("peer_review_override section set_id required"))?;
+                        .ok_or_else(|| PrPlanError::Invalid("Set id is required".into()))?;
                     let sec = store::find_active_section(pool, sid, Some(parent.course_id))
                         .await?
-                        .ok_or(Fallback("peer_review_override section not found"))?;
+                        .ok_or(PrPlanError::NotFound)?;
                     let pov = parent_overrides_after_sync
                         .iter()
                         .find(|p| p.set_type == "CourseSection" && p.set_id == Some(sid))
-                        .ok_or(Fallback("peer_review_override parent section override not found"))?;
+                        .ok_or_else(|| {
+                            PrPlanError::Invalid(format!(
+                                "Parent assignment Section override not found for section {sid}"
+                            ))
+                        })?;
                     (Some(sid), None, sec.name, pov)
                 }
                 "Course" => {
@@ -610,14 +699,18 @@ pub(super) async fn plan_peer_review_sync(
                     let pov = parent_overrides_after_sync
                         .iter()
                         .find(|p| p.set_type == "Course" && p.set_id == Some(cid))
-                        .ok_or(Fallback("peer_review_override parent course override not found"))?;
+                        .ok_or_else(|| {
+                            PrPlanError::Invalid(format!(
+                                "Parent assignment Course override not found for course {cid}"
+                            ))
+                        })?;
                     (Some(cid), None, cname, pov)
                 }
                 "Group" => {
                     let gid = raw
                         .set_id
                         .or_else(|| ex_row.as_ref().and_then(|e| e.set_id))
-                        .ok_or(Fallback("peer_review_override group set_id required"))?;
+                        .ok_or_else(|| PrPlanError::Invalid("Set id is required".into()))?;
                     let allow_tags = match allow_tags_cached {
                         Some(v) => v,
                         None => {
@@ -635,25 +728,26 @@ pub(super) async fn plan_peer_review_sync(
                             v
                         }
                     };
-                    let grp = store::find_active_group_for_course(pool, gid, Some(parent.course_id))
-                        .await?
-                        .ok_or(Fallback("peer_review_override group not found"))?;
-                    if grp.non_collaborative {
-                        if !allow_tags {
-                            return Err(Fallback("peer_review_override diff tags disabled").into());
-                        }
-                    } else {
-                        let Some(gc_id) = parent.group_category_id else {
-                            return Err(Fallback("peer_review_override not a group assignment").into());
-                        };
-                        if grp.group_category_id != Some(gc_id) {
-                            return Err(Fallback("peer_review_override group category mismatch").into());
-                        }
+                    let grp_opt = store::find_active_group_for_course(pool, gid, Some(parent.course_id)).await?;
+                    let is_diff_tag = allow_tags && grp_opt.as_ref().is_some_and(|g| g.non_collaborative);
+                    if !is_diff_tag && parent.group_category_id.is_none() {
+                        return Err(PrPlanError::Invalid(
+                            "Must be a group assignment to create group overrides".into(),
+                        ));
                     }
+                    let grp = match grp_opt {
+                        Some(g) if is_diff_tag => g,
+                        Some(g) if !g.non_collaborative && g.group_category_id == parent.group_category_id => g,
+                        _ => return Err(PrPlanError::Invalid("Group does not exist".into())),
+                    };
                     let pov = parent_overrides_after_sync
                         .iter()
                         .find(|p| p.set_type == "Group" && p.set_id == Some(gid))
-                        .ok_or(Fallback("peer_review_override parent group override not found"))?;
+                        .ok_or_else(|| {
+                            PrPlanError::Invalid(format!(
+                                "Parent assignment Group override not found for group {gid}"
+                            ))
+                        })?;
                     (
                         Some(gid),
                         None,
@@ -677,7 +771,7 @@ pub(super) async fn plan_peer_review_sync(
                         }
                     };
                     if raw_sids.is_empty() {
-                        return Err(Fallback("peer_review_override student_ids required").into());
+                        return Err(PrPlanError::Invalid("Student ids are required".into()));
                     }
                     let mut valid_sids =
                         store::course_all_student_ids_matching(pool, parent.course_id, &raw_sids)
@@ -685,16 +779,25 @@ pub(super) async fn plan_peer_review_sync(
                     valid_sids.sort();
                     valid_sids.dedup();
                     if valid_sids.is_empty() {
-                        return Err(Fallback("peer_review_override student_ids not in course").into());
+                        return Err(PrPlanError::Invalid("Student ids are not in course".into()));
                     }
                     let pov = parent_overrides_after_sync
                         .iter()
                         .find(|p| p.set_type == "ADHOC" && p.student_ids == valid_sids)
-                        .ok_or(Fallback("peer_review_override parent adhoc override not found"))?;
+                        .ok_or_else(|| {
+                            let s = valid_sids
+                                .iter()
+                                .map(i64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            PrPlanError::Invalid(format!(
+                                "Parent assignment ADHOC override not found for students {s}"
+                            ))
+                        })?;
                     let title = title_from_student_count(valid_sids.len());
                     (None, Some(valid_sids), title, pov)
                 }
-                _ => return Err(Fallback("peer_review_override unsupported set_type").into()),
+                _ => unreachable!("set_type validated above"),
             };
 
             validate_dates_within_parent(
@@ -704,8 +807,9 @@ pub(super) async fn plan_peer_review_sync(
                 u,
                 d,
                 l,
+                true,
             )
-            .map_err(|_| Fallback("peer_review_override parent date validation"))?;
+            .map_err(|m| PrPlanError::Invalid(m.into()))?;
 
             let op = PlannedPrOverrideOp {
                 existing_id: raw.id,
@@ -772,6 +876,13 @@ pub(super) struct ParentRowForPrSync<'a> {
 pub(super) struct AppliedPeerReviewSync {
     pub(super) pr_sub_id: i64,
     pub(super) should_recompute: bool,
+    pub(super) created: bool,
+    pub(super) changed: bool,
+    pub(super) points_changed: bool,
+    pub(super) due_changed: bool,
+    pub(super) old_due_at: Option<NaiveDateTime>,
+    pub(super) due_at: Option<NaiveDateTime>,
+    pub(super) lead: Vec<&'static str>,
 }
 
 /// Apply a pre-validated [`PlannedPeerReviewSync`] after the parent assignment & its overrides
@@ -784,7 +895,7 @@ pub(super) async fn apply_peer_review_sync(
 ) -> Result<AppliedPeerReviewSync, Fallback> {
     let expected_title = generate_peer_review_title(parent.title, parent.peer_review_count);
 
-    let (pr_sub_id, pr_sub_ver, mut cur_only_visible, mut cached_dates_changed) = match &plan.mode {
+    let (pr_sub_id, pr_sub_ver, mut cur_only_visible, mut cached_dates_changed, created, changed, points_changed, due_changed, old_due_at, lead) = match &plan.mode {
         PeerReviewSyncMode::Create => {
             let (all_day, all_day_date) = all_day_interpretation(plan.due_at, None, false, None);
             let lti_id = random_uuid_v4()?;
@@ -821,17 +932,21 @@ pub(super) async fn apply_peer_review_sync(
                 },
             )
             .await?;
-            (id, 0, false, true)
+            (id, 0, false, true, true, true, false, plan.due_at.is_some(), None, Vec::new())
         }
         PeerReviewSyncMode::Update(ex) => {
-            let dates_changed =
-                plan.due_at != ex.due_at || plan.unlock_at != ex.unlock_at || plan.lock_at != ex.lock_at;
+            let due_changed = plan.due_at != ex.due_at;
+            let unlock_changed = plan.unlock_at != ex.unlock_at;
+            let lock_changed = plan.lock_at != ex.lock_at;
+            let dates_changed = due_changed || unlock_changed || lock_changed;
+            let pts_changed = ex.points_possible != plan.points_possible;
+            let gt_changed = ex.grading_type.as_deref() != Some(plan.grading_type.as_str());
             let changed = dates_changed
                 || ex.assignment_group_id != parent.assignment_group_id
                 || ex.title.as_deref() != Some(expected_title.as_str())
                 || ex.description.as_deref() != parent.description
-                || ex.points_possible != plan.points_possible
-                || ex.grading_type.as_deref() != Some(plan.grading_type.as_str())
+                || pts_changed
+                || gt_changed
                 || ex.workflow_state != parent.workflow_state
                 || ex.omit_from_final_grade != parent.omit_from_final_grade
                 || ex.peer_reviews != parent.peer_reviews
@@ -844,6 +959,44 @@ pub(super) async fn apply_peer_review_sync(
                 || ex.peer_review_submission_required != parent.peer_review_submission_required
                 || ex.peer_review_across_sections != parent.peer_review_across_sections
                 || ex.group_category_id != parent.group_category_id;
+
+            let mut lead: Vec<&'static str> = vec!["parent_assignment_id"];
+            if pts_changed {
+                lead.push("points_possible");
+            }
+            if gt_changed {
+                lead.push("grading_type");
+            }
+            if due_changed {
+                lead.push("due_at");
+            }
+            if unlock_changed {
+                lead.push("unlock_at");
+            }
+            if lock_changed {
+                lead.push("lock_at");
+            }
+            lead.extend([
+                "workflow_state",
+                "final_grader_id",
+                "grader_count",
+                "grader_names_visible_to_final_grader",
+                "grader_comments_visible_to_graders",
+                "graders_anonymous_to_graders",
+                "submission_types",
+                "group_category_id",
+                "turnitin_enabled",
+                "vericite_enabled",
+                "anonymous_grading",
+                "moderated_grading",
+                "lti_context_id",
+                "title",
+                "id",
+            ]);
+            if !pts_changed {
+                lead.push("points_possible");
+            }
+            lead.push("context_type");
 
             if changed {
                 let (all_day, all_day_date) =
@@ -884,6 +1037,12 @@ pub(super) async fn apply_peer_review_sync(
                 ex.version_number.unwrap_or(0),
                 ex.only_visible_to_overrides,
                 dates_changed || ex.workflow_state != parent.workflow_state,
+                false,
+                changed,
+                pts_changed,
+                due_changed,
+                ex.due_at,
+                lead,
             )
         }
     };
@@ -1066,5 +1225,12 @@ pub(super) async fn apply_peer_review_sync(
     Ok(AppliedPeerReviewSync {
         pr_sub_id,
         should_recompute: overrides_affected > 0 || cached_dates_changed,
+        created,
+        changed,
+        points_changed,
+        due_changed,
+        old_due_at,
+        due_at: plan.due_at,
+        lead,
     })
 }

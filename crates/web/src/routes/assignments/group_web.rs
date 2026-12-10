@@ -58,12 +58,12 @@ fn wants_json(req: &Request) -> bool {
 
 fn ar_row_as_json(raw: &str) -> Result<serde_json::Map<String, Value>, Fallback> {
     let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(raw) else {
-        return Err(Fallback("row_to_json not an object"));
+        return Err(Fallback::AFTER_WRITE);
     };
     for (k, v) in row.iter_mut() {
         if let (true, Value::String(t)) = (k.ends_with("_at"), &*v) {
             let t = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
-                .map_err(|_| Fallback("row_to_json timestamp"))?;
+                .map_err(|_| Fallback::AFTER_WRITE)?;
             *v = json!(api::json::time(t.and_utc()));
         }
     }
@@ -159,7 +159,7 @@ async fn load_group_row_json(
 ) -> Result<serde_json::Map<String, Value>, Fallback> {
     let raw = store::assignment_group_row_json(pool, group_id)
         .await?
-        .ok_or(Fallback("assignment_group web row"))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     let mut row = ar_row_as_json(&raw)?;
     if row.get("integration_data").is_none_or(Value::is_null) {
         row.insert("integration_data".into(), json!({}));
@@ -333,15 +333,13 @@ async fn web_update_action(
     english_context(&call, &course).await?;
 
     let Some(Param::Hash(gp)) = call.params.value("assignment_group") else {
-        return Err(Fallback("assignment_groups#update web missing assignment_group"));
+        let at = crate::page::error_pages::ErrorAt::new("Course", course.id, None);
+        return Err(Fallback::parameter_missing_at(at));
     };
     if let Some(id_val) = gp.get("integration_data") {
         let ok = matches!(id_val, Param::Hash(_)) || id_val.text().is_some_and(str::is_empty);
         if !ok {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!("Invalid integration data"),
-            )));
+            return Ok(super::groups_api::invalid_integration_data_response());
         }
     }
 
@@ -373,21 +371,29 @@ async fn web_update_action(
         return Ok(unauthorized(&call));
     }
 
-    if ["rules", "sis_source_id", "integration_data", "assignment_weighting_scheme", "position"]
-        .iter()
-        .any(|k| gp.contains_key(*k))
-    {
+    if gp.contains_key("assignment_weighting_scheme") {
         return Err(Fallback("assignment_groups#update web complex params"));
     }
 
     let now = call.ctx.clock.now_naive();
     // `assignment_groups#update` has no `can_update_assignment_group?` check
+    let active_count = if gp.contains_key("rules") {
+        store::group_active_assignment_count(pool, course.id, group_id).await?
+    } else {
+        0
+    };
+    let (parsed_rules, rule_errors) = if gp.contains_key("rules") {
+        super::groups_api::parse_and_validate_rules(gp.get("rules"), active_count)?
+    } else {
+        (None, vec![])
+    };
+    let raw_name_param = gp.get("name").and_then(Param::text);
+    if let Some(errors) = super::groups_api::group_errors(raw_name_param, &rule_errors) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, errors));
+    }
 
     let name_owned: String = if let Some(v) = gp.get("name") {
         let raw = v.text().unwrap_or("").trim();
-        if raw.chars().count() > 255 {
-            return Err(Fallback("assignment_group name length validation"));
-        }
         if raw.is_empty() {
             "Assignments".into()
         } else {
@@ -404,6 +410,29 @@ async fn web_update_action(
     } else {
         existing.group_weight.unwrap_or(0.0)
     };
+    let new_position = match gp.get("position").and_then(super::param_to_i32) {
+        Some(pos) => Some(pos),
+        None => existing.position,
+    };
+    let new_rules = if gp.contains_key("rules") {
+        parsed_rules
+    } else {
+        existing.rules.clone()
+    };
+    let new_sis = if gp.contains_key("sis_source_id") {
+        gp.get("sis_source_id").and_then(Param::text).map(str::to_string)
+    } else {
+        existing.sis_source_id.clone()
+    };
+    let new_idata = if gp.contains_key("integration_data") {
+        match gp.get("integration_data") {
+            Some(Param::Hash(h)) if !h.is_empty() => Some(super::yaml_encode_param_hash(h)?),
+            _ => None,
+        }
+    } else {
+        existing.integration_data.clone()
+    };
+    let rules_changed = new_rules != existing.rules;
     let weight_changed = existing.group_weight.is_none_or(|w| (w - new_weight).abs() > f64::EPSILON);
 
     store::update_assignment_group(
@@ -413,17 +442,17 @@ async fn web_update_action(
             course_id: course.id,
             name: &name_owned,
             default_assignment_name: &default_name,
-            position: existing.position,
+            position: new_position,
             group_weight: new_weight,
-            rules: existing.rules.as_deref(),
-            sis_source_id: existing.sis_source_id.as_deref(),
-            integration_data: existing.integration_data.as_deref(),
+            rules: new_rules.as_deref(),
+            sis_source_id: new_sis.as_deref(),
+            integration_data: new_idata.as_deref(),
             now,
         },
     )
     .await?;
 
-    if weight_changed && store::course_has_student_enrollments(pool, course.id).await? {
+    if (weight_changed || rules_changed) && store::course_has_student_enrollments(pool, course.id).await? {
         super::recompute_student_scores(call.ctx.app.test_mode, pool, course.id, super::RecomputeFrom::AfterSave, now).await?;
     }
 
