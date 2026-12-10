@@ -40,7 +40,35 @@ pub(crate) async fn find_or_create_progression(
             perm.ask(|p| p.grants(&p.facts.courses[&cid], uid, "read_as_admin"))
                 .await?
         } else {
-            return Err(Fallback("progression evaluation admin check unloaded user"));
+            let mut accounts = vec![
+                canvas_policy::ids::AccountId(course.account_id),
+                canvas_policy::ids::AccountId(course.root_account_id),
+            ];
+            if let Some(sa) = perm.env.site_admin_id {
+                accounts.push(canvas_policy::ids::AccountId(sa));
+            }
+            if let Some(dr) = perm.env.domain_root_account_id {
+                accounts.push(canvas_policy::ids::AccountId(dr));
+            }
+            let extra = canvas_policy::load::load(
+                pool,
+                &canvas_policy::load::Scope {
+                    users: vec![UserId(user_id)],
+                    courses: vec![cid],
+                    accounts,
+                },
+            )
+            .await?;
+            let now = perm.now;
+            if let Some(c) = extra.courses.get(&cid) {
+                perm.flags
+                    .settle(&perm.env, |features| {
+                        canvas_policy::Policy::new(&extra, features, now).grants(c, uid, "read_as_admin")
+                    })
+                    .await?
+            } else {
+                false
+            }
         };
         read_as_admin && mdb::user_exists(pool, user_id).await?
     };
@@ -109,11 +137,21 @@ fn evaluate_progression<'a>(
             return Ok(prog);
         }
 
-        let uid = prog
-            .user_id
-            .ok_or(Fallback("progression missing user_id"))?;
+        let Some(uid) = prog.user_id else {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'id' for nil".into(),
+            ));
+        };
 
         let old_state = prog.workflow_state.clone();
+        let orig_workflow_state = prog.workflow_state.clone();
+        let orig_requirements_met = prog.requirements_met.clone();
+        let orig_incomplete_requirements = prog.incomplete_requirements.clone();
+        let orig_current_position = prog.current_position;
+        let orig_completed_at = prog.completed_at;
+        let orig_current = prog.current;
+        let orig_evaluated_at = prog.evaluated_at;
         prog.evaluated_at = Some(now);
         prog.current = Some(true);
 
@@ -207,8 +245,19 @@ fn evaluate_progression<'a>(
         prog.incomplete_requirements =
             (!inc_reqs.is_empty()).then(|| mdb::dump_incomplete_requirements(&inc_reqs));
 
-        // 5. Save + touch_user
-        let saved = mdb::save_evaluated_progression(pool, &prog, now).await?;
+        // 5. Save + touch_user (ActiveRecord skips the UPDATE & lock_version bump when unchanged)
+        let changed = prog.workflow_state != orig_workflow_state
+            || prog.requirements_met != orig_requirements_met
+            || prog.incomplete_requirements != orig_incomplete_requirements
+            || prog.current_position != orig_current_position
+            || prog.completed_at != orig_completed_at
+            || prog.current != orig_current
+            || prog.evaluated_at != orig_evaluated_at;
+        let saved = if changed {
+            mdb::save_evaluated_progression(pool, &prog, now).await?
+        } else {
+            prog
+        };
 
         // 6. trigger_reevaluation_of_dependent_progressions
         if completion_changed {
@@ -951,7 +1000,8 @@ async fn tag_locks(
         }
         if loaded.is_none() {
             let Some(course) = mdb::find_course(pool, course_id).await? else {
-                return Err(Fallback("gated module lock course missing"));
+                out.insert(t.tag_id, false);
+                break;
             };
             let scope = GroupScope {
                 users: vec![UserId(user_id)],
@@ -1063,7 +1113,7 @@ pub(crate) async fn read_action(
     let pool = ctx.app.db.default_pool();
     let now = ctx.clock.now_naive();
     let Some(course) = mdb::find_course(pool, course_id).await? else {
-        return Err(Fallback("read_action course missing"));
+        return Ok(());
     };
     let modules: HashMap<i64, ContextModuleRow> = mdb::course_modules(pool, course_id, true)
         .await?
@@ -1086,7 +1136,7 @@ pub(crate) async fn read_action(
     }
     for t in tags {
         let Some(cm) = modules.get(&t.context_module_id) else {
-            return Err(Fallback("read_action deleted module"));
+            continue;
         };
         let Some(prog) = evaluate_for(pool, &mut perm, &course, cm, user_id, now).await? else {
             continue;

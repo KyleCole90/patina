@@ -413,7 +413,44 @@ async fn show_module_action(
         return redirect_302(&loc, true);
     }
 
-    Err(Fallback("context_modules#show json content_tags"))
+    render_visible_tags_json(&call, pool, &mut perm, &course, cm.id, me).await
+}
+
+async fn render_visible_tags_json(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &mdb::CourseRow,
+    module_id: i64,
+    user_id: Option<i64>,
+) -> Outcome {
+    let is_teacher = perm
+        .ask(|p| p.grants(p.context_module(module_id), user_id.map(UserId), "read_as_admin"))
+        .await?;
+    let mut tags = mdb::context_module_tags_for_modules(pool, &[module_id], is_teacher).await?;
+    if !is_teacher {
+        if let Some(da_users) =
+            super::da_filter_user_ids(pool, perm, course, user_id, false).await?
+        {
+            super::progression::filter_tags_for_da(pool, course.id, &da_users, &mut tags, false)
+                .await?;
+        }
+    }
+    let asg_ids = uniq_i64(
+        tags.iter()
+            .filter(|t| t.content_type_str() == "Assignment")
+            .filter_map(|t| t.content_id),
+    );
+    let asgs = mdb::assignments_basic_meta(pool, &asg_ids).await?;
+    let mut out = Vec::with_capacity(tags.len());
+    for t in &tags {
+        let quiz_lti = t.content_type_str() == "Assignment"
+            && t.content_id
+                .and_then(|cid| asgs.get(&cid))
+                .is_some_and(|a| a.quiz_lti);
+        out.push(content_tag_as_json(t, quiz_lti)?);
+    }
+    Ok(web_json(call, Value::Array(out)))
 }
 
 /// `ContextModulesController#toggle_collapse` (350 reqs).
@@ -463,46 +500,14 @@ async fn toggle_collapse_action(
     let updated = match super::progression::evaluate_for(pool, &mut perm, &course, cm, uid, now).await? {
         Some(existing) => {
             if existing.collapsed == Some(should_collapse) {
-                existing
+                Some(existing)
             } else {
                 let p = mdb::update_progression_collapsed(pool, existing.id, should_collapse, now).await?;
                 mdb::touch_user(pool, uid, now).await?;
-                p
+                Some(p)
             }
         }
-        None => {
-            // Unsaved `ContextModuleProgression.new` with collapsed set (skips save)
-            if !wants_json(accept.as_deref()) {
-                let loc = format!("{}/courses/{}/modules", call.origin, course.id);
-                return redirect_302(&loc, true);
-            }
-            if should_collapse {
-                return Ok(web_json(
-                    &call,
-                    json!({
-                        "context_module_progression": {
-                            "id": null,
-                            "context_module_id": null,
-                            "user_id": null,
-                            "requirements_met": [],
-                            "workflow_state": "locked",
-                            "created_at": null,
-                            "updated_at": null,
-                            "collapsed": true,
-                            "current_position": null,
-                            "completed_at": null,
-                            "current": null,
-                            "lock_version": 0,
-                            "evaluated_at": null,
-                            "incomplete_requirements": [],
-                            "root_account_id": null
-                        }
-                    }),
-                ));
-            }
-            // write-safety: the write is in the other branch
-            return Err(Fallback("toggle_collapse unsaved expand"));
-        }
+        None => None,
     };
 
     if !wants_json(accept.as_deref()) {
@@ -510,37 +515,38 @@ async fn toggle_collapse_action(
         return redirect_302(&loc, true);
     }
 
-    if updated.collapsed == Some(true) {
-        return Ok(web_json(&call, progression_as_json(&updated)?));
+    if should_collapse {
+        return match updated {
+            Some(p) => Ok(web_json(&call, progression_as_json(&p)?)),
+            None => Ok(web_json(
+                &call,
+                json!({
+                    "context_module_progression": {
+                        "id": null,
+                        "context_module_id": null,
+                        "user_id": null,
+                        "requirements_met": [],
+                        "workflow_state": "locked",
+                        "created_at": null,
+                        "updated_at": null,
+                        "collapsed": true,
+                        "current_position": null,
+                        "completed_at": null,
+                        "current": null,
+                        "lock_version": 0,
+                        "evaluated_at": null,
+                        "incomplete_requirements": [],
+                        "root_account_id": null
+                    }
+                }),
+            )),
+        };
     }
 
     // Expanding: render visible content_tags as Rails `ContentTag#as_json` array
-    let is_teacher = perm
-        .ask(|p| p.grants(p.context_module(cm.id), Some(UserId(uid)), "read_as_admin"))
-        .await?;
-    let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
-    if !is_teacher {
-        if let Some(da_users) =
-            super::da_filter_user_ids(pool, &mut perm, &course, Some(uid), false).await?
-        {
-            super::progression::filter_tags_for_da(pool, course.id, &da_users, &mut tags, false).await?;
-        }
-    }
-    let asg_ids = uniq_i64(
-        tags.iter()
-            .filter(|t| t.content_type_str() == "Assignment")
-            .filter_map(|t| t.content_id),
-    );
-    let asgs = mdb::assignments_basic_meta(pool, &asg_ids).await?;
-    let mut out = Vec::with_capacity(tags.len());
-    for t in &tags {
-        let quiz_lti = t.content_type_str() == "Assignment"
-            && t.content_id
-                .and_then(|cid| asgs.get(&cid))
-                .is_some_and(|a| a.quiz_lti);
-        out.push(content_tag_as_json(t, quiz_lti)?);
-    }
-    Ok(web_json(&call, Value::Array(out)))
+    render_visible_tags_json(&call, pool, &mut perm, &course, cm.id, Some(uid))
+        .await
+        .map_err(Fallback::after_write)
 }
 
 /// `ContextModulesController#toggle_collapse_all` (41 reqs).
@@ -778,11 +784,21 @@ async fn item_redirect_action(
         return Err(not_found());
     };
     let Some(cm_id) = tag.context_module_id else {
-        return Err(Fallback("item_redirect tag without a module"));
+        let msg = if tag.unpublished() {
+            "undefined method 'grants_right?' for nil"
+        } else {
+            "undefined method 'unpublished?' for nil"
+        };
+        return Err(Fallback::raised("NoMethodError", msg.into()));
     };
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
     let Some(cm) = mods.into_iter().next() else {
-        return Err(Fallback("item_redirect tag without a module"));
+        let msg = if tag.unpublished() {
+            "undefined method 'grants_right?' for nil"
+        } else {
+            "undefined method 'unpublished?' for nil"
+        };
+        return Err(Fallback::raised("NoMethodError", msg.into()));
     };
 
     let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[tag.id]).await?;
@@ -816,14 +832,21 @@ async fn item_redirect_action(
         }
         "WikiPage" => {
             let wps = mdb::wiki_pages_meta(pool, &[cid]).await?;
-            let Some(wp) = wps.get(&cid) else {
-                return Err(Fallback("item_redirect missing wiki_page"));
-            };
-            if wp.lookup_slug.is_some() && wp.lookup_slug != wp.url {
-                return Err(Fallback("item_redirect permanent_page_links"));
+            match wps.get(&cid) {
+                None => format!("{}/courses/{}{suffix}", call.origin, course.id),
+                Some(wp) => {
+                    let site_admin = crate::site_admin::id(&call.ctx).await?;
+                    let perm_links = perm
+                        .account_feature_enabled(site_admin, "permanent_page_links")
+                        .await?;
+                    let slug = if perm_links {
+                        wp.lookup_slug.as_deref().or(wp.url.as_deref()).unwrap_or("")
+                    } else {
+                        wp.url.as_deref().unwrap_or("")
+                    };
+                    format!("{}/courses/{}/pages/{slug}{suffix}", call.origin, course.id)
+                }
             }
-            let url = wp.url.as_deref().unwrap_or("");
-            format!("{}/courses/{}/pages/{url}{suffix}", call.origin, course.id)
         }
         "Attachment" => format!("{}/courses/{}/files/{cid}{suffix}", call.origin, course.id),
         "Quizzes::Quiz" | "Quiz" => {
@@ -834,6 +857,10 @@ async fn item_redirect_action(
                 "{}/courses/{}/discussion_topics/{cid}{suffix}",
                 call.origin, course.id
             )
+        }
+        "Rubric" => format!("{}/courses/{}/rubrics/{cid}{suffix}", call.origin, course.id),
+        "AssessmentQuestionBank" => {
+            format!("{}/courses/{}/question_banks/{cid}{suffix}", call.origin, course.id)
         }
         _ => return Err(Fallback("item_redirect html/external content type")),
     };
@@ -848,9 +875,14 @@ async fn item_redirect_action(
             uid,
         )
         .await?;
-        let wrote = lock.locked || !lock.created.is_empty();
-        if wrote {
-            let mods = mdb::course_modules(pool, course.id, true).await?;
+        let wrote = lock.locked || !lock.created.is_empty() || !lock.touch_on_unlock.is_empty();
+        if !lock.touch_on_unlock.is_empty() {
+            super::redirect_lock::enqueue_touch_on_unlock(&call, &lock.touch_on_unlock).await?;
+        }
+        if lock.locked || !lock.created.is_empty() {
+            let mods = mdb::course_modules(pool, course.id, true)
+                .await
+                .map_err(|e| if !lock.touch_on_unlock.is_empty() { Fallback::after_write(e) } else { e.into() })?;
             // `available_for?`'s `find_or_create_progression`
             for m in lock.created.iter().filter_map(|id| mods.iter().find(|m| m.id == *id)) {
                 super::progression::find_or_create_progression(pool, &mut perm, &course, m, uid)
@@ -875,9 +907,10 @@ async fn item_redirect_action(
                 mdb::update_progression_collapsed(pool, p.id, false, now).await?;
             }
         }
+    // write-safety-reset: me is None here, so the if-let-Some(uid) write branch did not run
     } else if tag.content_type_str() == "Quiz" {
         return Err(Fallback("item_redirect lockable content for nobody"));
-    } else if super::redirect_lock::nobody_touches_on_unlock(
+    } else if let Some(touch_job) = super::redirect_lock::nobody_touches_on_unlock(
         pool,
         tag.content_type_str(),
         tag.content_id.unwrap_or(0),
@@ -885,9 +918,9 @@ async fn item_redirect_action(
     )
     .await?
     {
-        return Err(Fallback("item_redirect touch_on_unlock job"));
+        super::redirect_lock::enqueue_touch_on_unlock(&call, &[touch_job]).await?;
     }
-    redirect_302(&loc, true)
+    redirect_302(&loc, true).map_err(Fallback::after_write)
 }
 
 async fn module_redirect_action(

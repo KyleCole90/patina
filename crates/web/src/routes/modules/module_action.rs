@@ -129,7 +129,7 @@ async fn queue_conditional_release_handler(
         now,
     )
     .await
-    .map_err(|_| Fallback("conditional release handler enqueue"))?;
+    .map_err(crate::api::Fallback::after_write)?;
     tx.commit().await?;
     // `assignment.delay_if_production(strand:).multiple_module_actions([user_id], :scored, score)`
     if ev::is_current_student(pool, asg.context_id, user_id).await? {

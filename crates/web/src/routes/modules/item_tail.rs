@@ -66,10 +66,12 @@ async fn choose_mastery_path_page(
     }) else {
         return Err(Fallback::not_found_at(crate::page::error_pages::ErrorAt::new("Course", cid, Some("modules"))));
     };
-    let cm_id = item.context_module_id.ok_or(Fallback("choose_mastery_path no module"))?;
+    let Some(cm_id) = item.context_module_id else {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'published?' for nil".into()));
+    };
     let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
     let Some(cm) = mods.into_iter().next() else {
-        return Err(Fallback("choose_mastery_path module not found"));
+        return Err(Fallback::raised("NoMethodError", "undefined method 'published?' for nil".into()));
     };
     let item_published = item.workflow_state == "active";
     let mod_published = cm.workflow_state == "active";
@@ -127,7 +129,40 @@ async fn choose_mastery_path_page(
     }
     if locked {
         // Sets `flash[:warning] = "Module Item is locked."` and redirects to modules
-        return Err(Fallback("choose_mastery_path locked warning redirect"));
+        let loc = format!("{}/courses/{cid}/modules", shell.base_url);
+        let mut res = redirect_302(&loc, true)?;
+        let key = &req.ctx.app.cookie_key;
+        let now_ts = req.ctx.clock.now().timestamp();
+        let mut sess = match req.ctx.session {
+            Some(_) => crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(
+                key,
+                &headers,
+                now_ts,
+                req.ctx.session_expire_after,
+            ),
+            None => crate::routes::auth::session_cookie::SessionHash::default(),
+        };
+        let msg = crate::i18n::t_inferred(&shell.locale, "Module Item is locked.", &[]);
+        let flash = crate::routes::auth::session_cookie::marshal_hash(vec![
+            ("discard", crate::routes::auth::session_cookie::SessionVal::Array(Vec::new())),
+            (
+                "flashes",
+                crate::routes::auth::session_cookie::marshal_hash(vec![(
+                    "warning",
+                    crate::routes::auth::session_cookie::SessionVal::Str(
+                        msg.into_bytes(),
+                        canvas_core::marshal::Encoding::Utf8,
+                    ),
+                )]),
+            ),
+        ]);
+        sess.set("flash", flash);
+        res.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            sess.to_set_cookie(key, now_ts),
+        );
+        res.extensions_mut().insert(crate::page::FlashSwept);
+        return Ok(res);
     }
 
     let mut options = Vec::with_capacity(sets.len());
@@ -220,7 +255,9 @@ async fn item_redirect_mastery_paths_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let content_id = tag.content_id.ok_or(Fallback("edit_mastery_paths no content_id"))?;
+    let Some(content_id) = tag.content_id else {
+        return Err(Fallback::raised("NoMethodError", "undefined method 'grants_right?' for nil".into()));
+    };
     let ctype = tag.content_type.as_deref().unwrap_or("");
 
     let scope = GroupScope {
@@ -432,7 +469,9 @@ async fn item_details_action(
                         })
                         .await?;
                     if is_student {
-                        return Err(Fallback("context_modules#item_details student progression eval"));
+                        let now = call.ctx.clock.now_naive();
+                        let _ = super::progression::evaluate_for(pool, &mut perm, &course, cm, uid, now)
+                            .await?;
                     }
                 }
             }

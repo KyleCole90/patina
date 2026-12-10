@@ -22,7 +22,7 @@ use canvas_policy::ids::{CourseId, UserId};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 
-use super::html_views::datetime_string_utc;
+use super::html_views::datetime_string_in;
 use super::{ModPerm, da_filter_user_ids};
 use crate::api::Fallback;
 
@@ -41,8 +41,12 @@ pub(super) fn html_escape(s: &str) -> String {
     out
 }
 
-pub(super) fn datetime_string_verbose_utc(dt: NaiveDateTime) -> String {
+pub(super) fn datetime_string_verbose_in(
+    dt: NaiveDateTime,
+    tz: &crate::routes::calendar::tz::CalTz,
+) -> String {
     use chrono::Timelike;
+    let dt = tz.utc_to_local(dt);
     let date_part = dt.format("%b %-d, %Y").to_string();
     let time_part = if dt.minute() == 0 {
         dt.format("%-l%P").to_string()
@@ -99,6 +103,8 @@ pub(super) struct FragmentCtx<'a> {
     pub course: &'a CourseRow,
     pub abs_ctx_url: &'a str,
     pub now: NaiveDateTime,
+    pub user_tz: &'a crate::routes::calendar::tz::CalTz,
+    pub course_tz: &'a crate::routes::calendar::tz::CalTz,
     pub me: Option<i64>,
     pub is_student: bool,
     pub can_view: bool,
@@ -1006,7 +1012,7 @@ pub(super) fn render_context_module_next(
             let locked_title = if to_be_unlocked {
                 let u_str = m
                     .unlock_at
-                    .map(|u| datetime_string_utc(u, fc.now))
+                    .map(|u| datetime_string_in(u, fc.now, fc.user_tz))
                     .unwrap_or_else(|| "&nbsp;".into());
                 format!("Locked until {u_str}")
             } else {
@@ -1213,15 +1219,20 @@ pub(super) fn render_context_module_next(
     let unlock_style = if to_be_unlocked { "" } else { "display: none;" };
     let unlock_verbose = cm
         .and_then(|m| m.unlock_at)
-        .map(datetime_string_verbose_utc)
+        .map(|u| datetime_string_verbose_in(u, fc.user_tz))
         .unwrap_or_default();
     let unlock_short = cm
         .and_then(|m| m.unlock_at)
-        .map(|u| datetime_string_utc(u, fc.now))
+        .map(|u| datetime_string_in(u, fc.now, fc.user_tz))
         .unwrap_or_else(|| "&nbsp;".into());
     let unlock_tooltip = if let Some(u) = cm.and_then(|m| m.unlock_at) {
-        let ds = datetime_string_utc(u, fc.now);
-        format!(" data-tooltip data-html-tooltip-title=\"{ds}\"")
+        let local_time = datetime_string_in(u, fc.now, fc.user_tz);
+        let course_time = datetime_string_in(u, fc.now, fc.course_tz);
+        if course_time != local_time {
+            format!(" data-tooltip data-html-tooltip-title=\"Local: {local_time}<br>Course: {course_time}\"")
+        } else {
+            format!(" data-tooltip data-html-tooltip-title=\"{local_time}\"")
+        }
     } else {
         String::new()
     };
@@ -1892,7 +1903,7 @@ pub(super) fn render_module_item_next(
                         out,
                         "<div class=\"ig-details\" style=\"display: block; margin-left: 10px;\">\
                          <div class=\"ig-details__item\">{}</div></div>",
-                        datetime_string_utc(due_at, fc.now)
+                        datetime_string_in(due_at, fc.now, fc.user_tz)
                     );
                 }
                 out.push_str("</div></div>\n");
@@ -2030,7 +2041,7 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
     if a.instui_header {
         let last_export_date = a
             .last_web_export
-            .map(|dt| Value::String(datetime_string_utc(dt, fc.now)))
+            .map(|dt| Value::String(datetime_string_in(dt, fc.now, fc.user_tz)))
             .unwrap_or(Value::Null);
         let header_props = json!({
             "title": "Modules",
@@ -2149,7 +2160,7 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
             let _ = write!(
                 html,
                 r##"<small class="muted">Last Export: <a href="{abs_ctx_url}/offline_web_exports">{}</a></small>"##,
-                datetime_string_utc(dt, fc.now)
+                datetime_string_in(dt, fc.now, fc.user_tz)
             );
         }
         html.push_str("</div></div>\n");

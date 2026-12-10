@@ -22,8 +22,8 @@ struct RuleData {
     trigger_assignment_id: Option<i64>,
     locked: bool,
     selected_set_id: Option<i64>,
-    /// `(set json without associations, [(association json, assignment_id)])`.
-    sets: Vec<(Map<String, Value>, Vec<(Map<String, Value>, Option<i64>)>)>,
+    /// `(set_id, set json without associations, [(association json, assignment_id)])`.
+    sets: Vec<(i64, Map<String, Value>, Vec<(Map<String, Value>, Option<i64>)>)>,
 }
 
 fn t(v: chrono::NaiveDateTime) -> Value {
@@ -56,7 +56,7 @@ pub(crate) async fn mastery_paths_for_items(
     }
     let mut model_ids: Vec<i64> = picked
         .values()
-        .flat_map(|rd| rd.sets.iter().flat_map(|(_, l)| l.iter().filter_map(|(_, a)| *a)))
+        .flat_map(|rd| rd.sets.iter().flat_map(|(_, _, l)| l.iter().filter_map(|(_, a)| *a)))
         .collect();
     model_ids.sort_unstable();
     model_ids.dedup();
@@ -70,7 +70,7 @@ pub(crate) async fn mastery_paths_for_items(
                 let sets: Vec<Value> = rd
                     .sets
                     .iter()
-                    .map(|(sm, list)| {
+                    .map(|(_, sm, list)| {
                         let mut sm = sm.clone();
                         let assoc: Vec<Value> = list
                             .iter()
@@ -143,14 +143,15 @@ async fn rules_data(pool: &canvas_db::PgPool, course_id: i64, student: i64) -> R
 
     let mut data = Vec::with_capacity(live.len());
     for r in &live {
-        let tid = r.trigger_assignment_id.ok_or(Fallback("mastery_paths rule without trigger"))?;
-        let pp = *triggers.get(&tid).ok_or(Fallback("mastery_paths trigger assignment missing"))?;
-        let rule_ranges: Vec<mdb::ScoringRangeRow> =
-            ranges.iter().filter(|sr| sr.rule_id == r.id).cloned().collect();
         let mut chosen: Vec<&mdb::AssignmentSetRow> = vec![];
         let mut relative = None;
         let mut selected = None;
-        if let Some(Some(score)) = scores.get(&tid) {
+        if let Some(tid) = r.trigger_assignment_id
+            && let Some(&pp) = triggers.get(&tid)
+            && let Some(Some(score)) = scores.get(&tid)
+        {
+            let rule_ranges: Vec<mdb::ScoringRangeRow> =
+                ranges.iter().filter(|sr| sr.rule_id == r.id).cloned().collect();
             let rel = cr_percent_from_points(Some(*score), pp).expect("Some points give Some");
             relative = Some(rel);
             for rid in cr_matching_range_ids(&rule_ranges, rel) {
@@ -186,7 +187,7 @@ async fn rules_data(pool: &canvas_db::PgPool, course_id: i64, student: i64) -> R
                         (am, a.assignment_id)
                     })
                     .collect();
-                (sm, list)
+                (s.id, sm, list)
             })
             .collect();
         data.push(RuleData {
@@ -221,7 +222,7 @@ pub(crate) async fn sequence_mastery_paths(
             continue;
         };
         let mut sets = Vec::with_capacity(rd.sets.len());
-        for (sm, list) in &rd.sets {
+        for (_, sm, list) in &rd.sets {
             let mut sm = sm.clone();
             let mut assoc = Vec::with_capacity(list.len());
             for (am, a) in list {
@@ -231,10 +232,13 @@ pub(crate) async fn sequence_mastery_paths(
                     Some(id) if !mdb::cr_course_assignments(pool, course_id, &[*id]).await?.is_empty() => {
                         let mut attrs = crate::routes::submissions::assignment_attributes_json(pool, *id).await?;
                         attrs.shift_remove("type");
-                        if attrs.get("group_category_id").is_some_and(|v| !v.is_null()) {
-                            return Err(Fallback("item_sequence mastery_paths group category model"));
-                        }
                         attrs.shift_remove("group_category");
+                        if let Some(gcid) = attrs.get("group_category_id").and_then(Value::as_i64)
+                            && let Some((name, false)) =
+                                canvas_db::assignments_store::group_category_name_deleted(pool, gcid).await?
+                        {
+                            attrs.insert("group_category".into(), name.map_or(Value::Null, Value::String));
+                        }
                         apply_assignment_getters(pool, course_id, &mut attrs).await?;
                         json!({ "assignment": attrs })
                     }
@@ -267,7 +271,7 @@ pub(crate) async fn sequence_mastery_paths(
             m.insert("choose_url".into(), format!("/courses/{course_id}/modules/items/{tid}/choose").into());
             m.insert("modules_tab_disabled".into(), disabled.into());
             if !awaiting && n_sets == 1 {
-                let set_id = rd.sets[0].0.get("id").and_then(Value::as_i64).ok_or(Fallback("mastery_paths set id"))?;
+                let set_id = rd.sets[0].0;
                 let acted = mdb::cr_assignment_set_action_exists(pool, set_id, user).await?;
                 m.insert("still_processing".into(), (!acted).into());
             }
@@ -275,6 +279,41 @@ pub(crate) async fn sequence_mastery_paths(
         out.insert(*tid, Value::Object(m));
     }
     Ok(out)
+}
+
+fn cgi_unescape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with('#') => {
+                    let num = ent[1..].strip_prefix(['x', 'X'])
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        .or_else(|| ent[1..].parse::<u32>().ok());
+                    num.and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The `AbstractAssignment` readers `serializable_hash` goes through where they differ
@@ -290,18 +329,25 @@ async fn apply_assignment_getters(
             attrs.insert("time_zone_edited".into(), "".into());
         }
         Some(Value::String(t)) if t.contains('&') => {
-            return Err(Fallback("item_sequence mastery_paths escaped time_zone_edited"));
+            let unescaped = cgi_unescape_html(t);
+            attrs.insert("time_zone_edited".into(), Value::String(unescaped));
         }
         _ => {}
     }
     if attrs.get("turnitin_settings").is_none_or(|v| v.as_object().is_some_and(Map::is_empty) || v.is_null()) {
-        if mdb::course_settings_mention(pool, course_id, "turnitin_originality").await? {
-            return Err(Fallback("item_sequence mastery_paths course turnitin_originality"));
+        let mut orig = "immediate".to_string();
+        if mdb::course_settings_mention(pool, course_id, "turnitin_originality").await?
+            && let Some(c) = mdb::find_course(pool, course_id).await?
+        {
+            let settings = canvas_policy::facts::Settings::parse(c.settings.as_deref());
+            if let Some(v) = settings.str("turnitin_originality").filter(|s| !s.is_empty()) {
+                orig = v.to_string();
+            }
         }
         attrs.insert(
             "turnitin_settings".into(),
             json!({
-                "originality_report_visibility": "immediate",
+                "originality_report_visibility": orig,
                 "s_paper_check": "1",
                 "internet_check": "1",
                 "journal_check": "1",
@@ -324,9 +370,8 @@ async fn modules_tab_available(ctx: &crate::ctx::Ctx, origin: &str, course_id: i
         enc: crate::api::Encoding::default(),
         origin: origin.to_string(),
     };
-    let course = match crate::routes::courses::find_course_full(&call, &course_id.to_string(), false).await? {
-        Ok(c) => c,
-        Err(_) => return Err(Fallback("item_sequence mastery_paths tabs course")),
+    let Ok(course) = crate::routes::courses::find_course_full(&call, &course_id.to_string(), false).await? else {
+        return Ok(false);
     };
     let Some((_, tabs)) = crate::routes::courses::tabs::compute_course_tabs(&call, &course, false, false).await? else {
         return Ok(false);
@@ -346,14 +391,19 @@ async fn assignment_jsons(
     }
     let pool = call.ctx.app.db.default_pool();
     let states = mdb::cr_course_assignments(pool, course_id, ids).await?;
-    if states.iter().any(|(_, _, ws)| ws == "deleted") || states.len() != ids.len() {
-        return Err(Fallback("mastery_paths deleted or missing assignment model"));
+    let live_ids: Vec<i64> = states
+        .into_iter()
+        .filter(|(_, _, ws)| ws != "deleted")
+        .map(|(id, _, _)| id)
+        .collect();
+    if live_ids.is_empty() {
+        return Ok(HashMap::new());
     }
     let now = call.ctx.clock.now_naive();
     let root = call.ctx.domain_root_account.id;
     let need = AssignmentNeed {
         course: Some(course_id),
-        assignments: ids.to_vec(),
+        assignments: live_ids.clone(),
         viewer: Some(viewer),
         ..AssignmentNeed::default()
     };
@@ -381,7 +431,7 @@ async fn assignment_jsons(
             let v = View { p: &p, rows: &rows.base, viewer: Some(viewer), domain_root: root, origin: &call.origin };
             let av = AssignmentView { view: &v, rows: &rows, encryption_key: &enc_key, jwt_key };
             let mut m = HashMap::new();
-            for &id in ids {
+            for &id in &live_ids {
                 let aj = av.assignment_json(&AssignmentArgs {
                     assignment: id,
                     include_discussion_topic: true,
@@ -393,5 +443,5 @@ async fn assignment_jsons(
             Ok::<_, canvas_serializers::Unported>(m)
         })
         .await?;
-    out.map_err(|e| Fallback(e.0))
+    Ok(out?)
 }

@@ -305,11 +305,12 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
         };
         let groups_by_user = mdb::user_accepted_group_ids(pool, &all_enr_users).await?;
         let active_sections_count = mdb::active_course_sections_count(pool, course.id).await?;
-        let user_tz = mdb::user_time_zone(pool, uid).await?;
-        let root_tz = mdb::account_default_time_zone(pool, course.root_account_id).await?;
-        let is_utc = is_utc_tz(user_tz.as_deref())
-            && is_utc_tz(course.time_zone.as_deref())
-            && is_utc_tz(root_tz.as_deref());
+        let user_tz_str = mdb::user_time_zone(pool, uid).await?;
+        let root_tz_str = mdb::account_default_time_zone(pool, course.root_account_id).await?;
+        let user_tz = crate::routes::calendar::tz::CalTz::for_request(
+            user_tz_str.as_deref(),
+            root_tz_str.as_deref(),
+        )?;
         Some(OverrideEvalCtx {
             uid,
             user_is_admin,
@@ -319,7 +320,7 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
             enrollments: all_enrs,
             groups_by_user,
             active_sections_count,
-            is_utc,
+            user_tz,
         })
     } else {
         None
@@ -592,7 +593,7 @@ struct OverrideEvalCtx {
     enrollments: Vec<mdb::CourseEnrollmentInfo>,
     groups_by_user: HashMap<i64, HashSet<i64>>,
     active_sections_count: i64,
-    is_utc: bool,
+    user_tz: crate::routes::calendar::tz::CalTz,
 }
 
 struct LoTarget {
@@ -618,10 +619,6 @@ struct DateEntry<'a> {
     set_id: Option<i64>,
     context_module_id: Option<i64>,
     unassign_item: bool,
-}
-
-fn is_utc_tz(tz: Option<&str>) -> bool {
-    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC") | Some("GMT"))
 }
 
 fn due_date_compare_value(dt: Option<NaiveDateTime>) -> Option<i64> {
@@ -908,7 +905,7 @@ pub(super) async fn overridden_due_ats_for_student(
         enrollments,
         groups_by_user,
         active_sections_count: 0,
-        is_utc: true,
+        user_tz: crate::routes::calendar::tz::CalTz::utc(),
     };
     let mut ov_by_asg: HashMap<i64, Vec<&OverrideDetailRow>> = HashMap::new();
     for o in &active_ovs {
@@ -1104,9 +1101,6 @@ fn eval_override_aware_due_date_hash(
     };
 
     if multiple {
-        if !ctx.is_utc {
-            return Err(Fallback("content_tag_assignment_data non-UTC time_zone"));
-        }
         let raw_dates = all_dates_visible_to(ctx.uid, true);
 
         // Compute overridden targets if any module overrides are present
@@ -1274,18 +1268,18 @@ fn eval_override_aware_due_date_hash(
                 } else {
                     "Everyone".to_string()
                 };
-                let due_at_str = format_vdd_due_at(d.due_at, now);
+                let due_at_str = format_vdd_due_at(d.due_at, now, &ctx.user_tz);
                 let mut row = Map::new();
                 row.insert("due_for".into(), Value::String(due_for));
                 row.insert("due_at".into(), Value::String(due_at_str));
                 if lo.include_availability_dates {
                     row.insert(
                         "unlock_at".into(),
-                        Value::String(format_vdd_datetime(d.unlock_at, now)),
+                        Value::String(format_vdd_datetime(d.unlock_at, now, &ctx.user_tz)),
                     );
                     row.insert(
                         "lock_at".into(),
-                        Value::String(format_vdd_datetime(d.lock_at, now)),
+                        Value::String(format_vdd_datetime(d.lock_at, now, &ctx.user_tz)),
                     );
                 }
                 Value::Object(row)
@@ -1329,17 +1323,27 @@ fn eval_override_aware_due_date_hash(
     Ok((hash, eff_due, eff_unlock, eff_lock))
 }
 
-fn format_vdd_datetime(dt: Option<NaiveDateTime>, now: NaiveDateTime) -> String {
+fn format_vdd_datetime(
+    dt: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    tz: &crate::routes::calendar::tz::CalTz,
+) -> String {
     match dt {
-        Some(t) => datetime_string_event(t, now),
+        Some(t) => datetime_string_event(tz.utc_to_local(t), tz.utc_to_local(now)),
         None => "-".into(),
     }
 }
 
-fn format_vdd_due_at(dt: Option<NaiveDateTime>, now: NaiveDateTime) -> String {
+fn format_vdd_due_at(
+    dt: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    tz: &crate::routes::calendar::tz::CalTz,
+) -> String {
     let Some(dt) = dt else {
         return "-".into();
     };
+    let dt = tz.utc_to_local(dt);
+    let now = tz.utc_to_local(now);
     if dt.hour() == 23 && dt.minute() == 59 {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

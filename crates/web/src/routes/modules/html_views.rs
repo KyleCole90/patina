@@ -419,7 +419,6 @@ async fn items_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    crate::time_parse::utc_course_only(&call.ctx, course.time_zone.as_deref(), course.root_account_id).await?;
     let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
 
     let pool = call.ctx.app.db.default_pool();
@@ -511,7 +510,6 @@ async fn bulk_items_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    crate::time_parse::utc_course_only(&call.ctx, course.time_zone.as_deref(), course.root_account_id).await?;
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -677,7 +675,6 @@ async fn module_html_action(
         Err(res) => return Ok(res),
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
-    crate::time_parse::utc_course_only(&call.ctx, course.time_zone.as_deref(), course.root_account_id).await?;
     let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
 
     let pool = call.ctx.app.db.default_pool();
@@ -911,7 +908,8 @@ async fn index_build<'a>(
         let opts = LoadOpts { horizon: !course_home, any_root: true, ..LoadOpts::default() };
         CourseShell::load_opts(req, shell, cid, INDEX_RIGHTS, opts).await?
     };
-    ctx.utc_only(shell)?;
+    let user_tz = shell.zone()?;
+    let course_tz = crate::time_parse::course_zone(pool, course_row.time_zone.as_deref(), course_row.root_account_id).await?;
     // `csp_enabled?` reads the course's own root account
     let other_root = course_row.root_account_id != shell.root.id;
     let csp_flag = other_root
@@ -1358,7 +1356,7 @@ async fn index_build<'a>(
         .await?;
 
         let last_export_date = last_web_export
-            .map(|dt| Value::String(datetime_string_utc(dt, now)))
+            .map(|dt| Value::String(datetime_string_in(dt, now, &user_tz)))
             .unwrap_or(Value::Null);
         env.insert(
             "CONTEXT_MODULES_HEADER_PROPS".into(),
@@ -1544,6 +1542,8 @@ async fn index_build<'a>(
             course: &course_row,
             abs_ctx_url: &abs_ctx_url,
             now,
+            user_tz: &user_tz,
+            course_tz: &course_tz,
             me: viewer,
             is_student,
             can_view,
@@ -1792,6 +1792,8 @@ async fn eval_fragment_rights(
 struct FragmentCtxHolder {
     abs_ctx_url: String,
     now: chrono::NaiveDateTime,
+    user_tz: crate::routes::calendar::tz::CalTz,
+    course_tz: crate::routes::calendar::tz::CalTz,
     me: Option<i64>,
     is_student: bool,
     can_view: bool,
@@ -1824,6 +1826,8 @@ impl FragmentCtxHolder {
             course,
             abs_ctx_url: &self.abs_ctx_url,
             now: self.now,
+            user_tz: &self.user_tz,
+            course_tz: &self.course_tz,
             me: self.me,
             is_student: self.is_student,
             can_view: self.can_view,
@@ -1974,10 +1978,14 @@ async fn build_fragment_env_from_call(
     )
     .await?;
 
+    let user_tz = crate::time_parse::request_zone(&call.ctx).await?;
+    let course_tz = crate::time_parse::course_zone(pool, course.time_zone.as_deref(), course.root_account_id).await?;
     let viewable_mod_ids: HashSet<i64> = vis_mods.iter().map(|m| m.id).collect();
     let holder = FragmentCtxHolder {
         abs_ctx_url: format!("/courses/{}", course.id),
         now,
+        user_tz,
+        course_tz,
         me,
         is_student,
         can_view,
@@ -2146,8 +2154,14 @@ async fn build_module_file_details(
     Ok(Value::Object(out))
 }
 
-pub(super) fn datetime_string_utc(dt: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+pub(super) fn datetime_string_in(
+    dt: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+    tz: &crate::routes::calendar::tz::CalTz,
+) -> String {
     use chrono::{Datelike, Timelike};
+    let dt = tz.utc_to_local(dt);
+    let now = tz.utc_to_local(now);
     let date_part = if dt.year() == now.year() {
         dt.format("%b %-d").to_string()
     } else {

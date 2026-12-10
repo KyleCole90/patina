@@ -400,7 +400,7 @@ pub(crate) fn not_found_message(course_id: i64) -> Fallback {
 
 pub(crate) fn web_unauthorized(call: &Call, json_format: bool) -> Result<Response, Fallback> {
     if !json_format {
-        return Err(Fallback("web unauthorized response"));
+        return Err(Fallback::UNAUTHORIZED);
     }
     let mut res = unauthorized(call);
     res.headers_mut().remove(header::WWW_AUTHENTICATE);
@@ -447,7 +447,12 @@ pub(crate) fn no_content() -> Response {
 }
 
 pub(crate) fn redirect_302(loc: &str, web_headers: bool) -> Result<Response, Fallback> {
-    let _ = HeaderValue::from_str(loc).map_err(|_| Fallback("invalid redirect header"))?;
+    if HeaderValue::from_str(loc).is_err() {
+        return Err(Fallback::raised(
+            "ArgumentError",
+            "header value contains invalid bytes".into(),
+        ));
+    }
     let mut res = crate::redirect::found(loc);
     let h = res.headers_mut();
     if web_headers {
@@ -781,9 +786,15 @@ pub(crate) async fn public_horizon_course(call: &Call, course: &CourseRow) -> Re
         return Ok(false);
     }
     let (is_public, overridden) = mdb::course_is_public(call.ctx.app.db.default_pool(), course.id).await?;
-    if overridden {
-        return Err(Fallback("public horizon overridden_course_visibility"));
-    }
+    let is_public = if overridden {
+        let settings = canvas_policy::facts::Settings::parse(course.settings.as_deref());
+        match settings.str("overridden_course_visibility").filter(|s| !s.is_empty()) {
+            Some(v) => v == "public",
+            None => is_public,
+        }
+    } else {
+        is_public
+    };
     if !is_public {
         return Ok(false);
     }

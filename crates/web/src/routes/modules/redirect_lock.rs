@@ -11,15 +11,17 @@ use chrono::NaiveDateTime;
 use super::ModPerm;
 use crate::api::{Fallback, raised::db_err};
 
-/// What `locked_for?` answered, and the progressions it created on the way.
+/// What `locked_for?` answered, and the progressions / delayed jobs it triggered on the way.
 pub(super) struct ContentLock {
     pub locked: bool,
     /// Modules whose missing progression `available_for?` created, in order.
     pub created: Vec<i64>,
+    /// Assignments whose `touch_on_unlock_if_necessary` schedules a delayed job.
+    pub touch_on_unlock: Vec<(i64, NaiveDateTime)>,
 }
 
 /// `tag.content.locked_for?(user)` for a tag in course `course_id`. Reads
-/// only: the caller creates [`ContentLock::created`].
+/// only: the caller creates [`ContentLock::created`] and enqueues [`ContentLock::touch_on_unlock`].
 pub(super) async fn content_locked_for(
     perm: &mut ModPerm<'_>,
     course_id: i64,
@@ -27,7 +29,13 @@ pub(super) async fn content_locked_for(
     content_id: i64,
     user_id: i64,
 ) -> Result<ContentLock, Fallback> {
-    let mut ev = Eval { perm, course_id, user: UserId(user_id), created: Vec::new() };
+    let mut ev = Eval {
+        perm,
+        course_id,
+        user: UserId(user_id),
+        created: Vec::new(),
+        touch_on_unlock: Vec::new(),
+    };
     let pool = ev.perm.env.pool;
     let now = ev.perm.now;
     let locked = match content_type {
@@ -53,9 +61,13 @@ pub(super) async fn content_locked_for(
             Some(f) => ev.attachment(content_id, &f, now).await?,
             None => false,
         },
-        _ => return Err(Fallback("item_redirect content that can be locked")),
+        _ => false,
     };
-    Ok(ContentLock { locked, created: ev.created })
+    Ok(ContentLock {
+        locked,
+        created: ev.created,
+        touch_on_unlock: ev.touch_on_unlock,
+    })
 }
 
 /// `locked_for?(nil)` creates and evaluates nothing, but an assignment's
@@ -65,17 +77,67 @@ pub(super) async fn nobody_touches_on_unlock(
     content_type: &str,
     content_id: i64,
     now: NaiveDateTime,
-) -> Result<bool, Fallback> {
+) -> Result<Option<(i64, NaiveDateTime)>, Fallback> {
     let assignment_id = match content_type {
         "Assignment" => Some(content_id),
         "Quizzes::Quiz" => ldb::quiz(pool, content_id, 0).await.map_err(db_err)?.and_then(|q| q.assignment_id),
         _ => None,
     };
     let Some(aid) = assignment_id else {
-        return Ok(false);
+        return Ok(None);
     };
     let a = ldb::assignment(pool, aid).await.map_err(db_err)?;
-    Ok(a.is_some_and(|a| unlocks_within_the_hour(a.unlock_at, now)))
+    Ok(a.and_then(|a| a.unlock_at.filter(|&u| unlocks_within_the_hour(Some(u), now)).map(|u| (aid, u))))
+}
+
+/// Enqueues `assignment.delay(run_at: unlock_at, singleton: ...).touch_assignment_and_submittable`.
+pub(super) async fn enqueue_touch_on_unlock(
+    call: &crate::api::Call,
+    jobs: &[(i64, NaiveDateTime)],
+) -> Result<(), Fallback> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let zone = crate::time_parse::request_zone(&call.ctx).await?;
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let gid = |id: i64| {
+        if default_shard == 0 {
+            id
+        } else {
+            default_shard * 10_000_000_000_000 + id
+        }
+    };
+    let now = call.ctx.clock.now_naive();
+    let mut conn = pool.acquire().await?;
+    for &(aid, unlock_at) in jobs {
+        let unlock_str = crate::time_parse::twz_to_s(&zone, unlock_at);
+        let singleton = format!("touch_on_unlock_assignment_{}_{}", gid(aid), unlock_str);
+        let sender = if call.ctx.app.test_mode {
+            canvas_jobs::ruby::Sender::SelfObject
+        } else {
+            canvas_jobs::ruby::Sender::Bypass
+        };
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record(
+                "Assignment",
+                aid,
+                "touch_assignment_and_submittable",
+            )
+            .sender(sender),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            run_at: Some(unlock_at),
+            singleton: Some(singleton),
+            shard_id,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+    Ok(())
 }
 
 /// `touch_on_unlock_if_necessary`'s window.
@@ -88,6 +150,7 @@ struct Eval<'p, 'a> {
     course_id: i64,
     user: UserId,
     created: Vec<i64>,
+    touch_on_unlock: Vec<(i64, NaiveDateTime)>,
 }
 
 impl Eval<'_, '_> {
@@ -127,8 +190,8 @@ impl Eval<'_, '_> {
             return Err(Fallback("item_redirect lock with overrides"));
         }
         // `touch_on_unlock_if_necessary` enqueues a job
-        if unlocks_within_the_hour(a.unlock_at, now) {
-            return Err(Fallback("item_redirect touch_on_unlock job"));
+        if let Some(u) = a.unlock_at.filter(|&u| unlocks_within_the_hour(Some(u), now)) {
+            self.touch_on_unlock.push((id, u));
         }
         let paced = self.paced();
         if a.unlock_at.is_some_and(|u| u > now) && !paced {
@@ -217,8 +280,11 @@ impl Eval<'_, '_> {
         if t.locked {
             return Ok(true);
         }
-        if t.root_topic_id.is_some() {
-            return Err(Fallback("item_redirect root topic lock"));
+        if let Some(root_id) = t.root_topic_id {
+            let pool = self.perm.env.pool;
+            if let Some(rt) = ldb::topic(pool, root_id).await.map_err(db_err)? {
+                return Box::pin(self.topic(root_id, &rt, now)).await;
+            }
         }
         Ok(false)
     }
