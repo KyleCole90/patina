@@ -86,7 +86,9 @@ pub async fn set_link_group(
     group_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE content_tags SET associated_asset_id = $2, updated_at = $3 WHERE id = $1")
+    sqlx::query(
+        "UPDATE content_tags SET associated_asset_id = $2, comments = COALESCE(comments, ''), updated_at = $3 WHERE id = $1",
+    )
         .bind(tag_id)
         .bind(group_id)
         .bind(now)
@@ -97,7 +99,9 @@ pub async fn set_link_group(
 
 /// The `workflow_state = 'deleted'` save in `ContentTag#destroy`.
 pub async fn delete_link(pool: &PgPool, tag_id: i64, now: NaiveDateTime) -> Result<(), Error> {
-    sqlx::query("UPDATE content_tags SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+    sqlx::query(
+        "UPDATE content_tags SET workflow_state = 'deleted', comments = COALESCE(comments, ''), updated_at = $2 WHERE id = $1",
+    )
         .bind(tag_id)
         .bind(now)
         .execute(pool)
@@ -231,17 +235,17 @@ pub async fn update_friendly_description(
     Ok(())
 }
 
-/// `LearningOutcomeGroup#child_outcome_groups.build(...).save` (no root group id).
+/// `LearningOutcomeGroup#child_outcome_groups.build(...).save` (contextual or global).
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_child_group(
     pool: &PgPool,
-    context_type: &str,
-    context_id: i64,
+    context_type: Option<&str>,
+    context_id: Option<i64>,
     parent_id: i64,
     title: &str,
     description: Option<&str>,
     vendor_guid: Option<&str>,
-    root_account_id: i64,
+    root_account_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, Error> {
     sqlx::query_scalar(
@@ -260,4 +264,196 @@ pub async fn insert_child_group(
     .bind(now)
     .fetch_one(pool)
     .await
+}
+
+/// `ContentTag.active.learning_outcome_links.where(id: ids, context_type: "LearningOutcomeGroup")`.
+pub async fn active_global_links(pool: &PgPool, ids: &[i64]) -> Result<Vec<OutcomeLinkRow>, Error> {
+    let sql = format!(
+        "SELECT {LINK_COLS} FROM content_tags WHERE {LINK_WHERE} \
+         AND context_type = 'LearningOutcomeGroup' AND id = ANY($1) ORDER BY id"
+    );
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
+/// Global outcome link (`LearningOutcomeGroup#add_outcome` when `group.context` is nil).
+pub async fn create_global_outcome_link(
+    pool: &PgPool,
+    group_id: i64,
+    outcome_id: i64,
+    outcome_title: &str,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let code = format!("learning_outcome_group_{group_id}");
+    sqlx::query(
+        "INSERT INTO content_tags \
+         (tag_type, content_id, content_type, associated_asset_id, associated_asset_type, \
+          context_id, context_type, context_code, title, comments, root_account_id, \
+          workflow_state, created_at, updated_at) \
+         VALUES ('learning_outcome_association', $1, 'LearningOutcome', $2, 'LearningOutcomeGroup', \
+                 $2, 'LearningOutcomeGroup', $3, $4, '', NULL, 'active', $5, $5)",
+    )
+    .bind(outcome_id)
+    .bind(group_id)
+    .bind(&code)
+    .bind(outcome_title)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Distinct resolved root_account_ids for Account/Course contexts linked to `outcome_id`.
+pub async fn outcome_linked_root_account_ids(pool: &PgPool, outcome_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT rid FROM (
+           SELECT CASE WHEN a.root_account_id IS NULL OR a.root_account_id = 0 THEN a.id ELSE a.root_account_id END AS rid
+           FROM public.content_tags ct
+           JOIN public.accounts a ON a.id = ct.context_id
+           WHERE ct.content_id = $1 AND ct.content_type = 'LearningOutcome'
+             AND ct.tag_type = 'learning_outcome_association' AND ct.context_type = 'Account'
+           UNION
+           SELECT c.root_account_id AS rid
+           FROM public.content_tags ct
+           JOIN public.courses c ON c.id = ct.context_id
+           WHERE ct.content_id = $1 AND ct.content_type = 'LearningOutcome'
+             AND ct.tag_type = 'learning_outcome_association' AND ct.context_type = 'Course'
+         ) t WHERE rid IS NOT NULL ORDER BY rid",
+    )
+    .bind(outcome_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Updates `root_account_ids` on a `learning_outcomes` row (from `infer_root_account_ids`).
+pub async fn set_outcome_root_account_ids(pool: &PgPool, outcome_id: i64, root_account_ids: &[i64]) -> Result<(), Error> {
+    sqlx::query("UPDATE learning_outcomes SET root_account_ids = $2 WHERE id = $1")
+        .bind(outcome_id)
+        .bind(root_account_ids)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Full `LearningOutcome#destroy` (`update_all` links/alignments + save with callbacks).
+#[allow(clippy::too_many_arguments)]
+pub async fn destroy_outcome_with_callbacks(
+    pool: &PgPool,
+    outcome_id: i64,
+    calculation_method: &str,
+    calculation_int: Option<i16>,
+    data: Option<&str>,
+    context_code: Option<&str>,
+    root_account_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    let sql = format!(
+        "UPDATE content_tags SET workflow_state = 'deleted' WHERE {LINK_WHERE} AND content_id = $1"
+    );
+    sqlx::query(&sql).bind(outcome_id).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE content_tags SET workflow_state = 'deleted' WHERE workflow_state = 'active' \
+         AND tag_type = 'learning_outcome' AND learning_outcome_id = $1",
+    )
+    .bind(outcome_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE learning_outcomes \
+         SET workflow_state = 'deleted', calculation_method = $2, calculation_int = $3, \
+             data = $4, context_code = $5, root_account_ids = $6, updated_at = $7 \
+         WHERE id = $1",
+    )
+    .bind(outcome_id)
+    .bind(calculation_method)
+    .bind(calculation_int)
+    .bind(data)
+    .bind(context_code)
+    .bind(root_account_ids)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+pub async fn delete_friendly_description_by_id(
+    pool: &PgPool,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE outcome_friendly_descriptions SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Active students in `course_id` (`course.students` for `StudentOutcomeRollupCalculationService.calculate_for_course`).
+pub async fn active_course_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e
+         WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' AND e.workflow_state = 'active'
+         ORDER BY e.user_id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Unassessed active rubrics aligned to `outcome_id` with at most one association.
+#[derive(Clone, Debug, FromRow)]
+pub struct UpdateableRubricRow {
+    pub id: i64,
+    pub data: Option<String>,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+}
+
+pub async fn updateable_rubrics_for_outcome(
+    pool: &PgPool,
+    outcome_id: i64,
+) -> Result<Vec<UpdateableRubricRow>, Error> {
+    sqlx::query_as(
+        "SELECT r.id, r.data, r.context_type, r.context_id, r.root_account_id
+         FROM public.rubrics r
+         WHERE r.workflow_state = 'active'
+           AND EXISTS (
+             SELECT 1 FROM public.content_tags ct
+             WHERE ct.learning_outcome_id = $1
+               AND ct.content_type = 'Rubric'
+               AND ct.content_id = r.id
+               AND ct.workflow_state = 'active'
+               AND ct.tag_type = 'learning_outcome'
+           )
+           AND (SELECT COUNT(*) FROM public.rubric_associations ra
+                WHERE ra.rubric_id = r.id AND ra.workflow_state <> 'deleted') <= 1
+           AND NOT EXISTS (
+             SELECT 1 FROM public.rubric_assessments ras WHERE ras.rubric_id = r.id
+           )
+         ORDER BY r.id ASC",
+    )
+    .bind(outcome_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn update_rubric_data(
+    pool: &PgPool,
+    rubric_id: i64,
+    data: &str,
+    points_possible: f64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.rubrics SET data = $2, points_possible = $3, updated_at = $4 WHERE id = $1")
+        .bind(rubric_id)
+        .bind(data)
+        .bind(points_possible)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
