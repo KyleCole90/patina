@@ -680,3 +680,886 @@ pub enum Deletable {
     ToolConfiguration,
     Registration,
 }
+
+// ============================================================================
+// Registration services writes (create, update, install_from_template, apply,
+// deployments#create)
+// ============================================================================
+
+pub struct NewRegistration<'a> {
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub created_by_id: Option<i64>,
+    pub updated_by_id: Option<i64>,
+    pub name: &'a str,
+    pub admin_nickname: Option<&'a str>,
+    pub vendor: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub workflow_state: &'a str,
+    pub lock_deploying: bool,
+    pub template_registration_id: Option<i64>,
+    pub internal_service: bool,
+}
+
+pub async fn insert_registration(
+    db: impl sqlx::PgExecutor<'_>,
+    r: &NewRegistration<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_registrations
+           (account_id, root_account_id, created_by_id, updated_by_id, name, admin_nickname, vendor,
+            description, workflow_state, lock_deploying, template_registration_id, internal_service,
+            created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)
+         RETURNING id",
+    )
+    .bind(r.account_id)
+    .bind(r.root_account_id)
+    .bind(r.created_by_id)
+    .bind(r.updated_by_id)
+    .bind(r.name)
+    .bind(r.admin_nickname)
+    .bind(r.vendor)
+    .bind(r.description)
+    .bind(r.workflow_state)
+    .bind(r.lock_deploying)
+    .bind(r.template_registration_id)
+    .bind(r.internal_service)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+pub struct RegistrationPatch<'a> {
+    pub name: &'a str,
+    pub admin_nickname: Option<&'a str>,
+    pub vendor: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub workflow_state: &'a str,
+    pub lock_deploying: bool,
+    pub updated_by_id: Option<i64>,
+}
+
+pub async fn update_registration(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    p: &RegistrationPatch<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.lti_registrations
+         SET name = $2, admin_nickname = $3, vendor = $4, description = $5,
+             workflow_state = $6, lock_deploying = $7, updated_by_id = $8, updated_at = $9
+         WHERE id = $1
+           AND (name IS DISTINCT FROM $2 OR admin_nickname IS DISTINCT FROM $3
+                OR vendor IS DISTINCT FROM $4 OR description IS DISTINCT FROM $5
+                OR workflow_state IS DISTINCT FROM $6 OR lock_deploying IS DISTINCT FROM $7
+                OR updated_by_id IS DISTINCT FROM $8)",
+    )
+    .bind(id)
+    .bind(p.name)
+    .bind(p.admin_nickname)
+    .bind(p.vendor)
+    .bind(p.description)
+    .bind(p.workflow_state)
+    .bind(p.lock_deploying)
+    .bind(p.updated_by_id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn update_registration_workflow_state(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    workflow_state: &str,
+    updated_by_id: Option<Option<i64>>,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = match updated_by_id {
+        Some(uid) => {
+            sqlx::query(
+                "UPDATE public.lti_registrations
+                 SET workflow_state = $2, updated_by_id = $3, updated_at = $4
+                 WHERE id = $1 AND (workflow_state IS DISTINCT FROM $2 OR updated_by_id IS DISTINCT FROM $3)",
+            )
+            .bind(id)
+            .bind(workflow_state)
+            .bind(uid)
+            .bind(now)
+            .execute(db)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "UPDATE public.lti_registrations
+                 SET workflow_state = $2, updated_at = $3
+                 WHERE id = $1 AND workflow_state IS DISTINCT FROM $2",
+            )
+            .bind(id)
+            .bind(workflow_state)
+            .bind(now)
+            .execute(db)
+            .await?
+        }
+    };
+    Ok(r.rows_affected())
+}
+
+/// Active local copy of a template registration in `account_id`.
+pub async fn active_local_copy_id(
+    db: impl sqlx::PgExecutor<'_>,
+    template_id: i64,
+    account_id: i64,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state FROM public.lti_registrations
+         WHERE template_registration_id = $1 AND account_id = $2 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(template_id)
+    .bind(account_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub struct NewLtiDeveloperKey<'a> {
+    pub account_id: Option<i64>,
+    pub root_account_id: i64,
+    pub lti_registration_id: i64,
+    pub name: Option<&'a str>,
+    pub icon_url: Option<&'a str>,
+    pub email: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub test_cluster_only: bool,
+    pub client_credentials_audience: Option<&'a str>,
+    pub public_jwk: Option<&'a str>,
+    pub public_jwk_url: Option<&'a str>,
+    pub redirect_uris: &'a [String],
+    pub oidc_initiation_url: Option<&'a str>,
+    pub scopes: Option<&'a str>,
+    pub visible: bool,
+    pub require_scopes: bool,
+    pub api_key: &'a str,
+}
+
+pub async fn insert_lti_developer_key(
+    db: impl sqlx::PgExecutor<'_>,
+    k: &NewLtiDeveloperKey<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.developer_keys
+           (account_id, root_account_id, lti_registration_id, name, icon_url, email, notes,
+            test_cluster_only, client_credentials_audience, public_jwk, public_jwk_url,
+            redirect_uris, oidc_initiation_url, scopes, visible, require_scopes, api_key,
+            workflow_state, is_lti_key, auto_expire_tokens, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17,
+                 'active', TRUE, TRUE, $18, $18)
+         RETURNING id",
+    )
+    .bind(k.account_id)
+    .bind(k.root_account_id)
+    .bind(k.lti_registration_id)
+    .bind(k.name)
+    .bind(k.icon_url)
+    .bind(k.email)
+    .bind(k.notes)
+    .bind(k.test_cluster_only)
+    .bind(k.client_credentials_audience)
+    .bind(k.public_jwk)
+    .bind(k.public_jwk_url)
+    .bind(k.redirect_uris)
+    .bind(k.oidc_initiation_url)
+    .bind(k.scopes)
+    .bind(k.visible)
+    .bind(k.require_scopes)
+    .bind(k.api_key)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct DeveloperKeyFull {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub root_account_id: i64,
+    pub email: Option<String>,
+    pub user_name: Option<String>,
+    pub name: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub icon_url: Option<String>,
+    pub vendor_code: Option<String>,
+    pub public_jwk: Option<String>,
+    pub oidc_initiation_url: Option<String>,
+    pub public_jwk_url: Option<String>,
+    pub scopes: Option<String>,
+    pub require_scopes: bool,
+    pub is_lti_key: bool,
+    pub unified_tool_id: Option<String>,
+    pub workflow_state: String,
+    pub has_tool_configuration: bool,
+}
+
+pub async fn developer_key_full(db: impl sqlx::PgExecutor<'_>, id: i64) -> Result<Option<DeveloperKeyFull>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT k.id, k.account_id, k.root_account_id, k.email, k.user_name, k.name, k.redirect_uri,
+                k.redirect_uris::text[] AS redirect_uris, k.icon_url, k.vendor_code,
+                k.public_jwk::text AS public_jwk, k.oidc_initiation_url, k.public_jwk_url, k.scopes,
+                k.require_scopes, k.is_lti_key, k.unified_tool_id, k.workflow_state,
+                (EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id)
+                 OR EXISTS (SELECT 1 FROM public.lti_ims_registrations r WHERE r.developer_key_id = k.id)) AS has_tool_configuration
+         FROM public.developer_keys k WHERE k.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+pub struct DeveloperKeyUpdate<'a> {
+    pub name: Option<&'a str>,
+    pub icon_url: Option<&'a str>,
+    pub oidc_initiation_url: Option<&'a str>,
+    pub public_jwk: Option<&'a str>,
+    pub public_jwk_url: Option<&'a str>,
+    pub redirect_uris: &'a [String],
+    pub scopes: Option<&'a str>,
+    pub require_scopes: bool,
+}
+
+pub async fn update_lti_developer_key(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    u: &DeveloperKeyUpdate<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.developer_keys
+         SET name = $2, icon_url = $3, oidc_initiation_url = $4, public_jwk = $5::jsonb,
+             public_jwk_url = $6, redirect_uris = $7, scopes = $8, require_scopes = $9, updated_at = $10
+         WHERE id = $1
+           AND (name IS DISTINCT FROM $2 OR icon_url IS DISTINCT FROM $3
+                OR oidc_initiation_url IS DISTINCT FROM $4 OR public_jwk IS DISTINCT FROM $5::jsonb
+                OR public_jwk_url IS DISTINCT FROM $6 OR redirect_uris::text[] IS DISTINCT FROM $7
+                OR scopes IS DISTINCT FROM $8 OR require_scopes IS DISTINCT FROM $9)",
+    )
+    .bind(id)
+    .bind(u.name)
+    .bind(u.icon_url)
+    .bind(u.oidc_initiation_url)
+    .bind(u.public_jwk)
+    .bind(u.public_jwk_url)
+    .bind(u.redirect_uris)
+    .bind(u.scopes)
+    .bind(u.require_scopes)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn delete_active_access_tokens(db: impl sqlx::PgExecutor<'_>, developer_key_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.access_tokens WHERE developer_key_id = $1 AND workflow_state = 'active'")
+        .bind(developer_key_id)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct ToolConfigFull {
+    pub id: i64,
+    pub developer_key_id: Option<i64>,
+    pub lti_registration_id: Option<i64>,
+    pub unified_tool_id: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub domain: Option<String>,
+    pub tool_id: Option<String>,
+    pub privacy_level: Option<String>,
+    pub target_link_uri: Option<String>,
+    pub oidc_initiation_url: Option<String>,
+    pub oidc_initiation_urls: String,
+    pub public_jwk_url: Option<String>,
+    pub public_jwk: Option<String>,
+    pub custom_fields: String,
+    pub scopes: Vec<String>,
+    pub redirect_uris: Vec<String>,
+    pub launch_settings: String,
+    pub placements: String,
+    pub disabled_placements: Option<Vec<String>>,
+    pub workflow_state: String,
+}
+
+pub async fn tool_config_for_registration(
+    db: impl sqlx::PgExecutor<'_>,
+    registration_id: i64,
+) -> Result<Option<ToolConfigFull>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, developer_key_id, lti_registration_id, unified_tool_id, title, description, domain,
+                tool_id, privacy_level, target_link_uri, oidc_initiation_url,
+                oidc_initiation_urls::text AS oidc_initiation_urls, public_jwk_url,
+                public_jwk::text AS public_jwk, custom_fields::text AS custom_fields,
+                scopes::text[] AS scopes, redirect_uris::text[] AS redirect_uris,
+                launch_settings::text AS launch_settings, placements::text AS placements,
+                disabled_placements::text[] AS disabled_placements, workflow_state
+         FROM public.lti_tool_configurations
+         WHERE lti_registration_id = $1 LIMIT 1",
+    )
+    .bind(registration_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub struct ToolConfigWrite<'a> {
+    pub developer_key_id: Option<i64>,
+    pub lti_registration_id: i64,
+    pub unified_tool_id: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub tool_id: Option<&'a str>,
+    pub privacy_level: Option<&'a str>,
+    pub target_link_uri: Option<&'a str>,
+    pub oidc_initiation_url: Option<&'a str>,
+    pub oidc_initiation_urls: &'a str,
+    pub public_jwk_url: Option<&'a str>,
+    pub public_jwk: Option<&'a str>,
+    pub custom_fields: &'a str,
+    pub scopes: &'a [String],
+    pub redirect_uris: &'a [String],
+    pub launch_settings: &'a str,
+    pub placements: &'a str,
+}
+
+pub async fn insert_tool_config(
+    db: impl sqlx::PgExecutor<'_>,
+    c: &ToolConfigWrite<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_tool_configurations
+           (developer_key_id, lti_registration_id, unified_tool_id, title, description, domain, tool_id,
+            privacy_level, target_link_uri, oidc_initiation_url, oidc_initiation_urls, public_jwk_url,
+            public_jwk, custom_fields, scopes, redirect_uris, launch_settings, placements,
+            workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::jsonb, $14::jsonb,
+                 $15, $16, $17::jsonb, $18::jsonb, 'active', $19, $19)
+         RETURNING id",
+    )
+    .bind(c.developer_key_id)
+    .bind(c.lti_registration_id)
+    .bind(c.unified_tool_id)
+    .bind(c.title)
+    .bind(c.description)
+    .bind(c.domain)
+    .bind(c.tool_id)
+    .bind(c.privacy_level)
+    .bind(c.target_link_uri)
+    .bind(c.oidc_initiation_url)
+    .bind(c.oidc_initiation_urls)
+    .bind(c.public_jwk_url)
+    .bind(c.public_jwk)
+    .bind(c.custom_fields)
+    .bind(c.scopes)
+    .bind(c.redirect_uris)
+    .bind(c.launch_settings)
+    .bind(c.placements)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn update_tool_config(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    c: &ToolConfigWrite<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.lti_tool_configurations
+         SET title = $2, description = $3, domain = $4, tool_id = $5, privacy_level = $6,
+             target_link_uri = $7, oidc_initiation_url = $8, oidc_initiation_urls = $9::jsonb,
+             public_jwk_url = $10, public_jwk = $11::jsonb, custom_fields = $12::jsonb,
+             scopes = $13, redirect_uris = $14, launch_settings = $15::jsonb,
+             placements = $16::jsonb, updated_at = $17
+         WHERE id = $1
+           AND (title IS DISTINCT FROM $2 OR description IS DISTINCT FROM $3
+                OR domain IS DISTINCT FROM $4 OR tool_id IS DISTINCT FROM $5
+                OR privacy_level IS DISTINCT FROM $6 OR target_link_uri IS DISTINCT FROM $7
+                OR oidc_initiation_url IS DISTINCT FROM $8 OR oidc_initiation_urls IS DISTINCT FROM $9::jsonb
+                OR public_jwk_url IS DISTINCT FROM $10 OR public_jwk IS DISTINCT FROM $11::jsonb
+                OR custom_fields IS DISTINCT FROM $12::jsonb OR scopes::text[] IS DISTINCT FROM $13
+                OR redirect_uris::text[] IS DISTINCT FROM $14 OR launch_settings IS DISTINCT FROM $15::jsonb
+                OR placements IS DISTINCT FROM $16::jsonb)",
+    )
+    .bind(id)
+    .bind(c.title)
+    .bind(c.description)
+    .bind(c.domain)
+    .bind(c.tool_id)
+    .bind(c.privacy_level)
+    .bind(c.target_link_uri)
+    .bind(c.oidc_initiation_url)
+    .bind(c.oidc_initiation_urls)
+    .bind(c.public_jwk_url)
+    .bind(c.public_jwk)
+    .bind(c.custom_fields)
+    .bind(c.scopes)
+    .bind(c.redirect_uris)
+    .bind(c.launch_settings)
+    .bind(c.placements)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub struct ImsRegistrationUpdate<'a> {
+    pub client_name: &'a str,
+    pub jwks_uri: &'a str,
+    pub initiate_login_uri: &'a str,
+    pub redirect_uris: &'a [String],
+    pub lti_tool_configuration: &'a str,
+    pub scopes: &'a [String],
+    pub logo_uri: Option<&'a str>,
+    pub client_uri: Option<&'a str>,
+    pub tos_uri: Option<&'a str>,
+    pub policy_uri: Option<&'a str>,
+}
+
+pub async fn update_ims_registration(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    u: &ImsRegistrationUpdate<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.lti_ims_registrations
+         SET client_name = $2, jwks_uri = $3, initiate_login_uri = $4, redirect_uris = $5,
+             lti_tool_configuration = $6::jsonb, scopes = $7, logo_uri = $8,
+             client_uri = $9, tos_uri = $10, policy_uri = $11, updated_at = $12
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(u.client_name)
+    .bind(u.jwks_uri)
+    .bind(u.initiate_login_uri)
+    .bind(u.redirect_uris)
+    .bind(u.lti_tool_configuration)
+    .bind(u.scopes)
+    .bind(u.logo_uri)
+    .bind(u.client_uri)
+    .bind(u.tos_uri)
+    .bind(u.policy_uri)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn ims_unified_tool_id(db: impl sqlx::PgExecutor<'_>, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT unified_tool_id FROM public.lti_ims_registrations WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn accept_update_request(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    today: chrono::NaiveDate,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_registration_update_requests SET accepted_at = $1, updated_at = $2 WHERE id = $3")
+        .bind(today)
+        .bind(now)
+        .bind(id)
+        .execute(db)
+        .await
+        .map(drop)
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct RegBindingState {
+    pub id: i64,
+    pub workflow_state: String,
+    pub created_by_id: Option<i64>,
+    pub updated_by_id: Option<i64>,
+    pub developer_key_account_binding_id: Option<i64>,
+}
+
+pub async fn find_reg_binding(
+    db: impl sqlx::PgExecutor<'_>,
+    registration_id: i64,
+    account_id: i64,
+) -> Result<Option<RegBindingState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, created_by_id, updated_by_id, developer_key_account_binding_id
+         FROM public.lti_registration_account_bindings
+         WHERE registration_id = $1 AND account_id = $2 LIMIT 1",
+    )
+    .bind(registration_id)
+    .bind(account_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn insert_reg_binding(
+    db: impl sqlx::PgExecutor<'_>,
+    registration_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    created_by_id: Option<i64>,
+    updated_by_id: Option<i64>,
+    workflow_state: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_registration_account_bindings
+           (registration_id, account_id, root_account_id, created_by_id, updated_by_id,
+            workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+         RETURNING id",
+    )
+    .bind(registration_id)
+    .bind(account_id)
+    .bind(root_account_id)
+    .bind(created_by_id)
+    .bind(updated_by_id)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn update_reg_binding(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    created_by_id: Option<i64>,
+    updated_by_id: Option<i64>,
+    workflow_state: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.lti_registration_account_bindings
+         SET created_by_id = $2, updated_by_id = $3, workflow_state = $4, updated_at = $5
+         WHERE id = $1
+           AND (created_by_id IS DISTINCT FROM $2 OR updated_by_id IS DISTINCT FROM $3
+                OR workflow_state IS DISTINCT FROM $4)",
+    )
+    .bind(id)
+    .bind(created_by_id)
+    .bind(updated_by_id)
+    .bind(workflow_state)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn set_reg_binding_dkab_id(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    dkab_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.lti_registration_account_bindings
+         SET developer_key_account_binding_id = $2, updated_at = $3
+         WHERE id = $1 AND developer_key_account_binding_id IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(dkab_id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn find_dkab_for(
+    db: impl sqlx::PgExecutor<'_>,
+    developer_key_id: i64,
+    account_id: i64,
+) -> Result<Option<DkabRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT b.id, b.account_id, b.workflow_state, b.root_account_id, b.developer_key_id,
+                k.name AS key_name, k.account_id AS key_account_id,
+                (EXISTS (SELECT 1 FROM public.lti_tool_configurations c WHERE c.developer_key_id = k.id)
+                 OR EXISTS (SELECT 1 FROM public.lti_ims_registrations r WHERE r.developer_key_id = k.id)) AS has_tool_configuration
+         FROM public.developer_key_account_bindings b
+         JOIN public.developer_keys k ON k.id = b.developer_key_id
+         WHERE b.developer_key_id = $1 AND b.account_id = $2 LIMIT 1",
+    )
+    .bind(developer_key_id)
+    .bind(account_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn insert_dkab(
+    db: impl sqlx::PgExecutor<'_>,
+    developer_key_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    workflow_state: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.developer_key_account_bindings
+           (developer_key_id, account_id, root_account_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $5)
+         RETURNING id",
+    )
+    .bind(developer_key_id)
+    .bind(account_id)
+    .bind(root_account_id)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn update_dkab_state(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    workflow_state: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.developer_key_account_bindings
+         SET workflow_state = $2, updated_at = $3
+         WHERE id = $1 AND workflow_state IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(workflow_state)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct OverlayState {
+    pub id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub updated_by_id: Option<i64>,
+    pub data: String,
+}
+
+pub async fn find_overlay(
+    db: impl sqlx::PgExecutor<'_>,
+    registration_id: i64,
+    account_id: i64,
+) -> Result<Option<OverlayState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, root_account_id, updated_by_id, data::text AS data
+         FROM public.lti_overlays
+         WHERE registration_id = $1 AND account_id = $2 LIMIT 1",
+    )
+    .bind(registration_id)
+    .bind(account_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn insert_overlay(
+    db: impl sqlx::PgExecutor<'_>,
+    registration_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    updated_by_id: Option<i64>,
+    data_json: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_overlays
+           (registration_id, account_id, root_account_id, updated_by_id, data, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, 'active', $6, $6)
+         RETURNING id",
+    )
+    .bind(registration_id)
+    .bind(account_id)
+    .bind(root_account_id)
+    .bind(updated_by_id)
+    .bind(data_json)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn update_overlay(
+    db: impl sqlx::PgExecutor<'_>,
+    id: i64,
+    updated_by_id: Option<i64>,
+    data_json: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE public.lti_overlays
+         SET updated_by_id = $2, data = $3::jsonb, updated_at = $4
+         WHERE id = $1 AND (updated_by_id IS DISTINCT FROM $2 OR data IS DISTINCT FROM $3::jsonb)",
+    )
+    .bind(id)
+    .bind(updated_by_id)
+    .bind(data_json)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+pub async fn insert_overlay_version(
+    db: impl sqlx::PgExecutor<'_>,
+    account_id: i64,
+    overlay_id: i64,
+    created_by_id: Option<i64>,
+    diff_json: &str,
+    root_account_id: i64,
+    caused_by_reset: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_overlay_versions
+           (account_id, lti_overlay_id, created_by_id, diff, created_at, updated_at, root_account_id, caused_by_reset)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $5, $6, $7)
+         RETURNING id",
+    )
+    .bind(account_id)
+    .bind(overlay_id)
+    .bind(created_by_id)
+    .bind(diff_json)
+    .bind(now)
+    .bind(root_account_id)
+    .bind(caused_by_reset)
+    .fetch_one(db)
+    .await
+}
+
+pub struct NewLtiDeployment<'a> {
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub tool_id: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub consumer_key: &'a str,
+    pub shared_secret: &'a str,
+    pub workflow_state: &'a str,
+    pub settings: Option<&'a str>,
+    pub not_selectable: bool,
+    pub identity_hash: &'a str,
+    pub lti_version: &'a str,
+    pub unified_tool_id: Option<&'a str>,
+    pub developer_key_id: Option<i64>,
+    pub lti_registration_id: i64,
+    pub app_id: Option<i64>,
+}
+
+pub async fn insert_lti_deployment(
+    db: impl sqlx::PgExecutor<'_>,
+    t: &NewLtiDeployment<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.context_external_tools
+           (context_type, context_id, root_account_id, name, description, tool_id, url, domain,
+            consumer_key, shared_secret, workflow_state, settings, not_selectable,
+            allow_membership_service_access, is_rce_favorite, identity_hash, lti_version,
+            unified_tool_id, developer_key_id, lti_registration_id, app_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, FALSE,
+                 $14, $15, $16, $17, $18, $19, $20, $20)
+         RETURNING id",
+    )
+    .bind(t.context_type)
+    .bind(t.context_id)
+    .bind(t.root_account_id)
+    .bind(t.name)
+    .bind(t.description)
+    .bind(t.tool_id)
+    .bind(t.url)
+    .bind(t.domain)
+    .bind(t.consumer_key)
+    .bind(t.shared_secret)
+    .bind(t.workflow_state)
+    .bind(t.settings)
+    .bind(t.not_selectable)
+    .bind(t.identity_hash)
+    .bind(t.lti_version)
+    .bind(t.unified_tool_id)
+    .bind(t.developer_key_id)
+    .bind(t.lti_registration_id)
+    .bind(t.app_id)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn insert_control_opt_app(
+    db: impl sqlx::PgExecutor<'_>,
+    available: bool,
+    path: &str,
+    deployment_id: i64,
+    registration_id: i64,
+    account_id: Option<i64>,
+    course_id: Option<i64>,
+    created_by_id: Option<i64>,
+    updated_by_id: Option<i64>,
+    root_account_id: i64,
+    app_id: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_context_controls (available, path, deployment_id, registration_id, account_id, course_id, \
+           created_by_id, updated_by_id, created_at, updated_at, root_account_id, app_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11) RETURNING id",
+    )
+    .bind(available)
+    .bind(path)
+    .bind(deployment_id)
+    .bind(registration_id)
+    .bind(account_id)
+    .bind(course_id)
+    .bind(created_by_id)
+    .bind(updated_by_id)
+    .bind(now)
+    .bind(root_account_id)
+    .bind(app_id)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn insert_history_entry_tx(
+    db: impl sqlx::PgExecutor<'_>,
+    h: &crate::lti_gates_rows::NewHistoryEntry<'_>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_registration_history_entries
+           (root_account_id, lti_registration_id, created_by_id, diff, update_type, comment, created_at, updated_at,
+            old_configuration, new_configuration, old_context_controls, new_context_controls, app_id)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb, $12)
+         RETURNING id",
+    )
+    .bind(h.root_account_id)
+    .bind(h.lti_registration_id)
+    .bind(h.created_by_id)
+    .bind(h.diff)
+    .bind(h.update_type)
+    .bind(h.comment)
+    .bind(now)
+    .bind(h.old_configuration)
+    .bind(h.new_configuration)
+    .bind(h.old_context_controls)
+    .bind(h.new_context_controls)
+    .bind(h.app_id)
+    .fetch_one(db)
+    .await
+}

@@ -1272,3 +1272,72 @@ pub fn developer_key_manage_external_tools(
     };
     (job, opts)
 }
+
+/// `DeveloperKey#manage_external_tools` when `affected_account` is blank or
+/// Site Admin: `delay(**enqueue_args).manage_external_tools_multi_shard(...)`.
+pub fn developer_key_manage_external_tools_multi_shard(
+    developer_key_id: i64,
+    owner_global_id: Option<i64>,
+    method: &str,
+    affected_account_id: Option<i64>,
+    start_time: i64,
+    shard_id: Option<i64>,
+) -> (RubyJob, RubyOptions) {
+    let ext = owner_global_id.map_or_else(|| "site_admin".to_string(), |id| id.to_string());
+    let enqueue_args = RubyValue::Hash(vec![
+        (
+            RubyValue::Symbol("n_strand".into()),
+            RubyValue::Array(vec![
+                RubyValue::Str("developer_key_tool_management".into()),
+                match owner_global_id {
+                    Some(id) => RubyValue::Int(id),
+                    None => RubyValue::Str("site_admin".into()),
+                },
+            ]),
+        ),
+        (RubyValue::Symbol("priority".into()), RubyValue::Int(priority::LOW as i64)),
+        (RubyValue::Symbol("max_attempts".into()), RubyValue::Int(4)),
+    ]);
+    let affected = affected_account_id
+        .map(|id| RubyValue::ActiveRecord { class: "Account".into(), id })
+        .unwrap_or(RubyValue::Nil);
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("DeveloperKey", developer_key_id, "manage_external_tools_multi_shard")
+            .args(vec![
+                enqueue_args,
+                RubyValue::Symbol(method.into()),
+                affected,
+                RubyValue::Int(start_time),
+            ])
+            .sender(Sender::SelfObject),
+    );
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        max_attempts: 4,
+        strand: Strand::N("developer_key_tool_management".into(), Some(ext)),
+        shard_id,
+        ..RubyOptions::default()
+    };
+    (job, opts)
+}
+
+/// `handle_asynchronously :update_unified_tool_id, priority: Delayed::LOW_PRIORITY`
+/// on `Lti::ToolConfiguration` and `ContextExternalTool`.
+pub fn update_unified_tool_id(
+    class: &str,
+    record_id: i64,
+    shard_id: Option<i64>,
+) -> (RubyJob, RubyOptions) {
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record(class, record_id, "update_unified_tool_id")
+            .kwarg("synchronous", RubyValue::Bool(true))
+            .sender(Sender::SelfObject),
+    );
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        max_attempts: 1,
+        shard_id,
+        ..RubyOptions::default()
+    };
+    (job, opts)
+}

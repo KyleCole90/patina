@@ -728,12 +728,39 @@ handler!(show_by_client_id, None, |e, acc, p| {
 /// account_binding: registration.account_binding_for(@context), overlay:
 /// registration.overlay_for(@context))` in a root account.
 pub(super) async fn registration_reply(e: &Env<'_>, acc: &AccountRow, reg_id: i64, inc: &[&str]) -> Outcome {
+    registration_reply_with_binding(e, acc, reg_id, inc, None).await
+}
+
+/// Like [`registration_reply`], using `explicit_binding` when `Some`
+/// (e.g. `install_from_template`, which passes the template's binding for
+/// the newly created local copy).
+pub(super) async fn registration_reply_value(
+    e: &Env<'_>,
+    acc: &AccountRow,
+    reg_id: i64,
+    inc: &[&str],
+    explicit_binding: Option<&BindingRow>,
+) -> Result<Value, Fallback> {
     let full = rows::active_registration_full(e.pool, reg_id).await?.ok_or(Fallback("lti registration changed"))?;
     let l = load(e, full).await?;
     let inc: Vec<String> = inc.iter().map(|s| s.to_string()).collect();
-    let binding = binding_for(e, l.reg.id, l.reg.account_id, acc.id).await?;
+    let loaded_binding = match explicit_binding {
+        Some(_) => None,
+        None => binding_for(e, l.reg.id, l.reg.account_id, acc.id).await?,
+    };
+    let binding = explicit_binding.or(loaded_binding.as_ref());
     let overlay = overlay_for(e, l.reg.id, l.reg.account_id, acc.id).await?;
-    Ok(e.call.json(registration_json(e, &l, acc, &inc, binding.as_ref(), overlay.as_ref(), None).await?))
+    registration_json(e, &l, acc, &inc, binding, overlay.as_ref(), None).await
+}
+
+pub(super) async fn registration_reply_with_binding(
+    e: &Env<'_>,
+    acc: &AccountRow,
+    reg_id: i64,
+    inc: &[&str],
+    explicit_binding: Option<&BindingRow>,
+) -> Outcome {
+    Ok(e.call.json(registration_reply_value(e, acc, reg_id, inc, explicit_binding).await?))
 }
 
 /// `@context.feature_enabled?(:lti_registrations_templates)` else 404.

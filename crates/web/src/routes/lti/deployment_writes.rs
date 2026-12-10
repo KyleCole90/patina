@@ -3,19 +3,117 @@
 //! registration's deployment in this root account.
 
 use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::lti_gates_rows as grows;
 use canvas_db::lti_reg_rows as rows;
 use canvas_db::lti_rows::{self as db, AccountRow};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::controls_json::{self, Templates};
 use super::deployments::{int_id, param, registration};
 use super::gates::{self, Family};
+use super::reg_services::{self, DeployContext};
 use super::settings::{ALL_PLACEMENTS, calculate_identity_hash, parse_settings};
 use super::{Env, Outcome};
 use crate::AppState;
-use crate::api::{self, ApiError, Fallback};
+use crate::api::{self, ApiError, Fallback, Param};
+
+pub async fn create(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
+    let raw = param(&p, "account_id").to_string();
+    let json = gates::api_json(&req);
+    api::serve_json(app, req, move |call| async move {
+        let (e, acc) = gates::pass!(gates::account_checks(&call, json, &raw, Family::Controls).await?);
+        create_one(&e, &acc, &p).await
+    })
+    .await
+}
+
+async fn create_one(e: &Env<'_>, acc: &AccountRow, p: &[(String, String)]) -> Outcome {
+    let sub_param = e.call.params.value("for_subaccount_id").filter(|v| !v.blank() && **v != Param::Bool(false));
+    let crs_param = e.call.params.value("for_course_id").filter(|v| !v.blank() && **v != Param::Bool(false));
+    if sub_param.is_some() && crs_param.is_some() {
+        return Ok(e.call.enc.render(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "error": "Cannot specify both for_subaccount_id and for_course_id" }),
+        ));
+    }
+
+    let ctx = if let Some(v) = sub_param {
+        let Some(raw) = v.text() else {
+            return Err(Fallback("deployment create for_subaccount_id non-scalar"));
+        };
+        let Some(id) = int_id(e, raw)? else {
+            return e.render(ApiError::NotFound);
+        };
+        let Some(a) = db::find_account(e.pool, id).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        DeployContext::Account {
+            id: a.id,
+            root_account_id: a.resolved_root_id(),
+        }
+    } else if let Some(v) = crs_param {
+        let Some(raw) = v.text() else {
+            return Err(Fallback("deployment create for_course_id non-scalar"));
+        };
+        let Some(id) = int_id(e, raw)? else {
+            return e.render(ApiError::NotFound);
+        };
+        let Some(c) = db::find_course(e.pool, id).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        DeployContext::Course {
+            id: c.id,
+            account_id: c.account_id,
+            root_account_id: c.root_account_id,
+        }
+    } else {
+        DeployContext::Account {
+            id: acc.id,
+            root_account_id: acc.resolved_root_id(),
+        }
+    };
+
+    let belongs = match ctx {
+        DeployContext::Account { id, root_account_id } => id == acc.id || root_account_id == acc.id,
+        DeployContext::Course { root_account_id, .. } => root_account_id == acc.id,
+    };
+    if !belongs {
+        return Ok(e.call.enc.render(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "Context must belong to the current root account" }),
+        ));
+    }
+
+    let Some(reg) = registration(e, param(p, "id")).await? else {
+        return e.render(ApiError::NotFound);
+    };
+
+    let available = match e.call.params.value("available") {
+        None | Some(Param::Null) => None,
+        Some(Param::Bool(b)) => Some(*b),
+        Some(v) => match v.text() {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(!matches!(s, "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF")),
+            None => return Err(Fallback("deployment create available non-scalar")),
+        },
+    };
+
+    let dep_id = reg_services::create_deployment_for_reg(e, &reg, ctx, e.user_id(), available).await?;
+
+    let d = grows::deployments_by_ids(e.pool, &[dep_id])
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?
+        .into_iter()
+        .next()
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let mut tpl = Templates::new(e);
+    let body = controls_json::deployment_json(e, &mut tpl, &d, None)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(e.call.json(body))
+}
 
 pub async fn destroy(State(app): State<AppState>, Path(p): Path<Vec<(String, String)>>, req: Request) -> Response {
     let raw = param(&p, "account_id").to_string();

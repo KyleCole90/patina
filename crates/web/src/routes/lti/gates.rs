@@ -214,7 +214,6 @@ macro_rules! account_routes {
 }
 
 account_routes! {
-    controls, Family::Controls, "lti context controls or deployments action";
     tii_migrations_root, Family::TiiMigrations { root: true }, "tii migrations action";
     tii_migrations_any, Family::TiiMigrations { root: false }, "tii migrations create";
     dynamic_registration, Family::DevKeys, "lti dynamic registration action";

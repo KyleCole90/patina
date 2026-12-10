@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::deployments::{int_id, param};
 use super::gates::{self, Family, Gate};
+use super::reg_services::{self, CreateInput, UpdateInput};
 use super::schema::{self, Schema};
 use super::{Env, Outcome};
 use crate::AppState;
@@ -342,16 +343,132 @@ async fn validate_configuration(e: &Env<'_>) -> Outcome {
     Ok(e.call.json(json!({ "configuration": c })))
 }
 
-action!(create, Action::Create, |e, _ctx, _p| {
-    let out: Outcome = Err(Fallback("lti registration create (CreateRegistrationService)"));
-    let _ = &e;
-    out
+/// Read a permitted scalar param (`params.permit(...)`): returns `Ok(None)`
+/// if absent or non-scalar (Rails `permit` drops arrays/hashes).
+fn permitted_str(e: &Env<'_>, name: &str) -> Result<Option<Option<String>>, Fallback> {
+    match e.call.params.value(name) {
+        None => Ok(None),
+        Some(Param::Null) => Ok(Some(None)),
+        Some(Param::Str(s)) => Ok(Some(Some(s.clone()))),
+        Some(Param::Num(n)) => Ok(Some(Some(n.clone()))),
+        Some(Param::Bool(b)) => Ok(Some(Some(b.to_string()))),
+        Some(Param::List(_) | Param::Hash(_)) => Ok(None),
+    }
+}
+
+fn permitted_bool_opt(e: &Env<'_>, name: &str) -> Result<Option<bool>, Fallback> {
+    match e.call.params.value(name) {
+        None | Some(Param::List(_) | Param::Hash(_)) => Ok(None),
+        Some(Param::Null) => Ok(Some(false)),
+        Some(Param::Bool(b)) => Ok(Some(*b)),
+        Some(v) => match v.text() {
+            Some(s) if s.is_empty() => Ok(Some(false)),
+            Some(s) => Ok(Some(!matches!(s, "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"))),
+            None => Err(Fallback("lti registration boolean param non-scalar")),
+        },
+    }
+}
+
+action!(create, Action::Create, |e, ctx, _p| {
+    let user_id = e.user_id().ok_or(Fallback("lti registration create without user"))?;
+    let config = configuration_params(&e)?.ok_or(Fallback("lti registration create missing configuration"))?;
+    let overlay = hash_param(&e, "overlay")?;
+    let lock_flag = e.account_flag(ctx.acc.id, "lock_lti_registrations").await?;
+
+    let name = match permitted_str(&e, "name")? {
+        Some(Some(s)) => s,
+        Some(None) => String::new(),
+        None => config.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+    };
+    let admin_nickname = permitted_str(&e, "admin_nickname")?.flatten();
+    let vendor = permitted_str(&e, "vendor")?.flatten();
+    let description = permitted_str(&e, "description")?.flatten();
+    let workflow_state = permitted_str(&e, "workflow_state")?.flatten();
+    let lock_deploying = if lock_flag {
+        permitted_bool_opt(&e, "lock_deploying")?.unwrap_or(true)
+    } else {
+        true
+    };
+    let unified_tool_id = match e.call.params.value("unified_tool_id") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(s)) => Some(s.clone()),
+        Some(_) => return Err(Fallback("lti registration create unified_tool_id non-string")),
+    };
+
+    let (reg_id, placements) = reg_services::create_registration(
+        &e,
+        &ctx.acc,
+        user_id,
+        CreateInput {
+            name,
+            admin_nickname,
+            vendor,
+            description,
+            workflow_state,
+            lock_deploying,
+            unified_tool_id,
+            configuration: config,
+            overlay,
+        },
+    )
+    .await?;
+
+    let mut body = super::registrations::registration_reply_value(&e, &ctx.acc, reg_id, &["account_binding", "configuration", "overlay"], None)
+        .await
+        .map_err(Fallback::after_write)?;
+    if let Some(cfg) = body.get_mut("configuration").and_then(Value::as_object_mut) {
+        cfg.insert("placements".into(), Value::Array(placements));
+    }
+    Ok(e.call.enc.render(StatusCode::CREATED, body))
 });
 
-action!(update, Action::Update, |e, _ctx, _p| {
-    let out: Outcome = Err(Fallback("lti registration update (UpdateRegistrationService)"));
-    let _ = &e;
-    out
+action!(update, Action::Update, |e, ctx, _p| {
+    let user_id = e.user_id().ok_or(Fallback("lti registration update without user"))?;
+    let reg = ctx.reg.expect("loaded in before_action");
+    let lock_flag = e.account_flag(ctx.acc.id, "lock_lti_registrations").await?;
+
+    let mut reg_params = Map::new();
+    for k in ["admin_nickname", "vendor", "name", "description", "workflow_state"] {
+        if let Some(opt) = permitted_str(&e, k)? {
+            reg_params.insert(k.into(), opt.map(Value::String).unwrap_or(Value::Null));
+        }
+    }
+    if lock_flag {
+        if let Some(b) = permitted_bool_opt(&e, "lock_deploying")? {
+            reg_params.insert("lock_deploying".into(), Value::Bool(b));
+        }
+    }
+    let config = configuration_params(&e)?;
+    let overlay = hash_param(&e, "overlay")?;
+    let comment = match e.call.params.value("comment") {
+        None | Some(Param::Null) => None,
+        Some(v) => Some(v.text().ok_or(Fallback("lti registration update comment non-scalar"))?.to_string()),
+    };
+
+    reg_services::update_registration(
+        &e,
+        &ctx.acc,
+        &reg,
+        user_id,
+        UpdateInput {
+            reg_params,
+            config_params: config,
+            overlay_params: overlay,
+            dev_key_params: Map::new(),
+            comment,
+        },
+    )
+    .await?;
+
+    let res = super::registrations::registration_reply(
+        &e,
+        &ctx.acc,
+        reg.id,
+        &["account_binding", "configuration", "overlay", "overlay_versions"],
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    Ok(res)
 });
 
 action!(destroy, Action::Destroy, |e, _ctx, _p| {
@@ -376,16 +493,32 @@ action!(bind, Action::Bind, |e, ctx, _p| {
     if ctx.acc.id == e.site_admin {
         return Err(Fallback("lti registration bind in Site Admin (renders twice)"));
     }
-    match workflow_state_param(&e)?.as_deref() {
-        Some("on" | "off") => {}
+    let ws = match workflow_state_param(&e)?.as_deref() {
+        Some("on") => "on",
+        Some("off") => "off",
         _ => return Err(Fallback("lti registration bind without on or off (renders twice)")),
-    }
+    };
     let template = ctx.reg.expect("require_in_account_or_site_admin loaded it");
     if let Some(msg) = template_error(&e, &template).await? {
         return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
     }
-    let out: Outcome = Err(Fallback("lti registration bind (InstallTemplateRegistrationService)"));
-    out
+    let user_id = e.user_id().ok_or(Fallback("lti registration bind without user"))?;
+    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, ws, true).await? {
+        reg_services::InstallOutcome::Ok(r) => r,
+        reg_services::InstallOutcome::Invalid(msg) => {
+            return Ok(api::error::record_invalid(e.call, &[("template_registration", msg, msg)]));
+        }
+    };
+    let rab = rows::bindings_for(e.pool, template.id, ctx.acc.id, false)
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?
+        .into_iter()
+        .find(|b| b.id == res.rab_id)
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let body = super::registrations::binding_json(&e, &rab, ctx.acc.id)
+        .await
+        .map_err(Fallback::after_write)?;
+    Ok(e.call.json(body))
 });
 
 action!(install_from_template, Action::InstallFromTemplate, |e, ctx, p| {
@@ -396,9 +529,29 @@ action!(install_from_template, Action::InstallFromTemplate, |e, ctx, p| {
     if let Some(msg) = template_error(&e, &template).await? {
         return Ok(render_error(&e, "invalid_template", msg, StatusCode::UNPROCESSABLE_ENTITY));
     }
-    let _ = &ctx;
-    let out: Outcome = Err(Fallback("lti registration install_from_template (InstallTemplateRegistrationService)"));
-    out
+    let user_id = e.user_id().ok_or(Fallback("lti registration install_from_template without user"))?;
+    let res = match reg_services::install_template_registration(&e, &ctx.acc, &template, user_id, "on", true).await? {
+        reg_services::InstallOutcome::Ok(r) => r,
+        reg_services::InstallOutcome::Invalid(msg) => {
+            return Ok(api::error::record_invalid(e.call, &[("template_registration", msg, msg)]));
+        }
+    };
+    let rab = rows::bindings_for(e.pool, template.id, ctx.acc.id, false)
+        .await
+        .map_err(|_| Fallback::AFTER_WRITE)?
+        .into_iter()
+        .find(|b| b.id == res.rab_id)
+        .ok_or(Fallback::AFTER_WRITE)?;
+    let reply = super::registrations::registration_reply_with_binding(
+        &e,
+        &ctx.acc,
+        res.local_copy_id,
+        &["account_binding", "configuration", "overlay"],
+        Some(&rab),
+    )
+    .await
+    .map_err(Fallback::after_write)?;
+    Ok(reply)
 });
 
 action!(unbind, Action::Unbind, |e, ctx, _p| {
@@ -524,7 +677,27 @@ action!(apply_update_request, Action::ApplyUpdateRequest, |e, ctx, p| {
         return Ok(errors_json(&e, StatusCode::BAD_REQUEST, "Cannot apply an outdated registration update request. A newer update request exists."));
     }
     if !matches!(accepted, Param::Null | Param::Bool(false)) {
-        return Err(Fallback("lti registration update request apply (ApplyRegistrationUpdateRequestService)"));
+        let user_id = e.user_id().ok_or(Fallback("lti registration apply without user"))?;
+        let overlay = match e.call.params.value("overlay") {
+            None | Some(Param::Null) => None,
+            Some(Param::Hash(_)) => hash_param(&e, "overlay")?,
+            Some(_) => return Err(Fallback("lti registration apply overlay non-hash")),
+        };
+        let comment = match e.call.params.value("comment") {
+            None | Some(Param::Null) => None,
+            Some(Param::Str(s)) => Some(s.clone()),
+            Some(_) => return Err(Fallback("lti registration apply comment non-string")),
+        };
+        reg_services::apply_update_request(&e, &ctx.acc, &reg, &u, user_id, overlay, comment).await?;
+        let reply = super::registrations::registration_reply(
+            &e,
+            &ctx.acc,
+            reg.id,
+            &["account_binding", "configuration", "overlay", "overlay_versions"],
+        )
+        .await
+        .map_err(Fallback::after_write)?;
+        return Ok(reply);
     }
     // the reply reads nothing the rejection writes: render it first
     let now = e.call.ctx.clock.now_naive();

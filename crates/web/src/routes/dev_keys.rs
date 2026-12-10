@@ -6,7 +6,7 @@
 pub(crate) mod input;
 pub(crate) mod json;
 pub(crate) mod lti_config;
-mod scopes;
+pub(crate) mod scopes;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};

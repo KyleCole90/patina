@@ -17,6 +17,7 @@ struct Schemas {
     lti_configuration: Value,
     internal: Value,
     overlay: Value,
+    public_jwk: Value,
 }
 
 fn schemas() -> &'static Schemas {
@@ -29,6 +30,7 @@ fn schemas() -> &'static Schemas {
             lti_configuration: v.remove("lti_configuration").expect("lti_configuration"),
             internal: v.remove("internal_lti_configuration").expect("internal_lti_configuration"),
             overlay: v.remove("overlay").expect("overlay"),
+            public_jwk: v.remove("public_jwk").expect("public_jwk"),
         }
     })
 }
@@ -38,6 +40,7 @@ pub enum Schema {
     LtiConfiguration,
     InternalLtiConfiguration,
     Overlay,
+    PublicJwk,
 }
 
 impl Schema {
@@ -47,6 +50,7 @@ impl Schema {
             Schema::LtiConfiguration => &s.lti_configuration,
             Schema::InternalLtiConfiguration => &s.internal,
             Schema::Overlay => &s.overlay,
+            Schema::PublicJwk => &s.public_jwk,
         }
     }
 

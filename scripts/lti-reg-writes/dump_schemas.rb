@@ -15,4 +15,5 @@ puts JSON.generate({
   "lti_configuration" => plain(Schemas::LtiConfiguration.schema),
   "internal_lti_configuration" => plain(Schemas::InternalLtiConfiguration.schema),
   "overlay" => plain(Schemas::Lti::Overlay.schema),
+  "public_jwk" => plain(Schemas::Lti::PublicJwk.schema),
 })

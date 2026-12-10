@@ -54,7 +54,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls", ported(get(cc::index).post(super::control_writes::create)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls/bulk", ported(post(super::control_writes::create_many)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/controls/{control_id}", ported(get(cc::show).put(cc::update).delete(cc::delete)))
-        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments", ported(get(dp::list).post(g::controls)))
+        .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments", ported(get(dp::list).post(super::deployment_writes::create)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}", ported(get(dp::show).delete(super::deployment_writes::destroy)))
         .route("/api/v1/accounts/{account_id}/lti_registrations/{id}/deployments/{deployment_id}/controls", ported(get(dp::list_controls)))
         // `Lti::AssetProcessorTiiMigrationsApiController`

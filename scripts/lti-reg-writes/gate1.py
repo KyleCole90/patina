@@ -37,7 +37,15 @@ def run(cases, rails, rust, setup):
         res, writes = [], []
         for base, side in ((rails, "rails"), (rust, "rust")):
             w = setup[side]
-            ints, text = gate.namer(w)
+            shard = setup.get("shard")
+            shard = shard if isinstance(shard, int) and not isinstance(shard, bool) else 0
+            gid = lambda n: shard * 10_000_000_000_000 + n
+            w_ext = dict(w)
+            if shard:
+                for k, v in list(w.items()):
+                    if isinstance(v, int) and not isinstance(v, bool) and k != "shard" and v < 10_000_000_000_000:
+                        w_ext[k + "_gid"] = gid(v)
+            ints, text = gate.namer(w_ext)
             x = d.mark()
             if extra_hdrs:
                 import urllib.error, urllib.request
@@ -65,13 +73,15 @@ def run(cases, rails, rust, setup):
                     r["data"] = re.sub(r"(?m)^  hash: -?\d+$", "  hash: HASH", r["data"])
             if side == "rust":
                 served = "rust" if rust_served(hdrs) else "proxy"
-            norm = d.normalize(ch, ints, mask_cols=gate.ERROR_MASK + gate.RANDOM + ("lti_guid",))
-            content = lambda r: json.dumps({k: v for k, v in r.items() if k not in ("id", "created_at", "updated_at", "anonymous_id", "uuid", "lti_context_id", "lti_user_id")}, sort_keys=True, default=str)
+            norm = d.normalize(ch, ints, mask_cols=gate.ERROR_MASK + gate.RANDOM + ("lti_guid", "api_key", "identity_hash"))
+            content = lambda r: json.dumps({k: v for k, v in r.items() if k not in ("id", "created_at", "updated_at", "anonymous_id", "uuid", "lti_context_id", "lti_user_id", "identity_hash")}, sort_keys=True, default=str)
             new_ids = {}
             for t, rws in sorted(ch.items()):
                 for i, r in enumerate(sorted(rws, key=content)):
                     if isinstance(r.get("id"), int) and r["id"] not in ints and r["id"] >= 100:
                         new_ids[r["id"]] = f"{t}#{i}"
+                        if shard:
+                            new_ids[gid(r["id"])] = f"{t}#{i}"
             # context paths (`a1.a2.c3.`), the opaque deployment id and
             # setup's own controls carry per-side ids
             tb = re.sub(r'"path":"([ac\d.]*)"', lambda m: '"path":"' + re.sub(r"([ac])(\d+)", lambda n: n[1] + ints.get(int(n[2]), n[2]), m[1]) + '"', b)
@@ -356,6 +366,58 @@ w21b1 = [
     ("ctl update blank available", "PUT", CTL + "/999999999", {"available": ""}, "admin_tok"),
 ]
 
-sets = {"w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
+CREATE_IC = {
+    "title": "W21 Created",
+    "description": "Created by w21b2",
+    "target_link_uri": "https://w21.example.com/launch",
+    "oidc_initiation_url": "https://w21.example.com/oidc",
+    "public_jwk_url": "https://w21.example.com/jwks",
+    "redirect_uris": ["https://w21.example.com/launch"],
+    "domain": "w21.example.com",
+    "privacy_level": "public",
+    "scopes": ["https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"],
+    "custom_fields": {"k": "v"},
+    "launch_settings": {"text": "W21", "icon_url": "https://w21.example.com/i.png"},
+    "placements": [{"placement": "course_navigation", "message_type": "LtiResourceLinkRequest", "enabled": True}],
+}
+CREATE_LC = dict(LC, public_jwk_url="https://v.example.com/jwks")
+
+w21b2 = [
+    # deployments#create
+    ("dep create root", "POST", DEP, {}, "admin_tok"),
+    ("dep create subaccount", "POST", DEP, lambda w: {"for_subaccount_id": w["sub"]}, "admin_tok"),
+    ("dep create course", "POST", DEP, lambda w: {"for_course_id": w["course"]}, "admin_tok"),
+    ("dep create available false", "POST", DEP, {"available": False}, "admin_tok"),
+    ("dep create both contexts", "POST", DEP, lambda w: {"for_subaccount_id": w["sub"], "for_course_id": w["course"]}, "admin_tok"),
+    ("dep create outside root", "POST", DEP, lambda w: {"for_subaccount_id": w["other_sub"]}, "admin_tok"),
+    ("dep create missing reg", "POST", REGS + "/999999999/deployments", {}, "admin_tok"),
+    ("dep create teacher", "POST", DEP, {}, "teacher_tok"),
+    ("dep create logged out", "POST", DEP, {}, None),
+    # create registration
+    ("reg create internal", "POST", REGS, {"name": "W21 Reg", "admin_nickname": "W21 Nick", "vendor": "W21V", "description": "desc", "workflow_state": "on", "configuration": CREATE_IC}, "admin_tok"),
+    ("reg create external + overlay", "POST", REGS, {"workflow_state": "off", "configuration": CREATE_LC, "overlay": {"title": "Overlaid Title", "disabled_placements": ["course_navigation"]}}, "admin_tok"),
+    ("reg create inferred name", "POST", REGS, {"configuration": CREATE_IC}, "admin_tok"),
+    ("reg create schemeless redirect_uri", "POST", REGS, {"name": "W21 Schemeless", "configuration": dict(CREATE_IC, redirect_uris=["https://w21.example.com/launch", "anotherredirecturi.com"])}, "admin_tok"),
+    # update registration
+    ("reg update metadata + comment", "PUT", REGS + "/{reg}", {"name": "Renamed Reg", "admin_nickname": "New Nick", "vendor": "NewV", "comment": "renamed"}, "admin_tok"),
+    ("reg update config", "PUT", REGS + "/{reg}", {"configuration": dict(CREATE_IC, title="Updated Title", domain="upd.example.com"), "comment": "cfg edit"}, "admin_tok"),
+    ("reg update manual + overlay", "PUT", REGS + "/{reg}", {"overlay": {"title": "Manual Ov", "description": "merged"}, "comment": "ov merge"}, "admin_tok"),
+    ("reg update workflow off", "PUT", REGS + "/{reg}", {"workflow_state": "off"}, "admin_tok"),
+    ("reg update workflow on", "PUT", REGS + "/{reg}", {"workflow_state": "on"}, "admin_tok"),
+    ("reg update ims overlay", "PUT", REGS + "/{ims_reg}", {"overlay": {"title": "IMS Ov", "privacy_level": "name_only"}, "comment": "ims ov"}, "admin_tok"),
+    ("reg update ims overlay again", "PUT", REGS + "/{ims_reg}", {"overlay": {"title": "IMS Ov 2", "description": "d2"}}, "admin_tok"),
+    # bind + install_from_template
+    ("reg bind on", "POST", REGS + "/{sa_allow}/bind", {"workflow_state": "on"}, "admin_tok"),
+    ("reg bind off", "POST", REGS + "/{sa_allow}/bind", {"workflow_state": "off"}, "admin_tok"),
+    ("reg bind on again", "POST", REGS + "/{sa_allow}/bind", {"workflow_state": "on"}, "admin_tok"),
+    ("reg install template", "POST", REGS + "/{sa_on}/install_from_template", {}, "admin_tok"),
+    ("reg install template again", "POST", REGS + "/{sa_on}/install_from_template", {}, "admin_tok"),
+    ("reg install non-sa template", "POST", REGS + "/{reg}/install_from_template", {}, "admin_tok"),
+    # apply update request accepted
+    ("ur apply accept", "PUT", UR + "/apply", {"accepted": True, "overlay": {"title": "Applied Ov"}, "comment": "apply it"}, "admin_tok"),
+    ("ur show after accept", "GET", UR, None, "admin_tok"),
+]
+
+sets = {"w21b2": w21b2, "w21b1": w21b1, "unb": unb, "lst": lst, "werr": werr, "val": val, "ur": ur, "dup": dup, "ctl": ctl, "ctlc": ctlc, "dep": dep, "ov": ov, "hist": hist}
 cases = [c for name in SET.split(",") for c in sets[name]]
 sys.exit(0 if run(cases, RAILS, RUST, S) else 1)

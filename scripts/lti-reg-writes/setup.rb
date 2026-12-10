@@ -56,7 +56,7 @@ Lti::Overlay.find_or_create_by!(registration: sa_regs["LRW SA on"], account: sa)
   o.data = { title: "LRW SA ov", description: "sa overlay" }
   o.updated_by = sa_admin
 end
-out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA allow"].id, sa_off: sa_regs["LRW SA off"].id,
+out = { shard: Shard.default.id, sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA allow"].id, sa_off: sa_regs["LRW SA off"].id,
         sa_allow_key: sa_regs["LRW SA allow"].developer_key.global_id }
 %w[rails rust].each do |side|
   root = Account.create!(name: "LRW root #{tag}")
@@ -124,7 +124,7 @@ out = { sa: sa.id, sa_on: sa_regs["LRW SA on"].id, sa_allow: sa_regs["LRW SA all
   Lti::AccountBindingService.call(account: root, user: admin, registration: sa_regs["LRW SA allow"], workflow_state: :on) if ENV["INHERIT"] == "1"
   # local copies of the allowed Site Admin template, for unbind
   [root, troot].each { |a| Lti::InstallTemplateRegistrationService.call(account: a, user: admin, template: sa_regs["LRW SA allow"]) } if ENV["UNBIND"] == "1"
-  out[side] = { root: root.id, troot: troot.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
+  out[side] = { root: root.id, troot: troot.id, term: root.default_enrollment_term.id, tterm: troot.default_enrollment_term.id, sub: sub.id, course: course.id, admin: admin.id, teacher: teacher.id,
                 admin_tok: token.call(admin), teacher_tok: token.call(teacher),
                 subsub: subsub.id, other_sub: other_sub.id, sub3: sub3.id, sub3_course: sub3_course.id, sub4: sub4.id, sub4_course: sub4_course.id, sub2: sub2.id, sub_course: sub_course.id, subsub_course: subsub_course.id,
                 tool: reg.deployments.first&.id, tool2: reg2.deployments.first&.id, ttool: treg.deployments.first&.id,

@@ -32,6 +32,8 @@ mod deployment_writes;
 mod deployments;
 mod domain_duplicates;
 mod gates;
+mod hashdiff;
+mod reg_services;
 mod registration_writes;
 mod registrations;
 mod schema;
