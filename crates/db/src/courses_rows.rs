@@ -691,16 +691,13 @@ pub struct CourseAuditRecord<'a> {
     pub created_at: NaiveDateTime,
 }
 
-/// Inserts an `Auditors::Course::Record` into the current month's partition.
-/// Returns `Ok(false)` if the partition table does not exist (caller should fallback).
+/// Inserts an `Auditors::Course::Record` into the current month's partition,
+/// creating the monthly partition table first if missing (`canvas_partman`).
 pub async fn insert_course_audit_record(
     conn: &mut PgConnection,
     r: &CourseAuditRecord<'_>,
 ) -> Result<bool, sqlx::Error> {
-    let table = auditors::partition(AUDITOR_COURSE_TABLE, r.created_at);
-    if !auditors::partition_exists(conn, &table).await? {
-        return Ok(false);
-    }
+    let table = auditors::ensure_course_audit_partition(conn, r.created_at).await?;
     sqlx::query(&format!(
         "INSERT INTO public.{table}
             (uuid, account_id, course_id, data, event_source, event_type, request_id, user_id, created_at)
@@ -4708,6 +4705,19 @@ pub async fn roster_user_enrollments(
     active_or_pending: bool,
     limited: bool,
 ) -> Result<Vec<RosterUserEnrollment>, sqlx::Error> {
+    roster_user_enrollments_in_sections(pool, course_id, user_id, include_concluded, active_or_pending, limited, None).await
+}
+
+/// Like [`roster_user_enrollments`], optionally restricting to a section-limited viewer's sections.
+pub async fn roster_user_enrollments_in_sections(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    include_concluded: bool,
+    active_or_pending: bool,
+    limited: bool,
+    section_ids: Option<&[i64]>,
+) -> Result<Vec<RosterUserEnrollment>, sqlx::Error> {
     let mut states = vec!["deleted"];
     if !include_concluded || active_or_pending {
         states.extend(["rejected", "completed", "inactive"]);
@@ -4725,12 +4735,31 @@ pub async fn roster_user_enrollments(
          LEFT JOIN public.users au ON au.id = e.associated_user_id
          WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> ALL($3)
            AND (NOT $4 OR e.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment'))
+           AND ($5::int8[] IS NULL OR e.course_section_id = ANY($5))
          ORDER BY e.id",
     )
     .bind(course_id)
     .bind(user_id)
     .bind(&states)
     .bind(limited)
+    .bind(section_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Section IDs for a viewer's non-deleted/non-rejected/non-inactive enrollments in a course.
+pub async fn roster_user_viewer_section_ids(
+    pool: &PgPool,
+    course_id: i64,
+    viewer_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT course_section_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(viewer_id)
     .fetch_all(pool)
     .await
 }
@@ -6325,4 +6354,306 @@ pub async fn course_groups_for_contexts(pool: &PgPool, course_id: i64) -> Result
     .bind(course_id)
     .fetch_all(pool)
     .await
+}
+
+// ============================================================================
+// WebZipExport (`courses#start_offline_web_export`)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RunningWebZipExportRow {
+    pub id: i64,
+    pub workflow_state: String,
+    pub updated_at: NaiveDateTime,
+    pub progress_id: Option<i64>,
+    pub progress_state: Option<String>,
+    pub progress_updated_at: Option<NaiveDateTime>,
+}
+
+/// `course.web_zip_exports.visible_to(user).running.first` with its `job_progress`.
+pub async fn running_web_zip_export(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<RunningWebZipExportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.workflow_state, e.updated_at,
+                p.id AS progress_id, p.workflow_state AS progress_state, p.updated_at AS progress_updated_at
+         FROM public.epub_exports e
+         LEFT JOIN LATERAL (
+           SELECT id, workflow_state, updated_at FROM public.progresses
+           WHERE context_type = 'EpubExport' AND context_id = e.id
+           ORDER BY id DESC LIMIT 1
+         ) p ON TRUE
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.type = 'WebZipExport'
+           AND e.workflow_state IN ('created', 'exporting', 'generating')
+         ORDER BY e.id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn fail_stuck_web_zip_export(
+    conn: &mut PgConnection,
+    export_id: i64,
+    progress_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.epub_exports SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
+        .bind(export_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    if let Some(pid) = progress_id {
+        sqlx::query("UPDATE public.progresses SET workflow_state = 'failed', updated_at = $2 WHERE id = $1")
+            .bind(pid)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Inserts a `WebZipExport` (`epub_exports`) row and its initial `Progress` row (`tag = 'web_zip_export'`).
+pub async fn create_web_zip_export(
+    conn: &mut PgConnection,
+    course_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(i64, i64), sqlx::Error> {
+    let export_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.epub_exports (course_id, user_id, workflow_state, type, created_at, updated_at)
+         VALUES ($1, $2, 'created', 'WebZipExport', $3, $3)
+         RETURNING id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    let progress_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.progresses (context_id, context_type, tag, workflow_state, completion, created_at, updated_at)
+         VALUES ($1, 'EpubExport', 'web_zip_export', 'queued', 0.0, $2, $2)
+         RETURNING id",
+    )
+    .bind(export_id)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((export_id, progress_id))
+}
+
+pub async fn course_has_active_modules(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.context_modules WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ============================================================================
+// Horizon (`horizon#convert_course`, `horizon#revert_course`, `HorizonValidators`)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct HorizonAssignmentRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub group_category_id: Option<i64>,
+    pub submission_types: Option<String>,
+    pub peer_reviews: Option<bool>,
+    pub peer_reviews_assigned: Option<bool>,
+    pub workflow_state: String,
+    pub has_active_rubric: bool,
+    pub has_published_module: bool,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct HorizonNamedRow {
+    pub id: i64,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct HorizonQuizRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub workflow_state: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HorizonValidationData {
+    pub assignments: Vec<HorizonAssignmentRow>,
+    pub groups: Vec<HorizonNamedRow>,
+    pub discussions: Vec<HorizonNamedRow>,
+    pub quizzes: Vec<HorizonQuizRow>,
+    pub collaborations: Vec<HorizonNamedRow>,
+    pub outcomes: Vec<HorizonNamedRow>,
+}
+
+pub async fn horizon_validation_data(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<HorizonValidationData, sqlx::Error> {
+    let assignments = sqlx::query_as(
+        "SELECT a.id, a.title, a.group_category_id, a.submission_types,
+                a.peer_reviews, a.peer_reviews_assigned, a.workflow_state,
+                EXISTS(SELECT 1 FROM public.rubric_associations ra
+                       WHERE ra.association_type = 'Assignment' AND ra.association_id = a.id
+                         AND ra.workflow_state = 'active') AS has_active_rubric,
+                EXISTS(SELECT 1 FROM public.content_tags ct
+                       JOIN public.context_modules cm ON cm.id = ct.context_module_id
+                       WHERE ct.content_type = 'Assignment' AND ct.content_id = a.id
+                         AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+                         AND cm.workflow_state = 'active') AS has_published_module
+         FROM public.assignments a
+         WHERE a.type = 'Assignment' AND a.context_id = $1 AND a.context_type = 'Course'
+           AND a.workflow_state <> 'deleted'
+         ORDER BY a.created_at",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let groups = sqlx::query_as(
+        "SELECT id, name FROM public.groups
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND non_collaborative = FALSE AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let discussions = sqlx::query_as(
+        "SELECT id, title AS name FROM public.discussion_topics
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND workflow_state <> 'deleted' AND COALESCE(type, '') <> 'Announcement'
+         ORDER BY position DESC, created_at DESC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let quizzes = sqlx::query_as(
+        "SELECT id, title, workflow_state FROM public.quizzes
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'
+         ORDER BY lock_at ASC, title ASC, id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let collaborations = sqlx::query_as(
+        "SELECT id, title AS name FROM public.collaborations
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'
+         ORDER BY title, created_at",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let outcomes = sqlx::query_as(
+        "SELECT id, short_description AS name FROM public.learning_outcomes
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND workflow_state NOT IN ('deleted', 'archived')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(HorizonValidationData { assignments, groups, discussions, quizzes, collaborations, outcomes })
+}
+
+pub async fn set_course_horizon(
+    conn: &mut PgConnection,
+    course_id: i64,
+    horizon_course: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET horizon_course = $2, updated_at = $3 WHERE id = $1")
+        .bind(course_id)
+        .bind(horizon_course)
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map(drop)
+}
+
+// ============================================================================
+// SectionsController#users (`GET /api/v1/sections/:id/users`)
+// ============================================================================
+
+pub struct SectionUsersQuery<'a> {
+    pub section_id: i64,
+    pub root_account_id: i64,
+    pub include_inactive: bool,
+    pub types: Option<&'a [String]>,
+    pub search_pattern: Option<&'a str>,
+    pub search_id: Option<i64>,
+    pub search_login: bool,
+    pub search_sis: bool,
+    pub search_email: bool,
+    pub collation: &'a str,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// `UserSearch.scope_for` / `UserSearch.for_user_in_context` for a `CourseSection`.
+pub async fn section_users_page(
+    pool: &PgPool,
+    q: &SectionUsersQuery<'_>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let inactive_clause = if q.include_inactive {
+        ""
+    } else {
+        "AND EXISTS (
+           SELECT 1 FROM public.enrollment_states es
+           WHERE es.enrollment_id = e.id
+             AND es.restricted_access = FALSE
+             AND es.state IN ('active', 'invited', 'completed', 'pending_invited', 'pending_active')
+         )"
+    };
+    let coll = q.collation;
+    let sql = format!(
+        "SELECT u.id FROM public.users u
+         WHERE EXISTS (
+           SELECT 1 FROM public.enrollments e
+           WHERE e.user_id = u.id
+             AND e.course_section_id = $1
+             AND e.workflow_state <> 'deleted'
+             AND ($2::text[] IS NULL OR e.type = ANY($2))
+             {inactive_clause}
+         )
+         AND ($3::text IS NULL OR (
+           (COALESCE(LOWER(u.name), '') || ' ' || COALESCE(LOWER(u.short_name), '')) LIKE $3
+           OR ($4::int8 IS NOT NULL AND u.id = $4)
+           OR ($5 AND EXISTS (
+             SELECT 1 FROM public.pseudonyms p
+             WHERE p.user_id = u.id AND p.account_id = $8 AND p.workflow_state = 'active'
+               AND LOWER(p.unique_id) LIKE $3
+           ))
+           OR ($6 AND EXISTS (
+             SELECT 1 FROM public.pseudonyms p
+             WHERE p.user_id = u.id AND p.account_id = $8 AND p.workflow_state IN ('active', 'suspended')
+               AND (LOWER(p.sis_user_id) LIKE $3 OR LOWER(p.integration_id) LIKE $3)
+           ))
+           OR ($7 AND EXISTS (
+             SELECT 1 FROM public.communication_channels cc
+             WHERE cc.user_id = u.id AND cc.workflow_state IN ('active', 'unconfirmed')
+               AND cc.path_type = 'email' AND LOWER(cc.path) LIKE $3
+           ))
+         ))
+         ORDER BY (u.sortable_name COLLATE public.\"{coll}\") ASC, u.id ASC
+         LIMIT $9 OFFSET $10"
+    );
+    sqlx::query_scalar(&sql)
+        .bind(q.section_id)
+        .bind(q.types)
+        .bind(q.search_pattern)
+        .bind(q.search_id)
+        .bind(q.search_login)
+        .bind(q.search_sis)
+        .bind(q.search_email)
+        .bind(q.root_account_id)
+        .bind(q.limit)
+        .bind(q.offset)
+        .fetch_all(pool)
+        .await
 }

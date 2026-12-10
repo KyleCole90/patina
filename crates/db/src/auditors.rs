@@ -26,13 +26,57 @@ pub fn partition(table: &str, at: NaiveDateTime) -> String {
     format!("{table}_{}_{}", at.year(), at.month())
 }
 
-/// Whether the month's child table exists. Rails creates a missing one;
-/// the port leaves that to Rails.
+/// Whether the month's child table exists.
 pub async fn partition_exists(conn: &mut PgConnection, table: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT to_regclass('public.' || $1) IS NOT NULL")
         .bind(table)
         .fetch_one(conn)
         .await
+}
+
+/// `CanvasPartman::PartitionManager::ByDate#create_partition` for
+/// `auditor_course_records`: ensures the monthly child partition exists.
+pub async fn ensure_course_audit_partition(
+    conn: &mut PgConnection,
+    at: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    let table = partition("auditor_course_records", at);
+    if partition_exists(conn, &table).await? {
+        return Ok(table);
+    }
+    let y = at.year();
+    let m = at.month();
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let start = format!("{y:04}-{m:02}-01 00:00:00");
+    let end = format!("{ny:04}-{nm:02}-01 00:00:00");
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS public.{table} (
+            LIKE public.auditor_course_records INCLUDING ALL,
+            CHECK (created_at >= TIMESTAMP '{start}' AND created_at < TIMESTAMP '{end}')
+         ) INHERITS (public.auditor_course_records)"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    let has_fk: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = ('public.' || $1)::regclass AND contype = 'f')",
+    )
+    .bind(&table)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_fk {
+        for (col, target) in [
+            ("account_id", "accounts"),
+            ("course_id", "courses"),
+            ("user_id", "users"),
+        ] {
+            sqlx::query(&format!(
+                "ALTER TABLE public.{table} ADD FOREIGN KEY ({col}) REFERENCES public.{target}(id)"
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(table)
 }
 
 pub const FEATURE_FLAG_TABLE: &str = "auditor_feature_flag_records";

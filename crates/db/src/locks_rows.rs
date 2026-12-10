@@ -44,6 +44,16 @@ pub async fn course_active_quizzes(
     ids: &[i64],
     user_id: i64,
 ) -> Result<Vec<QuizLockRow>, sqlx::Error> {
+    course_active_quizzes_opt(pool, course_id, ids, Some(user_id)).await
+}
+
+/// Like [`course_active_quizzes`], also supporting an anonymous viewer (`user_id = None`).
+pub async fn course_active_quizzes_opt(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+    user_id: Option<i64>,
+) -> Result<Vec<QuizLockRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT q.id, q.assignment_id, q.unlock_at, q.lock_at,
                 EXISTS (SELECT 1 FROM public.assignment_overrides o
@@ -53,8 +63,10 @@ pub async fn course_active_quizzes(
                         WHERE t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
                           AND ((t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id)
                             OR (t.content_type = 'Assignment' AND t.content_id = q.assignment_id))) AS has_module_tags,
-                (SELECT s.manually_unlocked FROM public.quiz_submissions s
-                 WHERE s.quiz_id = q.id AND s.user_id = $3 ORDER BY s.id LIMIT 1) AS manually_unlocked
+                CASE WHEN $3::bigint IS NULL THEN NULL
+                     ELSE (SELECT s.manually_unlocked FROM public.quiz_submissions s
+                           WHERE s.quiz_id = q.id AND s.user_id = $3 ORDER BY s.id LIMIT 1)
+                END AS manually_unlocked
          FROM public.quizzes q
          WHERE q.context_type = 'Course' AND q.context_id = $1
            AND q.workflow_state <> 'deleted' AND q.id = ANY($2)

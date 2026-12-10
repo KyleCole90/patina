@@ -2925,3 +2925,50 @@ pub async fn touch_term_courses(pool: &PgPool, term_id: i64, now: NaiveDateTime)
         .await
         .map(drop)
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PassbackStatusRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub course_section_id: Option<i64>,
+    pub status: String,
+    pub message: String,
+    pub grades_posted_at: Option<NaiveDateTime>,
+}
+
+/// `section.sis_post_grades_statuses.last`.
+pub async fn section_passback_status(
+    pool: &PgPool,
+    section_id: i64,
+) -> Result<Option<PassbackStatusRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, course_section_id, status, message, grades_posted_at
+         FROM public.sis_post_grades_statuses
+         WHERE course_section_id = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(section_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Account#default_enrollment_term`: finds or creates the active "Default Term".
+// write-safety: lazy find-or-create; Rails' rerun finds the created Default Term
+pub async fn ensure_default_term_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = default_term_id(pool, root_account_id).await? {
+        return Ok(id);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO public.enrollment_terms (root_account_id, name, workflow_state, created_at, updated_at)
+         VALUES ($1, 'Default Term', 'active', $2, $2)
+         RETURNING id",
+    )
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
