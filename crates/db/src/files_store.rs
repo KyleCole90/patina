@@ -321,6 +321,38 @@ pub async fn canvadoc_document_ids(
         .collect())
 }
 
+/// `Canvadocs.enabled?` (`PluginSetting.settings_for_plugin(:canvadocs)` truthy).
+pub async fn canvadocs_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let val: Option<bool> = sqlx::query_scalar(
+        "SELECT settings IS NOT NULL AND NOT COALESCE(disabled, false)
+         FROM public.plugin_settings
+         WHERE name = 'canvadocs'
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.unwrap_or(false))
+}
+
+/// Folder IDs among `ids` where `folder.for_submissions? || folder.for_student_annotation_documents?`.
+pub async fn canvadoc_submission_folder_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.folders
+         WHERE id = ANY($1)
+           AND (submission_context_code IS NOT NULL OR unique_type = 'student annotation documents')",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Whether an attachment has an `estimated_durations` row.
 pub async fn attachments_with_estimated_duration(
     pool: &PgPool,

@@ -414,21 +414,59 @@ fn course_user_is_student(p: &Policy<'_>, course_id: i64, user_id: Option<i64>) 
 }
 
 /// Checks `Course#user_type(context, user)` for `attachment_json` `enrollment_type`.
-fn user_type_in_course(p: &Policy<'_>, course_id: i64, user_id: Option<i64>) -> Option<&'static str> {
-    let uid = user_id?;
-    let c = p.facts.courses.get(&CourseId(course_id))?;
-    if p.grants(c, Some(UserId(uid)), "manage_grades") {
-        return Some("teacher");
+/// `CoursesHelper#user_type(course, user)` (`app/helpers/courses_helper.rb`).
+fn user_type_in_course(
+    p: &Policy<'_>,
+    course_id: i64,
+    user_id: Option<i64>,
+) -> Result<Option<&'static str>, Unported> {
+    let Some(uid) = user_id else {
+        return Ok(None);
+    };
+    let Some(c) = p.facts.courses.get(&CourseId(course_id)) else {
+        return Ok(None);
+    };
+    let mut kind: Option<&'static str> = None;
+    for e in p
+        .facts
+        .enrollments
+        .iter()
+        .filter(|e| e.user == UserId(uid) && e.course == CourseId(course_id))
+    {
+        let t = match e.kind {
+            EnrollmentType::Teacher => "teacher",
+            EnrollmentType::Ta => "ta",
+            EnrollmentType::Designer => "designer",
+            EnrollmentType::Student | EnrollmentType::StudentView | EnrollmentType::Observer => {
+                "student"
+            }
+        };
+        if let Some(prev) = kind {
+            if prev != t {
+                return Err(Unported("attachment preview_url enrollment_type tie"));
+            }
+        }
+        kind = Some(t);
     }
-    if p.facts.enrollments.iter().any(|e| {
-        e.user == UserId(uid)
-            && e.course == CourseId(course_id)
-            && matches!(e.kind, EnrollmentType::Student | EnrollmentType::StudentView)
-            && e.active_by_date()
-    }) {
-        return Some("student");
+    if kind.is_some() {
+        return Ok(kind);
     }
-    None
+    // `course.account_membership_allows(user)`: active account_user on course's account chain or site_admin.
+    let mut accounts = Vec::new();
+    let mut cur = Some(c.account);
+    while let Some(aid) = cur {
+        if accounts.contains(&aid) {
+            break;
+        }
+        accounts.push(aid);
+        cur = p.facts.accounts.get(&aid).and_then(|a| a.parent);
+    }
+    let is_admin = p.facts.account_users.iter().any(|au| {
+        au.active
+            && au.user == UserId(uid)
+            && (accounts.contains(&au.account) || au.account == AccountId(2))
+    });
+    Ok(is_admin.then_some("admin"))
 }
 
 /// Computes `SubmissionComment#avatar_path` (`/images/users/<id>-<hmac10>` or `/images/users/0`).
@@ -866,30 +904,36 @@ fn build_submission_attachments(
     if ids.is_empty() {
         return Ok(None);
     }
-    if extras.canvadocs_enabled {
-        return Err(Unported("attachment preview_url (canvadoc)"));
-    }
     let include_canvadoc_id = has(includes, "canvadoc_document_id");
     let att_includes: Vec<String> = if include_canvadoc_id {
-        vec!["canvadoc_document_id".to_string()]
+        vec!["preview_url".to_string(), "canvadoc_document_id".to_string()]
     } else {
-        vec![]
+        vec!["preview_url".to_string()]
     };
     let loc = format!("submission_{}", s.id);
     let url_opts = AttachmentUrlOpts {
         location: Some(&loc),
         ..AttachmentUrlOpts::default()
     };
-    let _enrollment_type = user_type_in_course(av.view.p, a.context_id, av.view.viewer);
+    let enrollment_type = if extras.canvadocs_enabled {
+        user_type_in_course(av.view.p, a.context_id, av.view.viewer)?
+    } else {
+        None
+    };
     let att_opts = AttachmentOpts {
         includes: &att_includes,
         skip_permission_checks: true,
+        encryption_key: Some(av.encryption_key),
+        enable_annotations: Some(true),
+        enrollment_type,
+        anonymous_instructor_annotations: Some(a.anonymous_instructor_annotations),
+        submission_id: Some(s.id),
         ..AttachmentOpts::default()
     };
 
     let mut out = Vec::with_capacity(ids.len());
     for att_id in ids {
-        let mut aj = attachment_json(
+        let aj = attachment_json(
             av.view.p,
             &extras.attachment_rows,
             av.view.viewer,
@@ -899,18 +943,6 @@ fn build_submission_attachments(
             &url_opts,
             &att_opts,
         )?;
-        // `lib/api/v1/attachment.rb` inserts `preview_url` right before `canvadoc_document_id`
-        // (and after `user`/`visibility_level`/`locked_for_user`). When Canvadocs is disabled,
-        // `attachment.canvadoc_url` returns `nil`.
-        if include_canvadoc_id {
-            let cdoc = aj.shift_remove("canvadoc_document_id");
-            aj.insert("preview_url".into(), Value::Null);
-            if let Some(v) = cdoc {
-                aj.insert("canvadoc_document_id".into(), v);
-            }
-        } else {
-            aj.insert("preview_url".into(), Value::Null);
-        }
         out.push(Value::Object(aj));
     }
     Ok(Some(out))

@@ -63,6 +63,12 @@ pub struct AttachmentRows {
     pub failed_uploads: HashSet<i64>,
     /// Attachment ID -> `canvadocs.document_id`.
     pub canvadoc_ids: HashMap<i64, String>,
+    /// `Canvadocs.enabled?` (`None` if `AttachmentRows` was not loaded via `load`).
+    pub canvadocs_enabled: Option<bool>,
+    /// Folder IDs with `for_submissions? || for_student_annotation_documents?`.
+    pub canvadoc_submission_folders: HashSet<i64>,
+    /// Default shard ID for `user.global_id` in Canvadocs signed `preview_url`.
+    pub default_shard_id: i64,
     /// Attachment IDs that have an `estimated_durations` row.
     pub has_estimated_duration: HashSet<i64>,
     /// Folder ID -> `(files_count, folders_count)` for visible-only and all-active modes.
@@ -112,6 +118,16 @@ impl AttachmentRows {
             fdb::attachments_with_estimated_duration(pool, &att_ids).await?;
         if need.include_canvadoc_id {
             out.canvadoc_ids = fdb::canvadoc_document_ids(pool, &att_ids).await?;
+        }
+        if !att_ids.is_empty() {
+            let cd_on = fdb::canvadocs_plugin_enabled(pool).await?;
+            out.canvadocs_enabled = Some(cd_on);
+            if cd_on {
+                let att_folder_ids = uniq(attachments.iter().filter_map(|a| a.folder_id));
+                out.canvadoc_submission_folders =
+                    fdb::canvadoc_submission_folder_ids(pool, &att_folder_ids).await?;
+                out.default_shard_id = canvas_db::default_shard_id(pool).await?;
+            }
         }
         for cid in &course_ids {
             let status = fdb::course_blueprint_status(pool, *cid).await?;
@@ -231,6 +247,16 @@ pub struct AttachmentOpts<'a> {
     pub instfs_id: Option<&'a str>,
     /// Context for `blueprint_course_status` when `can_view_hidden_files` is true.
     pub blueprint_course_id: Option<i64>,
+    /// `Canvas::Security.encryption_key` for signing `preview_url` when Canvadocs is enabled.
+    pub encryption_key: Option<&'a str>,
+    /// `options[:enable_annotations]` passed into `attachment.canvadoc_url`.
+    pub enable_annotations: Option<bool>,
+    /// `options[:enrollment_type]` passed into `attachment.canvadoc_url`.
+    pub enrollment_type: Option<&'a str>,
+    /// `options[:anonymous_instructor_annotations]` passed into `attachment.canvadoc_url`.
+    pub anonymous_instructor_annotations: Option<bool>,
+    /// `options[:submission_id]` passed into `attachment.canvadoc_url`.
+    pub submission_id: Option<i64>,
 }
 
 /// `Api::V1::Attachment#attachment_json(attachment, user, url_options, options)`.
@@ -259,9 +285,6 @@ pub fn attachment_json(
     let root_account_id = AccountId(a.root_account_id.unwrap_or(domain_root));
 
     // Bail to Rails on unported features before building JSON.
-    if opts.includes.iter().any(|i| i == "preview_url") {
-        return Err(Unported("attachment preview_url (canvadoc)"));
-    }
     if opts.includes.iter().any(|i| i == "avatar") {
         return Err(Unported("attachment avatar_json"));
     }
@@ -482,6 +505,11 @@ pub fn attachment_json(
             _ => Value::Object(Map::new()),
         };
         m.insert("user".into(), user_val);
+    }
+
+    if opts.includes.iter().any(|i| i == "preview_url") {
+        let url = canvadoc_preview_url(p, arows, a, viewer, domain_root, opts)?;
+        m.insert("preview_url".into(), opt(url));
     }
 
     if opts.includes.iter().any(|i| i == "canvadoc_document_id") {
@@ -1088,4 +1116,225 @@ fn percent_encode(s: &str) -> String {
 /// Helper for `FileContext` from raw `(context_type, context_id)`.
 pub fn file_context(context_type: Option<&str>, context_id: Option<i64>) -> FileContext {
     FileContext::parse(context_type, context_id)
+}
+
+/// `Canvadoc::DEFAULT_MIME_TYPES`.
+pub const CANVADOC_MIME_TYPES: &[&str] = &[
+    "application/excel",
+    "application/msword",
+    "application/pdf",
+    "application/postscript",
+    "application/rtf",
+    "application/mspowerpoint",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "application/vnd.openxmlformats-officedocument.presentationml.template",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+    "application/vnd.oasis.opendocument.graphics",
+    "application/vnd.oasis.opendocument.formula",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.sun.xml.writer",
+    "application/vnd.sun.xml.impress",
+    "application/vnd.sun.xml.calc",
+    "text/rtf",
+    "text/plain",
+];
+
+/// `Canvadoc::DEFAULT_SUBMISSION_MIME_TYPES`.
+pub const CANVADOC_SUBMISSION_MIME_TYPES: &[&str] = &[
+    "application/excel",
+    "application/msword",
+    "application/pdf",
+    "application/postscript",
+    "application/rtf",
+    "application/mspowerpoint",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "application/vnd.openxmlformats-officedocument.presentationml.template",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+    "application/vnd.oasis.opendocument.graphics",
+    "application/vnd.oasis.opendocument.formula",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.sun.xml.writer",
+    "application/vnd.sun.xml.impress",
+    "application/vnd.sun.xml.calc",
+    "image/bmp",
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/tif",
+    "image/tiff",
+    "text/rtf",
+    "text/plain",
+];
+
+/// `Canvadoc::IWORK_MIME_TYPES` (enabled by `docviewer_enable_iwork_files`).
+pub const CANVADOC_IWORK_MIME_TYPES: &[&str] = &[
+    "application/vnd.apple.pages",
+    "application/vnd.apple.keynote",
+    "application/vnd.apple.numbers",
+    "application/x-iwork-keynote-sffkey",
+    "application/x-iwork-pages-sffpages",
+    "application/x-iwork-numbers-sffnumbers",
+];
+
+/// `Attachment#canvadocable?` (assuming `Canvadocs.enabled?` is true).
+pub fn is_canvadocable(
+    content_type: Option<&str>,
+    for_assignment_or_submissions: bool,
+    iwork_enabled: bool,
+) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    // `Attachment#content_type_with_text_match`
+    let matched = if ct.starts_with("text/") && ct != "text/html" {
+        "text/plain"
+    } else {
+        ct
+    };
+    let list = if for_assignment_or_submissions {
+        CANVADOC_SUBMISSION_MIME_TYPES
+    } else {
+        CANVADOC_MIME_TYPES
+    };
+    list.contains(&matched) || (iwork_enabled && CANVADOC_IWORK_MIME_TYPES.contains(&matched))
+}
+
+/// `URI::DEFAULT_PARSER.escape` (RFC 2396 unreserved + reserved characters).
+pub fn canvadoc_uri_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'();/?:@&=+$,[]".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// ActiveSupport `Hash#to_json` HTML-safe escaping for `<`, `>`, `&`, U+2028, U+2029.
+fn as_json_escape(s: String) -> String {
+    s.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// `Attachment#canvadoc_url(user, opts, access_token:)` given `opts` entries in Ruby hash order.
+pub fn canvadoc_session_url(
+    mut entries: Map<String, Value>,
+    user_global_id: Option<i64>,
+    attachment_id: i64,
+    encryption_key: &str,
+    query_access_token: Option<&str>,
+) -> String {
+    entries.insert("user_id".into(), opt(user_global_id));
+    entries.insert("attachment_id".into(), attachment_id.into());
+    entries.insert("type".into(), Value::String("canvadoc".into()));
+    let blob = as_json_escape(serde_json::to_string(&Value::Object(entries)).unwrap_or_default());
+    let hmac = crate::avatar::hmac_sha1_hex(encryption_key.as_bytes(), blob.as_bytes());
+    let mut url = format!(
+        "/api/v1/canvadoc_session?blob={}&hmac={}",
+        canvadoc_uri_escape(&blob),
+        canvadoc_uri_escape(&hmac),
+    );
+    if let Some(tok) = query_access_token {
+        url.push_str("&access_token=");
+        url.push_str(&canvadoc_uri_escape(tok));
+    }
+    url
+}
+
+fn canvadoc_preview_url(
+    p: &Policy<'_>,
+    arows: &AttachmentRows,
+    a: &AttachmentRow,
+    viewer: Option<i64>,
+    domain_root: i64,
+    opts: &AttachmentOpts<'_>,
+) -> Result<Option<String>, Unported> {
+    let enabled = arows
+        .canvadocs_enabled
+        .ok_or(Unported("attachment preview_url (canvadoc)"))?;
+    if !enabled {
+        return Ok(None);
+    }
+    let for_sub = a
+        .folder_id
+        .is_some_and(|fid| arows.canvadoc_submission_folders.contains(&fid));
+    let iwork = p.feature_enabled(AccountId(domain_root), "docviewer_enable_iwork_files");
+    if !is_canvadocable(a.content_type.as_deref(), for_sub, iwork) {
+        return Ok(None);
+    }
+    let key = opts
+        .encryption_key
+        .ok_or(Unported("attachment preview_url (canvadoc)"))?;
+    let mut entries = Map::new();
+    entries.insert("enable_annotations".into(), opt(opts.enable_annotations));
+    entries.insert("enrollment_type".into(), opt(opts.enrollment_type));
+    entries.insert(
+        "anonymous_instructor_annotations".into(),
+        opt(opts.anonymous_instructor_annotations),
+    );
+    entries.insert("submission_id".into(), opt(opts.submission_id));
+    entries.insert("access_token".into(), opt(opts.access_token));
+    entries.insert("instfs_id".into(), opt(opts.instfs_id));
+    let user_gid = viewer.map(|v| arows.default_shard_id * 10_000_000_000_000 + v);
+    Ok(Some(canvadoc_session_url(entries, user_gid, a.id, key, None)))
+}
+
+#[cfg(test)]
+mod canvadoc_tests {
+    use super::*;
+
+    #[test]
+    fn canvadocable_matches_ruby_rules() {
+        assert!(is_canvadocable(Some("application/pdf"), false, false));
+        assert!(is_canvadocable(Some("text/csv"), false, false));
+        assert!(!is_canvadocable(Some("text/html"), false, false));
+        assert!(!is_canvadocable(Some("image/png"), false, false));
+        assert!(is_canvadocable(Some("image/png"), true, false));
+        assert!(!is_canvadocable(Some("application/vnd.apple.pages"), false, false));
+        assert!(is_canvadocable(Some("application/vnd.apple.pages"), false, true));
+        assert!(!is_canvadocable(None, true, true));
+    }
+
+    #[test]
+    fn canvadoc_session_url_formats_blob_and_hmac() {
+        let mut entries = Map::new();
+        entries.insert("enable_annotations".into(), Value::Null);
+        entries.insert("enrollment_type".into(), Value::Null);
+        entries.insert("anonymous_instructor_annotations".into(), Value::Null);
+        entries.insert("submission_id".into(), Value::Null);
+        entries.insert("access_token".into(), Value::Null);
+        entries.insert("instfs_id".into(), Value::Null);
+        let url = canvadoc_session_url(entries, Some(42), 99, "secret", None);
+        let expected_blob = r#"{"enable_annotations":null,"enrollment_type":null,"anonymous_instructor_annotations":null,"submission_id":null,"access_token":null,"instfs_id":null,"user_id":42,"attachment_id":99,"type":"canvadoc"}"#;
+        let expected_hmac = crate::avatar::hmac_sha1_hex(b"secret", expected_blob.as_bytes());
+        assert_eq!(
+            url,
+            format!(
+                "/api/v1/canvadoc_session?blob={}&hmac={}",
+                canvadoc_uri_escape(expected_blob),
+                expected_hmac
+            )
+        );
+    }
 }
