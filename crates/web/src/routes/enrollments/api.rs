@@ -2418,12 +2418,12 @@ pub(crate) async fn accept_invited_enrollment(
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
     let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
+    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
     if store::has_enrollment_accept_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("enrollment accept with side effects"));
     }
 
-    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let (cur_es, _, _) = compute_enrollment_state(
@@ -2522,8 +2522,8 @@ pub(crate) async fn reject_invited_enrollment(
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
     let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback::NOT_FOUND)?;
-    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
-    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback::NOT_FOUND)?;
+    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let (cur_es, _, _) = compute_enrollment_state(
@@ -2627,7 +2627,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     }
 
     let now = call.ctx.clock.now_naive();
-    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback::NOT_FOUND)?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let (es_state, es_start, es_until) = compute_enrollment_state(
@@ -2980,7 +2980,16 @@ pub async fn last_attended(call: Call, raw_course: String, raw_user: String) -> 
         Some(Param::List(_)) => {
             return Err(Fallback::raised("TypeError", "no implicit conversion of Array into String".into()));
         }
-        Some(p) => p.text().ok_or(Fallback("last_attended non-string date"))?,
+        Some(Param::Bool(b)) => {
+            return Err(Fallback::raised("TypeError", format!("no implicit conversion of {b} into String")));
+        }
+        Some(Param::Hash(_)) => {
+            return Err(Fallback::raised(
+                "TypeError",
+                "no implicit conversion of ActionController::Parameters into String".into(),
+            ));
+        }
+        Some(p) => p.text().unwrap_or_default(),
     };
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let Some(at) = crate::time_parse::zone_parse(&zone, date, call.ctx.clock.now_naive())? else {

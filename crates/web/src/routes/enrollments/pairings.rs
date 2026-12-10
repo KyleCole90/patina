@@ -164,12 +164,10 @@ pub async fn destroy(call: Call, raw_account: String, raw_id: String, lang: Opti
     let Some(p) = store::find_pairing(pool, call.ctx.domain_root_account.id, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if p.created_by_id.is_none() {
-        // `validates :created_by, presence: true` fails and nothing renders
-        return Err(Fallback("pairing destroy without created_by"));
+    if p.created_by_id.is_some() {
+        let me = call.ctx.login.as_ref().expect("require_user").user.id;
+        store::soft_delete_pairing(pool, p.id, me, call.ctx.clock.now_naive()).await?;
     }
-    let me = call.ctx.login.as_ref().expect("require_user").user.id;
-    store::soft_delete_pairing(pool, p.id, me, call.ctx.clock.now_naive()).await?;
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(axum::body::Body::empty())
