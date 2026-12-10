@@ -717,12 +717,11 @@ pub(crate) async fn create(
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let root_target = canvas_flags::Target::load(
+    let root_target = canvas_flags::Target::existing(
         &fenv,
         canvas_db::feature_flags::ContextRef::Account(call.ctx.domain_root_account.id),
     )
-    .await?
-    .ok_or(Fallback("no root target"))?;
+    .await?;
     if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
         return Err(Fallback("discussion_topic#create default_discussion_options"));
     }
@@ -733,9 +732,7 @@ pub(crate) async fn create(
         }
         ResolvedContext::Group(g) => canvas_db::feature_flags::ContextRef::Account(g.account_id),
     };
-    let ctx_target = canvas_flags::Target::load(&fenv, ctx_ref)
-        .await?
-        .ok_or(Fallback("no ctx target"))?;
+    let ctx_target = canvas_flags::Target::existing(&fenv, ctx_ref).await?;
     let react_disc = fenv.feature_enabled(&ctx_target, "react_discussions_post").await?;
 
     let is_group = matches!(ctx, ResolvedContext::Group(_));
@@ -1446,12 +1443,11 @@ pub(crate) async fn update(
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: call.ctx.app.test_mode,
     };
-    let root_target = canvas_flags::Target::load(
+    let root_target = canvas_flags::Target::existing(
         &fenv,
         canvas_db::feature_flags::ContextRef::Account(call.ctx.domain_root_account.id),
     )
-    .await?
-    .ok_or(Fallback("no root target"))?;
+    .await?;
     if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
         return Err(Fallback("discussion_topic#update default_discussion_options"));
     }
@@ -2424,6 +2420,14 @@ pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str, max_chars:
         return Err(Fallback("discussion message too long"));
     }
     crate::user_content::sanitize(&s)
+}
+
+pub(crate) async fn sanitize_entry_message_html(call: &Call, s: &str, max_chars: usize) -> Result<String, Fallback> {
+    let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
+    if s.chars().count() > max_chars {
+        return Err(Fallback("discussion message too long"));
+    }
+    crate::user_content::sanitize_entry(&s)
 }
 
 /// `DiscussionTopicsController#destroy` (`DELETE /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).

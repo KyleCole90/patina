@@ -770,16 +770,7 @@ async fn perform_save(
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let cast = |s: &str| crate::time_parse::ar_cast(&zone, s, call.ctx.clock.now_naive());
     let publish_at_val = if publish_at_param {
-        match params.get("wiki_page[publish_at]").and_then(cast) {
-            None => None,
-            Some(dt) => {
-                if scheduled_pub_enabled && dt > call.ctx.clock.now_naive() {
-                    // Enqueues delayed job `publish_if_scheduled`
-                    return Err(Fallback("scheduled_page_publication delayed job"));
-                }
-                Some(dt)
-            }
-        }
+        params.get("wiki_page[publish_at]").and_then(cast)
     } else {
         existing.and_then(|p| p.publish_at)
     };
@@ -960,14 +951,22 @@ async fn perform_save(
         .unwrap_or_else(|| draft.workflow_state.clone());
 
     let mut new_publish_at = publish_at_val;
+    let mut schedule_publication_at: Option<chrono::NaiveDateTime> = None;
+    let publish_at_changed = match existing {
+        Some(p) => p.publish_at != new_publish_at,
+        None => new_publish_at.is_some(),
+    };
     if existing.is_some_and(|p| p.workflow_state != new_ws) {
         // ScheduledPublication#process_publish_at clears publish_at on explicit state change
         new_publish_at = None;
-    } else if publish_at_param && scheduled_pub_enabled {
+    } else if publish_at_param && scheduled_pub_enabled && publish_at_changed {
         match new_publish_at {
             None => new_ws = "unpublished".to_string(),
-            Some(dt) if dt <= call.ctx.clock.now_naive() => new_ws = "active".to_string(),
-            Some(_) => {}
+            Some(dt) if dt > call.ctx.clock.now_naive() => {
+                new_ws = "unpublished".to_string();
+                schedule_publication_at = Some(dt);
+            }
+            Some(_) => new_ws = "active".to_string(),
         }
     }
 
@@ -1070,7 +1069,12 @@ async fn perform_save(
         None
     };
     let broadcast = if notify_of_update {
-        plan_updated_wiki_page(call, ctx, existing, Some(final_title.as_str()), new_body.as_deref(), &new_ws, now).await?
+        plan_updated_wiki_page(call, ctx, existing, final_title.as_str(), new_body.as_deref(), &new_ws, now).await?
+    } else {
+        None
+    };
+    let default_shard_id = if schedule_publication_at.is_some() {
+        Some(canvas_db::default_shard_id(pool).await?)
     } else {
         None
     };
@@ -1080,9 +1084,10 @@ async fn perform_save(
     // `ensure_unique_title` (when permanent_page_links is OFF)
     if !permanent_links {
         if draft.is_new && final_title == "Front Page" {
-            // Check for baddies (rare case): fall back if any non-front-page has title "Front Page"
-            if db::existing_title_match(&mut tx, ctx.context_type(), ctx.id(), "Front Page", None).await? {
-                return Err(Fallback("ensure_unique_title Front Page baddies"));
+            let baddies = db::find_front_page_baddies(&mut tx, ctx.context_type(), ctx.id()).await?;
+            for (bid, burl) in baddies {
+                let cased = to_cased_title(burl.as_deref().unwrap_or("page"));
+                db::update_wiki_page_title_only(&mut tx, bid, &cased, now).await?;
             }
         }
         let exclude = existing.map(|p| p.id);
@@ -1243,6 +1248,21 @@ async fn perform_save(
         }
     };
 
+    if let Some(run_at) = schedule_publication_at {
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record("WikiPage", saved.id, "publish_if_scheduled")
+                .sender(canvas_jobs::ruby::Sender::SelfObject),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            run_at: Some(run_at),
+            shard_id: default_shard_id.and_then(canvas_jobs::ruby::shard_id_from_default),
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(Fallback::after_write)?;
+    }
+
     // `after_save :create_lookup` (runs on create or title change)
     if title_changed {
         let lid = db::create_lookup(
@@ -1379,8 +1399,22 @@ async fn perform_save(
     }
 
     // `broadcast_notifications` after the commit
-    if let Some((n, plan, rendered, root_account_id)) = &broadcast {
-        canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), rendered, now).await?;
+    if let Some((n, plan, base, course_id, course_name, root_account_id)) = &broadcast {
+        let rendered = if plan.deliveries.is_empty() {
+            Vec::new()
+        } else {
+            let msg = crate::notifications::WikiPageMsg {
+                course_id: *course_id,
+                course_name: course_name.as_str(),
+                url: saved.url.as_deref().unwrap_or(""),
+                title: saved.title.as_deref().unwrap_or(""),
+                body: new_body.as_deref(),
+            };
+            let r = crate::notifications::updated_wiki_page(base, &msg)
+                .map_err(|w| Fallback::after_write(Fallback(w)))?;
+            vec![r; plan.deliveries.len()]
+        };
+        canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), &rendered, now).await?;
     }
 
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await.map_err(Fallback::after_write)?;
@@ -1392,9 +1426,43 @@ async fn perform_save(
 type WikiBroadcast = (
     canvas_db::notify_store::Notification,
     canvas_db::notify_store::Plan,
-    Vec<canvas_db::notify_store::Rendered>,
+    String,
+    i64,
+    String,
     i64,
 );
+
+/// `WikiPage#ensure_unique_title`'s `to_cased_title`:
+/// `string.gsub(/[^\w]+/, " ").gsub(/\b('?[a-z])/) { $1.capitalize }.strip`
+fn to_cased_title(s: &str) -> String {
+    let mut spaced = String::with_capacity(s.len());
+    let mut prev_nonword = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            spaced.push(c);
+            prev_nonword = false;
+        } else if !prev_nonword {
+            spaced.push(' ');
+            prev_nonword = true;
+        }
+    }
+    let mut out = String::with_capacity(spaced.len());
+    let mut at_boundary = true;
+    let chars: Vec<char> = spaced.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if at_boundary && c.is_ascii_lowercase() {
+            out.push(c.to_ascii_uppercase());
+            at_boundary = false;
+        } else {
+            out.push(c);
+            at_boundary = !(c.is_ascii_alphanumeric() || c == '_');
+        }
+        i += 1;
+    }
+    out.trim().to_string()
+}
 
 /// `:updated_wiki_page`'s broadcast policy for a save with `notify_of_update`,
 /// worked out before the write: `WikiPagePolicy#should_dispatch_updated_wiki_page?`,
@@ -1403,7 +1471,7 @@ async fn plan_updated_wiki_page(
     call: &Call,
     ctx: &PageContext,
     existing: Option<&WikiPageRow>,
-    new_title: Option<&str>,
+    planned_title: &str,
     new_body: Option<&str>,
     new_ws: &str,
     now: chrono::NaiveDateTime,
@@ -1430,15 +1498,14 @@ async fn plan_updated_wiki_page(
     if page.only_visible_to_overrides || page.assignment_id.is_some() {
         return Err(Fallback("notify_of_update selective release"));
     }
-    if new_title.is_some_and(|t| Some(t) != page.title.as_deref()) {
-        return Err(Fallback("notify_of_update title change"));
-    }
     let users = canvas_db::notify_store::course_participants_by_date(pool, course.id).await?;
     let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users, course.root_account_id).await? else {
         return Ok(None);
     };
+    let base = crate::notifications::base_url(&call.ctx);
+    let course_name = course.name.as_deref().unwrap_or("").to_string();
     if plan.deliveries.is_empty() {
-        return Ok(Some((n, plan, Vec::new(), course.root_account_id)));
+        return Ok(Some((n, plan, base, course.id, course_name, course.root_account_id)));
     }
     // `available_for?(user)`: a page without locks, modules or an assignment
     if page.lock_at.is_some() || page.unlock_at.is_some() || page.publish_at.is_some_and(|p| p > now) {
@@ -1447,17 +1514,16 @@ async fn plan_updated_wiki_page(
     if canvas_db::notify_store::in_any_module(pool, "WikiPage", page.id).await? {
         return Err(Fallback("notify_of_update page in a module"));
     }
-    let base = crate::notifications::base_url(&call.ctx);
+    // Pre-check that the body renders before any write occurs.
     let msg = crate::notifications::WikiPageMsg {
         course_id: course.id,
-        course_name: course.name.as_deref().unwrap_or(""),
+        course_name: &course_name,
         url: page.url.as_deref().unwrap_or(""),
-        title: page.title.as_deref().unwrap_or(""),
+        title: planned_title,
         body: new_body,
     };
-    let r = crate::notifications::updated_wiki_page(&base, &msg).map_err(Fallback)?;
-    let rendered = vec![r; plan.deliveries.len()];
-    Ok(Some((n, plan, rendered, course.root_account_id)))
+    crate::notifications::updated_wiki_page(&base, &msg).map_err(Fallback)?;
+    Ok(Some((n, plan, base, course.id, course_name, course.root_account_id)))
 }
 
 // ============================================================================

@@ -5820,3 +5820,103 @@ pub async fn topic_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sq
 pub async fn current_xlog_location(pool: &PgPool) -> Result<String, sqlx::Error> {
     sqlx::query_scalar("SELECT pg_current_wal_lsn()::text").fetch_one(pool).await
 }
+
+/// Existing `mentions.user_id` rows for a `DiscussionEntry`.
+pub async fn existing_mention_user_ids(
+    pool: &PgPool,
+    entry_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.mentions WHERE discussion_entry_id = $1",
+    )
+    .bind(entry_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Upserts a `stream_items` row + its `stream_item_instances`, trying `UPDATE`
+/// before `INSERT` so updating an existing row does not advance
+/// `stream_items_id_seq` (matching Rails `StreamItem.find_or_initialize_by`).
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_stream_item_preserving_seq(
+    pool: &PgPool,
+    asset_type: &str,
+    asset_id: i64,
+    context_type: &str,
+    context_id: i64,
+    data_yaml: &str,
+    user_ids: &[i64],
+    read_states: &std::collections::HashMap<i64, String>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let existing: Option<i64> = sqlx::query_scalar(
+        "UPDATE public.stream_items \
+         SET data = $1, updated_at = $2 \
+         WHERE asset_type = $3 AND asset_id = $4 \
+         RETURNING id",
+    )
+    .bind(data_yaml)
+    .bind(now)
+    .bind(asset_type)
+    .bind(asset_id)
+    .fetch_optional(pool)
+    .await?;
+    let stream_item_id = match existing {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO public.stream_items \
+                 (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $6) \
+                 ON CONFLICT (asset_type, asset_id) \
+                 DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
+                 RETURNING id",
+            )
+            .bind(asset_type)
+            .bind(asset_id)
+            .bind(context_type)
+            .bind(context_id)
+            .bind(data_yaml)
+            .bind(now)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    let mut sorted = user_ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sqlx::query(
+        "DELETE FROM public.stream_item_instances \
+         WHERE stream_item_id = $1 AND user_id = ANY($2)",
+    )
+    .bind(stream_item_id)
+    .bind(&sorted)
+    .execute(pool)
+    .await?;
+    let states: Vec<&str> = sorted
+        .iter()
+        .map(|uid| read_states.get(uid).map_or("unread", String::as_str))
+        .collect();
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances \
+         (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
+         SELECT $1, u.uid, false, u.ws, $2, $3 \
+         FROM UNNEST($4::bigint[], $5::varchar[]) AS u(uid, ws)",
+    )
+    .bind(stream_item_id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(&sorted)
+    .bind(&states)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = ANY($2)")
+        .bind(now)
+        .bind(&sorted)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

@@ -453,11 +453,12 @@ pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_
     };
     // `authorized_action(@entry, :create)` refusals and invalid entries fall back
     // before any write
-    let entry_id = match super::entry_create::save_entry(&call, &ctx, topic_id, None, me, None, message).await? {
-        Ok(id) => id,
-        // write-safety: save_entry refuses before any write
-        Err(_) => return Err(Fallback("discussion_entries#create refused or invalid")),
-    };
+    let (entry_id, _has_mentions) =
+        match super::entry_create::save_entry(&call, &ctx, topic_id, None, me, None, message).await? {
+            Ok(pair) => pair,
+            // write-safety: save_entry refuses before any write
+            Err(_) => return Err(Fallback("discussion_entries#create refused or invalid")),
+        };
     let (seg, cid) = match &ctx {
         super::ResolvedContext::Course(c) => ("courses", c.id),
         super::ResolvedContext::Group(g) => ("groups", g.id),

@@ -215,9 +215,6 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             let Some(t) = ddb::find_topic(pool, "Course", course_id, tid, false).await? else {
                 return super::pages::course_topic_not_found(&req, &shell, ctx, &headers, false).await;
             };
-            if t.workflow_state == "deleted" {
-                return Err(Fallback("discussion_topics#edit deleted topic"));
-            }
             if t.root_topic_id.is_some() && t.group_category_id.is_some() {
                 return Err(Fallback("discussion_topics#edit root_topic redirect"));
             }
@@ -238,18 +235,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     }
 
     let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit course target"))?;
-    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit account target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit root target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit site_admin target"))?;
+    let course_target = Target::existing(&fenv, ContextRef::Course(course_id)).await?;
+    let account_target = Target::existing(&fenv, ContextRef::Account(course_env.account_id)).await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(shell.root.id)).await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin)).await?;
 
     // Check SIS / usage_rights / default_discussion_settings / grading_periods
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();

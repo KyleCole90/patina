@@ -572,12 +572,11 @@ async fn user_can_access_insights(
         &FilesScope::default(),
     )
     .await?;
-    let course_target = canvas_flags::Target::load(
+    let course_target = canvas_flags::Target::existing(
         &perm.env,
         canvas_db::feature_flags::ContextRef::Course(course_id),
     )
-    .await?
-    .ok_or(Fallback("insights course target missing"))?;
+    .await?;
     if !perm
         .env
         .feature_enabled(&course_target, "discussion_insights")
@@ -828,12 +827,11 @@ async fn user_can_summarize(
         &FilesScope::default(),
     )
     .await?;
-    let course_target = canvas_flags::Target::load(
+    let course_target = canvas_flags::Target::existing(
         &perm.env,
         canvas_db::feature_flags::ContextRef::Course(course_id),
     )
-    .await?
-    .ok_or(Fallback("summary course target missing"))?;
+    .await?;
     if !perm
         .env
         .feature_enabled(&course_target, "discussion_summary")
@@ -1206,12 +1204,11 @@ pub(crate) async fn migrate_disallow(
         .env
         .site_admin_id
         .ok_or(Fallback("migrate_disallow site_admin missing"))?;
-    let sa_target = canvas_flags::Target::load(
+    let sa_target = canvas_flags::Target::existing(
         &perm.env,
         canvas_db::feature_flags::ContextRef::Account(site_admin_id),
     )
-    .await?
-    .ok_or(Fallback("migrate_disallow site_admin target"))?;
+    .await?;
     if !perm
         .env
         .feature_enabled(&sa_target, "disallow_threaded_replies_fix_alert")
@@ -1262,12 +1259,11 @@ pub(crate) async fn update_discussion_types(
         .env
         .site_admin_id
         .ok_or(Fallback("update_discussion_types site_admin missing"))?;
-    let sa_target = canvas_flags::Target::load(
+    let sa_target = canvas_flags::Target::existing(
         &perm.env,
         canvas_db::feature_flags::ContextRef::Account(site_admin_id),
     )
-    .await?
-    .ok_or(Fallback("update_discussion_types site_admin target"))?;
+    .await?;
     if !perm
         .env
         .feature_enabled(&sa_target, "disallow_threaded_replies_manage")

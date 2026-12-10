@@ -85,11 +85,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         return super::pages::render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true)
             .await;
     }
-    let course_id = ctx
-        .parent_course
-        .as_ref()
-        .map(|c| c.id)
-        .ok_or(Fallback("discussion_topics#edit account group"))?;
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -100,12 +96,9 @@ pub(crate) async fn group_topic_edit_or_new_inner(
             let Some(t) = ddb::find_topic(pool, "Group", group_id, tid, false).await? else {
                 return super::pages::group_topic_not_found(&req, &shell, ctx, &headers).await;
             };
-            if t.workflow_state == "deleted" {
-                return Err(Fallback("discussion_topics#edit deleted topic"));
-            }
-            if let (Some(rt), Some(_)) = (t.root_topic_id, t.group_category_id) {
+            if let (Some(rt), Some(_), Some(cid)) = (t.root_topic_id, t.group_category_id, course_id) {
                 return crate::routes::modules::redirect_302(
-                    &format!("{}/courses/{course_id}/discussion_topics/{rt}/edit", shell.base_url),
+                    &format!("{}/courses/{cid}/discussion_topics/{rt}/edit", shell.base_url),
                     true,
                 );
             }
@@ -122,46 +115,61 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         None => req.params.get("is_announcement").is_some_and(|v| !v.is_empty()),
     };
 
-    let course_env = penv::course_env(pool, course_id)
-        .await?
-        .ok_or(Fallback::NOT_FOUND)?;
-    let course_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
-    let course_settings = Settings::parse(course_env.settings.as_deref());
+    let course_env = match course_id {
+        Some(cid) => Some(penv::course_env(pool, cid).await?.ok_or(Fallback::NOT_FOUND)?),
+        None => None,
+    };
+    let course_chain = match &course_env {
+        Some(ce) => Some(penv::account_chain_settings(pool, ce.account_id).await?),
+        None => None,
+    };
+    let course_settings = Settings::parse(course_env.as_ref().and_then(|c| c.settings.as_deref()));
     let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
 
     let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit course target"))?;
-    let course_account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit account target"))?;
-    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit root target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("discussion_topics#edit site_admin target"))?;
+    let course_target = Target::existing(
+        &fenv,
+        match course_id {
+            Some(cid) => ContextRef::Course(cid),
+            None => ContextRef::Account(ctx.account_id),
+        },
+    )
+    .await?;
+    let course_account_target = Target::existing(
+        &fenv,
+        ContextRef::Account(course_env.as_ref().map_or(ctx.account_id, |c| c.account_id)),
+    )
+    .await?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(shell.root.id)).await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin)).await?;
 
-    let course_ids: Vec<i64> = course_chain.iter().map(|a| a.id).collect();
-    if fenv.feature_enabled(&course_target, "post_grades").await?
-        || ddb::course_has_post_grades_lti_tool(pool, course_id, &course_ids).await?
-    {
-        return Err(Fallback("discussion_topics#edit group post_to_sis"));
-    }
-    let term_id = ddb::course_enrollment_term_id(pool, course_id).await?;
-    if ddb::course_has_grading_periods(pool, course_id, term_id).await? {
-        return Err(Fallback("discussion_topics#edit grading_periods"));
+    if let (Some(cid), Some(cc)) = (course_id, &course_chain) {
+        let course_ids: Vec<i64> = cc.iter().map(|a| a.id).collect();
+        if fenv.feature_enabled(&course_target, "post_grades").await?
+            || ddb::course_has_post_grades_lti_tool(pool, cid, &course_ids).await?
+        {
+            return Err(Fallback("discussion_topics#edit group post_to_sis"));
+        }
+        let term_id = ddb::course_enrollment_term_id(pool, cid).await?;
+        if ddb::course_has_grading_periods(pool, cid, term_id).await? {
+            return Err(Fallback("discussion_topics#edit grading_periods"));
+        }
     }
     let sis = super::edit_page::SisAssignmentSettings::load(
         fenv.feature_enabled(&course_account_target, "new_sis_integrations").await?,
         &account_chain,
     );
-    let usage_rights_required = course_settings.truthy("usage_rights_required")
-        || account_inherited_bool(&course_chain, "usage_rights_required", false);
+    let usage_rights_required = match &course_chain {
+        Some(cc) => {
+            course_settings.truthy("usage_rights_required")
+                || account_inherited_bool(cc, "usage_rights_required", false)
+        }
+        None => false,
+    };
     let default_disc_opts = fenv.feature_enabled(&root_target, "default_discussion_options").await?;
 
-    let allow_student_att = course_settings.not_false("allow_student_forum_attachments");
+    let allow_student_att =
+        course_env.is_some() && course_settings.not_false("allow_student_forum_attachments");
     let (can_action, can_attach, is_visible) = if let Some(ref topic) = existing_topic {
         let gscope = GroupScope {
             users: vec![UserId(me)],
@@ -170,7 +178,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
                 AccountId(shell.root.id),
                 AccountId(ctx.account_id),
             ],
-            courses: vec![CourseId(course_id)],
+            courses: course_id.into_iter().map(CourseId).collect(),
             groups: vec![group_id],
             ..Default::default()
         };
@@ -216,8 +224,23 @@ pub(crate) async fn group_topic_edit_or_new_inner(
             ctx.can("read_forum") || ctx.can("manage") || ctx.can("read_as_admin"),
         )
     };
+    let mut env = Map::new();
+    let domain = shell.base_url.split("://").nth(1).unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: ctx.rce_context(),
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
     if !can_action || !is_visible {
-        return Err(Fallback("discussion_topics#edit group unauthorized"));
+        return super::pages::render_group_unauthorized(&req, &shell, ctx, &headers, env, None, true, false)
+            .await;
     }
 
     let mut hash = Map::new();
@@ -259,12 +282,17 @@ pub(crate) async fn group_topic_edit_or_new_inner(
             now,
         )
         .await?;
-        let (mut gs, cw, fs) = drows.policy_scopes(Some(me), shell.root.id);
-        if !fs.attachments.is_empty() || !fs.folders.is_empty() {
-            return Err(Fallback("discussion_topics#edit group topic attachment"));
-        }
+        let (mut gs, cw, mut fs) = drows.policy_scopes(Some(me), shell.root.id);
         gs.accounts.extend([AccountId(shell.site_admin), AccountId(shell.root.id)]);
-        let mut facts = load_groups(pool, &gs).await?;
+        let mut facts = if !fs.attachments.is_empty() || !fs.folders.is_empty() {
+            fs.users.extend(gs.users.iter().copied());
+            fs.accounts.extend(gs.accounts.iter().copied());
+            fs.courses.extend(gs.courses.iter().copied());
+            fs.groups.extend(gs.groups.iter().copied());
+            canvas_policy::files_facts::load_files(pool, &fs).await?
+        } else {
+            load_groups(pool, &gs).await?
+        };
         load_coursework(pool, &mut facts, &cw).await?;
         let enc_key = req
             .ctx
@@ -308,16 +336,17 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     let can_group = if is_announcement {
         false
     } else {
-        match &existing_topic {
-            Some(t) => {
-                ddb::topic_can_unpublish(pool, course_id, t.id, t.assignment_id, t.root_topic()).await?
+        match (&existing_topic, course_id) {
+            (Some(t), Some(cid)) => {
+                ddb::topic_can_unpublish(pool, cid, t.id, t.assignment_id, t.root_topic()).await?
             }
-            None => true,
+            _ => true,
         }
     };
     attrs.insert("is_announcement".into(), json!(is_announcement));
     attrs.insert("can_group".into(), json!(can_group));
-    attrs.insert("course_published".into(), json!(course_env.workflow_state == "available"));
+    let course_published = course_env.as_ref().map_or(true, |ce| ce.workflow_state == "available");
+    attrs.insert("course_published".into(), json!(course_published));
     if req.params.has("title")
         || req.params.has("due_at")
         || req.params.has("points_possible")
@@ -348,20 +377,6 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         None => format!("{base}/groups/{group_id}/discussion_topics{query_suffix}"),
     };
 
-    let mut env = Map::new();
-    let domain = base.split("://").nth(1).unwrap_or(base);
-    insert_rce_js_env(
-        &mut env,
-        &RceInputs {
-            pool,
-            test_mode: req.ctx.app.test_mode,
-            domain,
-            has_user: true,
-            context: ctx.rce_context(),
-            account_chain: Some(&account_chain),
-        },
-    )
-    .await?;
     let is_module_item = match &existing_topic {
         Some(t) => ddb::has_context_module_tag(pool, t.id, t.assignment_id).await?,
         None => false,
@@ -369,7 +384,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     env.insert("ASSIGNMENT_ID".into(), Value::Null);
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("discussion_topic"));
     env.insert("CONTEXT_ID".into(), json!(group_id));
-    env.insert("GROUP_CONTEXT_TYPE".into(), json!("Course"));
+    env.insert("GROUP_CONTEXT_TYPE".into(), json!(ctx.group.context_type));
     env.insert("DISCUSSION_TOPIC".into(), Value::Object(hash));
     env.insert("GROUP_CATEGORIES".into(), json!([]));
     env.insert(
@@ -453,15 +468,17 @@ pub(crate) async fn group_topic_edit_or_new_inner(
             json!(assignment_secure_params_jwt(jwt_encryption_key()?)),
         );
     }
-    insert_conditional_release_js_env(
-        &mut env,
-        pool,
-        &course_env,
-        &course_chain,
-        true,
-        &ConditionalReleaseOpts { include_active_rules: false, can_read_or_manage_assignments: false },
-    )
-    .await?;
+    if let (Some(ce), Some(cc)) = (&course_env, &course_chain) {
+        insert_conditional_release_js_env(
+            &mut env,
+            pool,
+            ce,
+            cc,
+            true,
+            &ConditionalReleaseOpts { include_active_rules: false, can_read_or_manage_assignments: false },
+        )
+        .await?;
+    }
 
     let l = shell.locale.as_str();
     let (active_tab, crumbs) = match &existing_topic {

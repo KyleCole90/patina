@@ -118,9 +118,8 @@ async fn group_index_inner(
     }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
-    if fenv.feature_enabled(&acct, "block_editor").await? {
-        return Err(Fallback("block_editor feature flag"));
-    }
+    let be_enabled = fenv.feature_enabled(&acct, "block_editor").await?;
+    let bce_enabled = group_bce_enabled(&fenv, &ctx).await?;
 
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
 
@@ -171,7 +170,7 @@ async fn group_index_inner(
         "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
         json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
     );
-    env.insert("EDITOR_FEATURE".into(), Value::Null);
+    insert_group_editor_feature(&mut env, bce_enabled, be_enabled, &shell);
     if shell.flag(Owner::SiteAdmin, "permanent_page_links") {
         env.insert(
             "TITLE_AVAILABILITY_PATH".into(),
@@ -301,9 +300,6 @@ async fn group_page_inner(
         }
     };
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
-    if pg.id != 0 && effective_url != raw_id {
-        return Err(Fallback("wiki_pages#show non-canonical fallback"));
-    }
     if pg.assignment_id.is_some() || pg.only_visible_to_overrides {
         return Err(Fallback("wiki_pages#show group page visibility"));
     }
@@ -312,17 +308,16 @@ async fn group_page_inner(
         eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let has = |k: &str| page_rights.iter().any(|&(r, v)| r == k && v);
-    if edit && !(has("update") || has("update_content")) {
-        return Err(Fallback("wiki_pages#edit not authorized"));
+    if !edit && pg.id != 0 && effective_url != raw_id && !effective_url.is_empty() && has("read") {
+        let loc = format!("{}/groups/{gid}/pages/{}", shell.base_url, effective_url);
+        return Ok(crate::redirect::found(&loc));
     }
-    if !edit && !has("read") {
-        return Err(Fallback("wiki_pages#show not authorized"));
+    if edit && pg.id != 0 && effective_url != raw_id {
+        return Err(Fallback("wiki_pages#show non-canonical fallback"));
     }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
-    if fenv.feature_enabled(&acct, "block_editor").await? {
-        return Err(Fallback("block_editor feature flag"));
-    }
+    let be_enabled = fenv.feature_enabled(&acct, "block_editor").await?;
     // `locked_for?(deep_check_if_needed: true)`: a locked page shows its lock, not its body
     let deep_lock = super::html::eval_page_lock_deep_for(&req, &fenv, &facts, pg.id, Some(me), now).await?;
     let page_locked = deep_lock != canvas_policy::wiki_page::WikiPageLockInfo::Unlocked;
@@ -353,15 +348,10 @@ async fn group_page_inner(
         super::json::resolve_page_body(&ucreq, "Group", gid, pg.id, Some(me.0), has_brand_overrides, pg.body.as_deref())
             .await?
     };
-    let bce_enabled = if let Some(ref c) = ctx.parent_course {
-        flag_on(&fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
-            && flag_on(&fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?
-    } else {
-        false
-    };
+    let bce_enabled = group_bce_enabled(&fenv, &ctx).await?;
     let opts = super::json::PageJsonOpts {
         include_body: true,
-        block_editor_flag: false,
+        block_editor_flag: !bce_enabled && be_enabled,
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: perm_links,
         has_brand_overrides,
@@ -397,23 +387,6 @@ async fn group_page_inner(
 
     let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
 
-    if !edit {
-        ddb::log_asset_access(
-            pool,
-            me.0,
-            "Group",
-            gid,
-            ctx.group.root_account_id,
-            &format!("wiki_page_{}", pg.id),
-            "wiki",
-            &format!("wiki_{}", wiki.id),
-            pg.title.as_deref(),
-            ctx.has_membership_row.then_some("GroupMembership"),
-            now,
-        )
-        .await?;
-    }
-
     let esc = super::json::escape_url_segment(&effective_url);
     let mut env = Map::new();
     insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
@@ -444,6 +417,57 @@ async fn group_page_inner(
             },
         )
         .await?;
+    }
+    if edit && !(has("update") || has("update_content")) {
+        if has("read") && pg.id != 0 && !effective_url.is_empty() {
+            let title = pg.title.as_deref().unwrap_or("");
+            let msg = format!("You are not allowed to edit the page \"{title}\".");
+            let loc = format!("{}/groups/{gid}/pages/{effective_url}", shell.base_url);
+            return super::html::redirect_with_flash(&req, &headers, &loc, "warning", &msg);
+        }
+        return crate::routes::discussions::pages::render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            env,
+            Some("pages"),
+            false,
+            false,
+        )
+        .await;
+    }
+    if !edit && !has("read") {
+        return crate::routes::discussions::pages::render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            env,
+            Some("pages"),
+            false,
+            false,
+        )
+        .await;
+    }
+
+    if !edit {
+        ddb::log_asset_access(
+            pool,
+            me.0,
+            "Group",
+            gid,
+            ctx.group.root_account_id,
+            &format!("wiki_page_{}", pg.id),
+            "wiki",
+            &format!("wiki_{}", wiki.id),
+            pg.title.as_deref(),
+            ctx.has_membership_row.then_some("GroupMembership"),
+            now,
+        )
+        .await?;
+    }
+    if edit {
         // `ConditionalRelease::Service.env_for(@context)`: never enabled for a Group
         env.insert("CONDITIONAL_RELEASE_SERVICE_ENABLED".into(), json!(false));
     } else if let Some(course_id) = course_id {
@@ -475,10 +499,7 @@ async fn group_page_inner(
         "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
         json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
     );
-    env.insert(
-        "EDITOR_FEATURE".into(),
-        if bce_enabled { json!("block_content_editor") } else { Value::Null },
-    );
+    insert_group_editor_feature(&mut env, bce_enabled, be_enabled, &shell);
     if perm_links {
         env.insert(
             "TITLE_AVAILABILITY_PATH".into(),
@@ -751,9 +772,7 @@ async fn group_front_page_inner(
     }
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
-    if fenv.feature_enabled(&acct, "block_editor").await? {
-        return Err(Fallback("block_editor feature flag"));
-    }
+    let be_enabled = fenv.feature_enabled(&acct, "block_editor").await?;
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
     let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
     let lookup_slug = if perm_links {
@@ -781,15 +800,10 @@ async fn group_front_page_inner(
         super::json::resolve_page_body(&ucreq, "Group", gid, pg.id, Some(me.0), has_brand_overrides, pg.body.as_deref())
             .await?
     };
-    let bce_enabled = if let Some(ref c) = ctx.parent_course {
-        flag_on(&fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
-            && flag_on(&fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?
-    } else {
-        false
-    };
+    let bce_enabled = group_bce_enabled(&fenv, &ctx).await?;
     let opts = super::json::PageJsonOpts {
         include_body: true,
-        block_editor_flag: false,
+        block_editor_flag: !bce_enabled && be_enabled,
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: perm_links,
         has_brand_overrides,
@@ -869,10 +883,7 @@ async fn group_front_page_inner(
         "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
         json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
     );
-    env.insert(
-        "EDITOR_FEATURE".into(),
-        if bce_enabled { json!("block_content_editor") } else { Value::Null },
-    );
+    insert_group_editor_feature(&mut env, bce_enabled, be_enabled, &shell);
     if perm_links {
         env.insert(
             "TITLE_AVAILABILITY_PATH".into(),
@@ -915,13 +926,15 @@ pub(crate) async fn group_revisions(
     Path((group, page_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_revisions_inner(req, group, page_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_revisions_inner(req, group, page_id, headers)).await
 }
 
 async fn group_revisions_inner(
     mut req: Req,
     raw_group: String,
     raw_page: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     // `:wiki_page_id` is `[^/]+` like the page's `:id`
     crate::api::format::segment(&raw_group)?;
@@ -947,38 +960,38 @@ async fn group_revisions_inner(
     .await?;
     let fenv = flag_env(&req, &shell);
     let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
-    let Some(pg) = super::find_wiki_page(pool, wiki.id, &raw_page, perm_links).await? else {
-        return Err(Fallback("wiki_pages#revisions group page not found"));
+    let scope = |pages: Vec<i64>| WikiScope {
+        users: vec![me],
+        accounts: vec![
+            AccountId(shell.site_admin),
+            AccountId(shell.root.id),
+            AccountId(ctx.account_id),
+            AccountId(ctx.group.root_account_id),
+        ],
+        courses: course_id.map(CourseId).into_iter().collect(),
+        groups: vec![gid],
+        wikis: vec![wiki.id],
+        wiki_pages: pages,
     };
-    let facts = load_wiki(
-        pool,
-        &WikiScope {
-            users: vec![me],
-            accounts: vec![
-                AccountId(shell.site_admin),
-                AccountId(shell.root.id),
-                AccountId(ctx.account_id),
-                AccountId(ctx.group.root_account_id),
-            ],
-            courses: course_id.map(CourseId).into_iter().collect(),
-            groups: vec![gid],
-            wikis: vec![wiki.id],
-            wiki_pages: vec![pg.id],
-        },
-    )
-    .await?;
+    let (pg, facts) = match super::find_wiki_page(pool, wiki.id, &raw_page, perm_links).await? {
+        Some(pg) => {
+            let facts = load_wiki(pool, &scope(vec![pg.id])).await?;
+            (pg, facts)
+        }
+        None => {
+            let mut facts = load_wiki(pool, &scope(vec![])).await?;
+            let pg = new_group_page(&req, &shell.locale, &fenv, &mut facts, &wiki, &ctx, &raw_page, now).await?;
+            (pg, facts)
+        }
+    };
     let (wiki_rights, page_rights, _) =
         eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
-    let can_rev = page_rights.iter().any(|&(k, v)| k == "read_revisions" && v);
-    if !can_rev {
-        return Err(Fallback("wiki_pages#revisions group not authorized"));
-    }
+    let has = |k: &str| page_rights.iter().any(|&(r, v)| r == k && v);
+    let can_rev = has("read_revisions");
     let acct = canvas_flags::Target::existing(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
         .await?;
-    if fenv.feature_enabled(&acct, "block_editor").await? {
-        return Err(Fallback("block_editor feature flag"));
-    }
+    let be_enabled = fenv.feature_enabled(&acct, "block_editor").await?;
 
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
     let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback::NOT_FOUND)?;
@@ -1003,15 +1016,10 @@ async fn group_revisions_inner(
     let rewritten_body =
         super::json::resolve_page_body(&ucreq, "Group", gid, pg.id, Some(me.0), has_brand_overrides, pg.body.as_deref())
             .await?;
-    let bce_enabled = if let Some(ref c) = ctx.parent_course {
-        flag_on(&fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
-            && flag_on(&fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?
-    } else {
-        false
-    };
+    let bce_enabled = group_bce_enabled(&fenv, &ctx).await?;
     let opts = super::json::PageJsonOpts {
         include_body: true,
-        block_editor_flag: false,
+        block_editor_flag: !bce_enabled && be_enabled,
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: perm_links,
         has_brand_overrides,
@@ -1042,7 +1050,7 @@ async fn group_revisions_inner(
             )
         }))
         .await??;
-    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+    let latest_revision = if pg.id == 0 { None } else { pedb::wiki_page_max_version(pool, pg.id).await? };
     let esc = super::json::escape_url_segment(&effective_url);
     let mut env = Map::new();
     insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
@@ -1059,6 +1067,25 @@ async fn group_revisions_inner(
         "WIKI_PAGE_HISTORY_PATH".into(),
         json!(format!("/groups/{gid}/pages/{esc}/revisions")),
     );
+    if !can_rev {
+        if has("read") && pg.id != 0 && !effective_url.is_empty() {
+            let title = pg.title.as_deref().unwrap_or("");
+            let msg = format!("You are not allowed to review the historical revisions of \"{title}\".");
+            let loc = format!("{}/groups/{gid}/pages/{effective_url}", shell.base_url);
+            return super::html::redirect_with_flash(&req, &headers, &loc, "warning", &msg);
+        }
+        return crate::routes::discussions::pages::render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            env,
+            Some("pages"),
+            false,
+            false,
+        )
+        .await;
+    }
 
     let l = shell.locale.as_str();
     let pages_crumb_label = crate::i18n::t(l, "crumbs.wiki_pages", "Pages", &[]);
@@ -1068,7 +1095,11 @@ async fn group_revisions_inner(
         Crumb::text(pages_crumb_label)
     };
     let page_title = pg.title.as_deref().unwrap_or("");
-    let page_url = format!("{}/groups/{gid}/pages/{esc}", shell.base_url);
+    let page_url = if pg.id == 0 {
+        format!("{}/groups/{gid}/pages", shell.base_url)
+    } else {
+        format!("{}/groups/{gid}/pages/{esc}", shell.base_url)
+    };
     let title = crate::i18n::t(
         l,
         "wiki_pages.revisions.page_revisions_title",
@@ -1164,4 +1195,37 @@ async fn new_group_page(
         lock_at: None,
         only_visible_to_overrides: false,
     })
+}
+
+async fn group_bce_enabled(
+    fenv: &canvas_flags::Env<'_>,
+    ctx: &GroupShell,
+) -> Result<bool, Fallback> {
+    if let Some(ref c) = ctx.parent_course {
+        Ok(
+            flag_on(fenv, canvas_db::feature_flags::ContextRef::Account(c.account_id), "block_content_editor").await?
+                && flag_on(fenv, canvas_db::feature_flags::ContextRef::Course(c.id), "block_content_editor_eap").await?,
+        )
+    } else {
+        Ok(false)
+    }
+}
+
+fn insert_group_editor_feature(
+    env: &mut Map<String, Value>,
+    bce_enabled: bool,
+    be_enabled: bool,
+    shell: &Shell,
+) {
+    if bce_enabled {
+        env.insert("EDITOR_FEATURE".into(), json!("block_content_editor"));
+    } else if be_enabled {
+        env.insert("EDITOR_FEATURE".into(), json!("block_editor"));
+        env.insert(
+            "text_editor_preference".into(),
+            super::html::user_text_editor_pref(shell).map_or(Value::Null, Value::String),
+        );
+    } else {
+        env.insert("EDITOR_FEATURE".into(), Value::Null);
+    }
 }

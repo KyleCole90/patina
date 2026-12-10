@@ -162,7 +162,8 @@ def pages(s):
              form={"page_comment[message]": "nope"}),
         Case("page comment create missing param", f"/eportfolios/{ep}/entries/{epa}/comments", "s1", "POST", write=True,
              form={"other": "1"}),
-        Case("page comment destroy non-owner", f"/eportfolios/{ep}/entries/{epa}/comments/{epc}", "s1", "DELETE", write=True),
+        Case("page comment destroy non-owner", f"/eportfolios/{ep}/entries/{epa}/comments/{epc}", "s1", "DELETE",
+             accept="application/json", write=True),
     ]
 
 

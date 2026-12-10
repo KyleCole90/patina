@@ -982,6 +982,43 @@ pub async fn existing_title_match(
     }
 }
 
+/// Non-deleted pages titled `"Front Page"` whose `url` is not `"front-page"`.
+pub async fn find_front_page_baddies(
+    conn: &mut PgConnection,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, url FROM public.wiki_pages
+         WHERE context_type = $1 AND context_id = $2
+           AND workflow_state <> 'deleted' AND title = 'Front Page'
+           AND COALESCE(url, '') <> 'front-page'
+         ORDER BY id",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// Rename a Front Page baddie's title without broadcasting (`ensure_unique_title`).
+pub async fn update_wiki_page_title_only(
+    conn: &mut PgConnection,
+    page_id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.wiki_pages SET title = $2, updated_at = $3, revised_at = $3 WHERE id = $1",
+    )
+    .bind(page_id)
+    .bind(title)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
 /// Existing URLs (from `wiki_pages` and `wiki_page_lookups`) starting with `base_url` in context.
 pub async fn existing_urls_with_prefix(
     conn: &mut PgConnection,

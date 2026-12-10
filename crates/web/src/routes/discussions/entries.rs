@@ -969,17 +969,27 @@ pub(crate) async fn apply_entry_update(
     };
     let clean_msg: Option<String> = match new_msg {
         Some(m) => {
-            let lower = m.to_ascii_lowercase();
-            // `DiscussionEntry#sanitize_config` strips `id` attributes (except
-            // `instructure_inline_media_comment`), and `parse_and_create_mentions`
-            // scans `[data-mention]`.
-            if m.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
-                return Err(Fallback("discussion_entry#update html sanitize or mentions"));
-            }
-            Some(super::topics::sanitize_topic_message_html(&call, m, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?)
+            Some(super::topics::sanitize_entry_message_html(&call, m, super::topics::ENTRY_MESSAGE_MAX_CHARS).await?)
         }
         None => None,
     };
+    let new_mention_user_ids: Vec<i64> = if let Some(ref cm) = clean_msg {
+        let candidate_ids = super::entry_create::extract_data_mention_ids(cm)?;
+        if candidate_ids.is_empty() {
+            Vec::new()
+        } else {
+            let valid_ids = canvas_db::graphql_wave7::existing_user_ids(pool, &candidate_ids).await?;
+            let existing_ids = ddb::existing_mention_user_ids(pool, entry.id).await?;
+            valid_ids.into_iter().filter(|id| !existing_ids.contains(id)).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    if !new_mention_user_ids.is_empty()
+        && canvas_db::graphql_wave7::has_any_notification(pool, &["Discussion Mention"]).await?
+    {
+        return Err(Fallback("discussion_entry#update mention notification"));
+    }
     if topic.root_topic_id.is_some() {
         return Err(Fallback("discussion_entry#update root_topic"));
     }
@@ -1041,6 +1051,52 @@ pub(crate) async fn apply_entry_update(
     .await?;
     if let Some(a) = &associations {
         a.apply(&ucreq, entry.id).await?;
+    }
+    if !new_mention_user_ids.is_empty() {
+        canvas_db::graphql_wave7::insert_mentions(
+            pool,
+            entry.id,
+            &new_mention_user_ids,
+            entry.root_account_id,
+            now,
+        )
+        .await?;
+        let short_name = match &ctx {
+            ResolvedContext::Course(c) => ddb::course_code(pool, c.id)
+                .await
+                .map_err(Fallback::after_write)?
+                .unwrap_or_default(),
+            ResolvedContext::Group(g) => canvas_db::graphql_discussions::find_group_context(pool, g.id)
+                .await
+                .map_err(Fallback::after_write)?
+                .and_then(|gr| gr.name)
+                .unwrap_or_default(),
+        };
+        let can_see = if topic.require_initial_post {
+            let cid = matches!(ctx, ResolvedContext::Course(_)).then_some(topic.context_id);
+            Some(
+                canvas_db::graphql_wave7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, cid)
+                    .await
+                    .map_err(Fallback::after_write)?,
+            )
+        } else {
+            None
+        };
+        super::entry_create::upsert_mention_stream_item(
+            pool,
+            entry.id,
+            topic.title.as_deref(),
+            ctx.context_type(),
+            ctx.id(),
+            can_see.as_deref(),
+            &short_name,
+            &new_mention_user_ids,
+            entry.user_id,
+            true,
+            now,
+        )
+        .await
+        .map_err(Fallback::after_write)?;
     }
     if has_mv {
         enqueue_materialized_view_update(pool, topic.id, now).await?;

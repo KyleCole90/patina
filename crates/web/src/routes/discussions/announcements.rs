@@ -321,16 +321,12 @@ pub(crate) async fn accessibility_scan(
 
     // Check `@context.a11y_checker_enabled?`
     let env = &perm.env;
-    let course_target = Target::load(env, ContextRef::Course(ctx.id()))
-        .await?
-        .ok_or(Fallback("a11y course target missing"))?;
+    let course_target = Target::existing(env, ContextRef::Course(ctx.id())).await?;
     let (account_id, root_account_id) = match &ctx {
         super::ResolvedContext::Course(c) => (c.account_id, c.root_account_id),
         _ => unreachable!(),
     };
-    let account_target = Target::load(env, ContextRef::Account(account_id))
-        .await?
-        .ok_or(Fallback("a11y account target missing"))?;
+    let account_target = Target::existing(env, ContextRef::Account(account_id)).await?;
     let acct_a11y = env.feature_enabled(&account_target, "a11y_checker").await?;
     let enabled = (acct_a11y
         && env
@@ -655,12 +651,8 @@ pub(crate) async fn topic_accessibility_scan(
     };
 
     let env = &perm.env;
-    let course_target = Target::load(env, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("a11y course target missing"))?;
-    let account_target = Target::load(env, ContextRef::Account(account_id))
-        .await?
-        .ok_or(Fallback("a11y account target missing"))?;
+    let course_target = Target::existing(env, ContextRef::Course(course_id)).await?;
+    let account_target = Target::existing(env, ContextRef::Account(account_id)).await?;
     let acct_a11y = env.feature_enabled(&account_target, "a11y_checker").await?;
     let enabled = (acct_a11y
         && env

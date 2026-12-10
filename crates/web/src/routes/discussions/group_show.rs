@@ -285,26 +285,22 @@ pub(crate) async fn group_topic_show_inner(
         (own || root_no_view, future_unlock(&topic) || past_lock(&topic))
     };
 
-    let root_target = Target::load(&fenv, ContextRef::Account(ctx.group.root_account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#show root target"))?;
+    let root_target = Target::existing(&fenv, ContextRef::Account(ctx.group.root_account_id)).await?;
     // `Group#feature_enabled?` and `discussion_checkpoints_enabled?` defer to the context
-    let course_target = Target::load(
+    let course_target = Target::existing(
         &fenv,
         match course_id {
             Some(cid) => ContextRef::Course(cid),
             None => ContextRef::Account(ctx.account_id),
         },
     )
-    .await?
-    .ok_or(Fallback("discussion_topics#show course target"))?;
-    let course_account_target =
-        Target::load(&fenv, ContextRef::Account(course_env.as_ref().map_or(ctx.account_id, |c| c.account_id)))
-            .await?
-            .ok_or(Fallback("discussion_topics#show account target"))?;
-    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
-        .await?
-        .ok_or(Fallback("discussion_topics#show site_admin target"))?;
+    .await?;
+    let course_account_target = Target::existing(
+        &fenv,
+        ContextRef::Account(course_env.as_ref().map_or(ctx.account_id, |c| c.account_id)),
+    )
+    .await?;
+    let site_admin_target = Target::existing(&fenv, ContextRef::Account(shell.site_admin)).await?;
 
     let unfiled_folder_id =
         canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?.id;
