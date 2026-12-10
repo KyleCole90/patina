@@ -1,13 +1,12 @@
 //! `GradingSchemesJsonController#used_locations`, `#used_locations_for_course`
 //! and `#account_used_locations`: where a scheme the account can manage is used.
 
-use axum::http::{HeaderValue, header};
 use canvas_db::grading_config_rows as rows;
 use serde_json::{Value, json};
 
-use super::context::{Context, Meta, Outcome, Perms, finish, not_found, unauthorized};
-use super::standards::{Render, find_by_param};
-use crate::api::{Call, Fallback, Page};
+use super::context::{Context, Meta, Outcome, Perms, finish, not_found, unauthorized_for};
+use super::standards::{Render, find_by_param, scheme_scope};
+use crate::api::{self, Call, Fallback, Page};
 
 const PER_PAGE: i64 = 50;
 
@@ -21,17 +20,16 @@ pub enum Used {
 pub async fn used(call: &Call, meta: &Meta, ctx: &Context, which: Used, raw: &str) -> Outcome {
     let mut perms = Perms::load(call, ctx).await?;
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    if call.params.get("assignment_id").is_some() {
-        return Err(Fallback("used locations with assignment_id"));
-    }
     let include_archived = call.params.get("include_archived") == Some("true");
-    let scope = r.scope_for_context(include_archived, true).await?;
+    let Some(scope) = scheme_scope(&r, call, ctx, include_archived, true).await? else {
+        return not_found(call, ctx);
+    };
     let pool = call.ctx.app.db.default_pool();
-    let Some(s) = find_by_param(rows::standards(pool, &scope).await?, raw)? else {
+    let Some((s, _)) = find_by_param(call, rows::standards(pool, &scope).await?, raw)? else {
         return not_found(call, ctx);
     };
     if !r.manage(&s).await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
     let base = format!("/accounts/{}/grading_schemes/{}", ctx.id(), s.id);
     let (body, link) = match which {
@@ -61,10 +59,10 @@ pub async fn used(call: &Call, meta: &Meta, ctx: &Context, which: Used, raw: &st
             (Value::Array(items), Some(link))
         }
     };
-    let mut res = call.json(body);
-    if let Some(link) = link.filter(|l| !l.is_empty()) {
-        res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
-    }
+    let res = match link.filter(|l| !l.is_empty()) {
+        Some(link) => api::with_link(call.json(body), &link),
+        None => call.json(body),
+    };
     Ok(finish(call, meta, res))
 }
 

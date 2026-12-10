@@ -24,6 +24,8 @@ pub struct Meta {
     pub xhr: bool,
     /// The request asked for JSON (`.json` or an `Accept` naming it).
     pub wants_json: bool,
+    /// `Accept` starts with `text/plain` (Rails' `format.text`).
+    pub is_text_plain: bool,
 }
 
 impl Meta {
@@ -33,6 +35,7 @@ impl Meta {
         Meta {
             xhr: h("x-requested-with").is_some_and(|v| v.to_ascii_lowercase().contains("xmlhttprequest")),
             wants_json: req.uri().path().ends_with(".json") || accept.contains("application/json"),
+            is_text_plain: accept.starts_with("text/plain"),
         }
     }
 }
@@ -97,6 +100,15 @@ impl Context {
         codes
     }
 
+    /// The resolved I18n locale for this request and context, defaulting to `"en"`.
+    pub async fn locale(&self, call: &Call) -> Result<String, Fallback> {
+        let course = match &self.kind {
+            Kind::Course(c) => Some((c.locale.as_deref(), c.account_id)),
+            Kind::Account(a) => Some((None, a.id)),
+        };
+        Ok(crate::api::locale::settled_locale(call, course).await?.unwrap_or_else(|| "en".to_string()))
+    }
+
     /// No locale anywhere `assign_localizer` would look, so translated
     /// strings come out in English.
     pub async fn english(&self, call: &Call) -> Result<bool, Fallback> {
@@ -130,9 +142,6 @@ pub async fn load_context(call: &Call, which: Which, raw: &str) -> Result<Option
     if !call.ctx.api {
         // a page route's segment: a dot is Rails' routing 404
         crate::api::format::segment(raw)?;
-    } else if raw.contains('.') {
-        // `ApiRouteSet::ID_REGEX` keeps it in the id `api_find` reads
-        return Err(Fallback("api context id with a dot"));
     }
     let id = match which {
         Which::Course => crate::api::find::course_id(call, raw).await?,
@@ -221,7 +230,40 @@ impl<'a> Perms<'a> {
             On::Account(id) => self.facts.accounts.contains_key(&AccountId(id)),
         };
         if !loaded {
-            return Err(Fallback("grant on an object outside the loaded facts"));
+            let mut accounts: Vec<AccountId> = self.facts.accounts.keys().copied().collect();
+            let mut courses: Vec<CourseId> = self.facts.courses.keys().copied().collect();
+            match on {
+                On::Course(id) => {
+                    courses.push(CourseId(id));
+                    if let Some(c) = rows::course(self.env.pool, id).await? {
+                        for a in rows::account_chain(self.env.pool, c.account_id).await? {
+                            accounts.push(AccountId(a.id));
+                        }
+                    }
+                }
+                On::Account(id) => {
+                    for a in rows::account_chain(self.env.pool, id).await? {
+                        accounts.push(AccountId(a.id));
+                    }
+                    accounts.push(AccountId(id));
+                }
+            }
+            accounts.sort_unstable_by_key(|a| a.0);
+            accounts.dedup();
+            courses.sort_unstable_by_key(|c| c.0);
+            courses.dedup();
+            self.facts = load(
+                self.env.pool,
+                &Scope { users: self.user.map(UserId).into_iter().collect(), accounts, courses },
+            )
+            .await?;
+            let now_loaded = match on {
+                On::Course(id) => self.facts.courses.contains_key(&CourseId(id)),
+                On::Account(id) => self.facts.accounts.contains_key(&AccountId(id)),
+            };
+            if !now_loaded {
+                return Ok(false);
+            }
         }
         let (facts, user) = (&self.facts, self.user.map(UserId));
         let now = self.now;
@@ -292,6 +334,51 @@ pub fn render_json_unauthorized(call: &Call) -> Response {
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer realm=\"canvas-lms\""));
     }
     res
+}
+
+/// `render_unauthorized_action` for either JSON or HTML (non-API) requests.
+pub fn unauthorized_for(call: &Call, meta: &Meta, ctx: &Context, tab: Option<&'static str>) -> Outcome {
+    if !call.ctx.api && !meta.wants_json && !meta.xhr {
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt::new(
+            ctx.type_name(),
+            ctx.id(),
+            tab,
+        )));
+    }
+    Ok(finish(call, meta, unauthorized(call)))
+}
+
+/// `render_unauthorized_action` from a `before_action` (halts before `cache_buster`,
+/// so the 401 HTML page carries `Cache-Control: no-cache` without `Pragma`).
+pub fn unauthorized_for_before_action(call: &Call, meta: &Meta, ctx: &Context, tab: Option<&'static str>) -> Outcome {
+    if !call.ctx.api && !meta.wants_json && !meta.xhr {
+        return Err(Fallback::unauthorized_at(crate::page::error_pages::ErrorAt {
+            page_no_cache: true,
+            ..crate::page::error_pages::ErrorAt::new(ctx.type_name(), ctx.id(), tab)
+        }));
+    }
+    Ok(finish(call, meta, unauthorized(call)))
+}
+
+/// `respond_to { format.json }` when a non-API request didn't ask for JSON:
+/// `ActionController::UnknownFormat` (406).
+pub fn unknown_format_for(ctx: &Context, tab: Option<&'static str>) -> Fallback {
+    Fallback::unknown_format_at(crate::page::error_pages::ErrorAt::new(ctx.type_name(), ctx.id(), tab))
+}
+
+/// Guard before writing when `!meta.wants_json`: ensures `UNKNOWN_FORMAT`
+/// rescue won't proxy to Rails after a write.
+pub async fn check_unknown_format_prewrite(call: &Call, meta: &Meta, ctx: &Context) -> Result<(), Fallback> {
+    if call.ctx.api || meta.wants_json {
+        return Ok(());
+    }
+    if call.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms)
+        || meta.is_text_plain
+        || (!meta.xhr && !ctx.english(call).await?)
+    {
+        return Err(Fallback::UNKNOWN_FORMAT);
+    }
+    Ok(())
 }
 
 /// `ActionController::RoutingError` raised from an API action (every

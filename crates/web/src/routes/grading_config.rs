@@ -216,10 +216,10 @@ route!(account_default_scheme, Which::Account, Action::Scheme(SchemeRead::Defaul
 route!(account_set_default, Which::Account, Action::Scheme(SchemeRead::AccountDefault));
 route!(course_scheme, Which::Course, Action::Scheme(SchemeRead::Show));
 route!(account_scheme, Which::Account, Action::Scheme(SchemeRead::Show));
-route!(api_course_create, Which::Course, Action::ApiCreate);
-route!(api_account_create, Which::Account, Action::ApiCreate);
-route!(api_course_update, Which::Course, Action::ApiUpdate);
-route!(api_account_update, Which::Account, Action::ApiUpdate);
+route!(api_course_create, Which::Course, Action::ApiCreate, serve_json);
+route!(api_account_create, Which::Account, Action::ApiCreate, serve_json);
+route!(api_course_update, Which::Course, Action::ApiUpdate, serve_json);
+route!(api_account_update, Which::Account, Action::ApiUpdate, serve_json);
 route!(api_course_destroy, Which::Course, Action::ApiDestroy);
 route!(api_account_destroy, Which::Account, Action::ApiDestroy);
 route!(course_create, Which::Course, Action::ControllerWrite(ControllerWrite::Create), serve_json);
@@ -230,8 +230,8 @@ route!(course_destroy, Which::Course, Action::ControllerWrite(ControllerWrite::D
 route!(account_destroy, Which::Account, Action::ControllerWrite(ControllerWrite::Destroy), serve_json);
 route!(course_method_override, Which::Course, Action::ControllerMethodOverride, serve_json);
 route!(account_method_override, Which::Account, Action::ControllerMethodOverride, serve_json);
-route!(course_archive, Which::Course, Action::Archive);
-route!(account_archive, Which::Account, Action::Archive);
+route!(course_archive, Which::Course, Action::Archive, serve_json);
+route!(account_archive, Which::Account, Action::Archive, serve_json);
 route!(course_scheme_update, Which::Course, Action::SchemeUpdate, serve_json);
 route!(account_scheme_update, Which::Account, Action::SchemeUpdate, serve_json);
 route!(course_scheme_create, Which::Course, Action::SchemeCreate, serve_json);
@@ -333,14 +333,13 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
             api::format::api_id(last)?;
         }
     }
-    // the HTML-route actions answer JSON only through `respond_to format.json`
-    if !call.ctx.api && !meta.wants_json {
-        return Err(Fallback("grading page as HTML"));
-    }
     // `ApplicationController`'s `before_action :require_user`, which none of
     // these controllers skips, refuses before any context loads
-    // (`redirect_to_login` as JSON)
+    // (`redirect_to_login` as JSON or HTML)
     if call.ctx.login.is_none() {
+        if !call.ctx.api && !meta.wants_json && !meta.xhr {
+            return Err(Fallback::LOGIN_REQUIRED);
+        }
         return Ok(context::render_json_unauthorized(&call));
     }
     let raw = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
@@ -348,6 +347,7 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
     let Some(ctx) = load_context(&call, which, raw).await? else {
         return missing_context(&call);
     };
+    crate::after_write::note_context(ctx.type_name(), ctx.id());
     match action {
         Action::CoursePeriods => periods::course_index(&call, &ctx).await,
         Action::AccountPeriods => periods::account_index(&call, &ctx).await,
@@ -358,13 +358,14 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
         Action::PeriodMethodOverride => {
             let method = call.params.get("_method").map(str::to_ascii_lowercase);
             match method.as_deref() {
+                Some("get") | Some("head") => periods::course_show(&call, &ctx, id.unwrap_or_default()).await,
                 Some("put") | Some("patch") => {
                     period_writes::period_update(&call, &ctx, id.unwrap_or_default()).await
                 }
                 Some("delete") => {
                     period_writes::period_destroy(&call, &ctx, id.unwrap_or_default()).await
                 }
-                _ => Err(Fallback("POST grading_periods without _method override")),
+                _ => Err(Fallback::NO_ROUTE),
             }
         }
         Action::PeriodSets => periods::sets_index(&call, &ctx).await,
@@ -388,7 +389,7 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
                 Some("delete") => {
                     standard_writes::controller_write(&call, &meta, &ctx, ControllerWrite::Destroy, id).await
                 }
-                _ => Err(Fallback("POST without _method override")),
+                _ => Err(Fallback::NO_ROUTE),
             }
         }
         Action::Archive => standard_writes::archive(&call, &meta, &ctx, id.unwrap_or_default()).await,

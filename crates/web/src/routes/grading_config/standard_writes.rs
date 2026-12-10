@@ -8,8 +8,11 @@ use axum::http::StatusCode;
 use canvas_db::grading_config_rows::{self as rows, Standard, StandardWrite};
 use serde_json::{Map, Value, json};
 
-use super::context::{Context, Kind, Meta, On, Outcome, Perms, finish, not_found, unauthorized};
-use super::standards::{DEFAULT_SCHEME, Num, Render, Std, ruby_round};
+use super::context::{
+    Context, Kind, Meta, On, Outcome, Perms, check_unknown_format_prewrite, finish, not_found,
+    unauthorized, unauthorized_for, unknown_format_for,
+};
+use super::standards::{DEFAULT_SCHEME, Num, Render, Std, ruby_round, scheme_scope};
 use crate::api::{ApiError, Call, Fallback, Param};
 
 /// A grading standard as a save sees it.
@@ -21,8 +24,8 @@ struct Draft {
     data_assigned: bool,
     /// `standard_data=` divided by `BigDecimal` `scaling_factor` (Psych writes `!ruby/object:BigDecimal`).
     data_bigdecimal: bool,
-    points_based: bool,
-    scaling_factor: f64,
+    points_based: Option<bool>,
+    scaling_factor: Option<f64>,
     workflow_state: String,
     user_id: Option<i64>,
 }
@@ -35,8 +38,8 @@ impl Draft {
             data: vec![],
             data_assigned: false,
             data_bigdecimal: false,
-            points_based: false,
-            scaling_factor: 1.0,
+            points_based: Some(false),
+            scaling_factor: Some(1.0),
             workflow_state: "active".into(),
             user_id: None,
         }
@@ -48,8 +51,8 @@ impl Draft {
             data: s.data,
             data_assigned: false,
             data_bigdecimal: false,
-            points_based: s.row.points_based,
-            scaling_factor: s.row.scaling_factor,
+            points_based: Some(s.row.points_based),
+            scaling_factor: Some(s.row.scaling_factor),
             workflow_state: s.row.workflow_state.clone(),
             user_id: s.row.user_id,
             old: Some(s.row),
@@ -67,28 +70,45 @@ impl Draft {
 
     /// `standard_data=`: rows of `name`/`value`, divided by `scaling_factor` (points-based) or 100.0.
     fn set_standard_data(&mut self, rows: Vec<(Option<String>, Option<String>)>) -> Result<(), Fallback> {
-        let divisor = if self.points_based {
-            if !self.scaling_factor.is_finite() || self.scaling_factor <= 0.0 {
-                return Err(Fallback("points-based scheme data"));
-            }
-            self.scaling_factor
+        let pb = self.points_based == Some(true);
+        let divisor = if pb {
+            let Some(sf) = self.scaling_factor else {
+                return Err(Fallback::raised("TypeError", "nil can't be coerced into Float".into()));
+            };
+            sf
         } else {
             100.0
         };
         let mut res: Vec<(String, f64)> = Vec::new();
         for (name, value) in rows {
             let (Some(name), Some(value)) = (name, value) else { continue };
-            let v = ruby_to_f(&value)? / divisor;
+            let v = ruby_to_f(&value) / divisor;
             match res.iter_mut().find(|(n, _)| *n == name) {
                 Some(slot) => slot.1 = v,
                 None => res.push((name, v)),
             }
         }
+        if res.len() > 1 && res.iter().any(|(_, v)| v.is_nan()) {
+            return Err(Fallback::raised(
+                "ArgumentError",
+                if pb {
+                    "comparison of BigDecimal with BigDecimal failed".into()
+                } else {
+                    "comparison of Float with Float failed".into()
+                },
+            ));
+        }
+        if let Some((_, v)) = res.iter().find(|(_, v)| !v.is_finite()) {
+            return Err(Fallback::raised(
+                "FloatDomainError",
+                if v.is_nan() { "NaN" } else { "Infinity" }.into(),
+            ));
+        }
         // `sort_by { lower_bound }.reverse`; ties only come with duplicate
         // values, which fail validation
         res.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.set_data(res.into_iter().map(|(n, v)| (n, Num { v, int: false })).collect());
-        self.data_bigdecimal = self.points_based;
+        self.data_bigdecimal = pb;
         Ok(())
     }
 
@@ -121,7 +141,7 @@ impl Draft {
                 e.push(("data", ZERO, ZERO));
             }
         }
-        if !self.points_based && self.scaling_factor != 1.0 {
+        if self.points_based != Some(true) && self.scaling_factor != Some(1.0) {
             const SCALE: &str = "must be 1 if scheme points_based is false";
             e.push(("scaling_factor", SCALE, SCALE));
         }
@@ -140,90 +160,97 @@ impl Draft {
 }
 
 /// `render json: record.errors, status: :bad_request`.
-fn errors_json(call: &Call, errors: &[(&str, &str, &str)]) -> axum::response::Response {
+fn errors_json(call: &Call, locale: &str, errors: &[(&str, &str, &str)]) -> axum::response::Response {
     let mut by: Map<String, Value> = Map::new();
     for (attr, message, ty) in errors {
+        let msg = if *ty == "blank" {
+            crate::i18n::t(locale, "errors.messages.blank", message, &[])
+        } else {
+            crate::i18n::t_inferred(locale, message, &[])
+        };
         let list = by.entry(attr.to_string()).or_insert_with(|| json!([]));
         list.as_array_mut()
             .expect("array")
-            .push(json!({"attribute": attr, "message": message, "type": ty}));
+            .push(json!({"attribute": attr, "message": msg, "type": ty}));
     }
     call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"errors": by})))
 }
 
-/// `String#to_f` for the values a form sends.
-fn ruby_to_f(s: &str) -> Result<f64, Fallback> {
-    let t = s.trim_start();
-    if t.contains('_') {
-        return Err(Fallback("to_f on a value with underscores"));
-    }
-    let b = t.as_bytes();
+/// `String#to_f`, including Ruby's single underscore `_` between digits.
+fn ruby_to_f(s: &str) -> f64 {
+    let b = s.trim_start().as_bytes();
     let mut i = 0;
+    let mut buf = String::with_capacity(b.len());
     if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        buf.push(b[i] as char);
         i += 1;
     }
-    let digits = |i: &mut usize| {
-        let start = *i;
-        while *i < b.len() && b[*i].is_ascii_digit() {
-            *i += 1;
+    let read_digits = |i: &mut usize, buf: &mut String| -> bool {
+        let mut any = false;
+        let mut prev_digit = false;
+        while *i < b.len() {
+            if b[*i].is_ascii_digit() {
+                buf.push(b[*i] as char);
+                any = true;
+                prev_digit = true;
+                *i += 1;
+            } else if b[*i] == b'_' && prev_digit && *i + 1 < b.len() && b[*i + 1].is_ascii_digit() {
+                prev_digit = false;
+                *i += 1;
+            } else {
+                break;
+            }
         }
-        *i > start
+        any
     };
-    let mut any = digits(&mut i);
+    let mut any = read_digits(&mut i, &mut buf);
     if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+        buf.push('.');
         i += 1;
-        any |= digits(&mut i);
+        any |= read_digits(&mut i, &mut buf);
     }
     if !any {
-        return Ok(0.0);
+        return 0.0;
     }
     if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
         let mut j = i + 1;
+        let mut exp_buf = String::from("e");
         if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            exp_buf.push(b[j] as char);
             j += 1;
         }
-        if digits(&mut j) {
-            i = j;
+        if read_digits(&mut j, &mut exp_buf) {
+            buf.push_str(&exp_buf);
         }
     }
-    t[..i].parse::<f64>().map_err(|_| Fallback("to_f"))
+    buf.parse::<f64>().unwrap_or(0.0)
 }
 
-/// Psych's YAML for the data rows, or `None` for a name this writer
-/// doesn't know how Psych would quote.
+/// Psych's YAML for the data rows via `canvas_core::yaml::encode`.
 #[cfg(test)]
-fn dump_data(data: &[(String, Num)]) -> Option<String> {
+fn dump_data(data: &[(String, Num)]) -> String {
     dump_data_fmt(data, false)
 }
 
-fn dump_data_fmt(data: &[(String, Num)], bigdecimal: bool) -> Option<String> {
-    if data.is_empty() {
-        return Some("--- []\n".into());
-    }
-    let mut out = String::from("---\n");
-    for (name, value) in data {
-        let name = match name.as_str() {
-            // Psych double-quotes the one-letter booleans and single-quotes the rest
-            "y" | "Y" | "n" | "N" => format!("\"{name}\""),
-            "yes" | "Yes" | "YES" | "no" | "No" | "NO" | "true" | "True" | "TRUE" | "false" | "False"
-            | "FALSE" | "on" | "On" | "ON" | "off" | "Off" | "OFF" | "null" | "Null" | "NULL" => format!("'{name}'"),
-            plain if plain.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                && plain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ' ' | '/' | '(' | ')' | '!'))
-                && !plain.ends_with(' ')
-                && !plain.contains("  ") =>
-            {
-                plain.to_string()
-            }
-            _ => return None,
-        };
-        let rendered = if bigdecimal {
-            format!("!ruby/object:BigDecimal {}", ruby_bigdecimal(value.v)?)
-        } else {
-            ruby_number(*value)?
-        };
-        out.push_str(&format!("- - {name}\n  - {rendered}\n"));
-    }
-    Some(out)
+fn dump_data_fmt(data: &[(String, Num)], bigdecimal: bool) -> String {
+    use canvas_core::yaml::{self, Value as Y};
+    let rows: Vec<Y> = data
+        .iter()
+        .map(|(name, value)| {
+            let num = if bigdecimal {
+                match ruby_bigdecimal(value.v) {
+                    Some(bd) => Y::BigDecimal(bd),
+                    None => Y::Float(value.v),
+                }
+            } else if value.int {
+                Y::Int(value.v as i64)
+            } else {
+                Y::Float(value.v)
+            };
+            Y::Array(vec![Y::Str(name.clone()), num])
+        })
+        .collect();
+    yaml::encode(&Y::Array(rows))
 }
 
 /// Formats a 4-decimal-place rounded finite `f64` as Ruby's `BigDecimal#_dump`
@@ -250,24 +277,15 @@ fn ruby_bigdecimal(v: f64) -> Option<String> {
     Some(format!("{prec}:{sign}0.{sig}e{exp}"))
 }
 
-/// `Float#to_s` / `Integer#to_s` in the range scheme values take.
-fn ruby_number(n: Num) -> Option<String> {
-    if n.int {
-        return Some(format!("{}", n.v as i64));
-    }
-    if n.v != 0.0 && (n.v.abs() < 1e-4 || n.v.abs() >= 1e16) {
-        return None;
-    }
-    let s = format!("{:?}", n.v);
-    Some(s)
-}
-
 /// The context a standard belongs to, for `standard.grants_right?(:manage)`.
-fn manage_on(ctx: &Context, s: &Standard) -> Result<On, Fallback> {
-    match (s.context_type.as_str(), &ctx.kind) {
-        ("Course", Kind::Course(c)) if c.id == s.context_id => Ok(On::Course(c.id)),
-        ("Account", _) if ctx.chain.iter().any(|a| a.id == s.context_id) => Ok(On::Account(s.context_id)),
-        _ => Err(Fallback("standard outside the context's chain")),
+fn manage_on(s: &Standard) -> Result<On, Fallback> {
+    match s.context_type.as_str() {
+        "Course" => Ok(On::Course(s.context_id)),
+        "Account" => Ok(On::Account(s.context_id)),
+        _ => Err(Fallback::raised(
+            "NoMethodError",
+            "undefined method 'grants_right?' for nil".into(),
+        )),
     }
 }
 
@@ -280,13 +298,36 @@ fn on_context(ctx: &Context) -> On {
 
 /// Runs the save callbacks and writes the row. `Ok(Err(response))` is a
 /// failed validation.
-async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standard, axum::response::Response>, Fallback> {
-    let errors = d.errors();
-    if !errors.is_empty() {
-        if !ctx.english(call).await? {
-            return Err(Fallback("translated validation messages"));
+async fn save(
+    call: &Call,
+    ctx: &Context,
+    d: &mut Draft,
+    validate: bool,
+) -> Result<Result<Standard, axum::response::Response>, Fallback> {
+    if validate {
+        let errors = d.errors();
+        if !errors.is_empty() {
+            let locale = ctx.locale(call).await?;
+            return Ok(Err(errors_json(call, &locale, &errors)));
         }
-        return Ok(Err(errors_json(call, &errors)));
+    }
+    let Some(points_based) = d.points_based else {
+        return Err(Fallback::raised(
+            "ActiveRecord::NotNullViolation",
+            "PG::NotNullViolation: ERROR: null value in column \"points_based\" of relation \"grading_standards\" violates not-null constraint".into(),
+        ));
+    };
+    let Some(scaling_factor) = d.scaling_factor else {
+        return Err(Fallback::raised(
+            "ActiveRecord::NotNullViolation",
+            "PG::NotNullViolation: ERROR: null value in column \"scaling_factor\" of relation \"grading_standards\" violates not-null constraint".into(),
+        ));
+    };
+    if !scaling_factor.is_finite() || scaling_factor.abs() >= 1000.0 {
+        return Err(Fallback::raised(
+            "ActiveRecord::RangeError",
+            format!("PG::NumericValueOutOfRange: ERROR: numeric field overflow (scaling_factor={scaling_factor})"),
+        ));
     }
     let pool = call.ctx.app.db.default_pool();
     // `trim_whitespace`, if: :will_save_change_to_data?
@@ -297,15 +338,21 @@ async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standa
     }
     let data = match (&d.old, d.data_assigned) {
         (Some(old), false) => old.data.clone().unwrap_or_default(),
-        _ => dump_data_fmt(&d.data, d.data_bigdecimal).ok_or(Fallback("scheme name Psych would quote"))?,
+        _ => dump_data_fmt(&d.data, d.data_bigdecimal),
     };
     let (context_type, context_id) = match &d.old {
-        Some(old) => (if old.context_type == "Course" { "Course" } else { "Account" }, old.context_id),
+        Some(old) => match old.context_type.as_str() {
+            "Course" => ("Course", old.context_id),
+            "Account" => ("Account", old.context_id),
+            _ => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method 'grants_right?' for nil".into(),
+                ));
+            }
+        },
         None => (ctx.type_name(), ctx.id()),
     };
-    if d.old.as_ref().is_some_and(|o| o.context_type != "Course" && o.context_type != "Account") {
-        return Err(Fallback("standard on another context type"));
-    }
     let usage_count = match &d.old {
         Some(old) => rows::active_assignment_count(pool, old.id).await?,
         None => 0,
@@ -328,8 +375,8 @@ async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standa
         workflow_state: d.workflow_state.clone(),
         version: 2,
         root_account_id,
-        points_based: d.points_based,
-        scaling_factor: d.scaling_factor,
+        points_based,
+        scaling_factor,
     };
     let now = call.ctx.clock.now_naive();
     let id = match &d.old {
@@ -354,71 +401,181 @@ async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standa
     Ok(Ok(row))
 }
 
-/// `standard_data=`'s rows: each `name` and `value` as `to_s`. A row that
-/// isn't a hash, or a name that isn't a string, goes to Rails.
-fn data_rows(v: &Param) -> Result<Vec<(Option<String>, Option<String>)>, Fallback> {
+fn param_to_ruby_s(v: &Param) -> String {
+    match v {
+        Param::Str(s) => s.clone(),
+        Param::Num(n) => n.clone(),
+        Param::Bool(b) => b.to_string(),
+        Param::Null => String::new(),
+        Param::List(items) => {
+            let parts: Vec<String> = items.iter().map(param_to_ruby_s).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Param::Hash(h) => {
+            let parts: Vec<String> = h.iter().map(|(k, v)| format!("\"{k}\" => {}", param_to_ruby_s(v))).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn ar_string(v: &Param) -> Option<String> {
+    match v {
+        Param::Null => None,
+        Param::Str(s) => Some(s.clone()),
+        Param::Num(n) => Some(n.clone()),
+        Param::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+        other => Some(param_to_ruby_s(other)),
+    }
+}
+
+/// `standard_data=`'s rows: each `name` and `value`.
+/// `allow_list` is true for API `grading_scheme_entry` (array) and false for `standard_data=` (expects hash or nil).
+fn data_rows(v: &Param, allow_list: bool) -> Result<Vec<(Option<String>, Option<String>)>, Fallback> {
     let rows: Vec<&Param> = match v {
-        Param::List(items) => items.iter().collect(),
+        Param::Null => return Ok(vec![]),
+        Param::List(items) if allow_list => items.iter().collect(),
         Param::Hash(h) => h.iter().map(|(_, r)| r).collect(),
-        _ => return Err(Fallback("standard_data shape")),
+        other => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'each_value' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
     };
     rows.into_iter()
         .map(|row| {
-            let Param::Hash(_) = row else { return Err(Fallback("standard_data shape")) };
+            let Param::Hash(_) = row else {
+                let (class, msg) = match row {
+                    Param::Str(_) | Param::Num(_) | Param::List(_) => {
+                        ("TypeError", "no implicit conversion of Symbol into Integer".to_string())
+                    }
+                    other => (
+                        "NoMethodError",
+                        format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+                    ),
+                };
+                return Err(Fallback::raised(class, msg));
+            };
             let name = match row.get("name") {
-                None | Some(Param::Null) => None,
+                None | Some(Param::Null) | Some(Param::Bool(false)) => None,
                 Some(Param::Str(n)) => Some(n.clone()),
-                Some(_) => return Err(Fallback("standard_data name type")),
+                Some(Param::Num(n)) => Some(n.clone()),
+                Some(other) => Some(param_to_ruby_s(other)),
             };
             let value = match row.get("value") {
-                None | Some(Param::Null) => None,
+                None | Some(Param::Null) | Some(Param::Bool(false)) => None,
                 Some(Param::Str(v) | Param::Num(v)) => Some(v.clone()),
-                Some(_) => return Err(Fallback("standard_data value type")),
+                Some(other) => {
+                    if name.is_some() {
+                        return Err(Fallback::raised(
+                            "NoMethodError",
+                            format!("undefined method 'to_f' for {}", crate::api::raised::receiver(other)),
+                        ));
+                    }
+                    None
+                }
             };
             Ok((name, value))
         })
         .collect()
 }
 
-/// `data=` from a JSON `[[name, lower_bound], ...]`. A form string can't
-/// `round`, so Rails would raise; that goes to Rails too.
+/// `data=` from a JSON `[[name, lower_bound], ...]` or `{ name => lower_bound }`.
 fn data_pairs(v: &Param) -> Result<Vec<(String, Num)>, Fallback> {
-    let Param::List(rows) = v else { return Err(Fallback("data shape")) };
-    rows.iter()
-        .map(|row| match row {
-            Param::List(pair) => match pair.as_slice() {
-                [Param::Str(name), Param::Num(n)] => Ok((name.clone(), json_num(n)?)),
-                _ => Err(Fallback("data row shape")),
-            },
-            _ => Err(Fallback("data row shape")),
-        })
-        .collect()
+    match v {
+        Param::Null => Ok(vec![]),
+        Param::List(rows) => rows
+            .iter()
+            .map(|row| match row {
+                Param::List(pair) => {
+                    let name = match pair.first() {
+                        Some(Param::Str(s)) => s.clone(),
+                        Some(other) => param_to_ruby_s(other),
+                        None => String::new(),
+                    };
+                    match pair.get(1) {
+                        Some(Param::Num(n)) => Ok((name, json_num(n))),
+                        None | Some(Param::Null) => Err(Fallback::raised(
+                            "NoMethodError",
+                            "undefined method 'round' for nil".into(),
+                        )),
+                        Some(other) => Err(Fallback::raised(
+                            "NoMethodError",
+                            format!("undefined method 'round' for {}", crate::api::raised::receiver(other)),
+                        )),
+                    }
+                }
+                _ => Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method 'round' for nil".into(),
+                )),
+            })
+            .collect(),
+        Param::Hash(h) => h
+            .iter()
+            .map(|(k, v)| match v {
+                Param::Num(n) => Ok((k.clone(), json_num(n))),
+                Param::Null => Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method 'round' for nil".into(),
+                )),
+                other => Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'round' for {}", crate::api::raised::receiver(other)),
+                )),
+            })
+            .collect(),
+        other => {
+            if other.blank() {
+                Ok(vec![])
+            } else {
+                Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'any?' for {}", crate::api::raised::receiver(other)),
+                ))
+            }
+        }
+    }
 }
 
 /// A JSON number as Ruby parses it: an Integer, or a Float.
-fn json_num(text: &str) -> Result<Num, Fallback> {
+fn json_num(text: &str) -> Num {
     match text.parse::<i64>() {
-        Ok(i) => Ok(Num { v: i as f64, int: true }),
-        Err(_) => Ok(Num { v: text.parse().map_err(|_| Fallback("data value"))?, int: false }),
+        Ok(i) => Num { v: i as f64, int: true },
+        Err(_) => Num { v: text.parse().unwrap_or(0.0), int: false },
     }
 }
 
-/// ActiveRecord's boolean cast of a form value.
-fn cast_bool(v: &str) -> Result<bool, Fallback> {
+/// ActiveRecord's boolean cast of a param value.
+fn cast_bool_param(v: Option<&Param>) -> Option<bool> {
     match v {
-        "" => Err(Fallback("blank boolean")),
-        "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Ok(false),
-        _ => Ok(true),
+        None | Some(Param::Null) => None,
+        Some(Param::Bool(b)) => Some(*b),
+        Some(Param::Num(n)) => Some(n != "0"),
+        Some(Param::Str(s)) if s.is_empty() => None,
+        Some(Param::Str(s)) => match s.as_str() {
+            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
+            _ => Some(true),
+        },
+        Some(Param::List(_)) | Some(Param::Hash(_)) => Some(true),
     }
 }
 
-/// ActiveRecord's `decimal(5,2)` cast of a form value.
-fn cast_scale(v: &str) -> Result<f64, Fallback> {
-    let n: f64 = v.trim().parse().map_err(|_| Fallback("non-numeric scaling factor"))?;
-    if !(0.0..1000.0).contains(&n) {
-        return Err(Fallback("scaling factor out of range"));
+/// ActiveRecord's `decimal(5,2)` cast of a form/JSON value.
+fn cast_scale_str(v: &str) -> Option<f64> {
+    if v.trim().is_empty() {
+        return None;
     }
-    Ok((n * 100.0).round() / 100.0)
+    let n = ruby_to_f(v);
+    Some((n * 100.0).round() / 100.0)
+}
+
+fn cast_scale_param(v: Option<&Param>) -> Option<f64> {
+    match v {
+        None | Some(Param::Null) => None,
+        Some(Param::Num(n)) | Some(Param::Str(n)) => cast_scale_str(n),
+        Some(Param::Bool(_)) | Some(Param::List(_)) | Some(Param::Hash(_)) => Some(0.0),
+    }
 }
 
 /// `build_grading_scheme(params)`: title, points_based, scaling_factor,
@@ -427,16 +584,32 @@ fn build_grading_scheme(call: &Call, d: &mut Draft) -> Result<(), Fallback> {
     if let Some(t) = call.params.get("title") {
         d.title = Some(t.to_string());
     }
-    if let Some(p) = call.params.get("points_based") {
-        d.points_based = cast_bool(p)?;
+    if let Some(p) = call.params.value("points_based") {
+        d.points_based = cast_bool_param(Some(p));
     }
-    if let Some(s) = call.params.get("scaling_factor") {
-        d.scaling_factor = cast_scale(s)?;
+    if let Some(s) = call.params.value("scaling_factor") {
+        d.scaling_factor = cast_scale_param(Some(s));
     }
     let rows = match call.params.value("grading_scheme_entry") {
-        Some(entries @ Param::List(_)) => data_rows(entries)?,
-        None => vec![],
-        Some(_) => return Err(Fallback("nested param shape")),
+        Some(entries @ Param::List(_)) => data_rows(entries, true)?,
+        Some(Param::Hash(h)) => {
+            // `Array` / `Hash#each_with_index`: passes `[k, v]` pair (not a hash) to `standard_data=`
+            if h.is_empty() {
+                vec![]
+            } else {
+                return Err(Fallback::raised(
+                    "TypeError",
+                    "no implicit conversion of Symbol into Integer".into(),
+                ));
+            }
+        }
+        None | Some(Param::Null) => vec![],
+        Some(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'each_with_index' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
     };
     d.set_standard_data(rows)
 }
@@ -450,7 +623,7 @@ pub async fn api_create(call: &Call, ctx: &Context) -> Outcome {
     let mut d = Draft::new();
     build_grading_scheme(call, &mut d)?;
     d.user_id = call.ctx.login.as_ref().map(|l| l.user.id);
-    let row = match save(call, ctx, &mut d).await? {
+    let row = match save(call, ctx, &mut d, true).await? {
         Ok(row) => row,
         Err(res) => return Ok(res),
     };
@@ -461,7 +634,9 @@ pub async fn api_create(call: &Call, ctx: &Context) -> Outcome {
 /// The standard `params[:grading_standard_id]` names in `@context.grading_standards`.
 async fn context_standard(call: &Call, ctx: &Context, raw: &str) -> Result<Option<Std>, Fallback> {
     let all = rows::context_standards(call.ctx.app.db.default_pool(), ctx.type_name(), ctx.id()).await?;
-    super::standards::find_by_param(all, crate::api::format::api_id(raw)?)?.map(Std::read).transpose()
+    super::standards::find_by_param(call, all, crate::api::format::api_id(raw)?)?
+        .map(|(s, _)| Std::read(s))
+        .transpose()
 }
 
 /// `GradingStandardsApiController#update`
@@ -470,7 +645,7 @@ pub async fn api_update(call: &Call, ctx: &Context, raw: &str) -> Outcome {
         return not_found(call, ctx);
     };
     let mut perms = Perms::load(call, ctx).await?;
-    if !perms.grants(manage_on(ctx, &s.row)?, "manage_grading_schemes").await? {
+    if !perms.grants(manage_on(&s.row)?, "manage_grading_schemes").await? {
         return Ok(unauthorized(call));
     }
     let r = Render::new(call, &mut perms, ctx).await?;
@@ -478,10 +653,12 @@ pub async fn api_update(call: &Call, ctx: &Context, raw: &str) -> Outcome {
     let assessed = r.assessed(&s.row).await?;
     let mut d = Draft::from(s);
     if assessed && scheme_keys {
-        if !ctx.english(call).await? {
-            return Err(Fallback("translated error message"));
-        }
-        let msg = "Cannot modify grading scheme data, points_based setting, or scaling_factor for a grading standard that has been used for grading. Only the title can be updated.";
+        let locale = ctx.locale(call).await?;
+        let msg = crate::i18n::t_inferred(
+            &locale,
+            "Cannot modify grading scheme data, points_based setting, or scaling_factor for a grading standard that has been used for grading. Only the title can be updated.",
+            &[],
+        );
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"errors": {"base": [msg]}}))));
     }
     if scheme_keys {
@@ -489,7 +666,7 @@ pub async fn api_update(call: &Call, ctx: &Context, raw: &str) -> Outcome {
     } else if let Some(t) = call.params.get("title") {
         d.title = Some(t.to_string());
     }
-    let row = match save(call, ctx, &mut d).await? {
+    let row = match save(call, ctx, &mut d, true).await? {
         Ok(row) => row,
         Err(res) => return Ok(res),
     };
@@ -500,17 +677,23 @@ pub async fn api_update(call: &Call, ctx: &Context, raw: &str) -> Outcome {
 /// scheme, then save it as deleted. `Ok(None)` when it saved.
 async fn destroy(call: &Call, ctx: &Context, r: &Render<'_, '_>, d: &mut Draft) -> Result<Option<axum::response::Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let old = d.old.as_ref().expect("persisted");
-    // `prevent_deletion_of_used_schemes` raises past the controller (a 500)
-    if r.archived_flag && rows::graded_assignment(pool, old.id).await? {
-        return Err(Fallback("deleting a used scheme raises"));
+    let old_id = d.old.as_ref().expect("persisted").id;
+    let used = r.archived_flag && rows::graded_assignment(pool, old_id).await?;
+    let had_accounts = rows::default_for_an_account(pool, old_id).await?;
+    if used && !had_accounts {
+        return Err(Fallback::raised("UncaughtThrowError", "uncaught throw :error".into()));
     }
-    if !d.errors().is_empty() {
-        return Err(Fallback("destroying an invalid standard"));
+    if had_accounts {
+        rows::nullify_account_defaults(pool, old_id).await?;
     }
-    rows::nullify_account_defaults(pool, old.id).await?;
+    if used {
+        return Err(Fallback::after_write(crate::after_write::RubyError {
+            class: "UncaughtThrowError",
+            message: "uncaught throw :error".into(),
+        }));
+    }
     d.workflow_state = "deleted".into();
-    match save(call, ctx, d).await.map_err(Fallback::after_write)? {
+    match save(call, ctx, d, true).await.map_err(Fallback::after_write)? {
         Ok(_) => Ok(None),
         Err(res) => Ok(Some(res)),
     }
@@ -522,7 +705,7 @@ pub async fn api_destroy(call: &Call, ctx: &Context, raw: &str) -> Outcome {
         return not_found(call, ctx);
     };
     let mut perms = Perms::load(call, ctx).await?;
-    if !perms.grants(manage_on(ctx, &s.row)?, "manage_grading_schemes").await? {
+    if !perms.grants(manage_on(&s.row)?, "manage_grading_schemes").await? {
         return Ok(unauthorized(call));
     }
     let r = Render::new(call, &mut perms, ctx).await?;
@@ -532,7 +715,7 @@ pub async fn api_destroy(call: &Call, ctx: &Context, raw: &str) -> Outcome {
     }
     let row = rows::standard(call.ctx.app.db.default_pool(), d.old.as_ref().expect("persisted").id)
         .await?
-        .ok_or_else(|| Fallback::after_write(Fallback("destroyed standard row")))?;
+        .ok_or(Fallback::AFTER_WRITE)?;
     Ok(call.json(r.api_json(&Std::read(row).map_err(Fallback::after_write)?)))
 }
 
@@ -540,15 +723,25 @@ pub async fn api_destroy(call: &Call, ctx: &Context, raw: &str) -> Outcome {
 /// standard_data:, data:)`, applied to the draft.
 fn controller_params(call: &Call, d: &mut Draft) -> Result<(), Fallback> {
     let Some(g) = call.params.value("grading_standard") else { return Ok(()) };
-    let Param::Hash(attrs) = g else { return Err(Fallback("grading_standard is not a hash")) };
+    if matches!(g, Param::Null | Param::Bool(false)) {
+        return Ok(());
+    }
+    let Param::Hash(attrs) = g else {
+        return Err(Fallback::raised(
+            "NoMethodError",
+            format!("undefined method 'permit' for {}", crate::api::raised::receiver(g)),
+        ));
+    };
     // `permit` keeps the request's key order, and assignment follows it
     for (k, v) in attrs {
         match (k.as_str(), v) {
             ("title", Param::Str(t)) => d.title = Some(t.clone()),
+            ("title", Param::Num(n)) => d.title = Some(n.clone()),
+            ("title", Param::Bool(b)) => d.title = Some(if *b { "t" } else { "f" }.to_string()),
             ("title", Param::Null) => d.title = None,
-            ("title", _) => return Err(Fallback("grading_standard[title] type")),
+            ("title", Param::List(_) | Param::Hash(_)) => {}
             ("data", v) => d.set_data(data_pairs(v)?),
-            ("standard_data", v) => d.set_standard_data(data_rows(v)?)?,
+            ("standard_data", v) => d.set_standard_data(data_rows(v, false)?)?,
             _ => {}
         }
     }
@@ -556,10 +749,13 @@ fn controller_params(call: &Call, d: &mut Draft) -> Result<(), Fallback> {
 }
 
 /// The standard `params[:id]` names in `GradingStandard.for(@context)`.
-async fn scoped_standard(r: &Render<'_, '_>, call: &Call, raw: &str) -> Result<Option<Std>, Fallback> {
+async fn scoped_standard(r: &Render<'_, '_>, call: &Call, raw: &str) -> Result<Option<(Std, bool)>, Fallback> {
     let scope = r.scope_for_context(false, true).await?;
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
-    super::standards::find_by_param(all, raw)?.map(Std::read).transpose()
+    match super::standards::find_by_param(call, all, raw)? {
+        Some((s, ext)) => Ok(Some((Std::read(s)?, ext))),
+        None => Ok(None),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -573,31 +769,44 @@ pub enum ControllerWrite {
 pub async fn controller_write(call: &Call, meta: &Meta, ctx: &Context, action: ControllerWrite, raw: Option<&str>) -> Outcome {
     let mut perms = Perms::load(call, ctx).await?;
     let user = call.ctx.login.as_ref().map(|l| l.user.id);
+    const TAB: Option<&'static str> = Some("grading_standards");
     if let ControllerWrite::Create = action {
         if !perms.grants(on_context(ctx), "manage_grading_schemes").await? {
-            return Ok(finish(call, meta, unauthorized(call)));
+            return unauthorized_for(call, meta, ctx, TAB);
         }
+        check_unknown_format_prewrite(call, meta, ctx).await?;
         let mut d = Draft::new();
         controller_params(call, &mut d)?;
         if d.data.is_empty() {
             d.set_data(DEFAULT_SCHEME.iter().map(|(n, v)| (n.to_string(), Num { v: *v, int: false })).collect());
         }
         d.user_id = user;
-        let row = match save(call, ctx, &mut d).await? {
+        let row = match save(call, ctx, &mut d, true).await? {
             Ok(row) => row,
-            Err(res) => return Ok(finish(call, meta, res)),
+            Err(res) => {
+                if !meta.wants_json {
+                    // write-safety: validation failed before any write; check_unknown_format_prewrite verified 406 renders in Rust
+                    return Err(unknown_format_for(ctx, TAB));
+                }
+                return Ok(finish(call, meta, res));
+            }
         };
+        if !meta.wants_json {
+            // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+            return Err(unknown_format_for(ctx, TAB));
+        }
         let mut r = Render::new(call, &mut perms, ctx).await?;
-        let body = r.controller_json(&Std::read(row).map_err(Fallback::after_write)?, &[]).await?;
+        let body = r.controller_json(&Std::read(row).map_err(Fallback::after_write)?, &[]).await.map_err(Fallback::after_write)?;
         return Ok(finish(call, meta, call.json(body)));
     }
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    let Some(s) = scoped_standard(&r, call, raw.unwrap_or_default()).await? else {
-        return super::context::not_found_in_tab(call, ctx, Some("grading_standards"));
+    let Some((s, non_json_ext)) = scoped_standard(&r, call, raw.unwrap_or_default()).await? else {
+        return super::context::not_found_in_tab(call, ctx, TAB);
     };
     if !r.manage(&s.row).await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, TAB);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
     let id = s.row.id;
     let mut d = Draft::from(s);
     // attributes written in this request lead `as_json`'s keys
@@ -615,21 +824,33 @@ pub async fn controller_write(call: &Call, meta: &Meta, ctx: &Context, action: C
             } else {
                 leading.extend(["workflow_state", "data"]);
             }
-            if let Err(res) = save(call, ctx, &mut d).await? {
+            if let Err(res) = save(call, ctx, &mut d, true).await? {
+                if !meta.wants_json || non_json_ext {
+                    // write-safety: validation failed before any write; check_unknown_format_prewrite verified 406 renders in Rust
+                    return Err(unknown_format_for(ctx, TAB));
+                }
                 return Ok(finish(call, meta, res));
             }
         }
         ControllerWrite::Destroy => {
             leading.extend(["workflow_state", "data"]);
             if let Some(res) = destroy(call, ctx, &r, &mut d).await.map_err(Fallback::after_write)? {
+                if !meta.wants_json || non_json_ext {
+                    // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+                    return Err(unknown_format_for(ctx, TAB));
+                }
                 return Ok(finish(call, meta, res));
             }
         }
         ControllerWrite::Create => unreachable!("handled above"),
     }
+    if !meta.wants_json || non_json_ext {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, TAB));
+    }
     leading.extend(["usage_count", "context_code"]);
-    let row = rows::standard(call.ctx.app.db.default_pool(), id).await?.ok_or_else(|| Fallback::after_write(Fallback("saved standard row")))?;
-    let body = r.controller_json(&Std::read(row).map_err(Fallback::after_write)?, &leading).await?;
+    let row = rows::standard(call.ctx.app.db.default_pool(), id).await?.ok_or(Fallback::AFTER_WRITE)?;
+    let body = r.controller_json(&Std::read(row).map_err(Fallback::after_write)?, &leading).await.map_err(Fallback::after_write)?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -637,36 +858,49 @@ pub async fn controller_write(call: &Call, meta: &Meta, ctx: &Context, action: C
 pub async fn archive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outcome {
     let mut perms = Perms::load(call, ctx).await?;
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    if call.params.get("assignment_id").is_some() {
-        return Err(Fallback("archive with assignment_id"));
-    }
     let include_archived = call.params.get("include_archived") == Some("true");
-    let scope = r.scope_for_context(include_archived, true).await?;
-    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
-    let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
+    let Some(scope) = scheme_scope(&r, call, ctx, include_archived, true).await? else {
         return not_found(call, ctx);
     };
+    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
+    let Some((row, non_json_ext)) = super::standards::find_by_param(call, all, raw)? else {
+        return not_found(call, ctx);
+    };
+    let s = Std::read(row)?;
     if !r.manage(&s.row).await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
     if s.row.workflow_state != "active" {
-        return Err(Fallback("archive! from another state"));
+        if !meta.wants_json || non_json_ext {
+            return Err(unknown_format_for(ctx, None));
+        }
+        let msg = format!("There is no event archive! defined for the {} state", s.row.workflow_state);
+        return Ok(finish(
+            call,
+            meta,
+            call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "workflow_state": [{ "attribute": "workflow_state", "message": msg, "type": msg }] } }),
+            )),
+        ));
     }
     let mut d = Draft::from(s);
     // `update_attribute`: callbacks, no validations
     d.workflow_state = "archived".into();
     let row = save_unvalidated(call, ctx, &mut d).await?;
-    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
+    if !meta.wants_json || non_json_ext {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, None));
+    }
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await.map_err(Fallback::after_write)?;
     Ok(finish(call, meta, call.json(body)))
 }
 
 async fn save_unvalidated(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Standard, Fallback> {
-    if !d.errors().is_empty() {
-        return Err(Fallback("update_attribute on an invalid standard"));
-    }
-    match save(call, ctx, d).await? {
+    match save(call, ctx, d, false).await? {
         Ok(row) => Ok(row),
-        Err(_) => Err(Fallback::after_write(Fallback("validation on update_attribute"))),
+        Err(_) => unreachable!("validate=false"),
     }
 }
 
@@ -675,58 +909,93 @@ pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -
     let p = &call.params;
     let mut perms = Perms::load(call, ctx).await?;
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    if p.has("assignment_id") {
-        return Err(Fallback("scheme update with assignment_id"));
-    }
     let include_archived = matches!(p.value("include_archived"), Some(Param::Str(s)) if s == "true");
-    let scope = r.scope_for_context(include_archived, false).await?;
-    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
-    let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
+    let Some(scope) = scheme_scope(&r, call, ctx, include_archived, false).await? else {
         return not_found(call, ctx);
     };
+    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
+    let Some((row, non_json_ext)) = super::standards::find_by_param(call, all, raw)? else {
+        return not_found(call, ctx);
+    };
+    let s = Std::read(row)?;
     if !r.manage(&s.row).await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
     let mut d = Draft::from(s);
     d.user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     scheme_payload(p, &mut d)?;
-    let row = match save(call, ctx, &mut d).await? {
+    let row = match save(call, ctx, &mut d, true).await? {
         Ok(row) => row,
-        Err(res) => return Ok(finish(call, meta, res)),
+        Err(res) => {
+            if !meta.wants_json || non_json_ext {
+                // write-safety: validation failed before any write; check_unknown_format_prewrite verified 406 renders in Rust
+                return Err(unknown_format_for(ctx, None));
+            }
+            return Ok(finish(call, meta, res));
+        }
     };
-    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
+    if !meta.wants_json || non_json_ext {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, None));
+    }
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await.map_err(Fallback::after_write)?;
     Ok(finish(call, meta, call.json(body)))
 }
 
 /// `grading_scheme_payload`, assigned to the draft.
 fn scheme_payload(p: &crate::api::Params, d: &mut Draft) -> Result<(), Fallback> {
     // `grading_scheme_payload`: every key assigned, missing ones as nil
-    d.title = match p.value("title") {
-        None | Some(Param::Null) => None,
-        Some(Param::Str(t)) => Some(t.clone()),
-        Some(_) => return Err(Fallback("non-string title")),
-    };
-    d.points_based = match p.value("points_based") {
-        Some(Param::Bool(b)) => *b,
-        _ => return Err(Fallback("points_based not a boolean")),
-    };
-    d.scaling_factor = match p.value("scaling_factor") {
-        Some(Param::Num(n)) => cast_scale(n)?,
-        _ => return Err(Fallback("scaling_factor not a number")),
-    };
+    d.title = p.value("title").and_then(ar_string);
+    d.points_based = cast_bool_param(p.value("points_based"));
+    d.scaling_factor = cast_scale_param(p.value("scaling_factor"));
     // `to_grading_standard_data`: a hash, so a repeated name keeps its first place
-    let Some(Param::List(rows_in)) = p.value("data") else {
-        return Err(Fallback("data not an array"));
+    let rows_in = match p.value("data") {
+        Some(Param::List(rows)) => rows,
+        None | Some(Param::Null) => {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'map' for nil".into()));
+        }
+        Some(other) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'map' for {}", crate::api::raised::receiver(other)),
+            ));
+        }
     };
     let mut data: Vec<(String, Num)> = Vec::new();
     for row in rows_in {
-        let (Some(Param::Str(name)), Some(Param::Num(n))) = (row.get("name"), row.get("value")) else {
-            return Err(Fallback("data row shape"));
+        let Param::Hash(_) = row else {
+            let (class, msg) = match row {
+                Param::Str(_) | Param::Num(_) | Param::List(_) => {
+                    ("TypeError", "no implicit conversion of String into Integer".to_string())
+                }
+                other => (
+                    "NoMethodError",
+                    format!("undefined method '[]' for {}", crate::api::raised::receiver(other)),
+                ),
+            };
+            return Err(Fallback::raised(class, msg));
         };
-        let v = json_num(n)?;
-        match data.iter_mut().find(|(k, _)| k == name) {
+        let name = match row.get("name") {
+            Some(Param::Str(s)) => s.clone(),
+            Some(other) => param_to_ruby_s(other),
+            None => String::new(),
+        };
+        let v = match row.get("value") {
+            Some(Param::Num(n)) => json_num(n),
+            None | Some(Param::Null) => {
+                return Err(Fallback::raised("NoMethodError", "undefined method 'round' for nil".into()));
+            }
+            Some(other) => {
+                return Err(Fallback::raised(
+                    "NoMethodError",
+                    format!("undefined method 'round' for {}", crate::api::raised::receiver(other)),
+                ));
+            }
+        };
+        match data.iter_mut().find(|(k, _)| *k == name) {
             Some(slot) => slot.1 = v,
-            None => data.push((name.clone(), v)),
+            None => data.push((name, v)),
         }
     }
     d.set_data(data);
@@ -737,16 +1006,27 @@ fn scheme_payload(p: &crate::api::Params, d: &mut Draft) -> Result<(), Fallback>
 pub async fn scheme_create(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
     let mut perms = Perms::load(call, ctx).await?;
     if !perms.grants(on_context(ctx), "manage_grading_schemes").await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
     let mut d = Draft::new();
     scheme_payload(&call.params, &mut d)?;
-    let row = match save(call, ctx, &mut d).await? {
+    let row = match save(call, ctx, &mut d, true).await? {
         Ok(row) => row,
-        Err(res) => return Ok(finish(call, meta, res)),
+        Err(res) => {
+            if !meta.wants_json {
+                // write-safety: validation failed before any write; check_unknown_format_prewrite verified 406 renders in Rust
+                return Err(unknown_format_for(ctx, None));
+            }
+            return Ok(finish(call, meta, res));
+        }
     };
+    if !meta.wants_json {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, None));
+    }
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await.map_err(Fallback::after_write)?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -754,21 +1034,30 @@ pub async fn scheme_create(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
 pub async fn scheme_destroy(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outcome {
     let mut perms = Perms::load(call, ctx).await?;
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    if call.params.get("assignment_id").is_some() {
-        return Err(Fallback("scheme destroy with assignment_id"));
-    }
     let include_archived = call.params.get("include_archived") == Some("true");
-    let scope = r.scope_for_context(include_archived, true).await?;
-    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
-    let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
+    let Some(scope) = scheme_scope(&r, call, ctx, include_archived, true).await? else {
         return not_found(call, ctx);
     };
+    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
+    let Some((row, non_json_ext)) = super::standards::find_by_param(call, all, raw)? else {
+        return not_found(call, ctx);
+    };
+    let s = Std::read(row)?;
     if !r.manage(&s.row).await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
     let mut d = Draft::from(s);
     if let Some(res) = destroy(call, ctx, &r, &mut d).await? {
+        if !meta.wants_json || non_json_ext {
+            // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+            return Err(unknown_format_for(ctx, None));
+        }
         return Ok(finish(call, meta, res));
+    }
+    if !meta.wants_json || non_json_ext {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, None));
     }
     Ok(finish(call, meta, call.json(json!({}))))
 }
@@ -779,16 +1068,22 @@ pub async fn unarchive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Ou
     let mut r = Render::new(call, &mut perms, ctx).await?;
     let scope = rows::Scope::Codes(rows::States::Archived, ctx.context_codes());
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
-    let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
+    let Some((row, non_json_ext)) = super::standards::find_by_param(call, all, raw)? else {
         return not_found(call, ctx);
     };
+    let s = Std::read(row)?;
     if !r.manage(&s.row).await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
     let mut d = Draft::from(s);
     d.workflow_state = "active".into();
     let row = save_unvalidated(call, ctx, &mut d).await?;
-    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await?;
+    if !meta.wants_json || non_json_ext {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, None));
+    }
+    let body = r.scheme_json(&Std::read(row).map_err(Fallback::after_write)?).await.map_err(Fallback::after_write)?;
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -805,8 +1100,9 @@ pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Out
         return Ok(finish(call, meta, super::standards::no_content()));
     };
     if !perms.grants(on_context(ctx), "manage").await? {
-        return Ok(finish(call, meta, unauthorized(call)));
+        return unauthorized_for(call, meta, ctx, None);
     }
+    check_unknown_format_prewrite(call, meta, ctx).await?;
 
     let pool = call.ctx.app.db.default_pool();
     let gs_opt: Option<Std> = match call.params.value("id") {
@@ -879,6 +1175,10 @@ pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Out
         drop(conn);
     }
 
+    if !meta.wants_json {
+        // write-safety: check_unknown_format_prewrite verified 406 renders in Rust
+        return Err(unknown_format_for(ctx, None));
+    }
     Ok(finish(call, meta, call.json(body)))
 }
 
@@ -1014,15 +1314,16 @@ mod tests {
 
     #[test]
     fn converts_like_ruby() {
-        assert_eq!(ruby_to_f("90").unwrap(), 90.0);
-        assert_eq!(ruby_to_f(" 50.5%").unwrap(), 50.5);
-        assert_eq!(ruby_to_f("abc").unwrap(), 0.0);
-        assert_eq!(ruby_to_f("1e2x").unwrap(), 100.0);
+        assert_eq!(ruby_to_f("90"), 90.0);
+        assert_eq!(ruby_to_f(" 50.5%"), 50.5);
+        assert_eq!(ruby_to_f("abc"), 0.0);
+        assert_eq!(ruby_to_f("1e2x"), 100.0);
+        assert_eq!(ruby_to_f("1_00"), 100.0);
+        assert_eq!(ruby_to_f("1__0"), 1.0);
         let d = vec![("A".to_string(), Num { v: 0.9, int: false }), ("F".to_string(), Num { v: 0.0, int: true })];
-        assert_eq!(dump_data(&d).unwrap(), "---\n- - A\n  - 0.9\n- - F\n  - 0\n");
-        assert_eq!(dump_data(&[("yes".into(), Num { v: 0.0, int: false })]).unwrap(), "---\n- - 'yes'\n  - 0.0\n");
-        assert_eq!(dump_data(&[("Y".into(), Num { v: 0.0, int: false })]).unwrap(), "---\n- - \"Y\"\n  - 0.0\n");
-        assert!(dump_data(&[("1.5".into(), Num { v: 0.0, int: false })]).is_none());
-        assert_eq!(ruby_number(Num { v: 0.0, int: false }).unwrap(), "0.0");
+        assert_eq!(dump_data(&d), "---\n- - A\n  - 0.9\n- - F\n  - 0\n");
+        assert_eq!(dump_data(&[("yes".into(), Num { v: 0.0, int: false })]), "---\n- - 'yes'\n  - 0.0\n");
+        assert_eq!(dump_data(&[("Y".into(), Num { v: 0.0, int: false })]), "---\n- - \"Y\"\n  - 0.0\n");
+        assert_eq!(dump_data(&[("1.5".into(), Num { v: 0.0, int: false })]), "---\n- - '1.5'\n  - 0.0\n");
     }
 }

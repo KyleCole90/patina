@@ -23,7 +23,12 @@ pub(super) async fn group_rights(perms: &mut Perms<'_>, g: &Group) -> Result<Gro
     let owner = match (g.course_id, g.account_id) {
         (Some(c), _) => On::Course(c),
         (None, Some(a)) => On::Account(a),
-        (None, None) => return Err(Fallback("grading period group without an owner")),
+        (None, None) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'grants_right?' for nil".into(),
+            ));
+        }
     };
     let read = perms.grants(owner, "read").await?
         || g.account_id.is_some_and(|a| perms.associated(a));
@@ -38,7 +43,7 @@ pub(super) async fn group_rights(perms: &mut Perms<'_>, g: &Group) -> Result<Gro
 /// `GradingPeriodSerializer`: every id a string, the period's rights
 /// (read, create, update, delete: its group's).
 pub(super) fn period_json(p: &Period, g: &GroupRights, now: chrono::NaiveDateTime) -> Result<Value, Fallback> {
-    let close = p.close_date.ok_or(Fallback("grading period without a close date"))?;
+    let close = p.close_date.unwrap_or(p.end_date);
     let t = |d: chrono::NaiveDateTime| api::json::time(d.and_utc());
     Ok(json!({
         "id": p.id.to_string(),
@@ -212,7 +217,9 @@ async fn for_course(pool: &canvas_db::PgPool, course: &rows::Course) -> Result<V
 }
 
 async fn group(pool: &canvas_db::PgPool, id: i64) -> Result<Group, Fallback> {
-    rows::group(pool, id).await?.ok_or(Fallback("grading period without a group"))
+    rows::group(pool, id).await?.ok_or_else(|| {
+        Fallback::raised("NoMethodError", "undefined method 'rights_status' for nil".into())
+    })
 }
 
 /// `GET /api/v1/accounts/:account_id/grading_period_sets`
@@ -227,9 +234,6 @@ pub async fn sets_index(call: &Call, ctx: &Context) -> Outcome {
     // `GradingPeriodGroup.for(account)`: the root account's active sets
     let root = ctx.chain.last().map(|a| a.root_id()).unwrap_or(account.id);
     let root = if account.is_root() { account.id } else { root };
-    if !ctx.chain.iter().any(|a| a.id == root) {
-        return Err(Fallback("root account outside the chain"));
-    }
     let sets = rows::account_groups(pool, root).await?;
     let Some(page) = Page::from_params(&call.params, sets.len()) else {
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));

@@ -245,86 +245,152 @@ async fn enqueue_course_recompute(
     Ok(())
 }
 
-fn bool_param(v: Option<&Param>) -> Result<Option<bool>, Fallback> {
+/// `ActiveModel::Type::Boolean#cast` after `permit` (which drops `List`/`Hash`).
+/// Returns `None` if omitted or dropped by `permit`, `Some(None)` if explicitly nil/blank,
+/// `Some(Some(b))` if cast to a boolean.
+fn bool_param(v: Option<&Param>) -> Option<Option<bool>> {
     match v {
-        None => Ok(None),
-        Some(Param::Bool(b)) => Ok(Some(*b)),
-        Some(Param::Null) => Ok(None),
+        None | Some(Param::List(_)) | Some(Param::Hash(_)) => None,
+        Some(Param::Null) => Some(None),
+        Some(Param::Bool(b)) => Some(Some(*b)),
+        Some(Param::Num(n)) => Some(Some(n != "0")),
+        Some(Param::Str(s)) if s.is_empty() => Some(None),
         Some(Param::Str(s)) => match s.as_str() {
-            "true" | "1" | "t" | "T" | "TRUE" => Ok(Some(true)),
-            "false" | "0" | "f" | "F" | "FALSE" => Ok(Some(false)),
-            _ => Err(Fallback("non-boolean grading period param")),
+            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(Some(false)),
+            _ => Some(Some(true)),
         },
-        _ => Err(Fallback("non-boolean grading period param")),
     }
 }
 
-fn opt_string(v: Option<&Param>) -> Result<Option<Option<String>>, Fallback> {
+/// `ActiveModel::Type::String#cast` after `permit` (which drops `List`/`Hash`).
+fn opt_string(v: Option<&Param>) -> Option<Option<String>> {
     match v {
-        None => Ok(None),
-        Some(Param::Null) => Ok(Some(None)),
-        Some(Param::Str(s)) => Ok(Some(Some(s.clone()))),
-        _ => Err(Fallback("non-string grading period param")),
+        None | Some(Param::List(_)) | Some(Param::Hash(_)) => None,
+        Some(Param::Null) => Some(None),
+        Some(Param::Str(s)) => Some(Some(s.clone())),
+        Some(Param::Num(n)) => Some(Some(n.clone())),
+        Some(Param::Bool(b)) => Some(Some(if *b { "t" } else { "f" }.to_string())),
     }
 }
 
-fn opt_float(v: Option<&Param>) -> Result<Option<Option<f64>>, Fallback> {
+#[derive(Clone, Copy, Debug)]
+enum WeightVal {
+    Nil,
+    Num(f64),
+    Invalid,
+}
+
+impl WeightVal {
+    fn as_f64(self) -> Option<f64> {
+        match self {
+            WeightVal::Nil => None,
+            WeightVal::Num(n) => Some(n),
+            WeightVal::Invalid => Some(0.0),
+        }
+    }
+}
+
+/// `GradingPeriod#weight` cast after `permit` (which drops `List`/`Hash`).
+fn opt_weight(v: Option<&Param>) -> Option<WeightVal> {
     match v {
-        None => Ok(None),
-        Some(Param::Null) => Ok(Some(None)),
-        Some(Param::Num(n)) => Ok(Some(Some(n.parse::<f64>().map_err(|_| Fallback("non-numeric weight"))?))),
+        None | Some(Param::List(_)) | Some(Param::Hash(_)) => None,
+        Some(Param::Null) => Some(WeightVal::Nil),
+        Some(Param::Bool(_)) => Some(WeightVal::Invalid),
+        Some(Param::Num(n)) => Some(n.parse::<f64>().map(WeightVal::Num).unwrap_or(WeightVal::Invalid)),
         Some(Param::Str(s)) => {
-            if s.trim().is_empty() {
-                Ok(Some(None))
+            let t = s.trim();
+            if t.is_empty() {
+                Some(WeightVal::Nil)
             } else {
-                Ok(Some(Some(s.trim().parse::<f64>().map_err(|_| Fallback("invalid weight"))?)))
+                Some(t.parse::<f64>().map(WeightVal::Num).unwrap_or(WeightVal::Invalid))
             }
         }
-        _ => Err(Fallback("non-numeric weight")),
     }
 }
 
-/// A date param as the time-zone-aware attribute casts it in `Time.zone`.
-fn parse_utc(zone: &CalTz, now: NaiveDateTime, v: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+/// A date param as `permit` + the time-zone-aware attribute casts it in `Time.zone`.
+/// Returns `None` if omitted or ignored (`List`/`Hash`/`Num`/`Bool`), `Some(None)` if
+/// cast to `nil` (`null`, blank, or unparseable string), `Some(Some(dt))` if valid.
+fn parse_utc(zone: &CalTz, now: NaiveDateTime, v: Option<&Param>) -> Option<Option<NaiveDateTime>> {
     match v {
-        None | Some(Param::Null) => Ok(None),
-        Some(Param::Str(s)) => Ok(crate::time_parse::ar_cast(zone, s, now)),
-        Some(_) => Err(Fallback("non-string date")),
+        None | Some(Param::List(_)) | Some(Param::Hash(_)) | Some(Param::Num(_)) | Some(Param::Bool(_)) => None,
+        Some(Param::Null) => Some(None),
+        Some(Param::Str(s)) => Some(crate::time_parse::ar_cast(zone, s, now)),
     }
 }
 
-fn parse_term_ids(call: &Call) -> Result<Vec<i64>, Fallback> {
+enum TermIds {
+    Ids(Vec<i64>),
+    /// `@context.enrollment_terms.active.find(...)` raises `ActiveRecord::RecordNotFound` (404).
+    NotFound,
+    /// `find(scalar_id)` finds one `EnrollmentTerm`, then `enrollment_terms = term` raises `NoMethodError`.
+    SingleScalar(i64),
+}
+
+fn parse_term_ids(call: &Call) -> Result<TermIds, Fallback> {
     let Some(v) = call.params.value("enrollment_term_ids") else {
-        return Ok(vec![]);
+        return Ok(TermIds::Ids(vec![]));
     };
-    let Param::List(items) = v else {
-        return Err(Fallback("enrollment_term_ids not a list"));
-    };
-    let mut ids = Vec::with_capacity(items.len());
-    for item in items {
-        let raw = match item {
-            Param::Str(s) => s.as_str(),
-            Param::Num(n) => {
-                let id = n.parse::<i64>().map_err(|_| Fallback("non-integer term id"))?;
+    match v {
+        Param::Null | Param::Bool(false) => Ok(TermIds::Ids(vec![])),
+        Param::Bool(true) | Param::Hash(_) => Ok(TermIds::NotFound),
+        Param::Str(s) => match find_id(s)? {
+            Some(id) => Ok(TermIds::SingleScalar(id)),
+            None => Ok(TermIds::NotFound),
+        },
+        Param::Num(n) => match n.parse::<i64>().ok().filter(|&x| x > 0) {
+            Some(id) => Ok(TermIds::SingleScalar(id)),
+            None => Ok(TermIds::NotFound),
+        },
+        Param::List(items) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let id = match item {
+                    Param::Str(s) => {
+                        if s.trim().is_empty() {
+                            continue;
+                        }
+                        find_id(s)?
+                    }
+                    Param::Num(n) => n.parse::<i64>().ok().filter(|&x| x > 0),
+                    _ => None,
+                };
+                let Some(id) = id else {
+                    return Ok(TermIds::NotFound);
+                };
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
-                continue;
             }
-            _ => return Err(Fallback("non-scalar term id")),
-        };
-        if raw.trim().is_empty() {
-            continue;
-        }
-        // `@context.enrollment_terms.active.find(ids)`: an id on another shard
-        // matches no term ("enrollment term not found"); how `find` on an array
-        // casts the rest ("12abc") wasn't probed
-        let id = find_id(raw)?.ok_or(Fallback("enrollment term id find can't cast"))?;
-        if !ids.contains(&id) {
-            ids.push(id);
+            Ok(TermIds::Ids(ids))
         }
     }
-    Ok(ids)
+}
+
+async fn resolve_term_ids(pool: &canvas_db::PgPool, account_id: i64, call: &Call) -> Result<Option<Vec<i64>>, Fallback> {
+    match parse_term_ids(call)? {
+        TermIds::NotFound => Ok(None),
+        TermIds::SingleScalar(id) => {
+            let found = rows::active_terms_in_account(pool, account_id, &[id]).await?;
+            if found.is_empty() {
+                Ok(None)
+            } else {
+                Err(Fallback::raised(
+                    "NoMethodError",
+                    "undefined method 'each' for an instance of EnrollmentTerm".into(),
+                ))
+            }
+        }
+        TermIds::Ids(ids) => {
+            if !ids.is_empty() {
+                let found = rows::active_terms_in_account(pool, account_id, &ids).await?;
+                if found.len() != ids.len() {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(ids))
+        }
+    }
 }
 
 fn trunc_min(t: NaiveDateTime) -> NaiveDateTime {
@@ -344,20 +410,30 @@ pub async fn sets_create(call: &Call, ctx: &Context) -> Outcome {
     }
     let set_map = match call.params.require("grading_period_set") {
         Ok(Param::Hash(h)) => h,
-        Ok(_) => return Err(Fallback("non-hash grading_period_set param")),
+        Ok(v) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(v)),
+            ));
+        }
         Err(e) => return Ok(call.error(e)),
     };
-    let title = opt_string(set_map.get("title"))?.flatten();
-    let weighted = bool_param(set_map.get("weighted"))?;
-    let display_totals = bool_param(set_map.get("display_totals_for_all_grading_periods"))?.unwrap_or(false);
-    let term_ids = parse_term_ids(call)?;
-    let pool = call.ctx.app.db.default_pool();
-    if !term_ids.is_empty() {
-        let found = rows::active_terms_in_account(pool, account.id, &term_ids).await?;
-        if found.len() != term_ids.len() {
-            return Err(Fallback("enrollment term not found"));
+    let title = opt_string(set_map.get("title")).flatten();
+    let weighted = bool_param(set_map.get("weighted")).flatten();
+    let display_totals = match bool_param(set_map.get("display_totals_for_all_grading_periods")) {
+        None => false,
+        Some(Some(b)) => b,
+        Some(None) => {
+            return Err(Fallback::raised(
+                "ActiveRecord::NotNullViolation",
+                "PG::NotNullViolation: ERROR: null value in column \"display_totals_for_all_grading_periods\" of relation \"grading_period_groups\" violates not-null constraint".into(),
+            ));
         }
-    }
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(term_ids) = resolve_term_ids(pool, account.id, call).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(shard);
     let now = call.ctx.clock.now_naive();
@@ -398,41 +474,71 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let Some(g) = found.filter(|g| g.account_id == Some(account.id)) else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // `set_params` raises only after `enrollment_terms=` saved the terms
-    let set_map = match call.params.require("grading_period_set") {
-        Ok(Param::Hash(h)) => Some(h),
-        Ok(_) => return Err(Fallback("non-hash grading_period_set param")),
-        Err(_) => None,
+    let Some(new_terms) = resolve_term_ids(pool, account.id, call).await? else {
+        return Ok(call.error(ApiError::NotFound));
     };
-    let new_terms = parse_term_ids(call)?;
-    if !new_terms.is_empty() {
-        let found = rows::active_terms_in_account(pool, account.id, &new_terms).await?;
-        if found.len() != new_terms.len() {
-            return Err(Fallback("enrollment term not found"));
-        }
-    }
     let old_terms = rows::group_term_ids(pool, g.id).await?;
     let removed: Vec<i64> = old_terms.iter().copied().filter(|t| !new_terms.contains(t)).collect();
     let added: Vec<i64> = new_terms.iter().copied().filter(|t| !old_terms.contains(t)).collect();
-    let Some(set_map) = set_map else {
-        // the term changes save before `set_params` raises, and their score
-        // recompute runs inline in test mode (`delay_if_production`)
-        if !removed.is_empty() || !added.is_empty() {
-            return Err(Fallback("grading_period_set missing with term changes"));
-        }
-        return Ok(call.error(ApiError::param_missing("grading_period_set")));
+    // `set_params` runs AFTER `enrollment_terms=` saved the terms and enqueued removed-term recomputes.
+    let set_param = call.params.require("grading_period_set");
+    let set_map = match set_param {
+        Ok(Param::Hash(h)) => Some(h),
+        Ok(_) | Err(_) => None,
     };
-    let title = match opt_string(set_map.get("title"))? {
+    if set_map.is_none() {
+        if !removed.is_empty() || !added.is_empty() {
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let shard_id = ruby::shard_id_from_default(shard);
+            let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
+            let now = call.ctx.clock.now_naive();
+            let mut rec = Recomputes::new(call).await?;
+            rec.check_terms(pool, &[added.as_slice(), removed.as_slice()].concat()).await?;
+            let mut tx = pool.begin().await?;
+            rows::set_group_terms(&mut *tx, g.id, &removed, &added, now).await?;
+            for &tid in &added {
+                let term_strand_id = format!("EnrollmentTerm:{}", global_id(shard, tid));
+                enqueue_term_recompute(&mut tx, pool, &mut rec, tid, true, &term_strand_id, now, shard_id).await?;
+            }
+            for &tid in &removed {
+                enqueue_term_recompute(&mut tx, pool, &mut rec, tid, true, &group_strand_id, now, shard_id).await?;
+            }
+            tx.commit().await?;
+            rec.run(call, now).await.map_err(Fallback::after_write)?;
+            return match set_param {
+                Ok(v) => Err(Fallback::after_write(crate::after_write::RubyError {
+                    class: "NoMethodError",
+                    message: format!("undefined method 'permit' for {}", crate::api::raised::receiver(v)),
+                })),
+                Err(e) => Ok(call.error(e)),
+            };
+        }
+        return match set_param {
+            Ok(v) => Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(v)),
+            )),
+            Err(e) => Ok(call.error(e)),
+        };
+    }
+    let set_map = set_map.expect("checked above");
+    let title = match opt_string(set_map.get("title")) {
         Some(t) => t,
         None => g.title.clone(),
     };
-    let weighted = match set_map.get("weighted") {
-        Some(v) => bool_param(Some(v))?,
+    let weighted = match bool_param(set_map.get("weighted")) {
+        Some(v) => v,
         None => g.weighted,
     };
-    let display_totals = match set_map.get("display_totals_for_all_grading_periods") {
-        Some(v) => bool_param(Some(v))?.unwrap_or(false),
+    let display_totals = match bool_param(set_map.get("display_totals_for_all_grading_periods")) {
         None => g.display_totals_for_all_grading_periods,
+        Some(Some(b)) => b,
+        Some(None) => {
+            return Err(Fallback::raised(
+                "ActiveRecord::NotNullViolation",
+                "PG::NotNullViolation: ERROR: null value in column \"display_totals_for_all_grading_periods\" of relation \"grading_period_groups\" violates not-null constraint".into(),
+            ));
+        }
     };
     let shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = ruby::shard_id_from_default(shard);
@@ -531,6 +637,7 @@ fn period_errors(
     start_date: Option<NaiveDateTime>,
     end_date: Option<NaiveDateTime>,
     close_date: Option<NaiveDateTime>,
+    weight: WeightVal,
     overlaps: bool,
 ) -> Vec<crate::api::error::RecordError<'static>> {
     const BLANK: &str = "can't be blank";
@@ -542,6 +649,13 @@ fn period_errors(
         if v.is_none() {
             errors.push((attr, BLANK, "blank"));
         }
+    }
+    match weight {
+        WeightVal::Invalid => errors.push(("weight", "is not a number", "not_a_number")),
+        WeightVal::Num(w) if w < 0.0 => {
+            errors.push(("weight", "must be greater than or equal to 0", "greater_than_or_equal_to"));
+        }
+        _ => {}
     }
     if let (Some(s), Some(e)) = (start_date, end_date)
         && e < s
@@ -576,7 +690,7 @@ async fn find_own_period(pool: &canvas_db::PgPool, ctx: &Context, raw_id: &str) 
     };
     let g = rows::group(pool, p.grading_period_group_id)
         .await?
-        .ok_or(Fallback("grading period without a group"))?;
+        .ok_or_else(|| Fallback::raised("NoMethodError", "undefined method 'rights_status' for nil".into()))?;
     Ok(Some((p, g)))
 }
 
@@ -584,13 +698,40 @@ async fn find_own_period(pool: &canvas_db::PgPool, ctx: &Context, raw_id: &str) 
 pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let list = match call.params.require("grading_periods") {
         Ok(Param::List(l)) => l,
-        Ok(_) => return Err(Fallback("non-list grading_periods param")),
+        Ok(Param::Hash(h)) => {
+            let msg = if h.is_empty() {
+                "undefined method 'permit' for nil".to_string()
+            } else {
+                "undefined method 'permit' for an instance of Array".to_string()
+            };
+            return Err(Fallback::raised("NoMethodError", msg));
+        }
+        Ok(Param::Str(_)) => {
+            // ActiveSupport `String#first` returns a String, so `.permit` fails on it
+            return Err(Fallback::raised(
+                "NoMethodError",
+                "undefined method 'permit' for an instance of String".into(),
+            ));
+        }
+        Ok(v) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'first' for {}", crate::api::raised::receiver(v)),
+            ));
+        }
         Err(e) => return Ok(call.error(e)),
     };
     let zone = crate::time_parse::request_zone(&call.ctx).await?;
     let now = call.ctx.clock.now_naive();
-    let Some(Param::Hash(p_map)) = list.first() else {
-        return Err(Fallback("grading_periods first item missing"));
+    let p_map = match list.first() {
+        Some(Param::Hash(m)) => m,
+        None => return Err(Fallback::raised("NoMethodError", "undefined method 'permit' for nil".into())),
+        Some(v) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'permit' for {}", crate::api::raised::receiver(v)),
+            ));
+        }
     };
     let pool = call.ctx.app.db.default_pool();
     let Some((p, g)) = find_own_period(pool, ctx, raw_id).await? else {
@@ -601,31 +742,32 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
     if !rights.update {
         return Ok(unauthorized(call));
     }
-    let title = match opt_string(p_map.get("title"))? {
+    let title = match opt_string(p_map.get("title")) {
         Some(t) => t,
         None => p.title.clone(),
     };
-    let start_date = match p_map.get("start_date") {
-        Some(v) => parse_utc(&zone, now, Some(v))?,
+    let start_date = match parse_utc(&zone, now, p_map.get("start_date")) {
+        Some(v) => v,
         None => Some(p.start_date),
     };
-    let end_date = match p_map.get("end_date") {
-        Some(v) => parse_utc(&zone, now, Some(v))?,
+    let end_date = match parse_utc(&zone, now, p_map.get("end_date")) {
+        Some(v) => v,
         None => Some(p.end_date),
     };
     // `adjust_close_date_for_course_period`, then `ensure_close_date`
     let close_date = if g.course_id.is_some() {
         end_date
     } else {
-        match p_map.get("close_date") {
-            Some(v) => parse_utc(&zone, now, Some(v))?.or(end_date),
+        match parse_utc(&zone, now, p_map.get("close_date")) {
+            Some(v) => v.or(end_date),
             None => p.close_date.or(end_date),
         }
     };
-    let weight = match p_map.get("weight") {
-        Some(v) => opt_float(Some(v))?.flatten(),
-        None => p.weight,
+    let weight_val = match opt_weight(p_map.get("weight")) {
+        Some(w) => w,
+        None => p.weight.map(WeightVal::Num).unwrap_or(WeightVal::Nil),
     };
+    let weight = weight_val.as_f64();
     let siblings = rows::group_active_periods(pool, g.id).await?;
     let overlaps = match (start_date, end_date) {
         (Some(start), Some(end)) => siblings.iter().filter(|s| s.id != p.id).any(|s| {
@@ -633,7 +775,7 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
         }),
         _ => false,
     };
-    let errors = period_errors(title.as_deref(), start_date, end_date, close_date, overlaps);
+    let errors = period_errors(title.as_deref(), start_date, end_date, close_date, weight_val, overlaps);
     if !errors.is_empty() {
         let body = crate::api::error::record_errors(&errors);
         return Ok(call.error(ApiError::Json(StatusCode::UNPROCESSABLE_ENTITY, body)));
@@ -654,8 +796,17 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
             None => rec.check_terms(pool, &rows::group_active_term_ids(pool, g.id).await?).await?,
         }
     }
+    let changed = title != p.title
+        || start_date != p.start_date
+        || end_date != p.end_date
+        || Some(close_date) != p.close_date
+        || weight != p.weight;
     let mut tx = pool.begin().await?;
-    let updated = rows::update_period(&mut *tx, p.id, title.as_deref(), start_date, end_date, close_date, weight, now).await?;
+    let updated = if changed {
+        rows::update_period(&mut *tx, p.id, title.as_deref(), start_date, end_date, close_date, weight, now).await?
+    } else {
+        p.clone()
+    };
     if dates_changed || weight_changed {
         if let Some(cid) = g.course_id {
             enqueue_course_recompute(&mut tx, pool, &mut rec, cid, shard, dates_changed, executing_user_id, now, shard_id).await?;
@@ -731,13 +882,10 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
 
 /// `PATCH /api/v1/grading_period_sets/:set_id/grading_periods/batch_update`
 pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
-    // `GradingPeriodGroup.active.find(params.fetch(:set_id))`
+    // `GradingPeriodGroup.active.where(id: params[:set_id])` and `.find(params.fetch(:set_id))`
+    // both cast via `where_id` (`2.xml` and `2abc` match set 2, probed on Rails).
     let raw_set_id = crate::api::format::api_segment(raw_set_id)?;
-    if raw_set_id.contains('.') {
-        // `find` here takes `2.xml` as set 2 (measured), where `find_id` doesn't
-        return Err(Fallback("grading period set id with a dot"));
-    }
-    let set_id = find_id(raw_set_id)?;
+    let set_id = crate::api::find::where_id(raw_set_id);
     let pool = call.ctx.app.db.default_pool();
     let found = match set_id {
         Some(id) => rows::group_active(pool, id).await?,
@@ -752,13 +900,19 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
     let Some(ctx) = super::context::load_context(call, super::context::Which::Account, &account_id.to_string()).await? else {
         return Ok(call.error(ApiError::Json(StatusCode::NOT_FOUND, json!({ "message": "Page not found" }))));
     };
+    crate::after_write::note_context(ctx.type_name(), ctx.id());
     let mut perms = Perms::load(call, &ctx).await?;
     if !perms.grants(On::Account(account_id), "manage_grades").await? {
         return Ok(unauthorized(call));
     }
     let items = match call.params.require("grading_periods") {
         Ok(Param::List(l)) => l,
-        Ok(_) => return Err(Fallback("non-list grading_periods param")),
+        Ok(v) => {
+            return Err(Fallback::raised(
+                "NoMethodError",
+                format!("undefined method 'map' for {}", crate::api::raised::receiver(v)),
+            ));
+        }
         Err(e) => return Ok(call.error(e)),
     };
     let rights = group_rights(&mut perms, &g).await?;
@@ -879,23 +1033,24 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
         start_date: Option<NaiveDateTime>,
         end_date: Option<NaiveDateTime>,
         close_date: Option<NaiveDateTime>,
-        weight: Option<f64>,
+        weight: WeightVal,
         dates_or_state_changed: bool,
         weight_changed: bool,
     }
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let Param::Hash(m) = item else {
-            return Err(Fallback("grading period item not a map"));
+            let (class, message) = index_error(item);
+            return Err(Fallback::raised(class, message));
         };
         let pid = match m.get("id") {
-            None | Some(Param::Null) => None,
+            None | Some(Param::Null) | Some(Param::Bool(false)) => None,
             Some(Param::Str(s)) if s.trim().is_empty() => None,
             // `grading_periods.active.find(period_params[:id])`: an id `find` can't
             // cast is its `RecordNotFound`, as 0 (no period's id) is below
             Some(Param::Str(s)) => Some(find_id(s)?.unwrap_or(0)),
-            Some(Param::Num(n)) => Some(n.parse::<i64>().map_err(|_| Fallback("non-integer period id"))?),
-            _ => return Err(Fallback("invalid period id")),
+            Some(Param::Num(n)) => Some(n.parse::<i64>().ok().filter(|&x| x > 0).unwrap_or(0)),
+            Some(v) => if v.blank() { None } else { Some(0) },
         };
         let old = match pid {
             Some(id) => match existing.iter().find(|p| p.id == id) {
@@ -904,35 +1059,35 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
             },
             None => None,
         };
-        let title = match opt_string(m.get("title"))? {
+        let title = match opt_string(m.get("title")) {
             Some(t) => t,
             None => old.and_then(|o| o.title.clone()),
         };
-        let start_date = match m.get("start_date") {
-            Some(v) => parse_utc(&zone, now, Some(v))?,
+        let start_date = match parse_utc(&zone, now, m.get("start_date")) {
+            Some(v) => v,
             None => old.map(|o| o.start_date),
         };
-        let end_date = match m.get("end_date") {
-            Some(v) => parse_utc(&zone, now, Some(v))?,
+        let end_date = match parse_utc(&zone, now, m.get("end_date")) {
+            Some(v) => v,
             None => old.map(|o| o.end_date),
         };
         // `adjust_close_date_for_course_period`, then `ensure_close_date`
         let close_date = if g.course_id.is_some() {
             end_date
         } else {
-            match m.get("close_date") {
-                Some(v) => parse_utc(&zone, now, Some(v))?.or(end_date),
+            match parse_utc(&zone, now, m.get("close_date")) {
+                Some(v) => v.or(end_date),
                 None => old.and_then(|o| o.close_date).or(end_date),
             }
         };
-        let weight = match m.get("weight") {
-            Some(v) => opt_float(Some(v))?.flatten(),
-            None => old.and_then(|o| o.weight),
+        let weight = match opt_weight(m.get("weight")) {
+            Some(w) => w,
+            None => old.and_then(|o| o.weight).map(WeightVal::Num).unwrap_or(WeightVal::Nil),
         };
         let (dates_or_state_changed, weight_changed) = match old {
             Some(o) => (
                 start_date != Some(o.start_date) || end_date != Some(o.end_date),
-                g.weighted == Some(true) && weight != o.weight,
+                g.weighted == Some(true) && weight.as_f64() != o.weight,
             ),
             None => (true, false),
         };
@@ -952,16 +1107,26 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
         return Ok(unauthorized(call));
     }
     // `no_overlapping_for_new_periods_validation_errors`: sorts by start_date
-    // and compares neighbours' minutes, which raises on a missing date
-    if entries.len() > 1 && entries.iter().any(|e| e.start_date.is_none() || e.end_date.is_none()) {
-        return Err(Fallback("grading period validation error (batch date missing)"));
+    // and compares neighbours' minutes (`ArgumentError` / `NoMethodError` on nil dates).
+    if entries.len() > 1 {
+        if entries.iter().any(|e| e.start_date.is_none()) {
+            let msg = if entries[0].start_date.is_none() && entries[1].start_date.is_some() {
+                "comparison of NilClass with ActiveSupport::TimeWithZone failed"
+            } else {
+                "comparison of ActiveSupport::TimeWithZone with nil failed"
+            };
+            return Err(Fallback::raised("ArgumentError", msg.into()));
+        }
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].start_date);
     let mut flagged = vec![];
     for pair in order.windows(2) {
         let (first, second) = (&entries[pair[0]], &entries[pair[1]]);
-        if second.start_date.map(trunc_min) < first.end_date.map(trunc_min) {
+        let Some(first_end) = first.end_date else {
+            return Err(Fallback::raised("NoMethodError", "undefined method 'change' for nil".into()));
+        };
+        if second.start_date.map(trunc_min) < Some(trunc_min(first_end)) {
             flagged.push(pair[1]);
         }
     }
@@ -975,7 +1140,7 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
                 }),
                 _ => false,
             };
-        period_errors(e.title.as_deref(), e.start_date, e.end_date, e.close_date, overlaps)
+        period_errors(e.title.as_deref(), e.start_date, e.end_date, e.close_date, e.weight, overlaps)
     };
     // `validation_errors` reruns `invalid?` on every period, which clears the
     // pair check's errors from the same `errors` objects before rendering
@@ -1023,8 +1188,8 @@ async fn save_batch(call: &Call, g: &Group, rights: &super::periods::GroupRights
             unreachable!("validated above");
         };
         let p = match e.id {
-            Some(id) => rows::update_period(&mut *tx, id, Some(title), start_date, end_date, close_date, e.weight, now).await?,
-            None => rows::insert_period(&mut *tx, g.id, root_account_id, title, start_date, end_date, close_date, e.weight, now).await?,
+            Some(id) => rows::update_period(&mut *tx, id, Some(title), start_date, end_date, close_date, e.weight.as_f64(), now).await?,
+            None => rows::insert_period(&mut *tx, g.id, root_account_id, title, start_date, end_date, close_date, e.weight.as_f64(), now).await?,
         };
         if e.dates_or_state_changed || e.weight_changed {
             match g.course_id {
