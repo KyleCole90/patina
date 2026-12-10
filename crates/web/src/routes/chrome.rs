@@ -984,17 +984,23 @@ async fn unknown_bearer(app: &AppState, headers: &axum::http::HeaderMap) -> Resu
 }
 
 pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Request) -> Response {
-    no_route(app, req, false).await
+    no_route(app, req, false, false).await
+}
+
+/// `AbstractController::ActionNotFound` in a controller whose
+/// `use_new_math_equation_handling?` is false (`eportfolio_entries#edit`).
+pub(crate) async fn routing_not_found_legacy_math_route(State(app): State<AppState>, req: Request) -> Response {
+    no_route(app, req, false, true).await
 }
 
 /// `AbstractController::ActionNotFound`: a route to an action its
 /// controller lacks. The same page as [`routing_not_found_route`], but no
 /// `js_env` runs first (no `SENTRY_BOOT_MESSAGE`).
 pub(crate) async fn action_not_found_route(State(app): State<AppState>, req: Request) -> Response {
-    no_route(app, req, true).await
+    no_route(app, req, true, false).await
 }
 
-async fn no_route(app: AppState, req: Request, action_missing: bool) -> Response {
+async fn no_route(app: AppState, req: Request, action_missing: bool, legacy_math: bool) -> Response {
     let xhr = req
         .headers()
         .get("x-requested-with")
@@ -1049,7 +1055,7 @@ async fn no_route(app: AppState, req: Request, action_missing: bool) -> Response
     if !keep_accept {
         parts.headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
     }
-    not_found_page(app, Request::from_parts(parts, axum::body::Body::empty()), sentry_boot).await
+    not_found_page(app, Request::from_parts(parts, axum::body::Body::empty()), sentry_boot, legacy_math).await
 }
 
 /// Rails' answer for a path no route matches (`ActionController::RoutingError`
@@ -1087,11 +1093,11 @@ async fn routing_not_found(app: AppState, req: Request) -> Response {
         h.insert(header::VARY, HeaderValue::from_static("Accept"));
         return res;
     }
-    not_found_page(app, req, true).await
+    not_found_page(app, req, true, false).await
 }
 
 /// `shared/errors/404_message` in the layout, status 404.
-async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Response {
+async fn not_found_page(app: AppState, req: Request, sentry_boot: bool, legacy_math: bool) -> Response {
     page::serve(app, req, move |mut r| async move {
         // logged out: the same page in the logged-out layout
         r.ctx.localized = true;
@@ -1113,6 +1119,7 @@ async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Respo
                 crate::page::nav::esc(&heading)
             ),
             skip_translation_preload: true,
+            legacy_math,
             ..Default::default()
         };
         // ApplicationController#render_rescue_action checks `if ActionController::InvalidAuthenticityToken`

@@ -611,6 +611,18 @@ pub async fn render_not_acceptable(
     render_unreported(req, shell, headers, nf, StatusCode::NOT_ACCEPTABLE).await
 }
 
+/// `rescue_action_in_public` for `ActiveRecord::RecordInvalid` (422):
+/// same unreported `500_message` page or XHR JSON as [`render_not_acceptable`],
+/// with status 422 and no `ErrorReport`.
+pub async fn render_unprocessable(
+    req: &mut crate::page::Req,
+    shell: Option<&crate::page::Shell>,
+    headers: &axum::http::HeaderMap,
+    nf: NotFound<'_>,
+) -> Result<Response, Fallback> {
+    render_unreported(req, shell, headers, nf, StatusCode::UNPROCESSABLE_ENTITY).await
+}
+
 /// [`render_not_acceptable`] for `status`: 406 renders `500_message`, 400
 /// (`ActionController::ParameterMissing`) `400_message`.
 pub(crate) async fn render_unreported(
@@ -635,7 +647,12 @@ pub(crate) async fn render_unreported(
         None => accept.starts_with("text/plain"),
     };
     let mut res = if is_xhr(headers) || is_text {
-        let line = format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default());
+        let reason = if status == StatusCode::UNPROCESSABLE_ENTITY {
+            "Unprocessable Content"
+        } else {
+            status.canonical_reason().unwrap_or_default()
+        };
+        let line = format!("{} {reason}", status.as_u16());
         crate::api::Encoding::default().render(
             status,
             serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": line }),
@@ -899,6 +916,20 @@ async fn render_bad_request_at(
     let layout = context_layout(req, &shell, headers, at).await?;
     let nf = NotFound { layout, active_tab: at.tab, ..NotFound::default() };
     render_unreported(req, Some(&shell), headers, nf, StatusCode::BAD_REQUEST).await
+}
+
+/// The unreported 500 page (`ActionView::MissingTemplate` from `render status: :forbidden`)
+/// in `at`'s context.
+pub async fn render_missing_template_at(
+    req: &mut crate::page::Req,
+    headers: &axum::http::HeaderMap,
+    at: ErrorAt,
+) -> Result<Response, Fallback> {
+    req.html_format = html_request(req, headers);
+    let shell = load_shell(req).await?;
+    let layout = context_layout(req, &shell, headers, at).await?;
+    let nf = NotFound { layout, active_tab: at.tab, ..NotFound::default() };
+    render_unreported(req, Some(&shell), headers, nf, StatusCode::INTERNAL_SERVER_ERROR).await
 }
 
 async fn load_shell(req: &crate::page::Req) -> Result<crate::page::Shell, Fallback> {
