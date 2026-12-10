@@ -420,7 +420,7 @@ pub(crate) async fn load_context(
                 .filter(|u| u.workflow_state != "deleted")
                 .map(MigContext::User))
         }
-        _ => Err(Fallback("unknown migration context")),
+        _ => Ok(None),
     }
 }
 

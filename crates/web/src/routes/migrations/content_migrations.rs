@@ -1565,10 +1565,12 @@ pub(crate) async fn format_course_selective_content(
             }
         }
         Some(t) if t.starts_with("learning_outcome_groups_") => {
-            let gid = t
+            let Some(gid) = t
                 .strip_prefix("learning_outcome_groups_")
                 .and_then(|s| s.parse::<i64>().ok())
-                .ok_or(Fallback("invalid learning_outcome_groups_ id"))?;
+            else {
+                return Err(Fallback::NOT_FOUND);
+            };
             let (groups, outcomes) = db::outcome_group_children(pool, gid).await?;
             for (cgid, title) in groups {
                 let mut obj = make_item("learning_outcome_groups", "learning_outcome_group", cgid, title);
@@ -1595,7 +1597,7 @@ pub(crate) async fn format_course_selective_content(
                 "calendar_events" => "calendar_event",
                 "rubrics" => "rubric",
                 "groups" => "group",
-                _ => return Err(Fallback("selective_data unknown type")),
+                _ => return Ok(Value::Array(out)),
             };
             let rows = db::selective_simple_items(pool, source_course_id, t).await?;
             for row in rows {
@@ -1942,6 +1944,71 @@ async fn format_overview_selective_content(
                             }
                         }
                     }
+                    "assessment_question_banks" => {
+                        let ms = parse_yaml_doc(cm.migration_settings.as_deref());
+                        let qbank_id = ms.as_ref().and_then(|v| {
+                            v.get("question_bank_id").and_then(|sv| match sv {
+                                YVal::Int(n) => Some(*n),
+                                YVal::Str(s) => s.parse().ok(),
+                                _ => None,
+                            })
+                        });
+                        let qbank_name = ms
+                            .as_ref()
+                            .and_then(|v| v.get("question_bank_name"))
+                            .and_then(|sv| match sv {
+                                YVal::Str(s) if !s.is_empty() => Some(s.clone()),
+                                _ => None,
+                            });
+                        let global_ids = compute_use_global_identifiers(pool, cm, None).await?;
+                        let supports_banks = matches!(ctx, MigContext::Course(_) | MigContext::Account(_));
+                        for item in items {
+                            let mut obj = overview_item_hash(t, item, base_url)?;
+                            let blank = obj
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty());
+                            if blank && supports_banks {
+                                let mut resolved: Option<String> = None;
+                                if let Some(mid) = obj.get("migration_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    resolved = db::find_question_bank_title_by_migration_id(
+                                        pool,
+                                        ctx.context_type(),
+                                        ctx.id(),
+                                        mid,
+                                    )
+                                    .await?;
+                                } else if let Some(bid) = qbank_id {
+                                    resolved = db::find_question_bank_title_by_id(
+                                        pool,
+                                        ctx.context_type(),
+                                        ctx.id(),
+                                        bid,
+                                    )
+                                    .await?;
+                                }
+                                if let Some(t) = resolved {
+                                    obj.insert("title".into(), Value::String(t));
+                                }
+                                // Ruby `hash[:title] ||= ...` only replaces nil (not "").
+                                if obj.get("title").is_none_or(Value::is_null) {
+                                    let fallback_title = qbank_name
+                                        .clone()
+                                        .unwrap_or_else(|| "Imported Questions".to_string());
+                                    obj.insert("title".into(), Value::String(fallback_title));
+                                }
+                                let title_str = obj
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if obj.get("migration_id").is_none_or(Value::is_null) {
+                                    let key = super::cc_create_key(title_str, "assessment_question_bank", global_ids);
+                                    obj.insert("migration_id".into(), Value::String(key));
+                                }
+                            }
+                            out.push(Value::Object(obj));
+                        }
+                    }
                     _ => {
                         for item in items {
                             out.push(Value::Object(overview_item_hash(t, item, base_url)?));
@@ -2014,15 +2081,7 @@ fn overview_item_hash(
             obj.insert("path".into(), item.get("path_name").cloned().unwrap_or(Value::Null));
             obj.insert("title".into(), item.get("file_name").cloned().unwrap_or(Value::Null));
         }
-        "assessment_question_banks" => {
-            let blank = obj
-                .get("title")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty());
-            if blank {
-                return Err(Fallback("selective_data overview blank question bank title"));
-            }
-        }
+        "assessment_question_banks" => {}
         "context_modules" => {
             obj.insert("item_count".into(), item.get("item_count").cloned().unwrap_or(Value::Null));
             if let Some(Value::Array(subs)) = item.get("submodules") {

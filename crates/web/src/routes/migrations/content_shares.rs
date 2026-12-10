@@ -1,15 +1,17 @@
-//! `ContentSharesController` reads and owner writes:
+//! `ContentSharesController` API routes:
 //! - `GET /api/v1/users/:user_id/content_shares/{received,sent}` (`index`)
+//! - `POST /api/v1/users/:user_id/content_shares` (`create`)
 //! - `GET /api/v1/users/:user_id/content_shares/:id` (`show`)
 //! - `PUT /api/v1/users/:user_id/content_shares/:id` (`update`, `read_state`)
 //! - `DELETE /api/v1/users/:user_id/content_shares/:id` (`destroy`)
-//!
-//! `create` and `add_users` start a content export and stay with Rails.
+//! - `POST /api/v1/users/:user_id/content_shares/:id/add_users` (`add_users`)
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use axum::routing::{get, post};
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::migrations_rows::{self as db, ContentShareRow};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::UserId;
@@ -24,7 +26,6 @@ use super::{
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::routes::ported;
-use axum::routing::get;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,10 +34,14 @@ pub fn routes() -> Router<AppState> {
             ported(get(received)),
         )
         .route("/api/v1/users/{user_id}/content_shares/sent", ported(get(sent)))
-        .route("/api/v1/users/{user_id}/content_shares", ported(axum::routing::post(create)))
+        .route("/api/v1/users/{user_id}/content_shares", ported(post(create)))
         .route(
             "/api/v1/users/{user_id}/content_shares/{id}",
             ported(get(show).put(update).delete(destroy)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_shares/{id}/add_users",
+            ported(post(add_users)),
         )
 }
 
@@ -59,9 +64,15 @@ async fn update(State(app): State<AppState>, Path((uid, id)): Path<(String, Stri
 async fn destroy(State(app): State<AppState>, Path((uid, id)): Path<(String, String)>, req: Request) -> Response {
     api::serve(app, req, |call| write_action(call, uid, id, true)).await
 }
+async fn add_users(State(app): State<AppState>, Path((uid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, |call| add_users_action(call, uid, id)).await
+}
 
 /// `get_user_param`, then `authorized_action(@user, @current_user, :read)`.
 async fn readable_user(call: &Call, uid: &str) -> Result<Result<i64, Response>, Fallback> {
+    if super::strip_json(uid) == "self" && call.ctx.login.is_none() {
+        return Ok(Err(call.error(ApiError::Unauthenticated)));
+    }
     let Some(ctx) = load_context(call, "User", uid).await? else {
         return Ok(Err(not_found(call)));
     };
@@ -73,6 +84,64 @@ async fn readable_user(call: &Call, uid: &str) -> Result<Result<i64, Response>, 
         return Ok(Err(unauthorized(call)));
     }
     Ok(Ok(ctx.id()))
+}
+
+/// `get_user_param`, then `require_current_user`.
+async fn require_self_user(call: &Call, uid: &str) -> Result<Result<i64, Response>, Fallback> {
+    if super::strip_json(uid) == "self" && call.ctx.login.is_none() {
+        return Ok(Err(call.error(ApiError::Unauthenticated)));
+    }
+    let Some(ctx) = load_context(call, "User", uid).await? else {
+        return Ok(Err(not_found(call)));
+    };
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(Err(unauthorized(call)));
+    };
+    if me != ctx.id() {
+        return Ok(Err(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({"message": "You cannot create or modify other users' content shares"}),
+        ))));
+    }
+    Ok(Ok(me))
+}
+
+/// `get_receivers`: `params.require(:receiver_ids)`, then `api_find_all(User, Array(receiver_ids))`.
+async fn parse_receivers(call: &Call, me: i64) -> Result<Result<Vec<i64>, Response>, Fallback> {
+    let raw_ids: Vec<String> = match call.params.value("receiver_ids") {
+        Some(Param::List(items)) => items.iter().filter_map(super::param_as_str).collect(),
+        Some(p) => super::param_as_str(p).into_iter().collect(),
+        None => vec![],
+    };
+    if raw_ids.iter().all(|s| s.is_empty()) {
+        return Ok(Err(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"errors": [{"message": "receiver_ids is missing"}]}),
+        ))));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let mut ids = Vec::new();
+    for r in &raw_ids {
+        if r.is_empty() {
+            continue;
+        }
+        if let Some(uid) = crate::api::find::user_id(pool, root_id, Some(me), r).await? {
+            ids.push(uid);
+        }
+    }
+    let receivers = if ids.is_empty() {
+        vec![]
+    } else {
+        db::existing_user_ids(pool, &ids).await?
+    };
+    if receivers.is_empty() {
+        return Ok(Err(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"message": "No valid receiving users found"}),
+        ))));
+    }
+    Ok(Ok(receivers))
 }
 
 async fn index_action(call: Call, uid: String, share_type: &'static str) -> Outcome {
@@ -108,20 +177,10 @@ async fn show_action(call: Call, uid: String, id: String) -> Outcome {
 
 /// `require_current_user`, then `@current_user.content_shares.find(id)`.
 async fn write_action(call: Call, uid: String, id: String, delete: bool) -> Outcome {
-    let Some(ctx) = load_context(&call, "User", &uid).await? else {
-        return Ok(not_found(&call));
+    let me = match require_self_user(&call, &uid).await? {
+        Ok(u) => u,
+        Err(r) => return Ok(r),
     };
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    if me.is_none() {
-        return Ok(unauthorized(&call));
-    }
-    if me != Some(ctx.id()) {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::FORBIDDEN,
-            json!({"message": "You cannot create or modify other users' content shares"}),
-        )));
-    }
-    let me = me.expect("checked");
     let id = parse_id(&id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(share) = db::content_share_for_user(pool, me, id).await? else {
@@ -133,10 +192,14 @@ async fn write_action(call: Call, uid: String, id: String, delete: bool) -> Outc
     }
     let mut share = share;
     // write-safety-reset: the delete branch above returns
-    if let Some(p) = call.params.value("read_state") {
-        let Some(state) = super::param_as_str(p) else {
-            return Err(Fallback("content_share read_state not a string"));
-        };
+    // `params.permit(:read_state)`: drops Hash/List; scalars coerce to string.
+    let read_state: Option<String> = match call.params.value("read_state") {
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.clone()),
+        Some(Param::Bool(b)) => Some(b.to_string()),
+        Some(Param::Null) => Some(String::new()),
+        Some(Param::List(_) | Param::Hash(_)) | None => None,
+    };
+    if let Some(state) = read_state {
         if state != "read" && state != "unread" {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -153,6 +216,51 @@ async fn write_action(call: Call, uid: String, id: String, delete: bool) -> Outc
             share.read_state = state;
             share.updated_at = now;
         }
+    }
+    let mut list = shares_json(&call, &[share])
+        .await
+        .map_err(crate::api::Fallback::after_write)?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+}
+
+/// `POST /api/v1/users/:user_id/content_shares/:id/add_users` (`content_shares#add_users`).
+async fn add_users_action(call: Call, uid: String, id: String) -> Outcome {
+    let me = match require_self_user(&call, &uid).await? {
+        Ok(u) => u,
+        Err(r) => return Ok(r),
+    };
+    let receivers = match parse_receivers(&call, me).await? {
+        Ok(r) => r,
+        Err(res) => return Ok(res),
+    };
+    let id = parse_id(&id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(share) = db::content_share_for_user(pool, me, id).await? else {
+        return Ok(not_found(&call));
+    };
+    if share.r#type != "SentContentShare" {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"status": "bad_request", "message": "Content share not owned by you"}),
+        )));
+    }
+    let existing = db::content_share_receiver_ids(pool, share.content_export_id).await?;
+    let to_add: Vec<i64> = receivers
+        .into_iter()
+        .filter(|r| !existing.contains(r))
+        .collect();
+    if !to_add.is_empty() {
+        let now = call.ctx.clock.now_naive();
+        db::add_content_share_receivers(
+            pool,
+            me,
+            share.content_export_id,
+            &share.name,
+            share.root_account_id,
+            &to_add,
+            now,
+        )
+        .await?;
     }
     let mut list = shares_json(&call, &[share])
         .await
@@ -219,12 +327,7 @@ async fn shares_json(call: &Call, shares: &[ContentShareRow]) -> Result<Vec<Valu
     let mut users: Vec<i64> = Vec::new();
     for s in shares {
         let r = if s.r#type == "SentContentShare" {
-            let ids = db::content_share_receiver_ids(pool, s.content_export_id).await?;
-            if ids.len() > 1 {
-                // `has_many through` with no ORDER BY
-                return Err(Fallback("content_share receivers order"));
-            }
-            ids
+            db::content_share_receiver_ids(pool, s.content_export_id).await?
         } else {
             vec![]
         };
@@ -270,17 +373,16 @@ async fn shares_json(call: &Call, shares: &[ContentShareRow]) -> Result<Vec<Valu
             o.insert("content_type".into(), content_type(export.settings.as_deref()));
             let mut ej = serialize_content_exports(call, std::slice::from_ref(&export), &[]).await?;
             o.insert("content_export".into(), ej.pop().unwrap_or(Value::Null));
-            if export.context_type.as_deref() == Some("Course") {
-                let cid = export.context_id.ok_or(Fallback("content_export without context"))?;
-                let course = db::course_by_id(pool, cid).await?.ok_or(Fallback("content_export course missing"))?;
+            if export.context_type.as_deref() == Some("Course")
+                && let Some(cid) = export.context_id
+                && let Some(course) = db::course_by_id(pool, cid).await?
+            {
                 let nick = match me {
                     Some(u) => canvas_db::courses_rows::course_nickname_for_user(pool, u, cid).await?,
                     None => None,
                 };
-                if nick.is_some() {
-                    return Err(Fallback("content_share course nickname"));
-                }
-                o.insert("source_course".into(), json!({"id": cid, "name": course.name}));
+                let display_name = nick.or(course.name);
+                o.insert("source_course".into(), json!({"id": cid, "name": display_name}));
             }
         }
         out.push(Value::Object(o));
@@ -291,48 +393,15 @@ async fn shares_json(call: &Call, shares: &[ContentShareRow]) -> Result<Vec<Valu
 /// `content_shares#create`: exports the content as a common cartridge and
 /// shares it with the receivers.
 async fn create_action(mut call: Call, uid: String) -> Outcome {
-    let Some(ctx) = load_context(&call, "User", &uid).await? else {
-        return Ok(not_found(&call));
+    let me = match require_self_user(&call, &uid).await? {
+        Ok(u) => u,
+        Err(r) => return Ok(r),
     };
-    // `require_current_user`
-    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Ok(unauthorized(&call));
+    let receivers = match parse_receivers(&call, me).await? {
+        Ok(r) => r,
+        Err(res) => return Ok(res),
     };
-    if me != ctx.id() {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::FORBIDDEN,
-            json!({"message": "You cannot create or modify other users' content shares"}),
-        )));
-    }
-    // `get_receivers`: `params.require(:receiver_ids)`, then `api_find_all(User, ...)`
-    let raw_ids: Vec<String> = match call.params.value("receiver_ids") {
-        Some(Param::List(items)) => items.iter().filter_map(|p| super::param_as_str(p)).collect(),
-        Some(p) => super::param_as_str(p).into_iter().collect(),
-        None => vec![],
-    };
-    if raw_ids.iter().all(|s| s.is_empty()) {
-        return Err(Fallback("content_share create without receiver_ids"));
-    }
-    let mut ids = Vec::new();
-    for r in &raw_ids {
-        let r = if r == "self" { me.to_string() } else { r.clone() };
-        match r.parse::<i64>() {
-            Ok(i) => ids.push(i),
-            Err(_) => return Err(Fallback("content_share create receiver lookup")),
-        }
-    }
     let pool = call.ctx.app.db.default_pool();
-    let receivers = db::existing_user_ids(pool, &ids).await?;
-    if receivers.is_empty() {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({"message": "No valid receiving users found"}),
-        )));
-    }
-    if receivers.len() > 1 {
-        // the sent share's `receivers` come back in no fixed order
-        return Err(Fallback("content_share receivers order"));
-    }
     let content_type = call.params.get("content_type").map(str::to_string);
     let content_id = call.params.get("content_id").map(str::to_string);
     let (Some(content_type), Some(content_id)) = (content_type.filter(|s| !s.is_empty()), content_id.filter(|s| !s.is_empty())) else {
@@ -345,19 +414,23 @@ async fn create_action(mut call: Call, uid: String) -> Outcome {
             json!({"message": format!("Content type not allowed. Allowed types: {}", ALLOWED.join(","))}),
         )));
     }
-    let id: i64 = content_id.parse().map_err(|_| Fallback("content_share create content id"))?;
-    let Some((Some(cctx), Some(cid), name)) = db::share_content(pool, &content_type, id).await? else {
+    let Some(id) = crate::api::find::where_id(&content_id) else {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"message": "Requested share content not found"}))));
     };
-    if content_type == "module_item" && super::param_to_boolean(call.params.value("include_module")) {
-        return Err(Fallback("content_share module item with its module (horizon)"));
-    }
-    if !matches!(cctx.as_str(), "Course" | "Group" | "Account" | "User") {
-        return Err(Fallback("content_share content context"));
-    }
-    // `shares_json` falls back on a course nickname; check it before any write
-    if cctx == "Course" && canvas_db::courses_rows::course_nickname_for_user(pool, me, cid).await?.is_some() {
-        return Err(Fallback("content_share course nickname"));
+    let Some((Some(cctx), Some(cid), name, cm_id)) = db::share_content(pool, &content_type, id).await? else {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"message": "Requested share content not found"}))));
+    };
+    let include_module = super::param_to_boolean(call.params.value("include_module"));
+    let mut enable_selective_export = false;
+    let mut select_module_id: Option<i64> = None;
+    if content_type == "module_item" && include_module && cctx == "Course" {
+        if let Some((true, acc_id)) = db::course_horizon_info(pool, cid).await? {
+            let perm = Perm::load(&call, &GroupScope::default()).await?;
+            if perm.feature_enabled(ContextRef::Account(acc_id), "horizon_course_setting").await? {
+                select_module_id = cm_id;
+                enable_selective_export = true;
+            }
+        }
     }
     let plural = match content_type.as_str() {
         "quiz" => "quizzes".to_string(),
@@ -368,9 +441,12 @@ async fn create_action(mut call: Call, uid: String) -> Outcome {
     export_params.insert("skip_notifications".into(), json!(true));
     let mut select = serde_json::Map::new();
     select.insert(plural, json!([content_id]));
+    if let Some(mid) = select_module_id {
+        select.insert("modules".into(), json!([mid]));
+    }
     export_params.insert("select".into(), Value::Object(select));
     export_params.insert("export_type".into(), json!("common_cartridge"));
-    export_params.insert("selective_content_tag_export".into(), json!(false));
+    export_params.insert("selective_content_tag_export".into(), json!(enable_selective_export));
     call.params = crate::api::Params::from_query("").with_json(export_params);
     let export = match super::content_exports::create_export(&call, &cctx, &cid.to_string()).await? {
         Ok(e) => e,

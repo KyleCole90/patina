@@ -4664,10 +4664,11 @@ pub struct ContentShareRow {
     pub sender_id: Option<i64>,
     pub read_state: String,
     pub r#type: String,
+    pub root_account_id: Option<i64>,
 }
 
 const CS_COLS: &str =
-    "id, name, created_at, updated_at, user_id, content_export_id, sender_id, read_state, type";
+    "id, name, created_at, updated_at, user_id, content_export_id, sender_id, read_state, type, root_account_id";
 
 /// `user.{received,sent}_content_shares.by_date` (`created_at DESC`), one page, and the total.
 pub async fn content_shares_page(
@@ -4712,11 +4713,41 @@ pub async fn content_share_for_user(
 /// `SentContentShare#receivers`: the users of the export's received shares.
 pub async fn content_share_receiver_ids(pool: &PgPool, content_export_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT user_id FROM content_shares WHERE content_export_id = $1 AND type = 'ReceivedContentShare'",
+        "SELECT users.id FROM users \
+         INNER JOIN content_shares ON users.id = content_shares.user_id \
+         INNER JOIN content_exports ON content_shares.content_export_id = content_exports.id \
+         WHERE content_exports.id = $1 AND content_shares.type = 'ReceivedContentShare'",
     )
     .bind(content_export_id)
     .fetch_all(pool)
     .await
+}
+
+/// `SentContentShare#clone_for(receiver)` for additional receivers (`content_shares#add_users`).
+pub async fn add_content_share_receivers(
+    pool: &PgPool,
+    sender_id: i64,
+    content_export_id: i64,
+    name: &str,
+    root_account_id: Option<i64>,
+    receiver_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    for r in receiver_ids {
+        sqlx::query(
+            "INSERT INTO content_shares (name, created_at, updated_at, user_id, content_export_id, sender_id, read_state, type, root_account_id) \
+             VALUES ($1, $2, $2, $3, $4, $5, 'unread', 'ReceivedContentShare', $6)",
+        )
+        .bind(name)
+        .bind(now)
+        .bind(r)
+        .bind(content_export_id)
+        .bind(sender_id)
+        .bind(root_account_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn update_content_share_read_state(
@@ -4740,24 +4771,32 @@ pub async fn delete_content_share(pool: &PgPool, id: i64) -> Result<(), sqlx::Er
 }
 
 /// The not-deleted content a share points at (`ContentShare::TYPE_TO_CLASS`):
-/// `(context_type, context_id, Context.asset_name)`. Module items must be
-/// `context_module` tags.
+/// `(context_type, context_id, Context.asset_name, context_module_id)`. Module
+/// items must be `context_module` tags.
 pub async fn share_content(
     pool: &PgPool,
     content_type: &str,
     id: i64,
-) -> Result<Option<(Option<String>, Option<i64>, String)>, sqlx::Error> {
+) -> Result<Option<(Option<String>, Option<i64>, String, Option<i64>)>, sqlx::Error> {
     let sql = match content_type {
-        "assignment" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM assignments WHERE id = $1 AND workflow_state <> 'deleted'",
-        "attachment" => "SELECT context_type, context_id, COALESCE(NULLIF(display_name, ''), '') FROM attachments WHERE id = $1 AND file_state <> 'deleted'",
-        "discussion_topic" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM discussion_topics WHERE id = $1 AND workflow_state <> 'deleted'",
-        "page" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM wiki_pages WHERE id = $1 AND workflow_state <> 'deleted'",
-        "quiz" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM quizzes WHERE id = $1 AND workflow_state <> 'deleted'",
-        "module" => "SELECT context_type, context_id, COALESCE(name, '') FROM context_modules WHERE id = $1 AND workflow_state <> 'deleted'",
-        "module_item" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM content_tags WHERE id = $1 AND workflow_state <> 'deleted' AND tag_type = 'context_module'",
+        "assignment" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), ''), NULL::bigint FROM assignments WHERE id = $1 AND workflow_state <> 'deleted'",
+        "attachment" => "SELECT context_type, context_id, COALESCE(NULLIF(display_name, ''), ''), NULL::bigint FROM attachments WHERE id = $1 AND file_state <> 'deleted'",
+        "discussion_topic" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), ''), NULL::bigint FROM discussion_topics WHERE id = $1 AND workflow_state <> 'deleted'",
+        "page" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), ''), NULL::bigint FROM wiki_pages WHERE id = $1 AND workflow_state <> 'deleted'",
+        "quiz" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), ''), NULL::bigint FROM quizzes WHERE id = $1 AND workflow_state <> 'deleted'",
+        "module" => "SELECT context_type, context_id, COALESCE(name, ''), NULL::bigint FROM context_modules WHERE id = $1 AND workflow_state <> 'deleted'",
+        "module_item" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), ''), context_module_id FROM content_tags WHERE id = $1 AND workflow_state <> 'deleted' AND tag_type = 'context_module'",
         _ => return Ok(None),
     };
     sqlx::query_as(sql).bind(id).fetch_optional(pool).await
+}
+
+/// `(COALESCE(horizon_course, false), account_id)` for `Course#horizon_course?`.
+pub async fn course_horizon_info(pool: &PgPool, course_id: i64) -> Result<Option<(bool, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT COALESCE(horizon_course, false), account_id FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
 }
 
 /// `user.sent_content_shares.create(...)`, then `clone_for(receiver)` for each receiver.
@@ -4823,6 +4862,127 @@ pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Opt
         .bind(course_id)
         .fetch_optional(pool)
         .await
+}
+
+/// Row for rendering `content_exports/index.html.erb`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WebExportPageRow {
+    pub id: i64,
+    pub export_type: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub attachment_id: Option<i64>,
+    pub attachment_uuid: Option<String>,
+    pub has_content_share: bool,
+}
+
+/// `content_exports_visible_to(user).without_epub.active.not_for_copy.order(created_at DESC)`
+/// plus `running.first.try(:id)` for `content_exports#index`.
+pub async fn web_export_page_rows(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<(Vec<WebExportPageRow>, Option<i64>), sqlx::Error> {
+    let vis_clause = if context_type == "User" || !is_admin {
+        if context_type == "User" {
+            "ce.user_id = $3"
+        } else {
+            "ce.export_type IN ('zip', 'user_data') AND ce.user_id = $3"
+        }
+    } else {
+        "(ce.export_type NOT IN ('zip', 'user_data') OR ce.user_id = $3)"
+    };
+    let rows: Vec<WebExportPageRow> = sqlx::query_as(&format!(
+        "SELECT ce.id, ce.export_type, ce.workflow_state, ce.created_at, \
+                a.id AS attachment_id, a.uuid AS attachment_uuid, \
+                EXISTS(SELECT 1 FROM public.content_shares cs WHERE cs.user_id = ce.user_id AND cs.content_export_id = ce.id) AS has_content_share \
+         FROM public.content_exports ce \
+         LEFT JOIN public.epub_exports ee ON ee.content_export_id = ce.id \
+         LEFT JOIN public.attachments a ON a.id = ce.attachment_id \
+         WHERE ce.context_type = $1 AND ce.context_id = $2 \
+           AND ({vis_clause}) \
+           AND ee.id IS NULL \
+           AND ce.workflow_state <> 'deleted' \
+           AND COALESCE(ce.export_type, '') NOT IN ('course_copy', 'master_course_copy') \
+         ORDER BY ce.created_at DESC"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let running_id: Option<i64> = sqlx::query_scalar(&format!(
+        "SELECT ce.id \
+         FROM public.content_exports ce \
+         LEFT JOIN public.epub_exports ee ON ee.content_export_id = ce.id \
+         WHERE ce.context_type = $1 AND ce.context_id = $2 \
+           AND ({vis_clause}) \
+           AND ee.id IS NULL \
+           AND ce.workflow_state IN ('created', 'exporting') \
+         ORDER BY ce.id ASC LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok((rows, running_id))
+}
+
+/// Whether `Course#can_use_global_identifiers?` is false (a prior CC export used local ids).
+pub async fn course_has_local_id_cc_export(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.content_exports \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND export_type IN ('common_cartridge', 'course_copy', 'master_course_copy') \
+           AND global_identifiers = false)",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `context.assessment_question_banks.where(migration_id:).first&.title`.
+pub async fn find_question_bank_title_by_migration_id(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    migration_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT title FROM public.assessment_question_banks \
+         WHERE context_type = $1 AND context_id = $2 AND migration_id = $3 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(migration_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.flatten())
+}
+
+/// `context.assessment_question_banks.where(id:).first&.title`.
+pub async fn find_question_bank_title_by_id(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    bank_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT title FROM public.assessment_question_banks \
+         WHERE context_type = $1 AND context_id = $2 AND id = $3 LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(bank_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.flatten())
 }
 
 /// Whether a course has any `content_exports` row.

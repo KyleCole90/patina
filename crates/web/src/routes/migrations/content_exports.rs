@@ -486,9 +486,9 @@ pub(super) async fn create_export(
         if qid_raw.is_empty() || !qid_raw.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(Err(bad_request_msg(call, "quiz_id required and must be a valid ID")));
         }
-        let qid: i64 = qid_raw
-            .parse()
-            .map_err(|_| Fallback("invalid quiz_id"))?;
+        let Ok(qid) = qid_raw.parse::<i64>() else {
+            return Ok(Err(bad_request_msg(call, "Quiz could not be found")));
+        };
         let pool = call.ctx.app.db.default_pool();
         if !db::course_has_quiz(pool, ctx.id(), qid).await? {
             return Ok(Err(bad_request_msg(call, "Quiz could not be found")));
@@ -502,8 +502,11 @@ pub(super) async fn create_export(
                 if call.params.get("failed_assignment_id").is_some() {
                     return Err(Fallback("quizzes2_build_assignment failed_assignment_id"));
                 }
+                let Some(src) = canvas_db::quizzes_store::quizzes2_source(pool, c.id, qid).await? else {
+                    return Ok(Err(bad_request_msg(call, "Quiz could not be found")));
+                };
                 let prep = crate::routes::assignments::api_crud::prepare_quizzes2_assignment(&call, c.id, c.account_id).await?;
-                quizzes2_build = Some((qid, prep));
+                quizzes2_build = Some((qid, src, prep));
             }
         }
     }
@@ -651,8 +654,8 @@ pub(super) async fn create_export(
 
     let built_quizzes2 = quizzes2_build.is_some();
     let export = match (quizzes2_build, &ctx) {
-        (Some((qid, prep)), MigContext::Course(c)) => {
-            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &prep)
+        (Some((qid, src, prep)), MigContext::Course(c)) => {
+            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &src, &prep)
                 .await
                 .map_err(crate::api::Fallback::after_write)?
         }
@@ -670,7 +673,7 @@ pub(super) async fn create_export(
                 RubyValue::Str(fid.into()),
             ));
         }
-        let sender = if built_quizzes2 { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::default() };
+        let sender = if call.ctx.app.test_mode || built_quizzes2 { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::default() };
         enqueue_content_export_job_from(pool, export.id, Some(opts_entries), sender, now).await?;
     }
 
@@ -741,15 +744,13 @@ async fn quizzes2_build_assignment(
     course_id: i64,
     root_account_id: i64,
     quiz_id: i64,
+    src: &canvas_db::quizzes_store::Quizzes2Source,
     prep: &crate::routes::assignments::api_crud::Quizzes2Prep,
 ) -> Result<ContentExportRow, Fallback> {
     use crate::routes::assignments::api_crud::{Quizzes2Assignment, create_quizzes2_assignment};
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
-    let Some(src) = canvas_db::quizzes_store::quizzes2_source(pool, course_id, quiz_id).await? else {
-        return Err(Fallback("quizzes2_build_assignment quiz missing"));
-    };
     db::update_content_export(pool, export.id, "exporting", export.settings.as_deref(), now).await?;
     db::reset_or_create_progress(pool, "ContentExport", export.id, "content_export", me_id, "running", now).await?;
 

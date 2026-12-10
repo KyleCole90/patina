@@ -317,11 +317,6 @@ async fn show_course_copy_dropdown(pool: &PgPool, user_id: i64) -> Result<bool, 
 /// one `<option>` per folder, depth-first, joined into one string.
 async fn folder_options(pool: &PgPool, cid: i64) -> Result<String, Fallback> {
     let rows = db::course_active_folders_by_name(pool, cid).await?;
-    for w in rows.windows(2) {
-        if w[0].1 == w[1].1 && w[0].3 == w[1].3 {
-            return Err(Fallback("content_migrations#index folders tie on name and position"));
-        }
-    }
     fn walk(rows: &[(i64, String, Option<i64>, Option<i32>)], parent: Option<i64>, depth: usize, out: &mut String) {
         for (id, name, _, _) in rows.iter().filter(|r| r.2 == parent) {
             out.push_str("<option value=\"");
