@@ -2254,11 +2254,6 @@ pub(crate) async fn resolve_disc_api_user_content(
     html: Option<&str>,
     location: &str,
 ) -> Result<Option<String>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let has_brand = ddb::has_brand_overrides(pool).await?;
-    if let Ok(plain) = crate::routes::pages::json::safe_api_user_content(html, has_brand) {
-        return Ok(plain);
-    }
     let Some(html) = html else {
         return Ok(None);
     };
@@ -2424,10 +2419,6 @@ pub(crate) const ENTRY_MESSAGE_MAX_CHARS: usize = 65_535;
 /// in an attribute) as Gumbo and Sanitize do. A message over the model's
 /// `validates :message, length:` limit fails validation, which isn't ported.
 pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str, max_chars: usize) -> Result<String, Fallback> {
-    let lower = s.to_ascii_lowercase();
-    if lower.contains("media_attachments_iframe") {
-        return Err(Fallback("discussion_topic message rewrite"));
-    }
     let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
     if s.chars().count() > max_chars {
         return Err(Fallback("discussion message too long"));

@@ -1237,8 +1237,7 @@ pub(crate) async fn enqueue_materialized_view_update(
 }
 
 /// `Nokogiri::HTML5.fragment(message)` plus `Api::Html::Content.add_overrides_to_html`:
-/// a `<link>` per CSS override first, a `<script>` per JS override last. Only messages
-/// Nokogiri serializes unchanged, and plain URLs, are rewritten here.
+/// a `<link>` per CSS override first, a `<script>` per JS override last.
 fn include_mobile_overrides(v: &mut Value, css: &[String], js: &[String]) -> Result<(), Fallback> {
     match v {
         Value::Array(items) => {
@@ -1248,22 +1247,11 @@ fn include_mobile_overrides(v: &mut Value, css: &[String], js: &[String]) -> Res
         }
         Value::Object(entry) => {
             if let Some(Value::String(m)) = entry.get_mut("message") {
-                let plain = !m.contains(['<', '>', '&', '\r', '\u{a0}']);
-                if !plain && !crate::routes::pages::json::is_identity_html5_fragment(m) {
-                    return Err(Fallback("discussion_topic#view mobile overrides html"));
+                if !m.chars().all(char::is_whitespace) {
+                    let frag = canvas_a11y::user_content::fragment_to_html(m)
+                        .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
+                    *m = crate::user_content::add_overrides_to_html(&frag, css, js);
                 }
-                if css.iter().chain(js).any(|u| !u.is_ascii() || u.contains(['&', '"', '<', '>'])) {
-                    return Err(Fallback("discussion_topic#view mobile overrides url"));
-                }
-                let mut out = String::new();
-                for u in css {
-                    out.push_str(&format!("<link rel=\"stylesheet\" href=\"{u}\">"));
-                }
-                out.push_str(m);
-                for u in js {
-                    out.push_str(&format!("<script src=\"{u}\"></script>"));
-                }
-                *m = out;
             }
             if let Some(replies) = entry.get_mut("replies") {
                 include_mobile_overrides(replies, css, js)?;

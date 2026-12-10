@@ -5,10 +5,11 @@
 //! resolves the file links it finds against the database and the viewer's
 //! permissions. Anything it can't reproduce returns a named [`Fallback`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use canvas_a11y::user_content::{
-    FileUrlMatch, finish_api_user_content_full, prepare_api_user_content_with_media, substitute_file_urls_html,
+    FileUrlMatch, MediaTrackTag, finish_api_user_content_with_tracks, finish_html_user_content,
+    prepare_api_user_content_with_media, prepare_html_user_content,
 };
 use canvas_db::user_content_store::{self as store, FileRow};
 use canvas_flags::{Env, Target};
@@ -63,14 +64,10 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
 
 /// `ApplicationController#user_content(html, context:, user:, is_public:, location:)` for an
 /// HTML page: the same file links as `api_user_content`, then `UserContent.escape` instead of
-/// `rewrite_outgoing`. Content `escape` would change (object/embed, equation images) falls back.
+/// `rewrite_outgoing` (with `use_updated_math_rendering: true`).
 pub async fn rewrite_html(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<String, Fallback> {
     if html.is_empty() {
         return Ok(String::new());
-    }
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("<object") || lower.contains("<embed") || lower.contains("equation_image") {
-        return Err(Fallback("user_content escape"));
     }
     rewrite_mode(req, html, c, true).await
 }
@@ -121,19 +118,47 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
         _ => return Err(Fallback("api_user_content unknown context")),
     };
 
-    let (stage1, file_matches, media_refs) = prepare_api_user_content_with_media(html, ctx_table, c.ctx_id)
-        .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
+    let (stage1, file_matches, media_refs) = if html_mode {
+        let (s1, fm) = prepare_html_user_content(html, ctx_table, c.ctx_id, true)
+            .map_err(|_| Fallback("user_content HTML rewrite"))?;
+        (s1, fm, Vec::new())
+    } else {
+        prepare_api_user_content_with_media(html, ctx_table, c.ctx_id)
+            .map_err(|_| Fallback("api_user_content HTML rewrite"))?
+    };
 
-    if html_mode && !media_refs.is_empty() {
-        return Err(Fallback("user_content media comment"));
-    }
+    let mut media_tracks: HashMap<String, Vec<MediaTrackTag>> = HashMap::new();
     if !media_refs.is_empty() {
         if c.media_ctx.is_none() {
             return Err(Fallback("api_user_content media context"));
         }
-        let mids: Vec<String> = media_refs.iter().map(|m| m.media_id.clone()).collect();
-        if canvas_db::calendar_rows::any_media_tracks_for_media_ids(pool, &mids).await? {
-            return Err(Fallback("api_user_content media tracks"));
+        let mut seen = HashSet::new();
+        for m in &media_refs {
+            if !seen.insert(m.media_id.clone()) {
+                continue;
+            }
+            if let Some(mo) = store::find_active_media_object(pool, &m.media_id).await? {
+                let rows = store::media_tracks_for_object(pool, mo.id, mo.attachment_id).await?;
+                if !rows.is_empty() {
+                    let tags = rows
+                        .into_iter()
+                        .map(|t| {
+                            let locale = t.locale.unwrap_or_default();
+                            let label = locale_display_name(&locale).to_string();
+                            MediaTrackTag {
+                                kind: t.kind.unwrap_or_default(),
+                                locale,
+                                src: format!(
+                                    "{}/media_objects/{}/media_tracks/{}.json",
+                                    call.origin, t.media_object_id, t.id
+                                ),
+                                label,
+                            }
+                        })
+                        .collect();
+                    media_tracks.insert(m.media_id.clone(), tags);
+                }
+            }
         }
     }
 
@@ -151,22 +176,46 @@ async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: boo
 
     let site_target = Target::account(&fenv, site_admin).await?;
     let precise = fenv.feature_enabled(&site_target, "precise_link_replacements").await?;
-    if html_mode {
-        if precise {
-            return Err(Fallback("user_content precise link replacements"));
-        }
-        return substitute_file_urls_html(&stage1, ctx_table, c.ctx_id, &replacements)
-            .map_err(|_| Fallback("user_content HTML rewrite"));
-    }
-    let media_ctx = c.media_ctx.filter(|_| !media_refs.is_empty());
     // `Canvas::Security.hmac_sha1(snippet)` for `object`/`embed` snapshots.
     let key = call.ctx.app.encryption_keys.first().cloned();
     let signer = key.map(|k| move |snippet: &str| canvas_core::token::hashed(snippet, &k));
-    let out = finish_api_user_content_full(
+    if html_mode {
+        let file_host = call.ctx.test_host.clone().unwrap_or_else(|| {
+            call.origin
+                .split_once("://")
+                .map(|(_, r)| r)
+                .unwrap_or(call.origin)
+                .to_string()
+        });
+        let uuid_gen = || {
+            let mut b = [0u8; 16];
+            let _ = getrandom::fill(&mut b);
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+            )
+        };
+        return finish_html_user_content(
+            &stage1,
+            ctx_table,
+            c.ctx_id,
+            &replacements,
+            precise,
+            &file_host,
+            signer.as_ref().map(|f| f as &dyn Fn(&str) -> String),
+            Some(&uuid_gen),
+        )
+        .map_err(|_| Fallback("user_content HTML rewrite"));
+    }
+    let media_ctx = c.media_ctx.filter(|_| !media_refs.is_empty());
+    let out = finish_api_user_content_with_tracks(
         &stage1,
         ctx_table,
         c.ctx_id,
         media_ctx,
+        &media_tracks,
         call.origin,
         &replacements,
         precise,
@@ -203,10 +252,64 @@ async fn mobile_overrides(req: &Req<'_>, c: &Content<'_>, site_admin: i64) -> Re
     Ok(overrides)
 }
 
+/// `LocaleSelection#available_locales[locale] || locale` (`Api::Html::TrackTag#language_name`).
+fn locale_display_name(locale: &str) -> &str {
+    match locale {
+        "id" => "Bahasa Indonesia",
+        "ms" => "Bahasa Melayu",
+        "ca" => "Català",
+        "cy" => "Cymraeg",
+        "da" => "Dansk (Danmark)",
+        "da-x-k12" => "Dansk (GR/GY)",
+        "de" => "Deutsch",
+        "en-AU" => "English (Australia)",
+        "en-CA" => "English (Canada)",
+        "en-GB" => "English (United Kingdom)",
+        "en" => "English (United States)",
+        "es-ES" => "Español (España)",
+        "es" => "Español (Latinoamérica)",
+        "fr-CA" => "Français (Canada)",
+        "fr" => "Français (France)",
+        "ga" => "Gaeilge (Irish) - under development",
+        "is" => "Íslenska",
+        "it" => "Italiano",
+        "ht" => "Kreyòl Ayisyen",
+        "hu" => "Magyar",
+        "nl" => "Nederlands",
+        "nb-x-k12" => "Norsk bokmål (GS/VGS)",
+        "nb" => "Norsk bokmål (Norge)",
+        "nn" => "Norsk nynorsk",
+        "pl" => "Polski",
+        "pt-BR" => "Português (Brasil)",
+        "pt" => "Português (Portugal)",
+        "sl" => "Slovenščina",
+        "fi" => "Suomi",
+        "sv-x-k12" => "Svenska (GR/GY)",
+        "sv" => "Svenska (Sverige)",
+        "mi" => "Te reo Māori",
+        "vi" => "Tiếng Việt",
+        "tr" => "Türkçe",
+        "el" => "Ελληνικά",
+        "ru" => "Русский",
+        "uk" => "Українська",
+        "hy" => "Հայերեն",
+        "he" => "עברית",
+        "ar" => "العربية",
+        "fa" => "فارسی",
+        "hi" => "हिन्दी (Hindi)",
+        "th" => "ไทย",
+        "ko" => "한국어",
+        "ja" => "日本語",
+        "zh-Hans" => "简体中文",
+        "zh-Hant" => "繁體中文",
+        other => other,
+    }
+}
+
 /// `Api::Html::Content.add_overrides_to_html` on the rewritten fragment: a
 /// `<link>` per CSS URL prepended, a `<script>` per JS URL appended, as
 /// Nokogiri's HTML5 serializer writes them.
-fn add_overrides_to_html(html: &str, css: &[String], js: &[String]) -> String {
+pub fn add_overrides_to_html(html: &str, css: &[String], js: &[String]) -> String {
     let attr = |u: &str| u.replace('&', "&amp;").replace('\u{a0}', "&nbsp;").replace('"', "&quot;");
     let mut out = String::new();
     for u in css {
@@ -256,9 +359,7 @@ impl Files<'_> {
             if found.contains_key(&m.raw_match) {
                 continue;
             }
-            if m.host.as_deref().is_some_and(|h| h != self.call.origin) {
-                return Err(Fallback("api_user_content external file host"));
-            }
+            // `LoadAccount.infer_shard(_hostname)` always returns `Shard.current`.
             let f = self.current_attachment(m).await?;
             found.insert(m.raw_match.clone(), f);
         }
@@ -269,7 +370,26 @@ impl Files<'_> {
             v.dedup();
             v
         };
-        let accessible = self.accessible(&att_ids).await?;
+        let mut public_auth_att_ids: HashSet<i64> = HashSet::new();
+        if c.viewer.is_some() {
+            let mut course_cache: HashMap<i64, bool> = HashMap::new();
+            for att in found.values().flatten() {
+                if att.context_type == "Course" {
+                    let is_pub = match course_cache.get(&att.context_id) {
+                        Some(&v) => v,
+                        None => {
+                            let v = self.public_to_auth_users(att).await?;
+                            course_cache.insert(att.context_id, v);
+                            v
+                        }
+                    };
+                    if is_pub {
+                        public_auth_att_ids.insert(att.id);
+                    }
+                }
+            }
+        }
+        let accessible = self.accessible(&att_ids, &public_auth_att_ids).await?;
 
         let mut root_flags: HashMap<i64, bool> = HashMap::new();
         root_flags.insert(self.call.ctx.domain_root_account.id, root_disable);
@@ -283,9 +403,6 @@ impl Files<'_> {
                 continue;
             };
             let can_access = att.file_state != "deleted" && accessible.contains(&att.id);
-            if !can_access && c.viewer.is_some() && self.public_to_auth_users(att).await? {
-                return Err(Fallback("api_user_content public_to_auth_users file"));
-            }
             let att_disable = match att.root_account_id {
                 Some(raid) => match root_flags.get(&raid) {
                     Some(&v) => v,
@@ -301,7 +418,7 @@ impl Files<'_> {
                 },
                 None => root_disable,
             };
-            let url = processed_url(m, att, can_access, location, no_verifiers, c.is_public, self.in_app, att_disable)?;
+            let url = processed_url(m, att, can_access, location, no_verifiers, c.is_public, self.in_app, att_disable);
             out.insert(m.raw_match.clone(), url);
         }
         Ok(())
@@ -314,44 +431,48 @@ impl Files<'_> {
         let link_ctx = match (m.context_type.as_deref(), m.context_id.as_deref()) {
             (Some(t), Some(id)) => {
                 let class = match t {
-                    "courses" => "Course",
-                    "groups" => "Group",
-                    "users" => "User",
-                    _ => return Err(Fallback("api_user_content file link context")),
+                    "courses" => Some("Course"),
+                    "groups" => Some("Group"),
+                    "users" => Some("User"),
+                    "accounts" => Some("Account"),
+                    _ => None,
                 };
-                let id: i64 = id.parse().map_err(|_| Fallback("api_user_content file link context"))?;
-                Some((class, id))
+                match (class, id.parse::<i64>().ok()) {
+                    (Some(class), Some(id)) => Some((class, id)),
+                    _ => None,
+                }
             }
             _ => None,
         };
         let Some(att) = store::find(pool, m.obj_id).await? else {
             return Ok(None);
         };
-        let owner = match link_ctx {
+        // `if match.context_type && match.context_id && (file_context = ...find_by) && file_context.respond_to?(:attachments)`
+        let explicit_ctx = match link_ctx {
+            Some((class, id)) if context_exists(pool, class, id).await? => Some((class, id)),
+            _ => None,
+        };
+        let owner = match explicit_ctx {
             Some((class, id)) => {
-                if !context_exists(pool, class, id).await? {
-                    return Err(Fallback("api_user_content missing file link context"));
-                }
                 if att.context_type != class || att.context_id != id {
                     return Ok(None);
                 }
-                (class, id)
+                Some((class, id))
             }
             None => match att.context_type.as_str() {
-                "Course" | "Group" | "User" => (
-                    match att.context_type.as_str() {
-                        "Course" => "Course",
-                        "Group" => "Group",
-                        _ => "User",
-                    },
-                    att.context_id,
-                ),
-                _ => return Err(Fallback("api_user_content file context")),
+                "Course" => Some(("Course", att.context_id)),
+                "Group" => Some(("Group", att.context_id)),
+                "User" => Some(("User", att.context_id)),
+                "Account" => Some(("Account", att.context_id)),
+                _ => None,
             },
         };
         if att.file_state != "deleted" {
             return Ok(Some(att));
         }
+        let Some(owner) = owner else {
+            return Ok(Some(att));
+        };
         // `find_attachment_possibly_replaced`.
         if let Some(rep) = att.replacement_attachment_id {
             if let Some(new_att) = store::find_live_in_context(pool, owner.0, owner.1, rep).await? {
@@ -419,7 +540,7 @@ impl Files<'_> {
     }
 
     /// `user_can_view_attachment? || user_can_download_attachment?`, ignoring `deleted?`.
-    async fn accessible(&self, att_ids: &[i64]) -> Result<HashSet<i64>, Fallback> {
+    async fn accessible(&self, att_ids: &[i64], public_auth_att_ids: &HashSet<i64>) -> Result<HashSet<i64>, Fallback> {
         if att_ids.is_empty() {
             return Ok(HashSet::new());
         }
@@ -474,7 +595,8 @@ impl Files<'_> {
                         facts.files.attachments.get(aid).is_some_and(|af| {
                             ctx_admin
                                 || p.grants(af, viewer, "download")
-                                || (c.is_public && p.attachment_locked_for(af, viewer, true).is_none())
+                                || ((c.is_public || public_auth_att_ids.contains(aid))
+                                    && p.attachment_locked_for(af, viewer, true).is_none())
                         })
                     })
                     .collect()
@@ -497,9 +619,43 @@ async fn context_exists(pool: &canvas_db::PgPool, class: &str, id: i64) -> Resul
     Ok(store::context_exists(pool, class, id).await?)
 }
 
-/// URL-safe characters `Addressable::URI#query_values=` writes unchanged.
-fn plain(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+/// Percent-encode a query key or value the way `Addressable::URI#query_values=` does
+/// (leaving RFC 3986 unreserved `A-Za-z0-9-._~` unescaped).
+fn addressable_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Decode a query component as `Addressable::URI#query_values` does (`+` -> space, `%XX` -> byte).
+fn addressable_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut bytes = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' {
+            bytes.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' && i + 2 < b.len() && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                bytes.push(v);
+                i += 3;
+                continue;
+            }
+            bytes.push(b[i]);
+            i += 1;
+        } else {
+            bytes.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// `FilesHandler#processed_url` for a link whose attachment was found.
@@ -513,40 +669,46 @@ fn processed_url(
     is_public: bool,
     in_app: bool,
     att_disable_verifiers: bool,
-) -> Result<String, Fallback> {
+) -> String {
     let rest = m.rest.replace("&amp;", "&");
-    let (tail, query) = match rest.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
         None => (rest.as_str(), None),
     };
-    if tail.contains('#') || query.is_some_and(|q| q.contains('#')) {
-        return Err(Fallback("api_user_content file link fragment"));
-    }
-    if !tail.bytes().all(|b| b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
-        return Err(Fallback("api_user_content file link path"));
-    }
-    let mut qv: BTreeMap<String, String> = BTreeMap::new();
-    // `uri.query_values = query_values unless query_values.blank?` leaves a bare `?`.
+    let (tail, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+    // `uri.query_values` returns a String-keyed Hash (last duplicate wins).
+    // `FilesHandler` inserts Symbol keys (`:location`, `:no_preview`, `:hidden`, `:verifier`),
+    // which coexist with any same-named String key from the parsed query.
+    let mut str_qv: Vec<(String, Option<String>)> = Vec::new();
     let bare_query = query == Some("");
     if let Some(q) = query.filter(|q| !q.is_empty()) {
         for pair in q.split('&') {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if !plain(k) || !plain(v) || k.is_empty() || !pair.contains('=') || qv.contains_key(k) {
-                return Err(Fallback("api_user_content file link query"));
+            let (raw_k, raw_v) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            let k = addressable_decode(raw_k);
+            let v = raw_v.map(addressable_decode);
+            if let Some(slot) = str_qv.iter_mut().find(|(ek, _)| *ek == k) {
+                slot.1 = v;
+            } else {
+                str_qv.push((k, v));
             }
-            qv.insert(k.to_string(), v.to_string());
         }
     }
-    // `query_values.delete(:location)` uses a symbol, so a `location` already
-    // in the URL stays; setting `[:location]` would add a second one.
-    if qv.contains_key("location") {
-        return Err(Fallback("api_user_content file link location param"));
-    }
+    let mut sym_qv: Vec<(String, Option<String>)> = Vec::new();
+    let mut put_sym = |k: &str, v: String| {
+        if let Some(slot) = sym_qv.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1 = Some(v);
+        } else {
+            sym_qv.push((k.to_string(), Some(v)));
+        }
+    };
     if let Some(loc) = location {
-        if !plain(loc) {
-            return Err(Fallback("api_user_content file link location param"));
-        }
-        qv.insert("location".into(), loc.to_string());
+        put_sym("location", loc.to_string());
     }
     let mut no_verifiers = no_verifiers;
     if !can_access {
@@ -554,17 +716,14 @@ fn processed_url(
         let ct = att.content_type.as_deref().unwrap_or("");
         let media = ct.starts_with("video") || ct.starts_with("audio") || ct == "application/x-flash-video";
         if media {
-            qv.insert("no_preview".into(), "1".into());
+            put_sym("no_preview", "1".into());
         } else if ct.starts_with("image") {
-            qv.insert("hidden".into(), "1".into());
+            put_sym("hidden", "1".into());
         }
     }
     if !no_verifiers && location.is_none() && (is_public || (!in_app && !att_disable_verifiers)) {
         let uuid = att.uuid.as_deref().unwrap_or("");
-        if !plain(uuid) {
-            return Err(Fallback("api_user_content file verifier"));
-        }
-        qv.insert("verifier".into(), uuid.to_string());
+        put_sym("verifier", uuid.to_string());
     }
     let host = m.host.as_deref().unwrap_or("");
     let prefix = match (m.context_type.as_deref(), m.context_id.as_deref()) {
@@ -574,14 +733,27 @@ fn processed_url(
     // `uri.path.gsub(%r{/(files|media_attachments_iframe)/#{obj_id}/}, ...)` needs the trailing slash.
     let id = if att.id != m.obj_id && tail.starts_with('/') { att.id } else { m.obj_id };
     let mut url = format!("{host}{prefix}/{}/{id}{tail}", m.kind);
-    if !qv.is_empty() {
+    let mut all_qv: Vec<(String, Option<String>)> = str_qv;
+    all_qv.extend(sym_qv);
+    if !all_qv.is_empty() {
+        let mut pairs: Vec<String> = all_qv
+            .into_iter()
+            .map(|(k, v)| match v {
+                Some(v) => format!("{}={}", addressable_encode(&k), addressable_encode(&v)),
+                None => addressable_encode(&k),
+            })
+            .collect();
+        pairs.sort();
         url.push('?');
-        let pairs: Vec<String> = qv.iter().map(|(k, v)| format!("{k}={v}")).collect();
         url.push_str(&pairs.join("&"));
     } else if bare_query {
         url.push('?');
     }
-    Ok(url)
+    if let Some(f) = frag {
+        url.push('#');
+        url.push_str(f);
+    }
+    url
 }
 
 /// True when `api_user_content` may change `html`: plain text and blank
@@ -721,7 +893,8 @@ pub async fn prerender_discussions(
 }
 
 /// `Api#process_incoming_html_content(html)`: strips this host and file
-/// verifiers from links and scopes `/files/:id` links to the file's context.
+/// verifiers from links, scopes `/files/:id` links to the file's context, and
+/// normalizes media comment tags back to anchors.
 /// Models that save the result also need [`plan_associations`].
 pub async fn process_incoming(req: &Req<'_>, html: &str) -> Result<String, Fallback> {
     use canvas_a11y::user_content as uc;
@@ -737,7 +910,18 @@ pub async fn process_incoming(req: &Req<'_>, html: &str) -> Result<String, Fallb
             atts.insert(id, (a.context_type, a.context_id));
         }
     }
-    uc::process_incoming(html, Some(host), port, &atts).map_err(|_| Fallback("process_incoming_html_content rewrite"))
+    let media_ids = uc::incoming_media_comment_ids(html)
+        .map_err(|_| Fallback("process_incoming_html_content rewrite"))?;
+    let mut media_types = HashMap::new();
+    for mid in media_ids {
+        if let Some(mo) = store::find_active_media_object(pool, &mid).await? {
+            if let Some(mt) = mo.media_type {
+                media_types.insert(mid, mt);
+            }
+        }
+    }
+    uc::process_incoming_with_media(html, Some(host), port, &atts, &media_types)
+        .map_err(|_| Fallback("process_incoming_html_content rewrite"))
 }
 
 /// `request.host` and `request.port` from the request origin.
@@ -952,11 +1136,15 @@ async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str
     Ok(allowed.into_iter().collect())
 }
 
-/// `Sanitize.clean(html, CanvasSanitize::SANITIZE)`. The port matches Rails
-/// on everything except what html5ever parses unlike Gumbo (`<select>`) and
-/// what Ruby raises on (over 400 attributes, a tree over 10,000 deep).
+/// `Sanitize.clean(html, CanvasSanitize::SANITIZE)`.
 pub fn sanitize(html: &str) -> Result<String, Fallback> {
     canvas_a11y::sanitize::clean_canvas(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+}
+
+/// `Sanitize.clean(html, DiscussionEntry.sanitize_config)`: strips `id`
+/// everywhere except `a.instructure_inline_media_comment`.
+pub fn sanitize_entry(html: &str) -> Result<String, Fallback> {
+    canvas_a11y::sanitize::clean_discussion_entry(html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
 }
 
 /// `Sanitize.clean(html)` with `Sanitize::Config::DEFAULT` (text only).

@@ -83,7 +83,8 @@ impl Frag {
     /// `Nokogiri::HTML5.fragment(html)`: Gumbo parses with scripting off and
     /// keeps a template's contents as its children.
     fn parse(html: &str) -> Result<Frag, Unsupported> {
-        if crate::sanitize::has_select(html) {
+        let check_select = crate::sanitize::has_select(html);
+        if check_select && !crate::sanitize::select_raw_safe(html) {
             return Err(Unsupported("select-element"));
         }
         let context_name = QualName::new(None, Namespace::from(HTML_NS), LocalName::from("body"));
@@ -104,6 +105,9 @@ impl Frag {
             .find(|c| matches!(&c.data, NodeData::Element { name, .. } if &*name.local == "html"))
             .cloned()
             .ok_or(Unsupported("fragment-no-html"))?;
+        if check_select && !crate::sanitize::select_dom_safe(&html_el.children.borrow()) {
+            return Err(Unsupported("select-element"));
+        }
         let mut frag = Frag {
             nodes: vec![FNode {
                 kind: FKind::Element {
@@ -313,6 +317,15 @@ pub struct MediaCommentRef {
     pub media_type: String,
 }
 
+/// One `<track>` element to append to a rewritten media comment (`Api::Html::TrackTag`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrackTag {
+    pub kind: String,
+    pub locale: String,
+    pub src: String,
+    pub label: String,
+}
+
 /// Stage 1: parse HTML5 fragment, add `loading="lazy"` to matching `<img>`/`<iframe>`,
 /// serialize, and collect all `files`/`media_attachments_iframe` URL matches.
 pub fn prepare_api_user_content(
@@ -320,7 +333,7 @@ pub fn prepare_api_user_content(
     ctx_table: &str,
     ctx_id: i64,
 ) -> Result<(String, Vec<FileUrlMatch>), Unsupported> {
-    let (stage1, matches, media) = prepare_api_user_content_inner(html, ctx_table, ctx_id, false)?;
+    let (stage1, matches, media) = prepare_api_user_content_inner(html, ctx_table, ctx_id, false, false)?;
     debug_assert!(media.is_empty());
     Ok((stage1, matches))
 }
@@ -332,7 +345,20 @@ pub fn prepare_api_user_content_with_media(
     ctx_table: &str,
     ctx_id: i64,
 ) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
-    prepare_api_user_content_inner(html, ctx_table, ctx_id, true)
+    prepare_api_user_content_inner(html, ctx_table, ctx_id, true, false)
+}
+
+/// Stage 1 for HTML-page `ApplicationController#user_content` (no outgoing API
+/// media rewrite; `img.equation_image` allowed when `allow_equation_image` is true).
+pub fn prepare_html_user_content(
+    html: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    allow_equation_image: bool,
+) -> Result<(String, Vec<FileUrlMatch>), Unsupported> {
+    let (stage1, matches, _) =
+        prepare_api_user_content_inner(html, ctx_table, ctx_id, true, allow_equation_image)?;
+    Ok((stage1, matches))
 }
 
 fn prepare_api_user_content_inner(
@@ -340,6 +366,7 @@ fn prepare_api_user_content_inner(
     ctx_table: &str,
     ctx_id: i64,
     allow_media: bool,
+    allow_equation_image: bool,
 ) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
     if html.chars().all(char::is_whitespace) {
         return Ok((html.to_string(), Vec::new(), Vec::new()));
@@ -376,7 +403,7 @@ fn prepare_api_user_content_inner(
                     }
                 }
             }
-            if name == "img" && has_class(attrs, "equation_image") {
+            if !allow_equation_image && name == "img" && has_class(attrs, "equation_image") {
                 return Err(Unsupported("api_user_content equation image"));
             }
             if matches!(name.as_str(), "img" | "iframe") {
@@ -487,14 +514,44 @@ pub fn finish_api_user_content_with_media(
 }
 
 /// Stage 2 with every option: `media_ctx` turns media comment anchors into
-/// `<video>`/`<audio>`, and `precise` follows `precise_link_replacements`
+/// `<video>`/`<audio>`, `media_tracks` appends `<track>` children per `media_id`,
+/// and `precise` follows `precise_link_replacements`
 /// (`UserContent::HtmlRewriter#precise_translate_content`), which rewrites URLs
 /// only inside the URL attributes of media and link elements.
+#[allow(clippy::too_many_arguments)]
 pub fn finish_api_user_content_full(
     stage1: &str,
     ctx_table: &str,
     ctx_id: i64,
     media_ctx: Option<(&str, i64)>,
+    origin: &str,
+    replacements: &HashMap<String, String>,
+    precise: bool,
+    sign: Option<&dyn Fn(&str) -> String>,
+) -> Result<String, Unsupported> {
+    let empty = HashMap::new();
+    finish_api_user_content_with_tracks(
+        stage1,
+        ctx_table,
+        ctx_id,
+        media_ctx,
+        &empty,
+        origin,
+        replacements,
+        precise,
+        sign,
+    )
+}
+
+/// Like [`finish_api_user_content_full`], also appending `<track>` elements
+/// (`Api::Html::TrackTag#to_node`) to rewritten media comments.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_api_user_content_with_tracks(
+    stage1: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    media_ctx: Option<(&str, i64)>,
+    media_tracks: &HashMap<String, Vec<MediaTrackTag>>,
     origin: &str,
     replacements: &HashMap<String, String>,
     precise: bool,
@@ -517,7 +574,181 @@ pub fn finish_api_user_content_full(
         re.replace_all(stage1, |caps: &regex::Captures<'_>| replace(caps.get(0).unwrap().as_str()))
             .into_owned()
     };
-    finish_rewritten(&substituted, media_ctx, origin, sign)
+    finish_rewritten(&substituted, media_ctx, media_tracks, origin, sign)
+}
+
+/// `HtmlRewriter#translate_content` + `UserContent.escape` for `ApplicationController#user_content`.
+pub fn finish_html_user_content(
+    stage1: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    replacements: &HashMap<String, String>,
+    precise: bool,
+    file_host: &str,
+    sign: Option<&dyn Fn(&str) -> String>,
+    next_uuid: Option<&dyn Fn() -> String>,
+) -> Result<String, Unsupported> {
+    let re = toplevel_regex(ctx_table, ctx_id)?;
+    let replace = |full: &str| -> String {
+        if IGNORE_CLOSING_TAGS.contains(&full) {
+            return full.to_string();
+        }
+        replacements
+            .get(full)
+            .cloned()
+            .unwrap_or_else(|| strip_home_link_slash(full).replace("&amp;", "&"))
+    };
+    let translated = if precise {
+        precise_translate(stage1, &re, &replace)?
+    } else {
+        re.replace_all(stage1, |caps: &regex::Captures<'_>| replace(caps.get(0).unwrap().as_str()))
+            .into_owned()
+    };
+    escape_user_content(&translated, file_host, sign, next_uuid)
+}
+
+/// `UserContent.escape(str, current_host, use_updated_math_rendering: true)`.
+pub fn escape_user_content(
+    html: &str,
+    file_host: &str,
+    sign: Option<&dyn Fn(&str) -> String>,
+    next_uuid: Option<&dyn Fn() -> String>,
+) -> Result<String, Unsupported> {
+    let mut frag = Frag::parse(html)?;
+    // 1. `find_user_content`: replace `<object>`/`<embed>` with `<iframe class="user_content_iframe">` + `<form>`.
+    let obj_targets: Vec<usize> = (0..frag.nodes.len())
+        .filter(|&i| matches!(&frag.nodes[i].kind, FKind::Element { name, .. } if name == "object" || name == "embed"))
+        .collect();
+    if !obj_targets.is_empty() {
+        let sign = sign.ok_or(Unsupported("user_content escape without signer"))?;
+        let next_uuid = next_uuid.ok_or(Unsupported("user_content escape without uuid"))?;
+        // Collect parent index for each node so we can replace in parent's children list.
+        let mut parent_of = vec![None; frag.nodes.len()];
+        for (p, n) in frag.nodes.iter().enumerate() {
+            for &c in &n.children {
+                parent_of[c] = Some(p);
+            }
+        }
+        let mut detached = vec![false; frag.nodes.len()];
+        for idx in obj_targets {
+            // Check if any ancestor was already replaced/detached.
+            let mut anc = parent_of[idx];
+            let mut is_detached = false;
+            while let Some(p) = anc {
+                if detached[p] {
+                    is_detached = true;
+                    break;
+                }
+                anc = parent_of[p];
+            }
+            if is_detached {
+                continue;
+            }
+            let Some(parent_idx) = parent_of[idx] else {
+                continue;
+            };
+            let (width, height, snippet, hmac) = compute_user_content_node(&frag, idx, sign)?;
+            let uuid = next_uuid();
+            let iframe_id = frag.nodes.len();
+            frag.nodes.push(FNode {
+                kind: FKind::Element {
+                    name: "iframe".into(),
+                    attrs: vec![
+                        ("class".into(), "user_content_iframe".into()),
+                        ("name".into(), uuid.clone()),
+                        ("style".into(), format!("width: {width}; height: {height}")),
+                        ("frameborder".into(), "0".into()),
+                    ],
+                    html: true,
+                },
+                children: vec![],
+            });
+            let in1_id = frag.nodes.len();
+            frag.nodes.push(FNode {
+                kind: FKind::Element {
+                    name: "input".into(),
+                    attrs: vec![
+                        ("type".into(), "hidden".into()),
+                        ("name".into(), "object_data".into()),
+                        ("value".into(), snippet),
+                    ],
+                    html: true,
+                },
+                children: vec![],
+            });
+            let in2_id = frag.nodes.len();
+            frag.nodes.push(FNode {
+                kind: FKind::Element {
+                    name: "input".into(),
+                    attrs: vec![
+                        ("type".into(), "hidden".into()),
+                        ("name".into(), "s".into()),
+                        ("value".into(), hmac),
+                    ],
+                    html: true,
+                },
+                children: vec![],
+            });
+            let form_id = frag.nodes.len();
+            frag.nodes.push(FNode {
+                kind: FKind::Element {
+                    name: "form".into(),
+                    attrs: vec![
+                        ("action".into(), format!("//{file_host}/object_snippet")),
+                        ("method".into(), "post".into()),
+                        ("class".into(), "user_content_post_form".into()),
+                        ("target".into(), uuid.clone()),
+                        ("id".into(), format!("form-{uuid}")),
+                    ],
+                    html: true,
+                },
+                children: vec![in1_id, in2_id],
+            });
+            if let Some(pos) = frag.nodes[parent_idx].children.iter().position(|&c| c == idx) {
+                frag.nodes[parent_idx].children[pos] = iframe_id;
+                frag.nodes[parent_idx].children.insert(pos + 1, form_id);
+                detached[idx] = true;
+            }
+        }
+    }
+    // 2. `find_equation_images` (with `use_updated_math_rendering: true`):
+    //    remove consecutive next Element siblings whose `class` is exactly `"hidden-readable"`.
+    for p in 0..frag.nodes.len() {
+        let mut i = 0;
+        while i < frag.nodes[p].children.len() {
+            let cid = frag.nodes[p].children[i];
+            let is_eq = match &frag.nodes[cid].kind {
+                FKind::Element { name, attrs, .. }
+                    if name == "img" && has_class(attrs, "equation_image") =>
+                {
+                    let eq = get_attr(attrs, "data-equation-content")
+                        .or_else(|| get_attr(attrs, "alt"))
+                        .unwrap_or("");
+                    !eq.trim().is_empty()
+                }
+                _ => false,
+            };
+            if is_eq {
+                loop {
+                    let next_el = ((i + 1)..frag.nodes[p].children.len()).find(|&k| {
+                        matches!(frag.nodes[frag.nodes[p].children[k]].kind, FKind::Element { .. })
+                    });
+                    let Some(k) = next_el else { break };
+                    let is_hidden = matches!(
+                        &frag.nodes[frag.nodes[p].children[k]].kind,
+                        FKind::Element { attrs, .. } if get_attr(attrs, "class") == Some("hidden-readable")
+                    );
+                    if is_hidden {
+                        frag.nodes[p].children.remove(k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok(frag.to_html())
 }
 
 /// `HtmlRewriter#translate_content` (non-precise) for `ApplicationController#user_content`:
@@ -610,50 +841,79 @@ fn finish_api_user_content_inner(
 fn finish_rewritten(
     substituted: &str,
     media_ctx: Option<(&str, i64)>,
+    media_tracks: &HashMap<String, Vec<MediaTrackTag>>,
     origin: &str,
     sign: Option<&dyn Fn(&str) -> String>,
 ) -> Result<String, Unsupported> {
     let mut frag = Frag::parse(substituted)?;
     if let Some((m_table, m_id)) = media_ctx {
-        for node in &mut frag.nodes {
-            if let FKind::Element { name, attrs, .. } = &mut node.kind {
+        let count = frag.nodes.len();
+        for idx in 0..count {
+            let rewritten = if let FKind::Element { name, attrs, .. } = &mut frag.nodes[idx].kind {
                 if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
                     let mid = get_attr(attrs, "id")
                         .and_then(|s| s.strip_prefix("media_comment_"))
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let Some(media_id) = mid else {
-                        continue;
-                    };
-                    let media_type = if has_class(attrs, "audio_comment") {
-                        "audio"
-                    } else {
-                        "video"
-                    };
-                    let data_alt = get_attr(attrs, "data-alt").map(str::to_string);
-                    *name = media_type.to_string();
-                    let mut new_attrs = Vec::with_capacity(8);
-                    new_attrs.push(("preload".into(), "none".into()));
-                    new_attrs.push(("class".into(), "instructure_inline_media_comment".into()));
-                    new_attrs.push(("data-media_comment_id".into(), media_id.clone()));
-                    new_attrs.push(("data-media_comment_type".into(), media_type.into()));
-                    new_attrs.push(("controls".into(), "controls".into()));
-                    if media_type == "video" {
+                    if let Some(media_id) = mid {
+                        let media_type = if has_class(attrs, "audio_comment") {
+                            "audio"
+                        } else {
+                            "video"
+                        };
+                        let data_alt = get_attr(attrs, "data-alt").map(str::to_string);
+                        *name = media_type.to_string();
+                        let mut new_attrs = Vec::with_capacity(8);
+                        new_attrs.push(("preload".into(), "none".into()));
+                        new_attrs.push(("class".into(), "instructure_inline_media_comment".into()));
+                        new_attrs.push(("data-media_comment_id".into(), media_id.clone()));
+                        new_attrs.push(("data-media_comment_type".into(), media_type.into()));
+                        new_attrs.push(("controls".into(), "controls".into()));
+                        if media_type == "video" {
+                            new_attrs.push((
+                                "poster".into(),
+                                format!(
+                                    "{origin}/media_objects/{media_id}/thumbnail?height=448&type=3&width=550"
+                                ),
+                            ));
+                        }
                         new_attrs.push((
-                            "poster".into(),
+                            "src".into(),
                             format!(
-                                "{origin}/media_objects/{media_id}/thumbnail?height=448&type=3&width=550"
+                                "{origin}/{m_table}/{m_id}/media_download?entryId={media_id}&media_type={media_type}&redirect=1"
                             ),
                         ));
+                        new_attrs.push(("data-alt".into(), data_alt.unwrap_or_default()));
+                        *attrs = new_attrs;
+                        Some(media_id)
+                    } else {
+                        None
                     }
-                    new_attrs.push((
-                        "src".into(),
-                        format!(
-                            "{origin}/{m_table}/{m_id}/media_download?entryId={media_id}&media_type={media_type}&redirect=1"
-                        ),
-                    ));
-                    new_attrs.push(("data-alt".into(), data_alt.unwrap_or_default()));
-                    *attrs = new_attrs;
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(media_id) = rewritten {
+                if let Some(tracks) = media_tracks.get(&media_id) {
+                    for t in tracks {
+                        let tid = frag.nodes.len();
+                        frag.nodes.push(FNode {
+                            kind: FKind::Element {
+                                name: "track".into(),
+                                attrs: vec![
+                                    ("kind".into(), t.kind.clone()),
+                                    ("srclang".into(), t.locale.clone()),
+                                    ("src".into(), t.src.clone()),
+                                    ("label".into(), t.label.clone()),
+                                ],
+                                html: true,
+                            },
+                            children: vec![],
+                        });
+                        frag.nodes[idx].children.push(tid);
+                    }
                 }
             }
         }
@@ -692,6 +952,58 @@ fn finish_rewritten(
     Ok(frag.to_html())
 }
 
+fn compute_user_content_node(
+    frag: &Frag,
+    idx: usize,
+    sign: &dyn Fn(&str) -> String,
+) -> Result<(String, String, String, String), Unsupported> {
+    let mut html = String::new();
+    frag.write_node(idx, &mut html);
+    let snippet = base64_encode(html.as_bytes());
+    let hmac = sign(&snippet);
+    let params: Vec<(Option<String>, Option<String>)> = descendants(frag, idx)
+        .into_iter()
+        .filter_map(|d| match &frag.nodes[d].kind {
+            FKind::Element { name, attrs, .. } if name == "param" => Some((
+                get_attr(attrs, "key").map(str::to_string),
+                get_attr(attrs, "value").map(str::to_string),
+            )),
+            _ => None,
+        })
+        .collect();
+    let FKind::Element { attrs, .. } = &frag.nodes[idx].kind else {
+        return Err(Unsupported("user_content non-element"));
+    };
+    let param = |k: &str| {
+        params
+            .iter()
+            .rev()
+            .find(|(key, _)| key.as_deref() == Some(k))
+            .and_then(|(_, v)| v.clone())
+    };
+    let mut styles: Vec<(String, Option<String>)> = Vec::new();
+    let style = get_attr(attrs, "style").unwrap_or("");
+    for part in ruby_split(style, ';') {
+        let mut kv = ruby_split(part, ':').into_iter().map(str::trim);
+        let key = kv.next().unwrap_or("").to_string();
+        let val = kv.next().map(str::to_string);
+        styles.retain(|(k, _)| *k != key);
+        styles.push((key, val));
+    }
+    let style_of = |k: &str| styles.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.clone());
+    let size = |attr: &str, default: &str| -> Result<String, Unsupported> {
+        for v in [get_attr(attrs, attr).map(str::to_string), param(attr), style_of(attr)] {
+            if let Some(s) = css_size(v.as_deref())? {
+                return Ok(s);
+            }
+        }
+        Ok(default.to_string())
+    };
+    let width = size("width", "400px")?;
+    let height = size("height", "300px")?;
+    Ok((width, height, snippet, hmac))
+}
+
 /// `UserContent.find_user_content` + `apply_user_content_attributes`: each
 /// `object`/`embed` (document order) gets its size and a signed snapshot of
 /// its own HTML, taken before later elements change.
@@ -705,49 +1017,10 @@ fn apply_user_content_attributes(frag: &mut Frag, sign: Option<&dyn Fn(&str) -> 
     let sign = sign.ok_or(Unsupported("api_user_content object without signer"))?;
     // Document order: the arena is filled depth-first, parents first.
     for idx in targets {
-        let mut html = String::new();
-        frag.write_node(idx, &mut html);
-        let snippet = base64_encode(html.as_bytes());
-        let hmac = sign(&snippet);
-        let params: Vec<(Option<String>, Option<String>)> = descendants(frag, idx)
-            .into_iter()
-            .filter_map(|d| match &frag.nodes[d].kind {
-                FKind::Element { name, attrs, .. } if name == "param" => {
-                    Some((get_attr(attrs, "key").map(str::to_string), get_attr(attrs, "value").map(str::to_string)))
-                }
-                _ => None,
-            })
-            .collect();
+        let (width, height, snippet, hmac) = compute_user_content_node(frag, idx, sign)?;
         let FKind::Element { attrs, .. } = &mut frag.nodes[idx].kind else {
             continue;
         };
-        let param = |k: &str| {
-            params
-                .iter()
-                .rev()
-                .find(|(key, _)| key.as_deref() == Some(k))
-                .and_then(|(_, v)| v.clone())
-        };
-        let mut styles: Vec<(String, Option<String>)> = Vec::new();
-        let style = get_attr(attrs, "style").unwrap_or("").to_string();
-        for part in ruby_split(&style, ';') {
-            let mut kv = ruby_split(part, ':').into_iter().map(str::trim);
-            let key = kv.next().unwrap_or("").to_string();
-            let val = kv.next().map(str::to_string);
-            styles.retain(|(k, _)| *k != key);
-            styles.push((key, val));
-        }
-        let style_of = |k: &str| styles.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.clone());
-        let size = |attr: &str, default: &str| -> Result<String, Unsupported> {
-            for v in [get_attr(attrs, attr).map(str::to_string), param(attr), style_of(attr)] {
-                if let Some(s) = css_size(v.as_deref())? {
-                    return Ok(s);
-                }
-            }
-            Ok(default.to_string())
-        };
-        let width = size("width", "400px")?;
-        let height = size("height", "300px")?;
         let class = format!("instructure_user_content {}", get_attr(attrs, "class").unwrap_or(""));
         set_attr(attrs, "class", class);
         set_attr(attrs, "data-uc_width", width);
@@ -1070,6 +1343,43 @@ pub fn incoming_attachment_ids(html: &str) -> Result<Vec<i64>, Unsupported> {
     Ok(ids)
 }
 
+/// Media comment ids on `a.instructure_inline_media_comment` nodes that lack
+/// an `audio_comment`/`video_comment` class (so `MediaTag#as_anchor_node` looks up
+/// `MediaObject.active.by_media_id(media_id)` for its `media_type`).
+pub fn incoming_media_comment_ids(html: &str) -> Result<Vec<String>, Unsupported> {
+    if !html.contains("instructure_inline_media_comment") {
+        return Ok(Vec::new());
+    }
+    let frag = Frag::parse(html)?;
+    let mut ids = Vec::new();
+    for node in &frag.nodes {
+        let FKind::Element { name, attrs, .. } = &node.kind else {
+            continue;
+        };
+        if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
+            let class = get_attr(attrs, "class").unwrap_or("");
+            if has_av_comment_class(class) {
+                continue;
+            }
+            if let Some(mid) = get_attr(attrs, "id")
+                .and_then(|s| s.strip_prefix("media_comment_"))
+                .filter(|s| !s.is_empty())
+            {
+                if !ids.iter().any(|x| x == mid) {
+                    ids.push(mid.to_string());
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn has_av_comment_class(class: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(?:audio|video)_comment\b").unwrap())
+        .is_match(class)
+}
+
 /// `Api::Html::Content.process_incoming(html, host:, port:)`.
 /// `attachments` maps the ids from [`incoming_attachment_ids`] that exist to
 /// their `(context_type, context_id)`.
@@ -1079,25 +1389,81 @@ pub fn process_incoming(
     port: u16,
     attachments: &HashMap<i64, (String, i64)>,
 ) -> Result<String, Unsupported> {
+    process_incoming_with_media(html, host, port, attachments, &HashMap::new())
+}
+
+/// Like [`process_incoming`], with `media_types` mapping `media_id` -> `media_type`
+/// from `MediaObject.active.by_media_id` for `Api::Html::MediaTag#as_anchor_node`.
+pub fn process_incoming_with_media(
+    html: &str,
+    host: Option<&str>,
+    port: u16,
+    attachments: &HashMap<i64, (String, i64)>,
+    media_types: &HashMap<String, String>,
+) -> Result<String, Unsupported> {
     if html.is_empty() || !incoming_needs_modification(html, host) {
         return Ok(html.to_string());
     }
     let mut frag = Frag::parse(html)?;
+    // 1. `scrub_links!` on every element.
     for node in &mut frag.nodes {
-        let FKind::Element { name, attrs, .. } = &mut node.kind else {
+        let FKind::Element { attrs, .. } = &mut node.kind else {
             continue;
         };
-        if has_class(attrs, "instructure_inline_media_comment")
-            && matches!(name.as_str(), "a" | "audio" | "video")
-        {
-            return Err(Unsupported("process_incoming media comment"));
-        }
         for attr in ["href", "src"] {
             let Some(link) = get_attr(attrs, attr).map(str::to_string) else {
                 continue;
             };
             let fixed = corrected_link(&link, host, port, attachments)?;
             set_attr(attrs, attr, fixed);
+        }
+    }
+    // 2. `MediaTag#as_anchor_node` on `audio|video|a.instructure_inline_media_comment`.
+    for node in &mut frag.nodes {
+        let is_media = match &node.kind {
+            FKind::Element { name, attrs, .. } => {
+                matches!(name.as_str(), "a" | "audio" | "video")
+                    && has_class(attrs, "instructure_inline_media_comment")
+            }
+            _ => false,
+        };
+        if !is_media {
+            continue;
+        }
+        let FKind::Element { name, attrs, .. } = &mut node.kind else {
+            continue;
+        };
+        if name == "a" {
+            let Some(mid) = get_attr(attrs, "id")
+                .and_then(|s| s.strip_prefix("media_comment_"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let class = get_attr(attrs, "class").unwrap_or("").to_string();
+            if !has_av_comment_class(&class) {
+                if let Some(mt) = media_types.get(&mid) {
+                    set_attr(attrs, "class", format!("{class} {mt}_comment"));
+                }
+            }
+            set_attr(attrs, "href", format!("/media_objects/{mid}"));
+            node.children.clear();
+        } else {
+            let Some(mid) = get_attr(attrs, "data-media_comment_id")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let orig_tag = name.clone();
+            *name = "a".to_string();
+            *attrs = vec![
+                ("class".into(), format!("instructure_inline_media_comment {orig_tag}_comment")),
+                ("id".into(), format!("media_comment_{mid}")),
+                ("href".into(), format!("/media_objects/{mid}")),
+            ];
+            node.children.clear();
         }
     }
     Ok(frag.to_html())
@@ -1154,15 +1520,23 @@ fn strip_host(link: &str, host: Option<&str>, port: u16) -> Result<String, Unsup
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
-    // Plain characters only: anything else is where `URI.parse` may reject or normalize.
+    // Plain characters only: Ruby's `URI.parse` raises `URI::InvalidURIError` on
+    // whitespace/non-ASCII/control chars and `strip_host` rescues and returns `link`.
+    if link.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`')) {
+        return Ok(link.to_string());
+    }
     let plain = |s: &str| {
-        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/?#=&%:;,+!*()@$'".contains(&b))
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/?#=&%:;,+!*()@$'[]".contains(&b))
     };
     if authority.contains('@') || !plain(path_etc) || !plain(authority) {
         return Err(Unsupported("process_incoming host link"));
     }
     let (h, p) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| Unsupported("process_incoming host link"))?),
+        Some((h, p)) if !p.is_empty() => match p.parse::<u16>() {
+            Ok(p) => (h, p),
+            Err(_) => return Ok(link.to_string()),
+        },
+        Some((h, _)) => (h, scheme_port),
         None => (authority, scheme_port),
     };
     // `URI#host` keeps the link's case, so only an exact match strips.
@@ -1351,5 +1725,74 @@ mod endpoint_tests {
         let (s1, _) = prepare_api_user_content("<a href='/courses/1/pages/a%20b?titleize=0'>x</a>", "courses", 1).unwrap();
         let out = finish_api_user_content(&s1, "courses", 1, origin, &HashMap::new()).unwrap();
         assert!(out.contains(r#"data-api-endpoint="http://www.example.com/api/v1/courses/1/pages/a%2520b""#), "{out}");
+    }
+
+    #[test]
+    fn select_media_tracks_and_incoming_media_match_rails() {
+        let origin = "http://www.example.com";
+        // MultipleDropdowns <select> passes through api_user_content.
+        let sel = r#"<p><select name="question_1"><option value="">[ Select ]</option><option value="4390">y</option></select></p>"#;
+        let (s1, m) = prepare_api_user_content(sel, "courses", 5).unwrap();
+        assert!(m.is_empty());
+        assert_eq!(finish_api_user_content(&s1, "courses", 5, origin, &HashMap::new()).unwrap(), sel);
+
+        // Media tracks render as <track> children inside <video>.
+        let mc = r#"<p><a href="/media_objects/qwerty" class="instructure_inline_media_comment video_comment" id="media_comment_qwerty"><img></a></p>"#;
+        let (s1, _, _) = prepare_api_user_content_with_media(mc, "courses", 7).unwrap();
+        let mut tracks = HashMap::new();
+        tracks.insert(
+            "qwerty".to_string(),
+            vec![MediaTrackTag {
+                kind: "subtitles".into(),
+                locale: "en".into(),
+                src: format!("{origin}/media_objects/99/media_tracks/12.json"),
+                label: "English (United States)".into(),
+            }],
+        );
+        let out = finish_api_user_content_with_tracks(
+            &s1,
+            "courses",
+            7,
+            Some(("courses", 7)),
+            &tracks,
+            origin,
+            &HashMap::new(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains(r#"<track kind="subtitles" srclang="en" src="http://www.example.com/media_objects/99/media_tracks/12.json" label="English (United States)"></video>"#),
+            "{out}"
+        );
+
+        // process_incoming rewrites media comments back to empty anchors and preserves invalid space URLs.
+        let vid = r#"<p><video class="instructure_inline_media_comment" data-media_comment_id="abc" controls="controls"><track kind="subtitles"></video></p>"#;
+        assert_eq!(
+            process_incoming_with_media(vid, Some("localhost"), 3000, &HashMap::new(), &HashMap::new()).unwrap(),
+            r#"<p><a class="instructure_inline_media_comment video_comment" id="media_comment_abc" href="/media_objects/abc"></a></p>"#
+        );
+        let anch = r#"<p><a href="/media_objects/abc" class="instructure_inline_media_comment video_comment" id="media_comment_abc"><span>watch</span></a></p>"#;
+        assert_eq!(
+            process_incoming_with_media(anch, Some("localhost"), 3000, &HashMap::new(), &HashMap::new()).unwrap(),
+            r#"<p><a href="/media_objects/abc" class="instructure_inline_media_comment video_comment" id="media_comment_abc"></a></p>"#
+        );
+        let space = r#"<p><a href="http://localhost:3000/foo bar">space</a></p>"#;
+        assert_eq!(
+            process_incoming_with_media(space, Some("localhost"), 3000, &HashMap::new(), &HashMap::new()).unwrap(),
+            space
+        );
+        let iframe = r#"<p><iframe src="http://localhost:3000/media_attachments_iframe/2428?type=video&amp;embedded=true" allowfullscreen="allowfullscreen"></iframe></p>"#;
+        assert_eq!(
+            process_incoming_with_media(iframe, Some("localhost"), 3000, &HashMap::new(), &HashMap::new()).unwrap(),
+            r#"<p><iframe src="/media_attachments_iframe/2428?type=video&amp;embedded=true" allowfullscreen="allowfullscreen"></iframe></p>"#
+        );
+
+        // UserContent.escape removes hidden-readable spans after img.equation_image.
+        let eq = r#"<p><img class="equation_image" alt="x+1" src="/equation_images/x"><span class="hidden-readable">old</span><span>keep</span></p>"#;
+        assert_eq!(
+            escape_user_content(eq, "localhost:3000", None, None).unwrap(),
+            r#"<p><img class="equation_image" alt="x+1" src="/equation_images/x"><span>keep</span></p>"#
+        );
     }
 }

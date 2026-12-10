@@ -184,3 +184,58 @@ pub async fn delete_associations(
     .await?;
     Ok(())
 }
+
+/// Active `MediaObject` metadata needed by `Api::Html::MediaTag`.
+#[derive(Clone, Debug, FromRow)]
+pub struct MediaObjectInfo {
+    pub id: i64,
+    pub media_id: String,
+    pub media_type: Option<String>,
+    pub attachment_id: Option<i64>,
+}
+
+/// `MediaObject.active.by_media_id(media_id).first`.
+pub async fn find_active_media_object(
+    pool: &PgPool,
+    media_id: &str,
+) -> Result<Option<MediaObjectInfo>, sqlx::Error> {
+    sqlx::query_as::<_, MediaObjectInfo>(
+        "SELECT id, media_id, media_type, attachment_id
+         FROM public.media_objects
+         WHERE workflow_state <> 'deleted'
+           AND (media_id = $1 OR (old_media_id = $1 AND old_media_id IS NOT NULL))
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(media_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One `MediaTrack` row for `Api::Html::TrackTag#to_node`.
+#[derive(Clone, Debug, FromRow)]
+pub struct MediaTrackInfo {
+    pub id: i64,
+    pub media_object_id: i64,
+    pub kind: Option<String>,
+    pub locale: Option<String>,
+}
+
+/// `media_object.media_tracks`: `where(attachment_id: [nil, mo.attachment_id]).order(:locale)`.
+pub async fn media_tracks_for_object(
+    pool: &PgPool,
+    media_object_id: i64,
+    attachment_id: Option<i64>,
+) -> Result<Vec<MediaTrackInfo>, sqlx::Error> {
+    sqlx::query_as::<_, MediaTrackInfo>(
+        "SELECT id, media_object_id, kind, locale
+         FROM public.media_tracks
+         WHERE media_object_id = $1
+           AND (attachment_id IS NULL OR ($2::bigint IS NOT NULL AND attachment_id = $2))
+         ORDER BY locale ASC, id ASC",
+    )
+    .bind(media_object_id)
+    .bind(attachment_id)
+    .fetch_all(pool)
+    .await
+}
