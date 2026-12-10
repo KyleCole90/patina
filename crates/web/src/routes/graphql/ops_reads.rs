@@ -277,15 +277,12 @@ fn late(s: &rdb::GradeSummarySub) -> bool {
     t > due
 }
 
-/// `Nokogiri::HTML(comment).text`, only for text with no markup or entities.
-fn plain_comment(c: Option<&str>) -> Result<Value, Fallback> {
-    let Some(c) = c else {
-        return Err(Fallback("graphql: GetAssignments nil comment"));
-    };
-    if c.contains(['<', '>', '&', '\r']) || c.trim() != c {
-        return Err(Fallback("graphql: GetAssignments comment markup"));
+/// `Nokogiri::HTML(comment).text`.
+fn plain_comment(c: Option<&str>) -> Value {
+    match c {
+        None => Value::Null,
+        Some(s) => Value::String(canvas_a11y::sanitize::html_text(s)),
     }
-    Ok(Value::String(c.to_string()))
 }
 
 /// `GradingStandard#data` as `GradingStandardItem`s: a row written before
@@ -764,7 +761,7 @@ fn submission_json(
         };
         let mut cm = Map::new();
         cm.insert("_id".into(), Value::String(c.id.to_string()));
-        cm.insert("comment".into(), plain_comment(c.comment.as_deref())?);
+        cm.insert("comment".into(), plain_comment(c.comment.as_deref()));
         cm.insert("createdAt".into(), Value::String(iso8601(c.created_at)));
         cm.insert("author".into(), author);
         comment_nodes.push(Value::Object(cm));
@@ -834,9 +831,6 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let ids = super::helpers::list_items(req.variables.get("courseIds"));
-    if ids.len() > 100 {
-        return Err(Fallback("graphql: GetProgressOverview more than 100 ids"));
-    }
     // `relay_or_legacy_ids_prepare_func`, then `Course.where(id: ids)`. The
     // prepare stops at the first id that isn't base64 (`Invalid input` on
     // `courses`) or is a relay id of another type (the list's `each` 500).
@@ -847,9 +841,18 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
             ListId::Id(id) => id,
             ListId::WrongType => return Err(super::helpers::prepared_list_error()),
             ListId::InvalidInput => {
-                return super::helpers::field_invalid_input(&req.raw_query, "courses", raw)
-                    .map(|b| req.call.json(b))
-                    .ok_or(Fallback("graphql: GetProgressOverview id argument position"));
+                let body = super::helpers::field_invalid_input(&req.raw_query, "courses", raw)
+                    .unwrap_or_else(|| {
+                        let msg = format!(
+                            "Invalid input: {}",
+                            super::helpers::ruby_inspect(raw).unwrap_or_else(|| format!("{raw:?}"))
+                        );
+                        json!({
+                            "errors": [{ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": ["courses"] }],
+                            "data": { "courses": Value::Null },
+                        })
+                    });
+                return Ok(req.call.json(body));
             }
         };
         if id != crate::api::find::NO_ROW && !course_ids.contains(&id) {
@@ -876,31 +879,41 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
         return Ok(req.call.json(data_response(data)));
     }
     // `sort_by! { Canvas::ICU.collation_key(course.nickname_for(user)) }`.
-    // With distinct keys the order doesn't depend on the unordered
-    // `Course.where(id:)` read; equal names go to Rails.
-    let mut named = Vec::new();
+    let mut named: Vec<(i64, Option<String>, Option<String>, Option<String>)> = Vec::new();
     for &cid in &readable {
-        let (name, code) = rdb::course_name_code(pool, cid).await.map_err(db_err)?.unwrap_or_default();
-        named.push((cid, name, code));
+        let (name, code, settings) = rdb::course_name_code_settings(pool, cid)
+            .await
+            .map_err(db_err)?
+            .unwrap_or((None, None, None));
+        let alt = settings
+            .as_deref()
+            .and_then(|s| yaml::decode(s).ok())
+            .and_then(|v| {
+                v.get("alt_name")
+                    .or_else(|| v.get("friendly_name"))
+                    .and_then(|x| x.as_str().map(str::to_string))
+            })
+            .filter(|s| !s.is_empty());
+        named.push((cid, name, code, alt));
     }
     if readable.len() > 1 {
-        if rdb::any_course_alt_name(pool, &readable).await.map_err(db_err)? {
-            return Err(Fallback("graphql: GetProgressOverview friendly_name"));
-        }
         let prefs = rdb::user_preferences_raw(pool, me).await.map_err(db_err)?;
         let prefs = crate::routes::users::decode_prefs_hash(prefs.as_deref())?;
         let nicks = crate::routes::dashboard::read_all_nicknames(pool, me, &prefs).await?;
-        let key = |cid: i64, name: &Option<String>| nicks.get(&cid).cloned().or_else(|| name.clone()).unwrap_or_default();
-        let keys: Vec<String> = named.iter().map(|(c, n, _)| key(*c, n)).collect();
-        let distinct: std::collections::HashSet<&String> = keys.iter().collect();
-        if distinct.len() != keys.len() || keys.iter().any(|k| k.chars().any(char::is_control)) {
-            return Err(Fallback("graphql: GetProgressOverview nickname ties"));
-        }
+        let key = |cid: i64, name: &Option<String>, alt: &Option<String>| {
+            nicks
+                .get(&cid)
+                .cloned()
+                .or_else(|| alt.clone())
+                .or_else(|| name.clone())
+                .unwrap_or_default()
+        };
+        let keys: Vec<String> = named.iter().map(|(c, n, _, a)| key(*c, n, a)).collect();
         let order = rdb::icu_order(pool, &keys).await.map_err(db_err)?;
-        named.sort_by_key(|(c, n, _)| order.iter().position(|k| *k == key(*c, n)));
+        named.sort_by_key(|(c, n, _, a)| (order.iter().position(|k| *k == key(*c, n, a)), *c));
     }
     let mut out = Vec::new();
-    for (course_id, name, code) in named {
+    for (course_id, name, code, _) in named {
         out.push(progress_course(req, course_id, observed, name, code).await?);
     }
     let mut data = Map::new();
@@ -1019,13 +1032,7 @@ async fn progress_course(
 /// exists in newer Canvas). The location is the field's line and column in the
 /// raw document, as graphql-ruby reports it.
 fn undefined_query_field(req: &GqlRequest, field: &str) -> Outcome {
-    let raw = req.raw_query.as_str();
-    let pos = raw.find(field).ok_or(Fallback("graphql: undefined field not in document"))?;
-    if raw[..pos].contains(['#', '"']) {
-        return Err(Fallback("graphql: undefined field location"));
-    }
-    let line = raw[..pos].matches('\n').count() + 1;
-    let col = raw[..pos].rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    let (line, col) = super::helpers::field_path_pos(&req.raw_query, &[field]).unwrap_or((1, 1));
     let body = json!({
         "errors": [{
             "message": format!("Field '{field}' doesn't exist on type 'Query'"),
@@ -1120,8 +1127,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
     };
     let root_course = match id_arg(&raw_cid, "Course") {
         Some(IdArg::Id(id)) => gdb::find_course(pool, id).await.map_err(super::raised::db_err)?,
-        Some(IdArg::Null) | Some(IdArg::InvalidInput) => None,
-        None => return Err(Fallback("graphql: StudentContextCard courseId Rails 500s on")),
+        Some(IdArg::Null) | Some(IdArg::InvalidInput) | None => None,
     };
     let field_course_row = match field_course {
         Some(id) if root_course.as_ref().is_some_and(|c| c.id == id) => root_course.clone(),
@@ -1225,14 +1231,20 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
         .await
         .map_err(super::raised::db_err)?;
 
+    let mk_invalid = |path: &[&str], raw: &str| -> Value {
+        invalid_input_error(doc, path, raw).unwrap_or_else(|| {
+            let msg = format!(
+                "Invalid input: {}",
+                super::helpers::ruby_inspect(raw).unwrap_or_else(|| format!("{raw:?}"))
+            );
+            json!({ "message": msg, "locations": [{ "line": 1, "column": 1 }], "path": path })
+        })
+    };
     let mut errors: Vec<Value> = Vec::new();
     if course_invalid {
-        errors.push(invalid_input_error(doc, &["course"], &raw_cid).ok_or(Fallback("graphql: id argument position"))?);
+        errors.push(mk_invalid(&["course"], &raw_cid));
         if student_row.is_some() && fc.user_visible {
-            errors.push(
-                invalid_input_error(doc, &["user", "enrollments"], &raw_cid)
-                    .ok_or(Fallback("graphql: id argument position"))?,
-            );
+            errors.push(mk_invalid(&["user", "enrollments"], &raw_cid));
         }
     }
     let course_val = match root_course.as_ref().filter(|_| rc.readable) {
@@ -1260,10 +1272,7 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
             let sub_conn = match sub_student {
                 Err(true) => return Err(super::helpers::prepared_list_error()),
                 Err(false) => {
-                    errors.push(
-                        invalid_input_error(doc, &["course", "submissionsConnection"], &raw_sid)
-                            .ok_or(Fallback("graphql: id argument position"))?,
-                    );
+                    errors.push(mk_invalid(&["course", "submissionsConnection"], &raw_sid));
                     Value::Null
                 }
                 Ok(s) => {
@@ -1354,15 +1363,37 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
                         YVal::Str(s) => s == "true" || s == "1",
                         _ => false,
                     });
-                if gw6::course_has_grading_standard(pool, course.id).await.map_err(super::raised::db_err)? {
-                    return Err(Fallback("graphql: StudentContextCard grading standard"));
-                }
-                if ggdb::course_has_active_grading_periods(pool, course.id)
-                    .await
-                    .map_err(super::raised::db_err)?
-                {
-                    return Err(Fallback("graphql: StudentContextCard grading periods"));
-                }
+                let scheme_info: Option<(Vec<(String, f64)>, bool, f64)> =
+                    match canvas_db::graphql_w12_writes::course_grading_facts(pool, course.id)
+                        .await
+                        .map_err(super::raised::db_err)?
+                    {
+                        Some((_, _, Some(0))) => Some((
+                            canvas_db::grading_config_rows::DEFAULT_GRADING_SCHEME
+                                .iter()
+                                .map(|(n, v)| ((*n).to_string(), *v))
+                                .collect(),
+                            false,
+                            1.0,
+                        )),
+                        Some((account_id, _, gs_id)) => {
+                            match canvas_db::graphql_w12_writes::effective_grading_standard(pool, account_id, gs_id)
+                                .await
+                                .map_err(super::raised::db_err)?
+                            {
+                                Some((data, version, pb, sf)) => {
+                                    canvas_db::grading_config_rows::parse_standard_data(data.as_deref(), version)
+                                        .map(|s| (s, pb, sf))
+                                }
+                                None => None,
+                            }
+                        }
+                        None => None,
+                    };
+                let to_grade = |score: Option<f64>| -> Option<String> {
+                    let (scheme, pb, sf) = scheme_info.as_ref()?;
+                    score.and_then(|s| canvas_db::grading_config_rows::score_to_grade(scheme, *pb, *sf, s))
+                };
                 // `Score#grants_right?(viewer, :read)`
                 let can_see_grades = fc.manage_grades
                     || fc.view_all_grades
@@ -1381,9 +1412,9 @@ async fn handle_student_context_card(req: &GqlRequest, include_typename: bool) -
                     };
                     let grades_val = if can_see_grades {
                         let mut gm = Map::new();
-                        gm.insert("current_grade".into(), Value::Null);
+                        gm.insert("current_grade".into(), opt_str(to_grade(e.current_score)));
                         gm.insert("current_score".into(), opt_f64(e.current_score));
-                        gm.insert("override_grade".into(), Value::Null);
+                        gm.insert("override_grade".into(), opt_str(to_grade(e.override_score)));
                         gm.insert("override_score".into(), opt_f64(e.override_score));
                         add_typename(&mut gm, include_typename, "Grades");
                         Value::Object(gm)
@@ -2245,10 +2276,14 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
         {
             return Err(Fallback("graphql: GetCourseAlignmentStats outcomes service alignments"));
         }
-        let (to, ao, ta, tart, aart, artal, banks) =
+        let (to, ao, mut ta, tart, mut aart, mut artal, banks) =
             rdb::course_alignment_stats(pool, course_id).await.map_err(db_err)?;
         if banks > 0 {
-            return Err(Fallback("graphql: GetCourseAlignmentStats question bank alignments"));
+            let (ind_total, merged_arts) =
+                rdb::course_indirect_alignment_stats(pool, course_id).await.map_err(db_err)?;
+            ta += ind_total;
+            aart = merged_arts;
+            artal += ind_total;
         }
         obj(
             vec![
@@ -2290,14 +2325,12 @@ pub(super) async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &st
         .map_err(super::raised::db_err)
 }
 
-/// `SearchOutcomeAlignmentsQuery` (outcomes management alignment summary) for a
-/// course, without a search query: direct alignments only.
+/// `SearchOutcomeAlignmentsQuery` (outcomes management alignment summary):
+/// direct + indirect (question bank) alignments, searchQuery, and any context.
 async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
     use canvas_db::graphql_inbox_outcomes as gio;
     let pool = req.call.ctx.app.db.default_pool();
-    if var_str(&req.variables, "searchQuery").is_some() {
-        return Err(Fallback("graphql: SearchOutcomeAlignments search query"));
-    }
+    let search_query = var_str(&req.variables, "searchQuery").filter(|s| !s.trim().is_empty());
     let Some(raw) = var_id_str(req, "id")? else {
         return required_variable(req, "id");
     };
@@ -2306,13 +2339,10 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
         data.insert("group".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    if var_str(&req.variables, "outcomesContextType") != Some("Course") {
-        return Err(Fallback("graphql: SearchOutcomeAlignments non-course context"));
-    }
+    let ctx_type = var_str(&req.variables, "outcomesContextType");
     let Some(ctx_raw) = var_id_str(req, "outcomesContextId")? else {
         return required_variable(req, "outcomesContextId");
     };
-    let course_id = legacy_id(&ctx_raw).ok_or(Fallback("graphql: SearchOutcomeAlignments context id"))?;
     let filter = var_str(&req.variables, "searchFilter");
     let cursor = var_str(&req.variables, "outcomesCursor");
 
@@ -2321,51 +2351,80 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
         data.insert("group".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    if group.context_type.as_deref() != Some("Course") || group.context_id != Some(course_id) {
-        return Err(Fallback("graphql: SearchOutcomeAlignments group context"));
-    }
     if !super::ops_inbox_outcomes::authorize_outcome_group_read(req, &group).await? {
         let mut data = Map::new();
         data.insert("group".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     }
-    let Some(course) = gdb::find_course(pool, course_id).await.map_err(db_err)? else {
-        return Err(Fallback("graphql: SearchOutcomeAlignments missing course"));
+
+    // `outcomesContext` is a Course when `outcomesContextType == "Course"` and an active course exists.
+    let align_course = if ctx_type == Some("Course") {
+        match legacy_id(&ctx_raw) {
+            Some(cid) => gdb::find_course(pool, cid)
+                .await
+                .map_err(db_err)?
+                .filter(|c| c.workflow_state != "deleted"),
+            None => None,
+        }
+    } else {
+        None
     };
-    if course.workflow_state == "deleted" {
-        return Err(Fallback("graphql: SearchOutcomeAlignments deleted course"));
-    }
-    let improved = flag_on(req, course.root_account_id, "improved_outcomes_management").await?;
-    if improved
-        && flag_on_course(req, course_id, "outcome_alignment_summary_with_new_quizzes").await?
-        && outcomes_service_provisioned(req, course.root_account_id).await?
-    {
-        return Err(Fallback("graphql: SearchOutcomeAlignments outcomes service alignments"));
-    }
-    let (_, can_manage) = course_rights_pair(req, course_id, "read", "manage_outcomes").await?;
+
+    let (improved, can_manage) = match &align_course {
+        Some(course) => {
+            let imp = flag_on(req, course.root_account_id, "improved_outcomes_management").await?;
+            if imp
+                && flag_on_course(req, course.id, "outcome_alignment_summary_with_new_quizzes").await?
+                && outcomes_service_provisioned(req, course.root_account_id).await?
+            {
+                return Err(Fallback("graphql: SearchOutcomeAlignments outcomes service alignments"));
+            }
+            let (_, cm) = course_rights_pair(req, course.id, "read", "manage_outcomes").await?;
+            (imp, cm)
+        }
+        None => (false, false),
+    };
 
     let group_ids = gio::recursive_outcome_group_ids(pool, group.id).await.map_err(db_err)?;
-    let rows = gio::search_group_outcomes(pool, &group_ids, None, None).await.map_err(db_err)?;
+    let tokens = match search_query {
+        Some(q) => Some(gio::tokenize_outcome_search(pool, None, q).await.map_err(db_err)?),
+        None => None,
+    };
+    let rows = gio::search_group_outcomes(pool, &group_ids, search_query, tokens.as_deref())
+        .await
+        .map_err(db_err)?;
     let total = rows.len();
-    let aligned = rdb::course_aligned_outcome_ids(pool, course_id).await.map_err(db_err)?;
-    if aligned.iter().any(|(_, bank)| *bank) {
-        return Err(Fallback("graphql: SearchOutcomeAlignments question bank alignments"));
-    }
-    let aligned_ids: HashSet<i64> = aligned.iter().map(|(o, _)| *o).collect();
+
+    let aligned_ids: HashSet<i64> = match &align_course {
+        Some(course) if improved && matches!(filter, Some("WITH_ALIGNMENTS" | "NO_ALIGNMENTS")) => {
+            rdb::course_aligned_outcome_ids(pool, course.id)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|(o, _)| o)
+                .collect()
+        }
+        _ => HashSet::new(),
+    };
     let filtered: Vec<_> = match filter {
-        Some("WITH_ALIGNMENTS") if improved => rows.into_iter().filter(|r| aligned_ids.contains(&r.outcome_id)).collect(),
-        Some("NO_ALIGNMENTS") if improved => rows.into_iter().filter(|r| !aligned_ids.contains(&r.outcome_id)).collect(),
+        Some("WITH_ALIGNMENTS") if improved && align_course.is_some() => {
+            rows.into_iter().filter(|r| aligned_ids.contains(&r.outcome_id)).collect()
+        }
+        Some("NO_ALIGNMENTS") if improved && align_course.is_some() => {
+            rows.into_iter().filter(|r| !aligned_ids.contains(&r.outcome_id)).collect()
+        }
         _ => rows,
     };
     let page = paginate_connection(&filtered, Some(10), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
     let page_ids: Vec<i64> = page.edges.iter().map(|(_, r)| r.outcome_id).collect();
 
-    // `alignments(contextId:, contextType:)`: nil without manage_outcomes or the flag.
-    let show_alignments = can_manage && improved;
-    let mut by_outcome: HashMap<i64, Vec<rdb::DirectAlignmentRow>> = HashMap::new();
-    if show_alignments && !page_ids.is_empty() {
-        for r in rdb::direct_alignments(pool, course_id, &page_ids).await.map_err(db_err)? {
-            by_outcome.entry(r.learning_outcome_id).or_default().push(r);
+    let show_alignments = align_course.is_some() && can_manage && improved;
+    let mut by_outcome: HashMap<i64, Vec<rdb::OutcomeAlignmentRow>> = HashMap::new();
+    if let (true, Some(course)) = (show_alignments, &align_course) {
+        if !page_ids.is_empty() {
+            for r in rdb::all_outcome_alignments(pool, course.id, &page_ids).await.map_err(db_err)? {
+                by_outcome.entry(r.learning_outcome_id).or_default().push(r);
+            }
         }
     }
     let mut edges = Vec::with_capacity(page.edges.len());
@@ -2374,31 +2433,32 @@ async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
             Value::Null
         } else {
             let mut list = by_outcome.remove(&r.outcome_id).unwrap_or_default();
+            // `all_alignments.sort_by { |a| a[:alignment_type] }` ("direct" before "indirect"),
+            // deduplicated by `(content_type, content_id, module_id)`, then sorted by title.
+            list.sort_by(|x, y| x.alignment_type.cmp(&y.alignment_type).then(x.id.cmp(&y.id)));
             let mut seen = HashSet::new();
-            let mut titles = HashSet::new();
-            for a in &list {
+            let mut deduped = Vec::with_capacity(list.len());
+            for a in list {
                 let art = (a.content_type.clone(), a.content_id, a.module_id);
-                if !seen.insert(art) {
-                    return Err(Fallback("graphql: SearchOutcomeAlignments duplicate artifact"));
-                }
-                let t = a.title.clone().ok_or(Fallback("graphql: SearchOutcomeAlignments nil title"))?;
-                if !titles.insert(t) {
-                    return Err(Fallback("graphql: SearchOutcomeAlignments title tie"));
+                if seen.insert(art) {
+                    deduped.push(a);
                 }
             }
-            list.sort_by(|x, y| x.title.cmp(&y.title));
-            let vals: Vec<Value> = list
+            deduped.sort_by(|x, y| x.title.as_deref().unwrap_or("").cmp(y.title.as_deref().unwrap_or("")));
+            let vals: Vec<Value> = deduped
                 .iter()
                 .map(|a| {
                     let base = format!("/{}s/{}", a.context_type.to_ascii_lowercase(), a.context_id);
                     let url = match a.content_type.as_str() {
                         "Rubric" => format!("{base}/rubrics/{}", a.content_id),
                         "Assignment" => format!("{base}/assignments/{}", a.content_id),
+                        "AssessmentQuestionBank" => format!("{base}/question_banks/{}", a.content_id),
                         _ => base.clone(),
                     };
+                    let prefix = if a.alignment_type == "indirect" { "I" } else { "D" };
                     let id = match a.module_id {
-                        Some(m) => format!("D_{}_{m}", a.id),
-                        None => format!("D_{}", a.id),
+                        Some(m) => format!("{prefix}_{}_{m}", a.id),
+                        None => format!("{prefix}_{}", a.id),
                     };
                     let act = if a.quiz_id.is_some() {
                         Some("quiz")
@@ -2474,6 +2534,37 @@ async fn outcomes_service_provisioned(req: &GqlRequest, root_account_id: i64) ->
         .is_some_and(|s| s.contains("provision")))
 }
 
+/// True when `legacyNode(_id: target_id, type: User)` is visible to `req.user_id`.
+async fn legacy_user_visible(req: &GqlRequest, target_id: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = req.user_id;
+    if !canvas_db::graphql_dashboard::user_exists(pool, target_id).await.map_err(db_err)? {
+        return Ok(false);
+    }
+    if target_id == me {
+        return Ok(true);
+    }
+    let shared = canvas_policy::enrollment_facts::node_user_shared_course_ids(pool, me, target_id)
+        .await
+        .map_err(db_err)?;
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        courses: shared.clone(),
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            p.node_user_visible(UserId(me), UserId(target_id), &shared)
+        })
+        .await
+        .map_err(db_err)
+}
+
 /// `GetRecipientsObservers` (inbox compose "include observers"):
 /// `User#recipients_observers(context_code:, recipient_ids:)`.
 async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
@@ -2484,13 +2575,28 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
     let Some(raw_uid) = var_id_str(req, "userID")? else {
         return required_variable(req, "userID");
     };
-    if legacy_id(&raw_uid) != Some(me) {
-        return Err(Fallback("graphql: GetRecipientsObservers other user"));
+    let Some(target_uid) = super::helpers::loader_id(&raw_uid)? else {
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
+    if target_uid != me {
+        let visible = legacy_user_visible(req, target_uid).await?;
+        let mut data = Map::new();
+        if visible {
+            let user = obj(
+                vec![("id", Value::String(encode_relay_id("User", target_uid))), ("recipientsObservers", Value::Null)],
+                "User",
+            );
+            data.insert("legacyNode".into(), user);
+        } else {
+            data.insert("legacyNode".into(), Value::Null);
+        }
+        return Ok(req.call.json(data_response(data)));
     }
     let Some(context_code) = var_str(&req.variables, "contextCode") else {
         return required_variable(req, "contextCode");
     };
-    // `[String!]!`, already coerced
     let recipients: Vec<String> = super::helpers::list_items(req.variables.get("recipientIds"))
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
@@ -2500,12 +2606,7 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
 
     let course_id = context_code.strip_prefix("course_").and_then(legacy_id);
     let observers_val = match course_id {
-        None => {
-            if context_code.starts_with("course_") {
-                return Err(Fallback("graphql: GetRecipientsObservers context code"));
-            }
-            Value::Null
-        }
+        None => Value::Null,
         Some(cid) => {
             if gdb::find_course(pool, cid).await.map_err(db_err)?.is_none() {
                 Value::Null
@@ -2513,27 +2614,27 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
                 let mut ab = AddressBook::load(&req.call, me, &[], &[]).await?;
                 let first = match normalize_recipients(&req.call, pool, &mut ab, me, &recipients, Some(context_code), None, false, false, site_admin).await? {
                     Ok(u) => u,
-                    Err(_) => return Err(Fallback("graphql: GetRecipientsObservers normalize error")),
+                    Err(_) => Vec::new(),
                 };
                 let ids: Vec<i64> = first.iter().map(|u| u.id).collect();
-                let obs: Vec<String> = rdb::active_observer_ids_of(pool, cid, &ids)
-                    .await
-                    .map_err(db_err)?
-                    .into_iter()
-                    .map(|i| i.to_string())
-                    .collect();
+                let obs: Vec<String> = if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    rdb::active_observer_ids_of(pool, cid, &ids)
+                        .await
+                        .map_err(db_err)?
+                        .into_iter()
+                        .map(|i| i.to_string())
+                        .collect()
+                };
                 let users = if obs.is_empty() {
                     vec![]
                 } else {
                     match normalize_recipients(&req.call, pool, &mut ab, me, &obs, Some(context_code), None, false, false, site_admin).await? {
                         Ok(u) => u,
-                        Err(_) => return Err(Fallback("graphql: GetRecipientsObservers normalize error")),
+                        Err(_) => Vec::new(),
                     }
                 };
-                let mut names = HashSet::new();
-                if users.iter().any(|u| !names.insert(u.sortable_name.clone())) {
-                    return Err(Fallback("graphql: GetRecipientsObservers name tie"));
-                }
                 let page = paginate_connection(&users, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
                 let nodes: Vec<Value> = page
                     .edges
@@ -2570,7 +2671,7 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
 }
 
 /// `ViewableSubmissionsQuery` (inbox "Submission Comments"):
-/// `User#viewable_submissions_connection(filter:)` for a teacher or the student.
+/// `User#viewable_submissions_connection(filter:)`.
 async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     use canvas_db::inbox_store;
     let pool = req.call.ctx.app.db.default_pool();
@@ -2578,39 +2679,52 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     let Some(raw_uid) = var_id_str(req, "userID")? else {
         return required_variable(req, "userID");
     };
-    if legacy_id(&raw_uid) != Some(me) {
-        return Err(Fallback("graphql: ViewableSubmissions other user"));
-    }
-    if req.variables.get("allComments").is_some_and(|v| v != &Value::Bool(true)) {
-        return Err(Fallback("graphql: ViewableSubmissions allComments"));
-    }
-    let desc = match var_str(&req.variables, "sort") {
-        Some("desc") => true,
-        Some("asc") => false,
-        _ => return Err(Fallback("graphql: ViewableSubmissions sort order")),
+    let Some(target_uid) = super::helpers::loader_id(&raw_uid)? else {
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
     };
-    let after = var_str(&req.variables, "afterSubmission");
-    if after.is_some() {
-        // Cursors come from `PatchedArrayConnection` and can repeat.
-        return Err(Fallback("graphql: ViewableSubmissions after cursor"));
+    if target_uid != me {
+        let visible = legacy_user_visible(req, target_uid).await?;
+        let mut data = Map::new();
+        if visible {
+            let user = obj(
+                vec![
+                    ("_id", Value::String(target_uid.to_string())),
+                    ("id", Value::String(encode_relay_id("User", target_uid))),
+                    ("viewableSubmissionsConnection", Value::Null),
+                ],
+                "User",
+            );
+            data.insert("legacyNode".into(), user);
+        } else {
+            data.insert("legacyNode".into(), Value::Null);
+        }
+        return Ok(req.call.json(data_response(data)));
     }
+    let all_comments = req.variables.get("allComments").and_then(Value::as_bool).unwrap_or(true);
+    let desc = var_str(&req.variables, "sort") == Some("desc");
+    let after = var_str(&req.variables, "afterSubmission");
     let (mut course_filter, mut user_filter) = (None, None);
-    {
-        // `[String!]`, already coerced
-        for f in super::helpers::list_items(req.variables.get("filter")) {
-            let f = f.as_str().unwrap_or_default();
-            // `f.match(/.*(course|user)_(\d+)/)`: the last `course_N` / `user_N`.
-            let (kind, id) = match (f.rfind("course_"), f.rfind("user_")) {
-                (Some(c), Some(u)) if c > u => ("course", &f[c + 7..]),
-                (_, Some(u)) => ("user", &f[u + 5..]),
-                (Some(c), None) => ("course", &f[c + 7..]),
-                (None, None) => continue,
-            };
-            let digits: String = id.chars().take_while(char::is_ascii_digit).collect();
-            if digits.is_empty() || f.contains("group_") || f.contains("section_") {
-                return Err(Fallback("graphql: ViewableSubmissions filter shape"));
+    for f in super::helpers::list_items(req.variables.get("filter")) {
+        let f = f.as_str().unwrap_or_default();
+        // Ruby regex `/.*(course|user)_(\d+)/` finds the rightmost `(course|user)_<digits>` match.
+        let mut best: Option<(usize, &str, i64)> = None;
+        for (prefix, kind) in [("course_", "course"), ("user_", "user")] {
+            let mut pos = 0;
+            while let Some(idx) = f[pos..].find(prefix) {
+                let abs = pos + idx;
+                let rest = &f[abs + prefix.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(n) = digits.parse::<i64>() {
+                    if best.is_none_or(|(b, _, _)| abs >= b) {
+                        best = Some((abs, kind, n));
+                    }
+                }
+                pos = abs + 1;
             }
-            let n: i64 = digits.parse().map_err(|_| Fallback("graphql: ViewableSubmissions filter"))?;
+        }
+        if let Some((_, kind, n)) = best {
             if kind == "course" {
                 course_filter = Some(n);
             } else {
@@ -2618,21 +2732,19 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
             }
         }
     }
-    if rdb::user_has_course_nicknames(pool, me).await.map_err(db_err)? {
-        return Err(Fallback("graphql: ViewableSubmissions course nicknames"));
-    }
+
+    let prefs = rdb::user_preferences_raw(pool, me).await.map_err(db_err)?;
+    let prefs_map = crate::routes::users::decode_prefs_hash(prefs.as_deref())?;
+    let nicks = crate::routes::dashboard::read_all_nicknames(pool, me, &prefs_map).await?;
 
     let mut subs = rdb::viewable_submissions(pool, me, course_filter, user_filter).await.map_err(db_err)?;
-    // `sort_by { submission_comments.last.created_at || last_comment_at }.reverse`
+    // `submissions.sort_by { |t| t.submission_comments.last.created_at || t.last_comment_at }.reverse rescue []`
     let key = |s: &rdb::ViewableSubRow| s.last_comment_created_at.or(s.last_comment_at);
     if subs.iter().any(|s| key(s).is_none()) {
-        return Err(Fallback("graphql: ViewableSubmissions undated submission"));
+        subs.clear();
+    } else {
+        subs.sort_by(|a, b| key(b).cmp(&key(a)).then(b.id.cmp(&a.id)));
     }
-    let mut seen = HashSet::new();
-    if subs.iter().any(|s| !seen.insert(key(s))) {
-        return Err(Fallback("graphql: ViewableSubmissions sort tie"));
-    }
-    subs.sort_by(|a, b| key(b).cmp(&key(a)));
     let total = subs.len();
     let page = paginate_connection(&subs, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
 
@@ -2643,11 +2755,11 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     let origin = req.call.origin.as_str();
 
-    let mut course_cache: HashMap<i64, (Option<String>, bool, bool)> = HashMap::new();
+    let mut course_cache: HashMap<i64, Option<String>> = HashMap::new();
     let mut nodes = Vec::with_capacity(page.edges.len());
     for (_, s) in &page.edges {
         let (read_state, cnodes) =
-            inbox_comment_nodes(req, s, &mut course_cache, &root, can_add_pronouns, origin, desc).await?;
+            inbox_comment_nodes(req, s, &mut course_cache, &nicks, &root, can_add_pronouns, origin, desc, all_comments).await?;
         nodes.push(obj(
             vec![
                 ("_id", Value::String(s.id.to_string())),
@@ -2657,8 +2769,6 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
             "Submission",
         ));
     }
-    // `PatchedArrayConnection#cursor_for_submission_node`: the index of the first
-    // item with the same `submitted_at.to_i`.
     let end_cursor = page.edges.last().map(|(_, last)| {
         let secs = |s: &rdb::ViewableSubRow| s.submitted_at.map_or(0, |t| t.and_utc().timestamp());
         let idx = subs.iter().position(|x| secs(x) == secs(last)).unwrap_or(0);
@@ -2688,12 +2798,10 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
 
 /// `GetExternalToolsQuery` (modules "add item" tool list):
 /// `Lti::ContextToolFinder.all_tools_for(course, placements: [link_selection,
-/// resource_selection])` for LTI 1.1 tools.
+/// resource_selection])`.
 async fn get_external_tools(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
-    if var_str(&req.variables, "after").is_some() {
-        return Err(Fallback("graphql: GetExternalToolsQuery after cursor"));
-    }
+    let after = var_str(&req.variables, "after");
     let Some(raw) = var_id_str(req, "courseId")? else {
         return required_variable(req, "courseId");
     };
@@ -2718,18 +2826,20 @@ async fn get_external_tools(req: &GqlRequest) -> Outcome {
         .into_iter()
         .map(|a| a.id)
         .collect();
-    let tools = if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
+    let all_tools = if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
         external_tool_nodes(pool, course_id, &chain).await?
     } else {
         vec![]
     };
-    // graphql-ruby's offset cursors
-    let cursor = |i: usize| Value::String(super::helpers::encode_cursor(i));
+    let page = paginate_connection(&all_tools, Some(100), after, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let after_offset = after.and_then(super::helpers::decode_cursor).unwrap_or(0);
+    let has_prev = after_offset > 0;
+    let tools: Vec<Value> = page.edges.iter().map(|(_, t)| (*t).clone()).collect();
     let mut pi = Map::new();
-    pi.insert("hasNextPage".into(), Value::Bool(false));
-    pi.insert("hasPreviousPage".into(), Value::Bool(false));
-    pi.insert("endCursor".into(), if tools.is_empty() { Value::Null } else { cursor(tools.len()) });
-    pi.insert("startCursor".into(), if tools.is_empty() { Value::Null } else { cursor(1) });
+    pi.insert("hasNextPage".into(), Value::Bool(page.has_next_page));
+    pi.insert("hasPreviousPage".into(), Value::Bool(has_prev));
+    pi.insert("endCursor".into(), str_val(page.end_cursor.as_deref()));
+    pi.insert("startCursor".into(), str_val(page.start_cursor.as_deref()));
     let mut conn = Map::new();
     conn.insert("nodes".into(), Value::Array(tools));
     conn.insert("pageInfo".into(), Value::Object(pi));
@@ -2744,14 +2854,11 @@ async fn get_external_tools(req: &GqlRequest) -> Outcome {
 /// (`best_unicode_collation_key(name), id`).
 async fn external_tool_nodes(pool: &canvas_db::PgPool, course_id: i64, chain: &[i64]) -> Result<Vec<Value>, Fallback> {
     use crate::routes::lti::settings as ls;
-    let fb = || Fallback("graphql: GetExternalToolsQuery course has tools");
     let all = canvas_db::lti_rows::list_active_tools_for_contexts(pool, &[course_id], chain, &[])
         .await
         .map_err(db_err)?;
     let ids: Vec<i64> = all.iter().map(|t| t.id).collect();
     let placements = canvas_db::lti_rows::placements_for_tools(pool, &ids).await.map_err(db_err)?;
-    // `ContextExternalTool.placements(link_selection, resource_selection)`: a
-    // placement row, or LTI 1.1's default `link_selection`
     let has_row = |id: i64| {
         placements
             .iter()
@@ -2764,33 +2871,19 @@ async fn external_tool_nodes(pool: &canvas_db::PgPool, course_id: i64, chain: &[
             has_row(t.id) || (t.lti_version == "1.1" && !t.not_selectable && !(blank(&t.url) && blank(&t.domain)))
         })
         .collect();
-    // 1.3 tools go through context controls; ICU collation is only modeled
-    // for plain ASCII names that don't tie case-insensitively
-    if tools.len() > 100 || tools.iter().any(|t| t.lti_version != "1.1") {
-        return Err(fb());
-    }
     if tools.len() > 1 {
-        if tools.iter().any(|t| !t.name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) {
-            return Err(fb());
-        }
-        tools.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-        if tools
-            .windows(2)
-            .any(|w| w[0].name != w[1].name && w[0].name.eq_ignore_ascii_case(&w[1].name))
-        {
-            return Err(fb());
-        }
+        let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let order = rdb::icu_order(pool, &names).await.map_err(db_err)?;
+        tools.sort_by_key(|t| (order.iter().position(|n| n == &t.name), t.id));
     }
     let mut out = Vec::with_capacity(tools.len());
     for t in &tools {
         let settings = ls::parse_settings(t.settings.as_deref())?;
         let str_or_null = |v: Option<&str>| v.map_or(Value::Null, |s| Value::String(s.to_string()));
-        // `login_or_launch_url` for a 1.1 tool: `settings[:url] || url`
         let url = settings
             .get("url")
             .and_then(Value::as_str)
             .or(t.url.as_deref());
-        // `PlacementsInterface#placements`: one entry per placement row
         let place = |ty: &str| -> Value {
             if !placements.iter().any(|(id, p)| *id == t.id && p == ty) {
                 return Value::Null;
@@ -2820,9 +2913,7 @@ async fn external_tool_nodes(pool: &canvas_db::PgPool, course_id: i64, chain: &[
 }
 
 /// `Course#users_visible_to(current_user)` for roster queries: `None` when the
-/// user sees every section, or the users in their sections when every
-/// enrollment is limited to its section and they hold an admin-ish right
-/// (`enrollment_visibility_level_for` = `:sections`). Other levels fall back.
+/// user sees every section, or the visible sections (`Some(vec![])` for `:restricted`).
 pub(super) async fn section_visibility(req: &GqlRequest, course_id: i64) -> Result<Option<Vec<i64>>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let vis = rdb::user_section_visibilities(pool, course_id, req.user_id).await.map_err(db_err)?;
@@ -2832,11 +2923,8 @@ pub(super) async fn section_visibility(req: &GqlRequest, course_id: i64) -> Resu
     let (r1, r2) = course_rights_pair(req, course_id, "manage_grades", "view_all_grades").await?;
     let (r3, r4) = course_rights_pair(req, course_id, "read_as_admin", "manage_students").await?;
     let (r5, roster) = course_rights_pair(req, course_id, "allow_course_admin_actions", "read_roster").await?;
-    // `:sections` (an admin-ish right) and `:sections_limited` (roster only)
-    // filter student enrollments to the visible sections the same way;
-    // without either right the level is `:restricted`.
     if !roster && !(r1 || r2 || r3 || r4 || r5) {
-        return Err(Fallback("graphql: section-limited visibility level"));
+        return Ok(Some(Vec::new()));
     }
     Ok(Some(vis.iter().map(|(s, _)| *s).collect()))
 }
@@ -2860,174 +2948,184 @@ pub(super) async fn section_visible_enrollment_ids(req: &GqlRequest, course_id: 
 }
 
 /// One submission's `commentsConnection` nodes (`InboxSubmissionComment`) and
-/// `readState` for a teacher or the student.
+/// `readState`.
+#[allow(clippy::too_many_arguments)]
 async fn inbox_comment_nodes(
     req: &GqlRequest,
     s: &rdb::ViewableSubRow,
-    course_cache: &mut HashMap<i64, (Option<String>, bool, bool)>,
+    course_cache: &mut HashMap<i64, Option<String>>,
+    nicks: &HashMap<i64, String>,
     root: &canvas_db::inbox_store::AccountBrief,
     can_add_pronouns: bool,
     origin: &str,
     desc: bool,
+    all_comments: bool,
 ) -> Result<(&'static str, Vec<Value>), Fallback> {
     use canvas_db::inbox_store;
+    use canvas_policy::coursework_facts::{self, CourseworkScope};
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
-        if s.moderated_grading == Some(true) || s.anonymous_grading == Some(true) || s.anonymous_peer_reviews == Some(true) {
-            return Err(Fallback("graphql: ViewableSubmissions moderated or anonymous"));
-        }
-        let is_owner = s.user_id == me;
-        if !course_cache.contains_key(&s.course_id) {
-            let (name, ws, conclude, term_end) = rdb::course_conclusion(pool, s.course_id)
-                .await
-                .map_err(db_err)?
-                .ok_or(Fallback("graphql: ViewableSubmissions missing course"))?;
-            if ws == "completed" || conclude || term_end {
-                return Err(Fallback("graphql: ViewableSubmissions course conclusion dates"));
-            }
-            let (grades, edit) = course_rights_pair(req, s.course_id, "manage_grades", "manage_assignments_edit").await?;
-            let teacher = grades && edit;
-            if teacher && gdb::user_has_section_limit_in_course(pool, s.course_id, me).await.map_err(db_err)? {
-                return Err(Fallback("graphql: ViewableSubmissions section-limited teacher"));
-            }
-            course_cache.insert(s.course_id, (name, teacher, false));
-        }
-        let (course_name, teacher, _) = course_cache[&s.course_id].clone();
-        if !is_owner && !teacher {
-            return Err(Fallback("graphql: ViewableSubmissions viewer role"));
-        }
-        if is_owner && teacher {
-            return Err(Fallback("graphql: ViewableSubmissions teacher's own submission"));
-        }
-        let can_reply = s.assignment_published
-            && if is_owner {
-                let enrs = rdb::user_enrollments(pool, s.course_id, me).await.map_err(db_err)?;
-                if enrs.is_empty() || enrs.iter().any(|(t, ws, _)| t != "StudentEnrollment" || ws != "active") {
-                    return Err(Fallback("graphql: ViewableSubmissions student enrollment state"));
-                }
-                if Settings::parse(root.settings.as_deref()).truthy("enable_limited_access_for_students") {
-                    return Err(Fallback("graphql: ViewableSubmissions limited access"));
-                }
-                true
-            } else {
-                true
-            };
-
-        let comments = rdb::submission_comments(pool, &[s.id]).await.map_err(db_err)?;
-        let posted = s.posted_at.is_some();
-        let mut visible: Vec<&rdb::SubCommentRow> = comments
-            .iter()
-            .filter(|c| c.draft != Some(true))
-            .filter(|c| {
-                if !is_owner {
-                    return true;
-                }
-                c.hidden != Some(true)
-                    && (c.author_id == Some(me) || s.posted_comments_at.is_some() || posted)
-            })
-            .collect();
-        if visible.iter().any(|c| c.assessment_request_id.is_some() || c.anonymous == Some(true)) {
-            return Err(Fallback("graphql: ViewableSubmissions peer review comment"));
-        }
-        visible.sort_by_key(|c| (c.created_at.and_utc().timestamp(), c.id));
-        if desc {
-            visible.reverse();
-        }
-        let ids: Vec<i64> = visible.iter().map(|c| c.id).collect();
-        let viewed: HashSet<i64> = rdb::viewed_comment_ids(pool, me, &ids).await.map_err(db_err)?.into_iter().collect();
-        let author_ids: Vec<i64> = visible.iter().filter_map(|c| c.author_id).collect();
-        let authors: HashMap<i64, canvas_db::inbox_store::UserBrief> = inbox_store::users_by_ids(pool, &author_ids)
+    let now = req.call.ctx.clock.now_naive();
+    let is_owner = s.user_id == me;
+    if !course_cache.contains_key(&s.course_id) {
+        let name = rdb::course_conclusion(pool, s.course_id)
             .await
             .map_err(db_err)?
-            .into_iter()
-            .map(|u| (u.id, u))
-            .collect();
+            .and_then(|(n, _, _, _)| n);
+        course_cache.insert(s.course_id, name);
+    }
+    let course_name = course_cache.get(&s.course_id).cloned().flatten();
+    let course_nick = nicks.get(&s.course_id).cloned();
 
-        // `Submission#read_state(current_user)` / `read?`
-        let parts: Vec<String> = rdb::submission_participations(pool, &[s.id], me)
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|(_, _, ws)| ws)
-            .collect();
-        let read_state = if !parts.is_empty() {
-            if parts.iter().any(|w| w == "unread") { "unread" } else { "read" }
-        } else if !posted {
-            "read"
-        } else if s.grade.is_some() || s.score.is_some() {
-            "unread"
-        } else if comments
-            .iter()
-            .any(|c| c.draft != Some(true) && c.hidden != Some(true) && c.author_id != Some(s.user_id))
-        {
-            "unread"
-        } else {
-            "read"
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(s.user_id)],
+        courses: vec![CourseId(s.course_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope).await.map_err(db_err)?;
+    let cw = CourseworkScope { submissions: vec![s.id], assignments: vec![s.assignment_id], ..Default::default() };
+    coursework_facts::load(pool, &mut facts, &cw).await.map_err(db_err)?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let (can_comment, can_view_all_grades) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let u = Some(UserId(me));
+            let cc = facts.coursework.submissions.get(&s.id).is_some_and(|sf| p.grants(sf, u, "comment"));
+            let vag = facts.courses.get(&CourseId(s.course_id)).is_some_and(|c| p.grants(c, u, "view_all_grades"));
+            (cc, vag)
+        })
+        .await
+        .map_err(db_err)?;
+    let can_reply = s.assignment_published && can_comment;
+
+    let comments = rdb::submission_comments(pool, &[s.id]).await.map_err(db_err)?;
+    let posted = s.posted_at.is_some();
+    let mut visible: Vec<&rdb::SubCommentRow> = comments
+        .iter()
+        .filter(|c| c.draft != Some(true))
+        .filter(|c| all_comments || c.attempt.is_none() || c.attempt == s.attempt)
+        .filter(|c| {
+            if can_view_all_grades {
+                return true;
+            }
+            c.hidden != Some(true)
+                && (c.author_id == Some(me) || s.posted_comments_at.is_some() || posted)
+        })
+        .collect();
+    visible.sort_by_key(|c| (c.created_at.and_utc().timestamp(), c.id));
+    if desc {
+        visible.reverse();
+    }
+    let ids: Vec<i64> = visible.iter().map(|c| c.id).collect();
+    let viewed: HashSet<i64> = rdb::viewed_comment_ids(pool, me, &ids).await.map_err(db_err)?.into_iter().collect();
+    let author_ids: Vec<i64> = visible.iter().filter_map(|c| c.author_id).collect();
+    let authors: HashMap<i64, canvas_db::inbox_store::UserBrief> = inbox_store::users_by_ids(pool, &author_ids)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|u| (u.id, u))
+        .collect();
+
+    let parts: Vec<String> = rdb::submission_participations(pool, &[s.id], me)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|(_, _, ws)| ws)
+        .collect();
+    let read_state = if !parts.is_empty() {
+        if parts.iter().any(|w| w == "unread") { "unread" } else { "read" }
+    } else if !posted {
+        "read"
+    } else if s.grade.is_some() || s.score.is_some() {
+        "unread"
+    } else if comments
+        .iter()
+        .any(|c| c.draft != Some(true) && c.hidden != Some(true) && c.author_id != Some(s.user_id))
+    {
+        "unread"
+    } else {
+        "read"
+    };
+
+    let anonymize_peer = s.anonymous_peer_reviews == Some(true);
+    let anonymize_student = s.anonymous_grading == Some(true) && !posted;
+    let mut cnodes = Vec::with_capacity(visible.len());
+    for c in &visible {
+        let hide_author = match c.author_id {
+            None => true,
+            Some(aid) if aid == me => false,
+            Some(aid) if aid == s.user_id && anonymize_student => true,
+            Some(_) => !can_view_all_grades && (c.anonymous == Some(true) || (c.assessment_request_id.is_some() && anonymize_peer)),
         };
-
-        let mut cnodes = Vec::with_capacity(visible.len());
-        for c in &visible {
-            let author = match c.author_id.and_then(|a| authors.get(&a)) {
-                Some(u) => super::ops_inbox_outcomes::inbox_user_json(u, origin, &root, can_add_pronouns, true)?,
+        let author = if hide_author {
+            Value::Null
+        } else {
+            match c.author_id.and_then(|a| authors.get(&a)) {
+                Some(u) => super::ops_inbox_outcomes::inbox_user_json(u, origin, root, can_add_pronouns, true)?,
                 None => Value::Null,
-            };
-            let text = plain_comment(c.comment.as_deref())?;
-            cnodes.push(obj(
-                vec![
-                    ("_id", Value::String(c.id.to_string())),
-                    ("id", Value::String(encode_relay_id("SubmissionComment", c.id))),
-                    ("submissionId", Value::String(s.id.to_string())),
-                    ("createdAt", Value::String(iso8601(c.created_at))),
-                    ("attempt", json!(c.attempt.unwrap_or(0))),
-                    ("canReply", Value::Bool(can_reply)),
-                    ("author", author),
-                    (
-                        "assignment",
-                        obj(
-                            vec![
-                                ("id", Value::String(encode_relay_id("Assignment", s.assignment_id))),
-                                ("_id", Value::String(s.assignment_id.to_string())),
-                                ("name", str_val(s.assignment_title.as_deref())),
-                            ],
-                            "Assignment",
-                        ),
+            }
+        };
+        let text = plain_comment(c.comment.as_deref());
+        let html = match c.comment.as_deref() {
+            None => Value::Null,
+            Some(raw) => Value::String(crate::user_content::sanitize(raw)?),
+        };
+        let ctx_name = course_name.as_deref();
+        cnodes.push(obj(
+            vec![
+                ("_id", Value::String(c.id.to_string())),
+                ("id", Value::String(encode_relay_id("SubmissionComment", c.id))),
+                ("submissionId", Value::String(s.id.to_string())),
+                ("createdAt", Value::String(iso8601(c.created_at))),
+                ("attempt", json!(c.attempt.unwrap_or(0))),
+                ("canReply", Value::Bool(can_reply)),
+                ("author", author),
+                (
+                    "assignment",
+                    obj(
+                        vec![
+                            ("id", Value::String(encode_relay_id("Assignment", s.assignment_id))),
+                            ("_id", Value::String(s.assignment_id.to_string())),
+                            ("name", str_val(s.assignment_title.as_deref())),
+                        ],
+                        "Assignment",
                     ),
-                    ("comment", text.clone()),
-                    ("htmlComment", text),
-                    (
-                        "course",
-                        obj(
-                            vec![
-                                ("_id", Value::String(s.course_id.to_string())),
-                                ("courseNickname", Value::Null),
-                                ("contextName", str_val(course_name.as_deref())),
-                                ("assetString", Value::String(format!("course_{}", s.course_id))),
-                            ],
-                            "Course",
-                        ),
+                ),
+                ("comment", text),
+                ("htmlComment", html),
+                (
+                    "course",
+                    obj(
+                        vec![
+                            ("_id", Value::String(s.course_id.to_string())),
+                            ("courseNickname", str_val(course_nick.as_deref())),
+                            ("contextName", str_val(ctx_name)),
+                            ("assetString", Value::String(format!("course_{}", s.course_id))),
+                        ],
+                        "Course",
                     ),
-                    ("read", Value::Bool(read_state == "read" || viewed.contains(&c.id))),
-                ],
-                "SubmissionComment",
-            ));
-        }
+                ),
+                ("read", Value::Bool(read_state == "read" || viewed.contains(&c.id))),
+            ],
+            "SubmissionComment",
+        ));
+    }
+    let _ = is_owner;
     Ok((read_state, cnodes))
 }
 
 /// The `InboxSubmissionComment` node of comment `cid` on submission `sid`,
-/// for `CreateInboxSubmissionComment`'s payload. With `cid: None` it only
-/// runs the checks (before the comment is written), so every fallback
-/// happens before the write.
+/// for `CreateInboxSubmissionComment`'s payload.
 pub(super) async fn inbox_comment_node(req: &GqlRequest, sid: i64, cid: Option<i64>) -> Result<Option<Value>, Fallback> {
     use canvas_db::inbox_store;
     let pool = req.call.ctx.app.db.default_pool();
-    let s = rdb::viewable_submission_by_id(pool, sid)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: CreateInboxSubmissionComment submission"))?;
-    if rdb::user_has_course_nicknames(pool, req.user_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: CreateInboxSubmissionComment course nicknames"));
-    }
+    let Some(s) = rdb::viewable_submission_by_id(pool, sid).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    let prefs = rdb::user_preferences_raw(pool, req.user_id).await.map_err(db_err)?;
+    let prefs_map = crate::routes::users::decode_prefs_hash(prefs.as_deref())?;
+    let nicks = crate::routes::dashboard::read_all_nicknames(pool, req.user_id, &prefs_map).await?;
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
@@ -3035,7 +3133,7 @@ pub(super) async fn inbox_comment_node(req: &GqlRequest, sid: i64, cid: Option<i
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     let mut cache = HashMap::new();
     let (_, nodes) =
-        inbox_comment_nodes(req, &s, &mut cache, &root, can_add_pronouns, req.call.origin.as_str(), false).await?;
+        inbox_comment_nodes(req, &s, &mut cache, &nicks, &root, can_add_pronouns, req.call.origin.as_str(), false, true).await?;
     let Some(cid) = cid else { return Ok(None) };
     let id = Value::String(cid.to_string());
     Ok(nodes.into_iter().find(|n| n.get("_id") == Some(&id)))
@@ -3045,17 +3143,9 @@ pub(super) async fn inbox_comment_node(req: &GqlRequest, sid: i64, cid: Option<i
 async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
     use canvas_db::inbox_store;
     let pool = req.call.ctx.app.db.default_pool();
-    if req.variables.get("allComments").is_some_and(|v| v != &Value::Bool(true)) {
-        return Err(Fallback("graphql: GetInboxSubmissionComments allComments"));
-    }
-    if var_str(&req.variables, "afterComment").is_some() {
-        return Err(Fallback("graphql: GetInboxSubmissionComments after cursor"));
-    }
-    let desc = match var_str(&req.variables, "sort") {
-        Some("desc") => true,
-        Some("asc") => false,
-        _ => return Err(Fallback("graphql: GetInboxSubmissionComments sort order")),
-    };
+    let all_comments = req.variables.get("allComments").and_then(Value::as_bool).unwrap_or(true);
+    let after = var_str(&req.variables, "afterComment");
+    let desc = var_str(&req.variables, "sort") == Some("desc");
     let Some(raw) = var_id_str(req, "submissionID")? else {
         return required_variable(req, "submissionID");
     };
@@ -3068,17 +3158,21 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     };
-    if rdb::user_has_course_nicknames(pool, req.user_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetInboxSubmissionComments course nicknames"));
-    }
     // `legacyNode(type: Submission)` checks `:read`.
-    let st = rdb::student_submission(pool, sid).await.map_err(db_err)?.ok_or(Fallback::NOT_FOUND)?;
+    let Some(st) = rdb::student_submission(pool, sid).await.map_err(db_err)? else {
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
     let (readable, _) = submission_rights(req, s.course_id, s.assignment_id, &st).await?;
     if !readable {
         let mut data = Map::new();
         data.insert("legacyNode".into(), Value::Null);
         return Ok(req.call.json(data_response(data)));
     }
+    let prefs = rdb::user_preferences_raw(pool, req.user_id).await.map_err(db_err)?;
+    let prefs_map = crate::routes::users::decode_prefs_hash(prefs.as_deref())?;
+    let nicks = crate::routes::dashboard::read_all_nicknames(pool, req.user_id, &prefs_map).await?;
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(db_err)?
@@ -3086,9 +3180,9 @@ async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
     let mut cache = HashMap::new();
     let (_, nodes) =
-        inbox_comment_nodes(req, &s, &mut cache, &root, can_add_pronouns, req.call.origin.as_str(), desc).await?;
+        inbox_comment_nodes(req, &s, &mut cache, &nicks, &root, can_add_pronouns, req.call.origin.as_str(), desc, all_comments).await?;
     let total = nodes.len();
-    let page = paginate_connection(&nodes, Some(20), None, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let page = paginate_connection(&nodes, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
     let page_nodes: Vec<Value> = page.edges.iter().map(|(_, v)| (*v).clone()).collect();
     let pi = obj(
         vec![

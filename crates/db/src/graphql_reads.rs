@@ -725,6 +725,163 @@ pub struct DirectAlignmentRow {
     pub module_workflow_state: Option<String>,
 }
 
+#[derive(Clone, Debug, FromRow)]
+pub struct OutcomeAlignmentRow {
+    pub id: i64,
+    pub alignment_type: String,
+    pub learning_outcome_id: i64,
+    pub content_id: i64,
+    pub content_type: String,
+    pub context_id: i64,
+    pub context_type: String,
+    pub title: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub assignment_submission_types: Option<String>,
+    pub assignment_workflow_state: Option<String>,
+    pub discussion_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub module_id: Option<i64>,
+    pub module_name: Option<String>,
+    pub module_workflow_state: Option<String>,
+}
+
+/// Direct (Rubric, Assignment, AssessmentQuestionBank) + indirect (via AssessmentQuestionBank -> Quizzes)
+/// alignments for `outcome_ids` in `course_id` (`Loaders::OutcomeAlignmentLoader`).
+pub async fn all_outcome_alignments(
+    pool: &PgPool,
+    course_id: i64,
+    outcome_ids: &[i64],
+) -> Result<Vec<OutcomeAlignmentRow>, sqlx::Error> {
+    if outcome_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "WITH asg AS (
+           SELECT a.id AS assignment_id, a.submission_types AS assignment_submission_types,
+                  a.workflow_state AS assignment_workflow_state, dt.id AS discussion_id, q.id AS quiz_id
+           FROM public.assignments a
+           LEFT JOIN public.discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
+           LEFT JOIN public.quizzes q ON q.assignment_id = a.id
+           WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+             AND a.workflow_state <> 'deleted'),
+         mods AS (
+           SELECT cm.id AS module_id, cm.name AS module_name, cm.workflow_state AS module_workflow_state,
+                  mt.content_id AS assignment_content_id, mt.content_type AS assignment_content_type
+           FROM public.context_modules cm
+           JOIN public.content_tags mt ON mt.context_module_id = cm.id
+           WHERE cm.context_type = 'Course' AND cm.context_id = $1 AND cm.workflow_state <> 'deleted'
+             AND mt.workflow_state <> 'deleted'),
+         direct AS (
+           SELECT ct.id, 'direct'::text AS alignment_type, ct.learning_outcome_id, ct.content_id,
+                  ct.content_type, ct.context_id, ct.context_type,
+                  CASE
+                    WHEN ct.content_type = 'AssessmentQuestionBank' THEN qb.title
+                    WHEN ct.content_type = 'Rubric' THEN r.title
+                    ELSE ct.title
+                  END AS title,
+                  asg.assignment_id, asg.assignment_submission_types, asg.assignment_workflow_state,
+                  asg.discussion_id, asg.quiz_id, mods.module_id, mods.module_name, mods.module_workflow_state
+           FROM public.content_tags ct
+           LEFT JOIN asg ON ct.content_type = 'Assignment' AND ct.content_id = asg.assignment_id
+           LEFT JOIN public.assessment_question_banks qb ON ct.content_type = 'AssessmentQuestionBank' AND qb.id = ct.content_id
+           LEFT JOIN public.rubrics r ON ct.content_type = 'Rubric' AND r.id = ct.content_id
+           LEFT JOIN mods ON (asg.quiz_id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz')
+                          OR (asg.discussion_id = mods.assignment_content_id AND mods.assignment_content_type = 'DiscussionTopic')
+                          OR (asg.assignment_id = mods.assignment_content_id AND mods.assignment_content_type = 'Assignment')
+           WHERE ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
+             AND ct.context_type = 'Course' AND ct.context_id = $1
+             AND ct.learning_outcome_id = ANY($2)
+             AND ct.content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')
+         ),
+         indirect AS (
+           SELECT DISTINCT a.id, 'indirect'::text AS alignment_type, ct.learning_outcome_id, a.id AS content_id,
+                  'Assignment'::text AS content_type, a.context_id, a.context_type, q.title AS title,
+                  a.id AS assignment_id, a.submission_types AS assignment_submission_types,
+                  a.workflow_state AS assignment_workflow_state, NULL::bigint AS discussion_id, q.id AS quiz_id,
+                  mods.module_id, mods.module_name, mods.module_workflow_state
+           FROM public.content_tags ct
+           JOIN public.assessment_question_banks b ON b.id = ct.content_id AND b.workflow_state <> 'deleted'
+             AND b.context_type = 'Course' AND b.context_id = $1
+           JOIN public.assessment_questions aq ON aq.assessment_question_bank_id = b.id AND aq.workflow_state <> 'deleted'
+           JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
+           JOIN public.quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
+           JOIN public.assignments a ON a.id = q.assignment_id AND a.workflow_state <> 'deleted'
+             AND a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+           LEFT JOIN mods ON q.id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz'
+           WHERE ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
+             AND ct.context_type = 'Course' AND ct.context_id = $1
+             AND ct.content_type = 'AssessmentQuestionBank'
+             AND ct.learning_outcome_id = ANY($2)
+         )
+         SELECT * FROM direct
+         UNION
+         SELECT * FROM indirect",
+    )
+    .bind(course_id)
+    .bind(outcome_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Indirect question-bank alignment stats for `CourseOutcomeAlignmentStatsLoader`:
+/// returns `(indirect_artifact_alignments_count, total_aligned_artifacts_count)`.
+pub async fn course_indirect_alignment_stats(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<(i64, i64), sqlx::Error> {
+    let direct_art_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT content_id FROM public.content_tags
+         WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
+           AND context_type = 'Course' AND context_id = $1 AND content_type = 'Assignment'
+           AND content_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let bank_rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT content_id, COUNT(*)::bigint FROM public.content_tags
+         WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
+           AND context_type = 'Course' AND context_id = $1 AND content_type = 'AssessmentQuestionBank'
+           AND content_id IS NOT NULL
+         GROUP BY content_id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let mut art_set: std::collections::HashSet<Option<i64>> = direct_art_ids.into_iter().map(Some).collect();
+    let mut indirect_total: i64 = 0;
+    for (bank_id, outcome_count) in bank_rows {
+        let quiz_rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT DISTINCT q.id, q.assignment_id
+             FROM public.assessment_questions aq
+             JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id AND qq.workflow_state <> 'deleted'
+             JOIN public.quizzes q ON q.id = qq.quiz_id AND q.workflow_state <> 'deleted'
+               AND q.context_type = 'Course' AND q.context_id = $1
+             WHERE aq.assessment_question_bank_id = $2",
+        )
+        .bind(course_id)
+        .bind(bank_id)
+        .fetch_all(pool)
+        .await?;
+        let distinct_quizzes = quiz_rows.len() as i64;
+        for (_, aid) in quiz_rows {
+            art_set.insert(aid);
+        }
+        indirect_total += distinct_quizzes * outcome_count;
+    }
+    Ok((indirect_total, art_set.len() as i64))
+}
+
+pub async fn course_name_code_settings(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<(Option<String>, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT name, course_code, settings FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
 pub async fn direct_alignments(
     pool: &PgPool,
     course_id: i64,
@@ -810,6 +967,7 @@ pub struct ViewableSubRow {
     pub assignment_id: i64,
     pub course_id: i64,
     pub workflow_state: String,
+    pub attempt: Option<i32>,
     pub posted_at: Option<NaiveDateTime>,
     pub posted_comments_at: Option<NaiveDateTime>,
     pub submitted_at: Option<NaiveDateTime>,
@@ -834,7 +992,7 @@ pub async fn viewable_submissions(
 ) -> Result<Vec<ViewableSubRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT DISTINCT s.id, s.user_id, s.assignment_id, a.context_id AS course_id, s.workflow_state,
-                s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
+                s.attempt, s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
                 (SELECT sc.created_at FROM public.submission_comments sc
                  WHERE sc.submission_id = s.id AND sc.provisional_grade_id IS NULL
                  ORDER BY sc.created_at DESC LIMIT 1) AS last_comment_created_at,
@@ -997,7 +1155,7 @@ pub async fn moderation_facts(
 pub async fn viewable_submission_by_id(pool: &PgPool, id: i64) -> Result<Option<ViewableSubRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.id, s.user_id, s.assignment_id, a.context_id AS course_id, s.workflow_state,
-                s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
+                s.attempt, s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
                 NULL::timestamp AS last_comment_created_at, s.last_comment_at, a.title AS assignment_title,
                 a.workflow_state = 'published' AS assignment_published,
                 a.moderated_grading, a.anonymous_grading, a.anonymous_peer_reviews
@@ -1132,19 +1290,137 @@ pub struct MessageableUserBrief {
     pub short_name: Option<String>,
 }
 
-/// `MessageableUser.where(id: ids)`'s first page as Rails reads it (no ORDER
-/// BY, `LIMIT 20 OFFSET 0`), the ids inlined as ActiveRecord inlines them.
-pub async fn messageable_users_page(pool: &PgPool, ids: &[i64]) -> Result<Vec<MessageableUserBrief>, sqlx::Error> {
+/// `MessageableUser.where(id: ids)`'s page as Rails reads it (no ORDER BY,
+/// `LIMIT 20 OFFSET <offset>`), plus total matching count for `hasNextPage`.
+/// The ids are inlined as ActiveRecord inlines them.
+pub async fn messageable_users_page(
+    pool: &PgPool,
+    ids: &[i64],
+    search_parts: &[&str],
+    offset: usize,
+) -> Result<(Vec<MessageableUserBrief>, usize), sqlx::Error> {
     use sqlx::Row;
-    let cond = match ids {
+    if ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let id_cond = match ids {
         [one] => format!("\"users\".\"id\" = {one}"),
-        _ => format!("\"users\".\"id\" IN ({})", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
+        _ => format!(
+            "\"users\".\"id\" IN ({})",
+            ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
+        ),
     };
-    let sql = format!("SELECT \"users\".* FROM \"public\".\"users\" WHERE {cond} LIMIT 20 OFFSET 0");
-    sqlx::query(&sql)
-        .fetch_all(pool)
-        .await?
+    let mut where_sql = id_cond;
+    let mut patterns: Vec<String> = Vec::with_capacity(search_parts.len());
+    for (idx, part) in search_parts.iter().enumerate() {
+        let esc = part
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        patterns.push(format!("%{esc}%"));
+        let p = idx + 1;
+        where_sql.push_str(&format!(
+            " AND (LOWER(\"users\".\"name\") LIKE LOWER(${p}) OR LOWER(\"users\".\"short_name\") LIKE LOWER(${p}))"
+        ));
+    }
+    let page_sql = format!(
+        "SELECT \"users\".* FROM \"public\".\"users\" WHERE {where_sql} LIMIT 20 OFFSET {offset}"
+    );
+    let mut q = sqlx::query(&page_sql);
+    for pat in &patterns {
+        q = q.bind(pat);
+    }
+    let rows = q.fetch_all(pool).await?;
+    let page: Vec<MessageableUserBrief> = rows
         .iter()
-        .map(|r| Ok(MessageableUserBrief { id: r.try_get("id")?, name: r.try_get("name")?, short_name: r.try_get("short_name")? }))
-        .collect()
+        .map(|r| {
+            Ok(MessageableUserBrief {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                short_name: r.try_get("short_name")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
+
+    let count_sql = format!("SELECT COUNT(*) FROM \"public\".\"users\" WHERE {where_sql}");
+    let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+    for pat in &patterns {
+        cq = cq.bind(pat);
+    }
+    let total = cq.fetch_one(pool).await? as usize;
+    Ok((page, total))
+}
+
+/// Active/invited/concluded-admin teacher/TA user IDs in `course_id`, for
+/// `MessageableUser::Calculator#messageable_users_in_group_scope(..., show_teachers: true)`.
+pub async fn course_teacher_ta_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id
+         FROM public.enrollments e
+         INNER JOIN public.users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment')
+           AND e.workflow_state IN ('active', 'invited', 'completed')
+           AND u.workflow_state NOT IN ('deleted', 'rejected')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active `discussion_topic_section_visibilities.course_section_id` for a topic.
+pub async fn topic_section_visibility_ids(pool: &PgPool, topic_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT course_section_id FROM public.discussion_topic_section_visibilities
+         WHERE discussion_topic_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active `course_section_id`s for a list of users in a course.
+pub async fn user_active_section_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64, String, bool)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT e.user_id, e.course_section_id, e.type,
+                COALESCE(e.limit_privileges_to_course_section, false)
+         FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1
+           AND e.user_id = ANY($2)
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND (e.temporary_enrollment_source_user_id IS NULL OR es.state = 'active')",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active group_ids for a list of users.
+pub async fn user_active_group_ids(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT gm.user_id, gm.group_id
+         FROM public.group_memberships gm
+         INNER JOIN public.groups g ON g.id = gm.group_id
+         WHERE gm.user_id = ANY($1)
+           AND gm.workflow_state = 'accepted'
+           AND g.workflow_state <> 'deleted'",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
 }
