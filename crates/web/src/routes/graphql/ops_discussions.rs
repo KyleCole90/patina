@@ -366,136 +366,71 @@ fn collect_mention_ids_from_html(msg: &str, out: &mut HashSet<i64>) {
     if !msg.contains("<span class=\"mceNonEditable mention\"") {
         return;
     }
-    let bytes = msg.as_bytes();
-    let needle = b"data-mention=\"";
-    let mut i = 0;
-    while let Some(pos) = msg[i..].find("data-mention=\"") {
-        let start = i + pos + needle.len();
-        if let Some(end_rel) = msg[start..].find('"') {
-            if let Ok(uid) = msg[start..start + end_rel].trim().parse::<i64>() {
-                if uid > 0 {
-                    out.insert(uid);
-                }
-            }
-            i = start + end_rel + 1;
-        } else {
-            break;
+    for uid in canvas_a11y::user_content::extract_discussion_mention_ids(msg) {
+        if uid > 0 {
+            out.insert(uid);
         }
-        let _ = bytes;
     }
 }
 
-fn escape_html_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Mirror `DiscussionEntryType#message` mention refresh:
-/// when `msg` contains `<span class="mceNonEditable mention"`, rewrite the `@...`
-/// text inside every `<span ... data-mention="ID">...</span>` to `@<user.name>`.
-fn rewrite_mention_spans(
-    msg: &str,
-    users: &HashMap<i64, ddb::DiscussionUserRow>,
-) -> Result<String, Fallback> {
-    let mut out = String::with_capacity(msg.len() + 32);
-    let mut pos = 0;
-    while let Some(rel) = msg[pos..].find("<span") {
-        let tag_start = pos + rel;
-        let after_span = tag_start + 5;
-        // Must be a `<span` tag followed by whitespace or `>`.
-        if !msg[after_span..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_whitespace() || c == '>')
-        {
-            out.push_str(&msg[pos..after_span]);
-            pos = after_span;
-            continue;
-        }
-        let Some(gt_rel) = msg[after_span..].find('>') else {
-            return Err(Fallback("graphql: discussion entry mentions"));
-        };
-        let tag_end = after_span + gt_rel + 1;
-        let open_tag = &msg[tag_start..tag_end];
-        let Some(dm_rel) = open_tag.find("data-mention=\"") else {
-            out.push_str(&msg[pos..tag_end]);
-            pos = tag_end;
-            continue;
-        };
-        let val_start = dm_rel + "data-mention=\"".len();
-        let Some(val_end_rel) = open_tag[val_start..].find('"') else {
-            return Err(Fallback("graphql: discussion entry mentions"));
-        };
-        let uid: i64 = open_tag[val_start..val_start + val_end_rel]
-            .trim()
-            .parse()
-            .map_err(|_| Fallback("graphql: discussion entry mentions"))?;
-        let Some(close_rel) = msg[tag_end..].find("</span>") else {
-            return Err(Fallback("graphql: discussion entry mentions"));
-        };
-        let inner = &msg[tag_end..tag_end + close_rel];
-        if inner.contains('<') {
-            return Err(Fallback("graphql: discussion entry mentions"));
-        }
-        out.push_str(&msg[pos..tag_end]);
-        if inner.starts_with('@') {
-            if let Some(name) = users.get(&uid).and_then(|u| u.name.as_deref()) {
-                out.push('@');
-                out.push_str(&escape_html_text(name));
-            } else {
-                out.push_str(inner);
-            }
-        } else {
-            out.push_str(inner);
-        }
-        out.push_str("</span>");
-        pos = tag_end + close_rel + "</span>".len();
-    }
-    out.push_str(&msg[pos..]);
-    Ok(out)
-}
-
-/// `DiscussionEntryType#message`: returns nil for deleted entries; refreshes
-/// `@mention` display names when `<span class="mceNonEditable mention"` is present;
-/// falls back only when Canvas attachment/media link rewriting is required.
-fn safe_entry_message(
+/// Mirror `DiscussionEntryType#message`:
+/// 1. Nil for deleted entries.
+/// 2. Refresh `@mention` display names when `<span class="mceNonEditable mention"` is present.
+/// 3. Run `UserContent.process` when `rich_content_attachment?` (`associable_links` non-empty).
+async fn resolve_entry_message(
+    req: &GqlRequest,
     entry: &ddb::DiscussionEntryFullRow,
+    topic: &ddb::DiscussionTopicFullRow,
     users: &HashMap<i64, ddb::DiscussionUserRow>,
-) -> Result<Value, Fallback> {
+) -> Result<Option<String>, Fallback> {
     if entry.deleted() {
-        return Ok(Value::Null);
+        return Ok(None);
     }
-    let Some(msg) = entry.message.as_deref() else {
-        return Ok(Value::Null);
+    let Some(raw) = entry.message.as_deref() else {
+        return Ok(None);
     };
-    // `Api::Html::Content.collect_attachment_ids` matches file URLs / data-api-endpoint / instructure_file_link.
-    if msg.contains("/files/")
-        || msg.contains("data-api-endpoint")
-        || msg.contains("instructure_file_link")
-        || msg.contains("media_comment")
-    {
-        return Err(Fallback("graphql: discussion entry attachment links"));
+    let mut msg = if raw.contains("<span class=\"mceNonEditable mention\"") {
+        canvas_a11y::user_content::rewrite_discussion_mentions(raw, |uid| {
+            users.get(&uid).and_then(|u| u.name.as_deref())
+        })
+    } else {
+        raw.to_string()
+    };
+    let has_rich_att = !canvas_a11y::user_content::associable_links(&msg)
+        .unwrap_or_default()
+        .is_empty();
+    if has_rich_att {
+        let location = format!("discussion_entry_{}", entry.id);
+        let table = if topic.context_type == "Group" {
+            "groups"
+        } else {
+            "courses"
+        };
+        let c = crate::user_content::Content {
+            ctx_type: &topic.context_type,
+            ctx_id: topic.context_id,
+            media_ctx: Some((table, topic.context_id)),
+            location: Some(&location),
+            viewer: Some(req.user_id),
+            is_public: false,
+        };
+        msg = crate::user_content::rewrite(&req.call, &msg, &c).await?;
     }
-    if msg.contains("<span class=\"mceNonEditable mention\"") {
-        let rewritten = rewrite_mention_spans(msg, users)?;
-        return Ok(Value::String(rewritten));
-    }
-    Ok(Value::String(msg.to_string()))
+    Ok(Some(msg))
 }
 
-fn check_avatar_safe(u: &ddb::DiscussionUserRow) -> Result<Value, Fallback> {
-    if u.avatar_image_url.is_some() || u.avatar_image_source.as_deref() == Some("gravatar") {
-        return Err(Fallback("graphql: discussion user custom avatar_url"));
+fn entry_message_value(
+    entry: &ddb::DiscussionEntryFullRow,
+    ec: &EntrySerializerContext,
+) -> Value {
+    if entry.deleted() {
+        return Value::Null;
     }
-    Ok(Value::Null)
+    ec.entry_messages
+        .get(&entry.id)
+        .cloned()
+        .map(Value::String)
+        .unwrap_or(Value::Null)
 }
 
 fn is_instructor_role(roles: Option<&Vec<String>>) -> bool {
@@ -519,13 +454,14 @@ fn user_short_name(u: &ddb::DiscussionUserRow) -> Value {
 
 fn serialize_post_user(
     u: &ddb::DiscussionUserRow,
+    avatar_url: Option<&str>,
     origin: &str,
     course_id: Option<i64>,
     admin_group_id: Option<i64>,
     built_in_roles: Option<&Vec<String>>,
     with_typename: bool,
 ) -> Result<Value, Fallback> {
-    let avatar_url = check_avatar_safe(u)?;
+    let avatar_url = avatar_url.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null);
     let html_url = if let Some(gid) = admin_group_id {
         Value::String(format!("{origin}/groups/{gid}/users/{}", u.id))
     } else if let Some(cid) = course_id {
@@ -1301,6 +1237,8 @@ fn serialize_discussion_permissions(
 
 struct EntrySerializerContext {
     users: HashMap<i64, ddb::DiscussionUserRow>,
+    avatar_urls: HashMap<i64, Option<String>>,
+    entry_messages: HashMap<i64, String>,
     built_in_roles: HashMap<i64, Vec<String>>,
     all_roles: HashMap<i64, Vec<String>>,
     attachments: HashMap<i64, ddb::AttachmentFullRow>,
@@ -1318,6 +1256,7 @@ struct EntrySerializerContext {
 
 #[allow(clippy::too_many_arguments)]
 async fn load_entry_serializer_context(
+    req: &GqlRequest,
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
     ctx: &ResolvedContext,
@@ -1468,8 +1407,38 @@ async fn load_entry_serializer_context(
         false
     };
 
+    let mut avatar_urls: HashMap<i64, Option<String>> = HashMap::with_capacity(users.len());
+    for (uid_key, u) in &users {
+        let url = super::helpers::resolve_avatar_url(
+            req,
+            u.id,
+            u.avatar_image_url.as_deref(),
+            u.avatar_image_source.as_deref(),
+            u.avatar_state.as_deref(),
+            false,
+        )
+        .await?;
+        avatar_urls.insert(*uid_key, url);
+    }
+
+    let mut entry_messages: HashMap<i64, String> = HashMap::with_capacity(entries.len() + quoted_entries.len());
+    for e in entries {
+        if let Some(m) = resolve_entry_message(req, e, topic, &users).await? {
+            entry_messages.insert(e.id, m);
+        }
+    }
+    for qe in quoted_entries.values() {
+        if !entry_messages.contains_key(&qe.id)
+            && let Some(m) = resolve_entry_message(req, qe, topic, &users).await?
+        {
+            entry_messages.insert(qe.id, m);
+        }
+    }
+
     Ok(EntrySerializerContext {
         users,
+        avatar_urls,
+        entry_messages,
         built_in_roles,
         all_roles,
         attachments,
@@ -1503,7 +1472,7 @@ fn serialize_discussion_entry(
     with_typename: bool,
 ) -> Result<Value, Fallback> {
     let course_id = ctx.course.as_ref().map(|c| c.id);
-    let msg = safe_entry_message(entry, &ec.users)?;
+    let msg = entry_message_value(entry, ec);
 
     // Author visibility with anonymity
     let show_author_user = |u_id: i64, is_anon_author: bool, is_author_field: bool| -> bool {
@@ -1525,6 +1494,7 @@ fn serialize_discussion_entry(
             match ec.users.get(&u_id) {
                 Some(u) => serialize_post_user(
                     u,
+                    ec.avatar_urls.get(&u_id).and_then(|o| o.as_deref()),
                     origin,
                     course_id,
                     ctx.admin_group_id,
@@ -1542,6 +1512,7 @@ fn serialize_discussion_entry(
             match ec.users.get(&u_id) {
                 Some(u) => serialize_post_user(
                     u,
+                    ec.avatar_urls.get(&u_id).and_then(|o| o.as_deref()),
                     origin,
                     course_id,
                     None,
@@ -1655,7 +1626,7 @@ fn serialize_discussion_entry(
         Value::Null
     } else if let Some(qid) = entry.quoted_entry_id {
         if let Some(qe) = ec.quoted_entries.get(&qid) {
-            let q_msg = safe_entry_message(qe, &ec.users)?;
+            let q_msg = entry_message_value(qe, ec);
             let short_user = |u_id: Option<i64>, is_author: bool| -> Value {
                 match u_id {
                     Some(id) if show_author_user(id, qe.is_anonymous_author, is_author) => match ec
@@ -2299,10 +2270,7 @@ pub(super) async fn discussion_node(
     let filter = var_str(vars, "filter");
     let unread_before = var_str(vars, "unreadBefore").filter(|s| !s.is_empty());
     let user_search_id = match var_str(vars, "userSearchId") {
-        Some(s) if !s.is_empty() => match s.parse::<i64>() {
-            Ok(id) => Some(id),
-            Err(_) => return Err(Fallback("graphql: non-integer userSearchId")),
-        },
+        Some(s) if !s.is_empty() => Some(crate::api::find::where_id(s).unwrap_or(0)),
         _ => None,
     };
 
@@ -2826,6 +2794,7 @@ pub(super) async fn discussion_node(
 
     // Load entry serializer context (users, roles, attachments, participants, counts, versions, reports)
     let ec = load_entry_serializer_context(
+        req,
         pool,
         &topic,
         &ctx,
@@ -3163,6 +3132,7 @@ pub(super) async fn discussion_node(
         Some(u_id) if show_topic_user(u_id) => match ec.users.get(&u_id) {
             Some(u) => serialize_post_user(
                 u,
+                ec.avatar_urls.get(&u_id).and_then(|o| o.as_deref()),
                 &req.call.origin,
                 course_id,
                 ctx.admin_group_id,
@@ -3177,6 +3147,7 @@ pub(super) async fn discussion_node(
         Some(u_id) if show_topic_user(u_id) => match ec.users.get(&u_id) {
             Some(u) => serialize_post_user(
                 u,
+                ec.avatar_urls.get(&u_id).and_then(|o| o.as_deref()),
                 &req.call.origin,
                 course_id,
                 None,
@@ -4592,7 +4563,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
         .await
         .map_err(db_err)?
     else {
-        return Err(Fallback("graphql: discussion not found"));
+        return null_legacy_node(req);
     };
     if topic.workflow_state == "deleted" {
         return null_legacy_node(req);
@@ -4736,6 +4707,7 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     };
 
     let ec = load_entry_serializer_context(
+        req,
         pool,
         &topic,
         &ctx,
@@ -4950,6 +4922,7 @@ pub(super) async fn view_entries(
         user_id: req.user_id,
     };
     let ec = load_entry_serializer_context(
+        req,
         pool,
         topic,
         &ctx,
@@ -5026,7 +4999,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
         .await
         .map_err(db_err)?
     else {
-        return Err(Fallback("graphql: discussion not found"));
+        return null_legacy_node(req);
     };
     if topic.workflow_state == "deleted" {
         return null_legacy_node(req);
@@ -5143,6 +5116,7 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     };
 
     let ec = load_entry_serializer_context(
+        req,
         pool,
         &topic,
         &ctx,
@@ -5245,10 +5219,7 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
         return required_variable(req, "discussionPageAmount");
     };
     let user_search_id = match var_str(&req.variables, "userSearchId") {
-        Some(s) if !s.is_empty() => match s.parse::<i64>() {
-            Ok(id) => Some(id),
-            Err(_) => return Err(Fallback("graphql: non-integer userSearchId")),
-        },
+        Some(s) if !s.is_empty() => Some(crate::api::find::where_id(s).unwrap_or(0)),
         _ => None,
     };
     let cursor = var_str(&req.variables, "cursor");

@@ -3152,11 +3152,6 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(raw_conv_id) = var_id(&req.variables, "conversationID") else {
         return required_variable(req, "conversationID");
     };
-    // variables are coerced before `legacyNode` resolves: a non-String
-    // `afterMessage` is graphql-ruby's variable error, which stays in Rails
-    if !matches!(req.variables.get("afterMessage"), None | Some(Value::Null | Value::String(_))) {
-        return Err(Fallback("graphql: non-String afterMessage"));
-    }
     let conv_id = match super::helpers::legacy_node_id(req, &raw_conv_id) {
         Ok(id) => id,
         Err(out) => return out,
@@ -3181,7 +3176,16 @@ async fn get_conversation_messages(req: &GqlRequest, apollo: bool) -> Outcome {
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(super::raised::db_err)?
-        .ok_or(Fallback("graphql: root account missing"))?;
+        .unwrap_or_else(|| AccountBrief {
+            id: req.call.ctx.domain_root_account.id,
+            name: None,
+            parent_account_id: None,
+            root_account_id: None,
+            workflow_state: "active".into(),
+            settings: None,
+            allowed_services: None,
+            default_locale: None,
+        });
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
 
     let all_parts = gio::conversation_participants_by_conversation_ids(pool, &[conv_id])
@@ -3316,12 +3320,22 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
         _ => None,
     };
 
-    // an `ISO8601DateTime` already: only forms other than RFC 3339 go to Rails
+    // an `ISO8601DateTime` already: parse RFC 3339 or fall back to UTC zone_parse
     let created_before: Option<NaiveDateTime> = match var_str(&req.variables, "createdBefore") {
         Some(s) => Some(
             chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|_| Fallback("graphql: ReplyConversationQuery createdBefore form"))?
-                .naive_utc(),
+                .map(|dt| dt.naive_utc())
+                .ok()
+                .or_else(|| {
+                    crate::time_parse::zone_parse(
+                        &crate::routes::calendar::tz::CalTz::utc(),
+                        s,
+                        req.call.ctx.clock.now_naive(),
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .ok_or(Fallback("graphql: ReplyConversationQuery createdBefore form"))?,
         ),
         None => None,
     };
@@ -3351,7 +3365,16 @@ async fn reply_conversation(req: &GqlRequest, apollo: bool) -> Outcome {
     let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
         .await
         .map_err(super::raised::db_err)?
-        .ok_or(Fallback("graphql: root account missing"))?;
+        .unwrap_or_else(|| AccountBrief {
+            id: req.call.ctx.domain_root_account.id,
+            name: None,
+            parent_account_id: None,
+            root_account_id: None,
+            workflow_state: "active".into(),
+            settings: None,
+            allowed_services: None,
+            default_locale: None,
+        });
     let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
 
     let (context_name, context_asset_string) = resolve_conversation_context(pool, &conv).await?;
@@ -5136,19 +5159,24 @@ async fn shared_course_rubric(req: &GqlRequest, apollo: bool) -> Outcome {
         .map_err(super::raised::db_err)?;
 
     let me = UserId(req.user_id);
-    // an account's rubric bookmarked in the course: `canUpdateRubric` asks its account
+    // Load every rubric's owning course/account so `canUpdateRubric` works for
+    // rubrics bookmarked from an account or another course.
+    let mut courses = vec![CourseId(course.id)];
     let mut accounts = vec![AccountId(course.account_id), AccountId(course.root_account_id)];
     for r in &rubrics {
         match r.context_type.as_str() {
-            "Course" if r.context_id == course.id => {}
-            "Account" if !accounts.contains(&AccountId(r.context_id)) => accounts.push(AccountId(r.context_id)),
-            "Account" => {}
-            _ => return Err(Fallback("graphql: SharedCourseRubricQuery rubric of another course")),
+            "Course" if !courses.contains(&CourseId(r.context_id)) => {
+                courses.push(CourseId(r.context_id));
+            }
+            "Account" if !accounts.contains(&AccountId(r.context_id)) => {
+                accounts.push(AccountId(r.context_id));
+            }
+            _ => {}
         }
     }
     let mut perm = GqlPerm::load(
         &req.call,
-        GroupScope { users: vec![me], courses: vec![CourseId(course.id)], accounts, ..Default::default() },
+        GroupScope { users: vec![me], courses, accounts, ..Default::default() },
         &OutcomesRubricsScope::default(),
     )
     .await?;
